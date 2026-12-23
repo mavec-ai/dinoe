@@ -1,0 +1,391 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::Value;
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "dinoe-cli-control-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../guest/fixtures")
+        .join(format!("{name}.elf"))
+}
+
+fn dinoe(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(args)
+        .output()
+        .expect("failed to spawn dinoe")
+}
+
+fn dinoe_with_store(store: &Path, args: &[&str]) -> Output {
+    let store = store.to_str().unwrap();
+    let mut full = vec!["--store", store];
+    full.extend_from_slice(args);
+    dinoe(&full)
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn make_rootfs(temp: &TempDir) -> PathBuf {
+    let root = temp.path.join("rootfs");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("var/empty")).unwrap();
+    fs::copy(fixture("echo"), root.join("bin/echo")).unwrap();
+    fs::copy(fixture("persist"), root.join("bin/persist")).unwrap();
+    fs::copy(fixture("abi"), root.join("bin/abi")).unwrap();
+    fs::copy(fixture("exit_code"), root.join("bin/fail")).unwrap();
+    fs::write(root.join("etc/motd"), b"cli-motd\n").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("echo", root.join("bin/echo-link")).unwrap();
+    root
+}
+
+fn json_stdout(output: &Output) -> Value {
+    assert!(
+        output.status.success() || output.status.code().is_some(),
+        "stderr: {}",
+        stderr(output)
+    );
+    serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "invalid JSON stdout ({err}): {:?} / stderr {:?}",
+            stdout(output),
+            stderr(output)
+        )
+    })
+}
+
+fn decode_stdout(report: &Value) -> String {
+    String::from_utf8(BASE64.decode(report["stdout"].as_str().unwrap()).unwrap()).unwrap()
+}
+
+#[test]
+fn control_lifecycle_via_cli_human_and_json() {
+    let temp = TempDir::new("lifecycle");
+    let store = temp.path.join("store");
+    let root = make_rootfs(&temp);
+    let root_str = root.to_str().unwrap();
+
+    // Create JSON + human (silent on success).
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "create",
+            "dev",
+            "--rootfs",
+            root_str,
+            "--file",
+            &format!("/etc/extra={}", root.join("etc/motd").display()),
+            "--dir",
+            "/var/second",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let info = json_stdout(&out);
+    assert_eq!(info["name"], "dev");
+    assert_eq!(info["seed"], "15105088951066558465");
+    assert_eq!(info["snapshots"], serde_json::json!([]));
+
+    let out = dinoe_with_store(&store, &["create", "empty", "--seed", "0x10"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "");
+    assert_eq!(stderr(&out), "");
+
+    // Duplicate/invalid create errors and no partial state.
+    let out = dinoe_with_store(&store, &["create", "dev", "--rootfs", root_str]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+    for bad in ["Bad", "bad.name", "../bad", "a/b"] {
+        let out = dinoe_with_store(&store, &["create", bad]);
+        assert_eq!(out.status.code(), Some(1), "name {bad}");
+        assert!(
+            stderr(&out).contains("invalid sandbox name"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    let out = dinoe_with_store(&store, &["create", "badfile", "--file", "GUEST_ONLY"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("invalid --file"), "{}", stderr(&out));
+    let out = dinoe_with_store(
+        &store,
+        &["create", "badfile", "--file", "/x=/no/such/host/file"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("cannot read --file"),
+        "{}",
+        stderr(&out)
+    );
+    let out = dinoe_with_store(&store, &["create", "badsym", "--symlink", "NOEQUALS"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("invalid --symlink"),
+        "{}",
+        stderr(&out)
+    );
+
+    // ls human and JSON.
+    let out = dinoe_with_store(&store, &["ls"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "dev\nempty\n");
+    let out = dinoe_with_store(&store, &["ls", "--json"]);
+    let list = json_stdout(&out);
+    let arr = list.as_array().unwrap();
+    assert_eq!(arr.len(), 2);
+    assert_eq!(arr[0]["name"], "dev");
+    assert_eq!(arr[0]["seed"], "15105088951066558465");
+    assert_eq!(arr[1]["name"], "empty");
+    assert_eq!(arr[1]["seed"], "16");
+
+    // Exec human (stdin + symlink program).
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/echo", "--stdin", "hi\n"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "echo:hi\n");
+    assert_eq!(stderr(&out), "");
+    let out = dinoe_with_store(
+        &store,
+        &["exec", "dev", "/bin/echo-link", "--stdin", "link\n"],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "echo:link\n");
+
+    // Exec JSON + persistence.
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/persist", "--json"]);
+    let report = json_stdout(&out);
+    assert_eq!(report["status"], "exited");
+    assert_eq!(report["exitCode"], 0);
+    assert_eq!(decode_stdout(&report), "count=0\n");
+    assert_eq!(report["stderr"], "");
+    assert_eq!(report["fault"], Value::Null);
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/persist", "--json"]);
+    let report = json_stdout(&out);
+    assert_eq!(decode_stdout(&report), "count=1\n");
+
+    // Args/env/stdin/seed flags reach the guest via control plane.
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "exec",
+            "dev",
+            "/bin/abi",
+            "--env",
+            "DINOE_TEST=cli-env",
+            "--stdin",
+            "abcde",
+            "--seed",
+            "9",
+            "--json",
+            "--",
+            "arg-one",
+        ],
+    );
+    let report = json_stdout(&out);
+    assert_eq!(report["status"], "exited");
+    let abi_out = decode_stdout(&report);
+    assert!(abi_out.contains("argv0=/bin/abi\n"), "{abi_out}");
+    assert!(abi_out.contains("argv1=arg-one\n"), "{abi_out}");
+    assert!(abi_out.contains("env=DINOE_TEST=cli-env\n"), "{abi_out}");
+    assert!(abi_out.contains("motd=cli-motd\n"), "{abi_out}");
+
+    // Missing guest program leaves state unchanged.
+    let out = dinoe_with_store(&store, &["exec", "dev", "/no/such/program"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("guest program"), "{}", stderr(&out));
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/persist", "--json"]);
+    let report = json_stdout(&out);
+    assert_eq!(decode_stdout(&report), "count=2\n");
+
+    // Guest nonzero exit forwards streams and status; state remains.
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/fail", "300"]);
+    assert_eq!(out.status.code(), Some(44));
+    assert_eq!(stdout(&out), "bye\n");
+    assert_eq!(stderr(&out), "err\n");
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/fail", "300", "--json"]);
+    assert_eq!(out.status.code(), Some(44));
+    let report = json_stdout(&out);
+    assert_eq!(report["status"], "exited");
+    assert_eq!(report["exitCode"], 44);
+    assert_eq!(decode_stdout(&report), "bye\n");
+    assert_eq!(
+        BASE64.decode(report["stderr"].as_str().unwrap()).unwrap(),
+        b"err\n"
+    );
+
+    // Snapshot create/list, fork from snapshot/current, independence.
+    let out = dinoe_with_store(&store, &["snap", "dev", "clean", "--json"]);
+    let snap_info = json_stdout(&out);
+    assert_eq!(snap_info["snapshots"], serde_json::json!(["clean"]));
+    let out = dinoe_with_store(&store, &["snap", "dev", "clean"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+    let out = dinoe_with_store(&store, &["snap", "dev", "--list"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "clean\n");
+    let out = dinoe_with_store(&store, &["snap", "dev", "--list", "--json"]);
+    let snap_list = json_stdout(&out);
+    assert_eq!(snap_list["name"], "dev");
+    assert_eq!(snap_list["seed"], "15105088951066558465");
+    assert_eq!(snap_list["snapshots"], serde_json::json!(["clean"]));
+    let out = dinoe_with_store(&store, &["snap", "dev"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "missing snapshot/list is clap error"
+    );
+
+    let out = dinoe_with_store(
+        &store,
+        &["fork", "dev", "copy", "--snapshot", "clean", "--json"],
+    );
+    let fork_info = json_stdout(&out);
+    assert_eq!(fork_info["name"], "copy");
+    assert_eq!(fork_info["snapshots"], serde_json::json!([]));
+    let out = dinoe_with_store(&store, &["fork", "dev", "copy", "--snapshot", "clean"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("already exists"), "{}", stderr(&out));
+    let out = dinoe_with_store(&store, &["fork", "dev", "nope", "--snapshot", "missing"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not found"), "{}", stderr(&out));
+    let out = dinoe_with_store(&store, &["fork", "missing", "nope"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not found"), "{}", stderr(&out));
+
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/persist", "--json"]);
+    assert_eq!(decode_stdout(&json_stdout(&out)), "count=3\n");
+    let out = dinoe_with_store(&store, &["exec", "copy", "/bin/persist", "--json"]);
+    assert_eq!(decode_stdout(&json_stdout(&out)), "count=3\n");
+    let out = dinoe_with_store(&store, &["fork", "dev", "copy2"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = dinoe_with_store(&store, &["exec", "copy2", "/bin/persist", "--json"]);
+    assert_eq!(decode_stdout(&json_stdout(&out)), "count=4\n");
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/persist", "--json"]);
+    assert_eq!(decode_stdout(&json_stdout(&out)), "count=4\n");
+    let out = dinoe_with_store(&store, &["exec", "copy", "/bin/persist", "--json"]);
+    assert_eq!(decode_stdout(&json_stdout(&out)), "count=4\n");
+
+    // rm and cleanup semantics.
+    let out = dinoe_with_store(&store, &["rm", "copy2", "--json"]);
+    let removed = json_stdout(&out);
+    assert_eq!(removed["name"], "copy2");
+    assert_eq!(removed["removed"], true);
+    let out = dinoe_with_store(&store, &["rm", "copy2"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not found"), "{}", stderr(&out));
+    let out = dinoe_with_store(&store, &["ls"]);
+    assert_eq!(stdout(&out), "copy\ndev\nempty\n");
+    let out = dinoe_with_store(&store, &["rm", "dev"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = dinoe_with_store(&store, &["snap", "dev", "--list"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("not found"), "{}", stderr(&out));
+
+    // Global --store works after the subcommand too.
+    let out = Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(["ls", "--store", store.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    let list = json_stdout(&out);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn store_env_fallback_and_error_modes() {
+    let temp = TempDir::new("env");
+    let store = temp.path.join("env-store");
+    let root = make_rootfs(&temp);
+    let out = Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .env("DINOE_STORE", &store)
+        .args(["create", "dev", "--rootfs", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let out = Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .env("DINOE_STORE", &store)
+        .args(["ls"])
+        .output()
+        .unwrap();
+    assert_eq!(stdout(&out), "dev\n");
+    assert_eq!(stderr(&out), "");
+
+    // Corrupt manifest surfaces as clear error.
+    let meta = store.join("sandboxes/dev/meta.json");
+    fs::write(&meta, b"not json").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .env("DINOE_STORE", &store)
+        .args(["ls"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("invalid sandbox manifest"),
+        "{}",
+        stderr(&out)
+    );
+    fs::remove_file(&meta).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .env("DINOE_STORE", &store)
+        .args(["exec", "dev", "/bin/echo"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("invalid sandbox manifest"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn help_lists_control_verbs_and_store_flag() {
+    let out = dinoe(&["--help"]);
+    assert!(out.status.success());
+    let help = stdout(&out);
+    for needle in [
+        "run", "create", "exec", "snap", "fork", "ls", "rm", "--store",
+    ] {
+        assert!(help.contains(needle), "missing {needle} in help:\n{help}");
+    }
+    for verb in ["create", "exec", "snap", "fork", "ls", "rm"] {
+        let out = dinoe(&[verb, "--help"]);
+        assert!(out.status.success(), "help failed for {verb}");
+    }
+}

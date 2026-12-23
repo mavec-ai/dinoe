@@ -1,17 +1,18 @@
 //! `dinoe` command-line interface.
 //!
-//! M1 exposes a single local-first verb, `dinoe run`, matching the
-//! microsandbox-style DX principle that the first command needs no daemon,
-//! account, or configuration file.
+//! Ephemeral execution (`run`), daemonless named-sandbox control verbs
+//! (`create`/`exec`/`snap`/`fork`/`ls`/`rm`), and the MCP stdio server all
+//! live in one local-first binary with no daemon or account.
 
-use std::fs;
-use std::io::{self, Write};
+use std::fs::{self, File};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand};
+use dinoe_control::{ExecOptions, SandboxStore, build_image, collect_rootfs};
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, Limits, RunResult, RunStatus, Sandbox,
 };
@@ -28,10 +29,14 @@ const EXIT_ERROR: u8 = 1;
 #[command(
     name = "dinoe",
     version,
-    about = "Portable Linux ABI sandbox engine (gVisor-style, AArch64 M1)",
-    long_about = "Dinoe runs an AArch64 Linux ELF in a deterministic user-space kernel sandbox.\nNo daemon, no account, no hypervisor: guest files live in memory, guest syscalls\nare serviced by Dinoe, and the guest never receives a host file descriptor."
+    about = "Portable Linux ABI sandbox engine (gVisor-style, AArch64)",
+    long_about = "Dinoe runs AArch64 Linux guests in a deterministic user-space kernel sandbox.\nNo daemon, no account, no hypervisor: guest files live in memory, guest syscalls\nare serviced by Dinoe, and the guest never receives a host file descriptor."
 )]
 struct Cli {
+    /// Directory backing named sandboxes (defaults to $DINOE_STORE,
+    /// $XDG_STATE_HOME/dinoe, or $HOME/.local/state/dinoe)
+    #[arg(long, global = true, value_name = "DIR")]
+    store: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -40,6 +45,18 @@ struct Cli {
 enum Command {
     /// Run an AArch64 Linux ELF in a fresh sandbox and exit with its status
     Run(RunArgs),
+    /// Create a named persistent sandbox from a host rootfs/files
+    Create(CreateArgs),
+    /// Run a guest program inside a named sandbox and persist filesystem changes
+    Exec(ExecArgs),
+    /// Create or list immutable filesystem snapshots of a named sandbox
+    Snap(SnapArgs),
+    /// Create a new named sandbox from another sandbox or snapshot
+    Fork(ForkArgs),
+    /// List named sandboxes
+    Ls(LsArgs),
+    /// Remove a named sandbox and its snapshots
+    Rm(RmArgs),
 }
 
 #[derive(Debug, Parser)]
@@ -80,6 +97,118 @@ struct RunArgs {
     args: Vec<String>,
 }
 
+#[derive(Debug, Parser)]
+struct CreateArgs {
+    /// Name of the new sandbox (lowercase ASCII letters, digits, '-' or '_')
+    #[arg(value_name = "NAME")]
+    name: String,
+    /// Preload a host directory tree as the initial guest filesystem
+    #[arg(long = "rootfs", value_name = "DIR")]
+    rootfs: Option<PathBuf>,
+    /// Preload a host file at a guest path, e.g. --file /bin/echo=./echo.elf (repeatable)
+    #[arg(long = "file", value_name = "GUEST=HOST")]
+    files: Vec<String>,
+    /// Create an empty guest directory (repeatable)
+    #[arg(long = "dir", value_name = "GUEST")]
+    dirs: Vec<String>,
+    /// Create a guest symlink GUEST=TARGET (repeatable)
+    #[arg(long = "symlink", value_name = "GUEST=TARGET")]
+    symlinks: Vec<String>,
+    /// Deterministic RNG seed stored in the sandbox manifest
+    #[arg(long, value_name = "U64", default_value_t = DEFAULT_SEED, value_parser = parse_u64)]
+    seed: u64,
+    /// Emit the created sandbox summary as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct ExecArgs {
+    /// Name of the sandbox
+    #[arg(value_name = "NAME")]
+    name: String,
+    /// Supply UTF-8 text as guest standard input
+    #[arg(long, value_name = "TEXT", conflicts_with = "stdin_file")]
+    stdin: Option<String>,
+    /// Supply a host file's bytes as guest standard input
+    #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
+    stdin_file: Option<PathBuf>,
+    /// Set a guest environment variable, e.g. --env KEY=VALUE (repeatable)
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    env: Vec<String>,
+    /// Override the stored RNG seed for this exec only
+    #[arg(long, value_name = "U64", value_parser = parse_u64)]
+    seed: Option<u64>,
+    /// Maximum guest instructions before stopping with exit code 124
+    #[arg(long, value_name = "N", default_value_t = DEFAULT_STEP_LIMIT)]
+    max_steps: u64,
+    /// Override the combined stdout+stderr capture budget in bytes for this exec
+    #[arg(long, value_name = "BYTES")]
+    max_output_bytes: Option<usize>,
+    /// Emit a machine-readable JSON report (stdout/stderr are base64-encoded)
+    #[arg(long)]
+    json: bool,
+    /// Guest path to the ELF executable inside the sandbox filesystem
+    #[arg(value_name = "PROGRAM")]
+    program: String,
+    /// Arguments passed after argv[0] (put `--` before arguments that begin with `-`)
+    #[arg(value_name = "ARGS")]
+    args: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct SnapArgs {
+    /// Sandbox name
+    #[arg(value_name = "NAME")]
+    name: String,
+    /// Snapshot name to create (omit with --list to list snapshots)
+    #[arg(
+        value_name = "SNAPSHOT",
+        required_unless_present = "list",
+        conflicts_with = "list"
+    )]
+    snapshot: Option<String>,
+    /// List existing snapshots instead of creating one
+    #[arg(long)]
+    list: bool,
+    /// Emit sandbox metadata and snapshots as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct ForkArgs {
+    /// Existing sandbox name
+    #[arg(value_name = "NAME")]
+    source: String,
+    /// Name of the new sandbox
+    #[arg(value_name = "NEW_NAME")]
+    name: String,
+    /// Fork from this snapshot instead of the current filesystem state
+    #[arg(long, value_name = "SNAPSHOT")]
+    snapshot: Option<String>,
+    /// Emit the created sandbox summary as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct LsArgs {
+    /// Emit the sandbox list as JSON (seed is a decimal string)
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Debug, Parser)]
+struct RmArgs {
+    /// Sandbox name to remove (including its snapshots)
+    #[arg(value_name = "NAME")]
+    name: String,
+    /// Emit a JSON confirmation
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonReport {
@@ -101,17 +230,60 @@ struct JsonFault {
     signal: i32,
 }
 
+#[derive(Debug, Serialize)]
+struct JsonRemoved {
+    name: String,
+    removed: bool,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    match cli.command {
-        Command::Run(args) => match run(args) {
-            Ok(code) => ExitCode::from(code),
-            Err(err) => {
-                let _ = writeln!(io::stderr(), "dinoe: {err}");
-                ExitCode::from(EXIT_ERROR)
-            }
-        },
+    let store_dir = cli.store;
+    let result = match cli.command {
+        Command::Run(args) => run(args),
+        Command::Create(args) => create(args, store_dir.as_deref()),
+        Command::Exec(args) => exec(args, store_dir.as_deref()),
+        Command::Snap(args) => snap(args, store_dir.as_deref()),
+        Command::Fork(args) => fork(args, store_dir.as_deref()),
+        Command::Ls(args) => ls(args, store_dir.as_deref()),
+        Command::Rm(args) => rm(args, store_dir.as_deref()),
+    };
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(err) => {
+            let _ = writeln!(io::stderr(), "dinoe: {err}");
+            ExitCode::from(EXIT_ERROR)
+        }
     }
+}
+
+fn resolve_store(cli_store: Option<&Path>) -> Result<PathBuf, String> {
+    if let Some(path) = cli_store {
+        if path.as_os_str().is_empty() {
+            return Err("--store path must not be empty".to_string());
+        }
+        return Ok(path.to_path_buf());
+    }
+    if let Some(value) = std::env::var_os("DINOE_STORE") {
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value));
+        }
+    }
+    if let Some(value) = std::env::var_os("XDG_STATE_HOME") {
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value).join("dinoe"));
+        }
+    }
+    if let Some(value) = std::env::var_os("HOME") {
+        if !value.is_empty() {
+            return Ok(PathBuf::from(value).join(".local/state/dinoe"));
+        }
+    }
+    Err("cannot determine store directory: set DINOE_STORE or pass --store".to_string())
+}
+
+fn open_store(cli_store: Option<&Path>) -> Result<SandboxStore, String> {
+    Ok(SandboxStore::new(resolve_store(cli_store)?))
 }
 
 fn run(args: RunArgs) -> Result<u8, String> {
@@ -126,10 +298,10 @@ fn run(args: RunArgs) -> Result<u8, String> {
         .program(program)
         .program_name(program_name)
         .seed(args.seed)
-        .limits(limits)
+        .limits(limits.clone())
         .max_steps(args.max_steps);
     if let Some(rootfs) = &args.rootfs {
-        let tree = collect_rootfs(rootfs)?;
+        let tree = collect_rootfs(rootfs, &limits).map_err(|err| err.to_string())?;
         for dir in tree.dirs {
             builder = builder.dir(dir);
         }
@@ -143,114 +315,191 @@ fn run(args: RunArgs) -> Result<u8, String> {
     for arg in args.args {
         builder = builder.arg(arg);
     }
-    for env in &args.env {
-        let (key, value) = env
-            .split_once('=')
-            .ok_or_else(|| format!("invalid --env {env:?}: expected KEY=VALUE"))?;
+    for (key, value) in parse_env_entries(&args.env)? {
         builder = builder.env(key, value);
     }
     for spec in &args.files {
-        let (guest, host) = spec
-            .split_once('=')
-            .ok_or_else(|| format!("invalid --file {spec:?}: expected GUEST=HOST"))?;
-        if guest.is_empty() || host.is_empty() {
-            return Err(format!("invalid --file {spec:?}: expected GUEST=HOST"));
-        }
-        let data =
-            fs::read(host).map_err(|err| format!("cannot read --file host path {host}: {err}"))?;
+        let (guest, data) = load_host_file(spec, "--file")?;
         builder = builder.file(guest, data);
     }
-    let stdin = if let Some(text) = args.stdin {
-        text.into_bytes()
-    } else if let Some(path) = args.stdin_file {
-        fs::read(&path)
-            .map_err(|err| format!("cannot read --stdin-file {}: {err}", path.display()))?
-    } else {
-        Vec::new()
-    };
+    let stdin = read_stdin(args.stdin, args.stdin_file)?;
     builder = builder.stdin(stdin);
 
     let mut sandbox = builder.build().map_err(|err| err.to_string())?;
     let result = sandbox.run();
-    if args.json {
-        emit_json(&result)?;
-    } else {
-        emit_human(&result)?;
-    }
+    emit_result(&result, args.json)?;
     Ok(exit_code_for(&result))
 }
 
-struct HostTree {
-    dirs: Vec<String>,
-    files: Vec<(String, Vec<u8>)>,
-    symlinks: Vec<(String, String)>,
-}
-
-fn collect_rootfs(root: &Path) -> Result<HostTree, String> {
-    let meta = fs::symlink_metadata(root)
-        .map_err(|err| format!("cannot inspect rootfs {}: {err}", root.display()))?;
-    if !meta.is_dir() {
-        return Err(format!("rootfs {} is not a directory", root.display()));
-    }
-    let mut tree = HostTree {
-        dirs: Vec::new(),
-        files: Vec::new(),
-        symlinks: Vec::new(),
+fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+    let limits = Limits::default();
+    let tree = match &args.rootfs {
+        Some(root) => Some(collect_rootfs(root, &limits).map_err(|err| err.to_string())?),
+        None => None,
     };
-    walk_rootfs(root, "", &mut tree)?;
-    Ok(tree)
+    let mut files = Vec::with_capacity(args.files.len());
+    for spec in &args.files {
+        let (guest, data) = load_host_file(spec, "--file")?;
+        files.push((guest, data));
+    }
+    let mut symlinks = Vec::with_capacity(args.symlinks.len());
+    for spec in &args.symlinks {
+        let (path, target) = spec
+            .split_once('=')
+            .ok_or_else(|| format!("invalid --symlink {spec:?}: expected GUEST=TARGET"))?;
+        if path.is_empty() || target.is_empty() {
+            return Err(format!("invalid --symlink {spec:?}: expected GUEST=TARGET"));
+        }
+        symlinks.push((path.to_string(), target.to_string()));
+    }
+    let image = build_image(tree.as_ref(), &files, &args.dirs, &symlinks, &limits)
+        .map_err(|err| err.to_string())?;
+    let store = open_store(cli_store)?;
+    let info = store
+        .create(&args.name, image, args.seed)
+        .map_err(|err| err.to_string())?;
+    if args.json {
+        emit_json_line(&info)?;
+    }
+    Ok(0)
 }
 
-fn walk_rootfs(host_dir: &Path, guest_dir: &str, tree: &mut HostTree) -> Result<(), String> {
-    let mut entries: Vec<_> = fs::read_dir(host_dir)
-        .map_err(|err| format!("cannot read rootfs dir {}: {err}", host_dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|err| format!("cannot read rootfs dir {}: {err}", host_dir.display()))?;
-    entries.sort_by_key(|entry| entry.file_name());
-    for entry in entries {
-        let name = entry
-            .file_name()
-            .into_string()
-            .map_err(|_| format!("rootfs entry in {} is not valid UTF-8", host_dir.display()))?;
-        if name.is_empty() || name.contains('/') || name == "." || name == ".." {
-            return Err(format!(
-                "rootfs entry {name:?} in {} is not a valid path component",
-                host_dir.display()
-            ));
+fn exec(args: ExecArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+    let store = open_store(cli_store)?;
+    let stdin = read_stdin(args.stdin, args.stdin_file)?;
+    let env = parse_env_entries(&args.env)?;
+    let options = ExecOptions {
+        args: args.args,
+        env,
+        stdin,
+        seed: args.seed,
+        max_steps: args.max_steps,
+        max_output_bytes: args.max_output_bytes,
+    };
+    let result = store
+        .exec(&args.name, &args.program, &options)
+        .map_err(|err| err.to_string())?;
+    emit_result(&result, args.json)?;
+    Ok(exit_code_for(&result))
+}
+
+fn snap(args: SnapArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+    let store = open_store(cli_store)?;
+    let info = if let Some(snapshot) = args.snapshot {
+        store
+            .snap(&args.name, &snapshot)
+            .map_err(|err| err.to_string())?
+    } else {
+        store.info(&args.name).map_err(|err| err.to_string())?
+    };
+    if args.json {
+        emit_json_line(&info)?;
+    } else if args.list {
+        let mut out = io::stdout().lock();
+        for snapshot in &info.snapshots {
+            writeln!(out, "{snapshot}").map_err(|err| format!("cannot write stdout: {err}"))?;
         }
-        let guest_path = if guest_dir.is_empty() {
-            format!("/{name}")
-        } else {
-            format!("{guest_dir}/{name}")
-        };
-        let host_path = entry.path();
-        let meta = fs::symlink_metadata(&host_path)
-            .map_err(|err| format!("cannot inspect rootfs entry {}: {err}", host_path.display()))?;
-        let file_type = meta.file_type();
-        if file_type.is_symlink() {
-            let target = fs::read_link(&host_path)
-                .map_err(|err| format!("cannot read symlink {}: {err}", host_path.display()))?
-                .into_os_string()
-                .into_string()
-                .map_err(|_| {
-                    format!("symlink target {} is not valid UTF-8", host_path.display())
-                })?;
-            tree.symlinks.push((guest_path, target));
-        } else if file_type.is_dir() {
-            tree.dirs.push(guest_path.clone());
-            walk_rootfs(&host_path, &guest_path, tree)?;
-        } else if file_type.is_file() {
-            let data = fs::read(&host_path)
-                .map_err(|err| format!("cannot read rootfs file {}: {err}", host_path.display()))?;
-            tree.files.push((guest_path, data));
-        } else {
-            return Err(format!(
-                "rootfs entry {} is not a regular file, directory, or symlink",
-                host_path.display()
-            ));
-        }
+        out.flush()
+            .map_err(|err| format!("cannot write stdout: {err}"))?;
     }
-    Ok(())
+    Ok(0)
+}
+
+fn fork(args: ForkArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+    let store = open_store(cli_store)?;
+    let info = store
+        .fork(&args.source, &args.name, args.snapshot.as_deref())
+        .map_err(|err| err.to_string())?;
+    if args.json {
+        emit_json_line(&info)?;
+    }
+    Ok(0)
+}
+
+fn ls(args: LsArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+    let store = open_store(cli_store)?;
+    let infos = store.ls().map_err(|err| err.to_string())?;
+    if args.json {
+        emit_json_line(&infos)?;
+    } else {
+        let mut out = io::stdout().lock();
+        for info in &infos {
+            writeln!(out, "{}", info.name).map_err(|err| format!("cannot write stdout: {err}"))?;
+        }
+        out.flush()
+            .map_err(|err| format!("cannot write stdout: {err}"))?;
+    }
+    Ok(0)
+}
+
+fn rm(args: RmArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+    let store = open_store(cli_store)?;
+    store.rm(&args.name).map_err(|err| err.to_string())?;
+    if args.json {
+        emit_json_line(&JsonRemoved {
+            name: args.name,
+            removed: true,
+        })?;
+    }
+    Ok(0)
+}
+
+fn read_stdin(stdin: Option<String>, stdin_file: Option<PathBuf>) -> Result<Vec<u8>, String> {
+    if let Some(text) = stdin {
+        Ok(text.into_bytes())
+    } else if let Some(path) = stdin_file {
+        fs::read(&path).map_err(|err| format!("cannot read --stdin-file {}: {err}", path.display()))
+    } else {
+        Ok(Vec::new())
+    }
+}
+
+fn parse_env_entries(entries: &[String]) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::with_capacity(entries.len());
+    for env in entries {
+        let (key, value) = env
+            .split_once('=')
+            .ok_or_else(|| format!("invalid --env {env:?}: expected KEY=VALUE"))?;
+        out.push((key.to_string(), value.to_string()));
+    }
+    Ok(out)
+}
+
+fn load_host_file(spec: &str, flag: &str) -> Result<(String, Vec<u8>), String> {
+    let (guest, host) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("invalid {flag} {spec:?}: expected GUEST=HOST"))?;
+    if guest.is_empty() || host.is_empty() {
+        return Err(format!("invalid {flag} {spec:?}: expected GUEST=HOST"));
+    }
+    let limits = Limits::default();
+    let path = Path::new(host);
+    let meta =
+        fs::metadata(path).map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "cannot read {flag} host path {host}: not a regular file"
+        ));
+    }
+    if meta.len() > limits.max_file_bytes {
+        return Err(format!(
+            "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
+            limits.max_file_bytes
+        ));
+    }
+    let file =
+        File::open(path).map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
+    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    file.take(limits.max_file_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
+    if data.len() as u64 > limits.max_file_bytes {
+        return Err(format!(
+            "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
+            limits.max_file_bytes
+        ));
+    }
+    Ok((guest.to_string(), data))
 }
 
 /// If the host program lives inside the rootfs, expose it under its guest
@@ -287,6 +536,14 @@ fn program_name_for(program: &Path, rootfs: Option<&Path>) -> String {
         }
     }
     program.to_string_lossy().into_owned()
+}
+
+fn emit_result(result: &RunResult, json: bool) -> Result<(), String> {
+    if json {
+        emit_json(result)
+    } else {
+        emit_human(result)
+    }
 }
 
 fn emit_human(result: &RunResult) -> Result<(), String> {
@@ -361,13 +618,15 @@ fn emit_json(result: &RunResult) -> Result<(), String> {
         unsupported_syscalls: result.unsupported_syscalls.clone(),
         fault,
     };
-    let json =
-        serde_json::to_string(&report).map_err(|err| format!("cannot encode JSON: {err}"))?;
+    emit_json_line(&report)
+}
+
+fn emit_json_line<T: Serialize>(value: &T) -> Result<(), String> {
+    let json = serde_json::to_string(value).map_err(|err| format!("cannot encode JSON: {err}"))?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{json}")
         .and_then(|()| stdout.flush())
-        .map_err(|err| format!("cannot write stdout: {err}"))?;
-    Ok(())
+        .map_err(|err| format!("cannot write stdout: {err}"))
 }
 
 fn exit_code_for(result: &RunResult) -> u8 {

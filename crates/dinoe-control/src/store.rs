@@ -466,6 +466,21 @@ impl SandboxStore {
         self.read_snapshot_names(name)
     }
 
+    /// Return metadata and snapshot names for one sandbox.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing/manifest/store errors.
+    pub fn info(&self, name: &str) -> Result<SandboxInfo, ControlError> {
+        let seed = self.read_manifest(name)?;
+        let snapshots = self.read_snapshot_names(name)?;
+        Ok(SandboxInfo {
+            name: name.to_string(),
+            seed,
+            snapshots,
+        })
+    }
+
     /// List all sandboxes in sorted order.
     ///
     /// # Errors

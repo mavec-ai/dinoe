@@ -147,6 +147,7 @@ version = "0.5.0"
 dependencies = [
  "base64",
  "clap",
+ "dinoe-control",
  "dinoe-core",
  "serde",
  "serde_json",

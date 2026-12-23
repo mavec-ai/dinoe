@@ -12,6 +12,7 @@ description = "Command-line interface for the Dinoe portable Linux ABI sandbox."
 base64 = { workspace = true }
 clap = { workspace = true }
 dinoe-core = { workspace = true }
+dinoe-control = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 
