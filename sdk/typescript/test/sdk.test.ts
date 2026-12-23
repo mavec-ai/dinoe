@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
-import { DinoeError, Sandbox } from "../src/index";
+import { DinoeError, FilesystemImage, Sandbox } from "../src/index";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = resolve(here, "../../../guest/fixtures");
@@ -175,6 +175,80 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     } finally {
       sandbox.close();
     }
+  });
+
+  test("FilesystemImage, builder image/env/programName/seed/limits and export cross ABI v2", async () => {
+    const image = await FilesystemImage.create();
+    image.addFile("/etc/motd", "image-motd\n");
+    image.addFile("/etc/override", "old");
+    image.addDir("/var/empty");
+    image.addSymlink("/etc/link", "motd");
+    expect(decoder.decode(image.readFile("/etc/motd")!)).toBe("image-motd\n");
+    expect(decoder.decode(image.readFile("/etc/link")!)).toBe("image-motd\n");
+    expect(image.readFile("/missing")).toBeUndefined();
+    expect(image.readFile("/etc")).toBeUndefined();
+    expect(() => image.addFile("", "x")).toThrow(DinoeError);
+    expect(() => image.addSymlink("/bad", "")).toThrow(DinoeError);
+    const encoded = image.toBytes();
+    const loaded = await FilesystemImage.fromBytes(encoded);
+    expect(loaded.toBytes()).toEqual(encoded);
+    expect(decoder.decode(loaded.readFile("/etc/link")!)).toBe("image-motd\n");
+
+    const abi = await guest("abi");
+    const sandbox = await Sandbox.builder()
+      .program(abi)
+      .programName("/bin/abi")
+      .filesystemImage(encoded)
+      .file("/etc/override", "new")
+      .env("DINOE_TEST", "wasm-env")
+      .stdin("abcde")
+      .seed("7")
+      .maxOutputBytes(1_000_000)
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      const out = decoder.decode(result.stdout);
+      expect(out).toContain("argv0=/bin/abi\n");
+      expect(out).toContain("env=DINOE_TEST=wasm-env\n");
+      expect(out).toContain("motd=image-motd\n");
+      expect(result.unsupportedSyscalls).toEqual([999]);
+      const exported = await FilesystemImage.fromBytes(sandbox.filesystemImage());
+      expect(decoder.decode(exported.readFile("/etc/override")!)).toBe("new");
+      expect(decoder.decode(exported.readFile("/etc/link")!)).toBe("image-motd\n");
+      expect(decoder.decode(exported.readFile("/tmp/out.txt")!)).toBe("file-data-app");
+      exported.close();
+    } finally {
+      sandbox.close();
+    }
+
+    const hello = await guest("hello");
+    const limited = await Sandbox.builder()
+      .program(hello)
+      .maxOutputBytes(4)
+      .create();
+    try {
+      const result = await limited.run();
+      expect(result.status).toBe("exited");
+      expect(decoder.decode(result.stdout)).toBe("hell");
+    } finally {
+      limited.close();
+    }
+
+    loaded.close();
+    image.close();
+    image.close();
+    expect(() => image.toBytes()).toThrow("filesystem image is closed");
+    expect(() => loaded.readFile("/etc/motd")).toThrow("filesystem image is closed");
+    await expect(FilesystemImage.fromBytes(new Uint8Array([0, 1, 2]))).rejects.toThrow(
+      DinoeError,
+    );
+    expect(() => Sandbox.builder().seed(-1)).toThrow("seed");
+    expect(() => Sandbox.builder().maxOutputBytes(-1)).toThrow("maxOutputBytes");
+    expect(() => Sandbox.builder().programName("")).toThrow("programName");
+    expect(() => Sandbox.builder().env("", "x")).toThrow("environment");
+    expect(() => Sandbox.builder().env("A=B", "x")).toThrow("environment");
   });
 
   test("fork() branches run independently with their own stdin", async () => {

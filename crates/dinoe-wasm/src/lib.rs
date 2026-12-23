@@ -27,10 +27,10 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use dinoe_core::{FaultKind, Limits, RunStatus, Sandbox, SandboxBuilder};
+use dinoe_core::{FaultKind, FilesystemImage, Limits, RunStatus, Sandbox, SandboxBuilder};
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 1;
+pub const DINOE_WASM_ABI_VERSION: u32 = 2;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -46,17 +46,23 @@ const STATUS_DEADLOCK: i32 = 3;
 #[derive(Default)]
 struct BuildSpec {
     program: Option<Vec<u8>>,
+    program_name: Option<String>,
     args: Vec<String>,
+    env: Vec<(String, String)>,
     stdin: Vec<u8>,
     files: Vec<(String, Vec<u8>)>,
     dirs: Vec<String>,
     symlinks: Vec<(String, String)>,
+    filesystem: Option<FilesystemImage>,
+    seed: Option<u64>,
     max_steps: Option<u32>,
+    max_output_bytes: Option<usize>,
 }
 
 enum Phase {
-    Building(BuildSpec),
+    Building(Box<BuildSpec>),
     Built(Box<Sandbox>),
+    Image(Box<FilesystemImage>),
 }
 
 struct Slot {
@@ -68,7 +74,7 @@ struct Slot {
 impl Default for Slot {
     fn default() -> Self {
         Self {
-            phase: Phase::Building(BuildSpec::default()),
+            phase: Phase::Building(Box::default()),
             error: None,
             last_steps: 0,
         }
@@ -160,7 +166,7 @@ pub unsafe extern "C" fn dinoe_free(ptr: *mut u8, len: u32) {
     drop(unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) });
 }
 
-/// ABI version of this module (currently 1).
+/// ABI version of this module (currently 2).
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_abi_version() -> u32 {
     DINOE_WASM_ABI_VERSION
@@ -172,7 +178,7 @@ pub extern "C" fn dinoe_sandbox_new() -> u32 {
     with_state(|state| state.insert(Slot::default()))
 }
 
-/// Close a sandbox or builder handle.
+/// Close a sandbox, builder, or filesystem-image handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_sandbox_close(handle: u32) -> i32 {
     with_state(|state| {
@@ -204,7 +210,7 @@ pub unsafe extern "C" fn dinoe_sandbox_set_program(handle: u32, ptr: *const u8, 
                 slot.error = None;
                 OK
             }
-            Phase::Built(_) => ERR_WRONG_PHASE,
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
         },
     })
 }
@@ -233,7 +239,7 @@ pub unsafe extern "C" fn dinoe_sandbox_add_arg(handle: u32, ptr: *const u8, len:
                 slot.error = None;
                 OK
             }
-            Phase::Built(_) => ERR_WRONG_PHASE,
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
         },
     })
 }
@@ -262,6 +268,7 @@ pub unsafe extern "C" fn dinoe_sandbox_set_stdin(handle: u32, ptr: *const u8, le
                 sandbox.replace_stdin(bytes);
                 OK
             }
+            Phase::Image(_) => ERR_WRONG_PHASE,
         },
     })
 }
@@ -297,7 +304,7 @@ pub unsafe extern "C" fn dinoe_sandbox_add_file(
                 slot.error = None;
                 OK
             }
-            Phase::Built(_) => ERR_WRONG_PHASE,
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
         },
     })
 }
@@ -325,7 +332,7 @@ pub unsafe extern "C" fn dinoe_sandbox_add_dir(
                 slot.error = None;
                 OK
             }
-            Phase::Built(_) => ERR_WRONG_PHASE,
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
         },
     })
 }
@@ -359,7 +366,7 @@ pub unsafe extern "C" fn dinoe_sandbox_add_symlink(
                 slot.error = None;
                 OK
             }
-            Phase::Built(_) => ERR_WRONG_PHASE,
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
         },
     })
 }
@@ -375,7 +382,140 @@ pub extern "C" fn dinoe_sandbox_set_max_steps(handle: u32, steps: u32) -> i32 {
                 slot.error = None;
                 OK
             }
-            Phase::Built(_) => ERR_WRONG_PHASE,
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Set argv[0] for the guest program. Only valid while building.
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_set_program_name(
+    handle: u32,
+    ptr: *const u8,
+    len: u32,
+) -> i32 {
+    let name = match utf8_from_raw(ptr, len) {
+        Ok(name) => name,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.program_name = Some(name);
+                slot.error = None;
+                OK
+            }
+            _ => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Append one `KEY=VALUE` environment entry. Only valid while building.
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable regions of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_env(
+    handle: u32,
+    key_ptr: *const u8,
+    key_len: u32,
+    value_ptr: *const u8,
+    value_len: u32,
+) -> i32 {
+    let key = match utf8_from_raw(key_ptr, key_len) {
+        Ok(key) => key,
+        Err(code) => return code,
+    };
+    let value = match utf8_from_raw(value_ptr, value_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.env.push((key, value));
+                slot.error = None;
+                OK
+            }
+            _ => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Set the deterministic guest RNG seed (low and high 32-bit halves).
+/// Only valid while building.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_set_seed(handle: u32, lo: u32, hi: u32) -> i32 {
+    let seed = (u64::from(hi) << 32) | u64::from(lo);
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.seed = Some(seed);
+                slot.error = None;
+                OK
+            }
+            _ => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Override the combined stdout+stderr capture budget. Only valid while building.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_set_max_output_bytes(handle: u32, limit: u32) -> i32 {
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.max_output_bytes = Some(limit as usize);
+                slot.error = None;
+                OK
+            }
+            _ => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Preload a filesystem image from [`dinoe_sandbox_filesystem_copy`] bytes.
+/// Only valid while building.
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_set_filesystem(
+    handle: u32,
+    ptr: *const u8,
+    len: u32,
+) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    let bytes = match unsafe { bytes_from_raw(ptr, len) } {
+        Ok(bytes) => bytes.to_vec(),
+        Err(code) => return code,
+    };
+    let decoded = FilesystemImage::decode(&bytes);
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => match decoded {
+                Ok(image) => {
+                    spec.filesystem = Some(image);
+                    slot.error = None;
+                    OK
+                }
+                Err(err) => {
+                    slot.error = Some(err.to_string());
+                    ERR_INVALID_ARGUMENT
+                }
+            },
+            _ => ERR_WRONG_PHASE,
         },
     })
 }
@@ -389,9 +529,9 @@ pub extern "C" fn dinoe_sandbox_build(handle: u32) -> i32 {
         };
         let spec = match &mut slot.phase {
             Phase::Building(spec) => std::mem::take(spec),
-            Phase::Built(_) => return ERR_WRONG_PHASE,
+            Phase::Built(_) | Phase::Image(_) => return ERR_WRONG_PHASE,
         };
-        let result = build_from_spec(spec);
+        let result = build_from_spec(*spec);
         match result {
             Ok(sandbox) => {
                 slot.phase = Phase::Built(Box::new(sandbox));
@@ -399,7 +539,7 @@ pub extern "C" fn dinoe_sandbox_build(handle: u32) -> i32 {
                 OK
             }
             Err(message) => {
-                slot.phase = Phase::Building(BuildSpec::default());
+                slot.phase = Phase::Building(Box::default());
                 slot.error = Some(message);
                 ERR_INVALID_ARGUMENT
             }
@@ -411,10 +551,26 @@ fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
     let program = spec
         .program
         .ok_or_else(|| "no guest program was supplied".to_string())?;
+    let mut limits = Limits::default();
+    if let Some(max_output_bytes) = spec.max_output_bytes {
+        limits.max_output_bytes = max_output_bytes;
+    }
     let mut builder = SandboxBuilder::new()
         .program(program)
         .stdin(spec.stdin)
-        .limits(Limits::default());
+        .limits(limits);
+    if let Some(name) = spec.program_name {
+        builder = builder.program_name(name);
+    }
+    for (key, value) in spec.env {
+        builder = builder.env(key, value);
+    }
+    if let Some(seed) = spec.seed {
+        builder = builder.seed(seed);
+    }
+    if let Some(image) = spec.filesystem {
+        builder = builder.filesystem_image(image);
+    }
     for arg in spec.args {
         builder = builder.arg(arg);
     }
@@ -557,7 +713,7 @@ fn byte_len(handle: u32, selector: fn(&Slot) -> Option<&[u8]>) -> i32 {
 pub extern "C" fn dinoe_sandbox_stdout_len(handle: u32) -> i32 {
     byte_len(handle, |slot| match &slot.phase {
         Phase::Built(sandbox) => Some(sandbox.stdout()),
-        Phase::Building(_) => None,
+        Phase::Building(_) | Phase::Image(_) => None,
     })
 }
 
@@ -566,7 +722,7 @@ pub extern "C" fn dinoe_sandbox_stdout_len(handle: u32) -> i32 {
 pub extern "C" fn dinoe_sandbox_stderr_len(handle: u32) -> i32 {
     byte_len(handle, |slot| match &slot.phase {
         Phase::Built(sandbox) => Some(sandbox.stderr()),
-        Phase::Building(_) => None,
+        Phase::Building(_) | Phase::Image(_) => None,
     })
 }
 
@@ -588,7 +744,7 @@ pub unsafe extern "C" fn dinoe_sandbox_stdout_copy(handle: u32, dst: *mut u8, ca
     unsafe {
         copy_out(handle, dst, cap, |slot| match &slot.phase {
             Phase::Built(sandbox) => Some(sandbox.stdout()),
-            Phase::Building(_) => None,
+            Phase::Building(_) | Phase::Image(_) => None,
         })
     }
 }
@@ -605,7 +761,7 @@ pub unsafe extern "C" fn dinoe_sandbox_stderr_copy(handle: u32, dst: *mut u8, ca
     unsafe {
         copy_out(handle, dst, cap, |slot| match &slot.phase {
             Phase::Built(sandbox) => Some(sandbox.stderr()),
-            Phase::Building(_) => None,
+            Phase::Building(_) | Phase::Image(_) => None,
         })
     }
 }
@@ -683,4 +839,270 @@ pub extern "C" fn dinoe_sandbox_unsupported_at(handle: u32, index: u32) -> f64 {
             .map_or(-1.0, |nr| *nr as f64),
         _ => -1.0,
     })
+}
+
+/// Length of the sandbox's encoded filesystem image, or -1 on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_filesystem_len(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Built(sandbox)) => sandbox
+            .filesystem_image()
+            .encode()
+            .ok()
+            .and_then(|bytes| i32::try_from(bytes.len()).ok())
+            .unwrap_or(-1),
+        _ => -1,
+    })
+}
+
+/// Copy the sandbox's encoded filesystem image into `dst`.
+///
+/// # Safety
+///
+/// `dst..dst+cap` must be a writable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_filesystem_copy(handle: u32, dst: *mut u8, cap: u32) -> i32 {
+    let bytes = with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Built(sandbox)) => sandbox.filesystem_image().encode().ok(),
+        _ => None,
+    });
+    let Some(bytes) = bytes else {
+        return -1;
+    };
+    // SAFETY: caller upholds the pointer contract.
+    unsafe { copy_bytes_out(dst, cap, &bytes) }
+}
+
+/// Create a new empty filesystem-image handle. Returns 0 if handles are exhausted.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_fsimage_new() -> u32 {
+    with_state(|state| {
+        state.insert(Slot {
+            phase: Phase::Image(Box::new(FilesystemImage::new())),
+            error: None,
+            last_steps: 0,
+        })
+    })
+}
+
+/// Load a filesystem image from encoded bytes. Returns 0 on invalid data.
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_load(ptr: *const u8, len: u32) -> u32 {
+    // SAFETY: caller upholds the pointer contract.
+    let bytes = match unsafe { bytes_from_raw(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(_) => return 0,
+    };
+    let Ok(image) = FilesystemImage::decode(bytes) else {
+        return 0;
+    };
+    with_state(|state| {
+        state.insert(Slot {
+            phase: Phase::Image(Box::new(image)),
+            error: None,
+            last_steps: 0,
+        })
+    })
+}
+
+fn with_image_mut(handle: u32, f: impl FnOnce(&mut FilesystemImage) -> Result<(), String>) -> i32 {
+    with_state(|state| {
+        let Some(slot) = state.get_mut(handle) else {
+            return ERR_INVALID_HANDLE;
+        };
+        let result = match &mut slot.phase {
+            Phase::Image(image) => f(image),
+            _ => return ERR_WRONG_PHASE,
+        };
+        match result {
+            Ok(()) => {
+                slot.error = None;
+                OK
+            }
+            Err(message) => {
+                slot.error = Some(message);
+                ERR_INVALID_ARGUMENT
+            }
+        }
+    })
+}
+
+/// Add or replace a file in a filesystem-image handle.
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable regions of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_add_file(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    data_ptr: *const u8,
+    data_len: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    // SAFETY: caller upholds the pointer contract.
+    let data = match unsafe { bytes_from_raw(data_ptr, data_len) } {
+        Ok(data) => data.to_vec(),
+        Err(code) => return code,
+    };
+    with_image_mut(handle, |image| {
+        image.add_file(&path, &data).map_err(|err| err.to_string())
+    })
+}
+
+/// Add an empty directory to a filesystem-image handle.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_add_dir(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    with_image_mut(handle, |image| {
+        image.add_dir(&path).map_err(|err| err.to_string())
+    })
+}
+
+/// Add a symbolic link to a filesystem-image handle.
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable regions of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_add_symlink(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    target_ptr: *const u8,
+    target_len: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    let target = match utf8_from_raw(target_ptr, target_len) {
+        Ok(target) => target,
+        Err(code) => return code,
+    };
+    with_image_mut(handle, |image| {
+        image
+            .add_symlink(&path, &target)
+            .map_err(|err| err.to_string())
+    })
+}
+
+/// Length of a regular file inside a filesystem image, or -1 when missing.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_file_len(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Image(image)) => image
+            .read_file(&path)
+            .map_or(-1, |bytes| i32::try_from(bytes.len()).unwrap_or(i32::MAX)),
+        _ => -1,
+    })
+}
+
+/// Copy a regular file inside a filesystem image into `dst`.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be readable and `dst..dst+cap` writable
+/// in this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_file_copy(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    dst: *mut u8,
+    cap: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    let bytes = with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Image(image)) => image.read_file(&path),
+        _ => None,
+    });
+    let Some(bytes) = bytes else {
+        return -1;
+    };
+    // SAFETY: caller upholds the pointer contract.
+    unsafe { copy_bytes_out(dst, cap, &bytes) }
+}
+
+/// Length of the encoded bytes of a filesystem-image handle, or -1 on error.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_fsimage_encoded_len(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Image(image)) => image
+            .encode()
+            .ok()
+            .and_then(|bytes| i32::try_from(bytes.len()).ok())
+            .unwrap_or(-1),
+        _ => -1,
+    })
+}
+
+/// Copy the encoded bytes of a filesystem-image handle into `dst`.
+///
+/// # Safety
+///
+/// `dst..dst+cap` must be a writable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_encoded_copy(handle: u32, dst: *mut u8, cap: u32) -> i32 {
+    let bytes = with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Image(image)) => image.encode().ok(),
+        _ => None,
+    });
+    let Some(bytes) = bytes else {
+        return -1;
+    };
+    // SAFETY: caller upholds the pointer contract.
+    unsafe { copy_bytes_out(dst, cap, &bytes) }
+}
+
+/// # Safety
+///
+/// Callers must guarantee `dst..dst+take` is writable in linear memory when
+/// `take > 0`.
+unsafe fn copy_bytes_out(dst: *mut u8, cap: u32, bytes: &[u8]) -> i32 {
+    let take = bytes.len().min(cap as usize);
+    if take > 0 {
+        if dst.is_null() {
+            return ERR_NULL_POINTER;
+        }
+        // SAFETY: caller guarantees dst..dst+take is writable.
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, take);
+        }
+    }
+    i32::try_from(take).unwrap_or(i32::MAX)
 }

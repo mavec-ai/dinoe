@@ -8,7 +8,21 @@
 import { WASM_BASE64 } from "./wasm.generated";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 1;
+const EXPECTED_ABI = 2;
+
+/** Default engine limits mirrored from `dinoe_core::Limits::default()`. */
+export const DEFAULT_LIMITS = Object.freeze({
+  maxGuestPages: 16_384,
+  maxOutputBytes: 4 * 1024 * 1024,
+  maxFsBytes: 16 * 1024 * 1024,
+  maxFileBytes: 8 * 1024 * 1024,
+  maxFiles: 4_096,
+  maxProcesses: 64,
+  maxPipes: 64,
+  maxThreads: 256,
+  maxEventfds: 64,
+  maxEpolls: 64,
+});
 
 /** Status returned by `Sandbox.run()`. */
 export type RunStatus = "exited" | "step_limit" | "fault" | "deadlock";
@@ -43,12 +57,17 @@ export interface RunResult {
 /** Options for the one-shot {@link Sandbox.run} convenience API. */
 export interface SandboxRunOptions {
   program: Uint8Array | ArrayBuffer;
+  programName?: string;
   args?: readonly string[];
+  env?: Record<string, string>;
   stdin?: Uint8Array | ArrayBuffer | string;
   files?: Record<string, Uint8Array | ArrayBuffer | string>;
   dirs?: readonly string[];
   symlinks?: Record<string, string>;
+  filesystemImage?: Uint8Array | ArrayBuffer;
+  seed?: bigint | number | string;
   maxSteps?: number;
+  maxOutputBytes?: number;
 }
 
 /** Error thrown for invalid usage, build failures, or closed handles. */
@@ -67,7 +86,15 @@ interface DinoeExports {
   dinoe_sandbox_new(): number;
   dinoe_sandbox_close(handle: number): number;
   dinoe_sandbox_set_program(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_set_program_name(handle: number, ptr: number, len: number): number;
   dinoe_sandbox_add_arg(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_add_env(
+    handle: number,
+    keyPtr: number,
+    keyLen: number,
+    valuePtr: number,
+    valueLen: number,
+  ): number;
   dinoe_sandbox_set_stdin(handle: number, ptr: number, len: number): number;
   dinoe_sandbox_add_file(
     handle: number,
@@ -84,10 +111,42 @@ interface DinoeExports {
     targetPtr: number,
     targetLen: number,
   ): number;
+  dinoe_sandbox_set_filesystem(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_set_seed(handle: number, lo: number, hi: number): number;
   dinoe_sandbox_set_max_steps(handle: number, steps: number): number;
+  dinoe_sandbox_set_max_output_bytes(handle: number, limit: number): number;
   dinoe_sandbox_build(handle: number): number;
   dinoe_sandbox_run(handle: number): number;
   dinoe_sandbox_fork(handle: number): number;
+  dinoe_sandbox_filesystem_len(handle: number): number;
+  dinoe_sandbox_filesystem_copy(handle: number, dst: number, cap: number): number;
+  dinoe_fsimage_new(): number;
+  dinoe_fsimage_load(ptr: number, len: number): number;
+  dinoe_fsimage_add_file(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    dataPtr: number,
+    dataLen: number,
+  ): number;
+  dinoe_fsimage_add_dir(handle: number, pathPtr: number, pathLen: number): number;
+  dinoe_fsimage_add_symlink(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    targetPtr: number,
+    targetLen: number,
+  ): number;
+  dinoe_fsimage_file_len(handle: number, pathPtr: number, pathLen: number): number;
+  dinoe_fsimage_file_copy(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    dst: number,
+    cap: number,
+  ): number;
+  dinoe_fsimage_encoded_len(handle: number): number;
+  dinoe_fsimage_encoded_copy(handle: number, dst: number, cap: number): number;
   dinoe_sandbox_steps(handle: number): number;
   dinoe_sandbox_exit_code(handle: number): number;
   dinoe_sandbox_fault_kind(handle: number): number;
@@ -106,11 +165,34 @@ interface DinoeExports {
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+const MAX_U64 = (1n << 64n) - 1n;
+const MAX_U32 = 0xffff_ffff;
 
 function toBytes(value: Uint8Array | ArrayBuffer | string): Uint8Array {
   if (typeof value === "string") return encoder.encode(value);
   if (value instanceof Uint8Array) return value;
   return new Uint8Array(value);
+}
+
+function parseU64(value: bigint | number | string, label: string): bigint {
+  let parsed: bigint;
+  if (typeof value === "bigint") {
+    parsed = value;
+  } else if (typeof value === "number") {
+    if (!Number.isSafeInteger(value)) {
+      throw new DinoeError(`${label} must be an integer within the safe range`);
+    }
+    parsed = BigInt(value);
+  } else {
+    const text = value.trim();
+    if (/^0[xX][0-9a-fA-F]+$/.test(text)) parsed = BigInt(text);
+    else if (/^[0-9]+$/.test(text)) parsed = BigInt(text);
+    else throw new DinoeError(`${label} must be a decimal or 0x-hex integer`);
+  }
+  if (parsed < 0n || parsed > MAX_U64) {
+    throw new DinoeError(`${label} must be between 0 and 2^64-1`);
+  }
+  return parsed;
 }
 
 function decodeBase64(base64: string): Uint8Array {
@@ -236,16 +318,30 @@ function readError(engine: Engine, handle: number): string {
 /** Fluent builder for a sandbox. Obtain one with {@link Sandbox.builder}. */
 export class SandboxBuilder {
   #program: Uint8Array | undefined;
+  #programName: string | undefined;
   readonly #args: string[] = [];
+  readonly #env: Array<[string, string]> = [];
   #stdin: Uint8Array | undefined;
   readonly #files: Array<{ path: string; data: Uint8Array }> = [];
   readonly #dirs: string[] = [];
   readonly #symlinks: Array<{ path: string; target: string }> = [];
+  #filesystem: Uint8Array | undefined;
+  #seed: bigint | undefined;
   #maxSteps: number | undefined;
+  #maxOutputBytes: number | undefined;
 
   /** Supply the AArch64 Linux ELF64 guest executable. Required. */
   program(bytes: Uint8Array | ArrayBuffer): this {
     this.#program = toBytes(bytes).slice();
+    return this;
+  }
+
+  /** Set argv[0] (defaults to "guest"). */
+  programName(name: string): this {
+    if (name.length === 0 || name.includes("\0")) {
+      throw new DinoeError("programName must be non-empty and contain no NUL");
+    }
+    this.#programName = name;
     return this;
   }
 
@@ -255,6 +351,26 @@ export class SandboxBuilder {
       if (arg.includes("\0")) throw new DinoeError("guest argument contains a NUL byte");
       this.#args.push(arg);
     }
+    return this;
+  }
+
+  /** Append one `KEY=VALUE` environment entry. */
+  env(key: string, value: string): this {
+    if (
+      key.length === 0 ||
+      key.includes("\0") ||
+      key.includes("=") ||
+      value.includes("\0")
+    ) {
+      throw new DinoeError(`invalid environment entry ${JSON.stringify(key)}`);
+    }
+    this.#env.push([key, value]);
+    return this;
+  }
+
+  /** Append environment entries from a plain object (iteration order preserved). */
+  envs(values: Record<string, string>): this {
+    for (const [key, value] of Object.entries(values)) this.env(key, value);
     return this;
   }
 
@@ -282,12 +398,33 @@ export class SandboxBuilder {
     return this;
   }
 
+  /** Preload an encoded filesystem image (see {@link FilesystemImage.toBytes}). */
+  filesystemImage(bytes: Uint8Array | ArrayBuffer): this {
+    this.#filesystem = toBytes(bytes).slice();
+    return this;
+  }
+
+  /** Override the deterministic guest RNG seed. */
+  seed(value: bigint | number | string): this {
+    this.#seed = parseU64(value, "seed");
+    return this;
+  }
+
   /** Override the instruction budget (default 10,000,000). */
   maxSteps(steps: number): this {
-    if (!Number.isInteger(steps) || steps < 0 || steps > 0xffff_ffff) {
+    if (!Number.isInteger(steps) || steps < 0 || steps > MAX_U32) {
       throw new DinoeError("maxSteps must be an integer between 0 and 2^32-1");
     }
     this.#maxSteps = steps;
+    return this;
+  }
+
+  /** Override the combined stdout+stderr capture budget in bytes. */
+  maxOutputBytes(bytes: number): this {
+    if (!Number.isInteger(bytes) || bytes < 0 || bytes > MAX_U32) {
+      throw new DinoeError("maxOutputBytes must be an integer between 0 and 2^32-1");
+    }
+    this.#maxOutputBytes = bytes;
     return this;
   }
 
@@ -305,16 +442,59 @@ export class SandboxBuilder {
       engine.withBytes(program, (ptr, len) => {
         ok = ex.dinoe_sandbox_set_program(handle, ptr, len) === 0 && ok;
       });
+      if (this.#programName !== undefined) {
+        const encoded = encoder.encode(this.#programName);
+        engine.withBytes(encoded, (ptr, len) => {
+          ok = ex.dinoe_sandbox_set_program_name(handle, ptr, len) === 0 && ok;
+        });
+      }
       for (const arg of this.#args) {
         const encoded = encoder.encode(arg);
         engine.withBytes(encoded, (ptr, len) => {
           ok = ex.dinoe_sandbox_add_arg(handle, ptr, len) === 0 && ok;
         });
       }
+      for (const [key, value] of this.#env) {
+        const keyBytes = encoder.encode(key);
+        const valueBytes = encoder.encode(value);
+        engine.withBytes(keyBytes, (keyPtr, keyLen) => {
+          engine.withBytes(valueBytes, (valuePtr, valueLen) => {
+            ok =
+              ex.dinoe_sandbox_add_env(
+                handle,
+                keyPtr,
+                keyLen,
+                valuePtr,
+                valueLen,
+              ) === 0 && ok;
+          });
+        });
+      }
       if (this.#stdin) {
         engine.withBytes(this.#stdin, (ptr, len) => {
           ok = ex.dinoe_sandbox_set_stdin(handle, ptr, len) === 0 && ok;
         });
+      }
+      if (this.#filesystem !== undefined) {
+        const bytes = this.#filesystem;
+        const code = engine.withBytes(bytes, (ptr, len) =>
+          ex.dinoe_sandbox_set_filesystem(handle, ptr, len),
+        );
+        if (code !== 0) {
+          const message = readError(engine, handle);
+          throw new DinoeError(
+            message === "" ? "invalid filesystem image" : `invalid filesystem image: ${message}`,
+          );
+        }
+      }
+      if (this.#seed !== undefined) {
+        const lo = Number(this.#seed & 0xffff_ffffn);
+        const hi = Number((this.#seed >> 32n) & 0xffff_ffffn);
+        ok = ex.dinoe_sandbox_set_seed(handle, lo, hi) === 0 && ok;
+      }
+      if (this.#maxOutputBytes !== undefined) {
+        ok =
+          ex.dinoe_sandbox_set_max_output_bytes(handle, this.#maxOutputBytes) === 0 && ok;
       }
       for (const { path, data } of this.#files) {
         const pathBytes = encoder.encode(path);
@@ -382,7 +562,9 @@ export class Sandbox {
   /** Create, run, and close a sandbox in one call. */
   static async run(options: SandboxRunOptions): Promise<RunResult> {
     let builder = Sandbox.builder().program(options.program);
+    if (options.programName !== undefined) builder = builder.programName(options.programName);
     if (options.args) builder = builder.arg(...options.args);
+    if (options.env) builder = builder.envs(options.env);
     if (options.stdin !== undefined) builder = builder.stdin(options.stdin);
     if (options.files) {
       for (const [path, data] of Object.entries(options.files)) builder = builder.file(path, data);
@@ -395,7 +577,14 @@ export class Sandbox {
         builder = builder.symlink(path, target);
       }
     }
+    if (options.filesystemImage !== undefined) {
+      builder = builder.filesystemImage(options.filesystemImage);
+    }
+    if (options.seed !== undefined) builder = builder.seed(options.seed);
     if (options.maxSteps !== undefined) builder = builder.maxSteps(options.maxSteps);
+    if (options.maxOutputBytes !== undefined) {
+      builder = builder.maxOutputBytes(options.maxOutputBytes);
+    }
     const sandbox = await builder.create();
     try {
       return await sandbox.run();
@@ -425,6 +614,17 @@ export class Sandbox {
     const child = this.#engine.exports.dinoe_sandbox_fork(handle);
     if (child === 0) throw new DinoeError("fork failed");
     return new Sandbox(this.#engine, child);
+  }
+
+  /** Export the guest filesystem as encoded image bytes. */
+  filesystemImage(): Uint8Array {
+    const handle = this.#requireOpen();
+    const ex = this.#engine.exports;
+    return this.#engine.readBuffer(
+      handle,
+      (h) => ex.dinoe_sandbox_filesystem_len(h),
+      (h, ptr, cap) => ex.dinoe_sandbox_filesystem_copy(h, ptr, cap),
+    );
   }
 
   /** Run until the guest exits, faults, or exhausts its step budget. */
@@ -483,6 +683,146 @@ export class Sandbox {
   }
 
   /** Release the engine handle. Using the sandbox afterwards throws. */
+  close(): void {
+    if (this.#handle !== 0) {
+      this.#engine.exports.dinoe_sandbox_close(this.#handle);
+      this.#handle = 0;
+    }
+  }
+}
+
+/** Mutable or loaded guest filesystem image (files, directories, symlinks). */
+export class FilesystemImage {
+  readonly #engine: Engine;
+  #handle: number;
+
+  private constructor(engine: Engine, handle: number) {
+    this.#engine = engine;
+    this.#handle = handle;
+  }
+
+  /** Create an empty filesystem image (contains the root and `/tmp`). */
+  static async create(): Promise<FilesystemImage> {
+    const engine = await getEngine();
+    const handle = engine.exports.dinoe_fsimage_new();
+    if (handle === 0) throw new DinoeError("could not allocate a filesystem image handle");
+    return new FilesystemImage(engine, handle);
+  }
+
+  /** Decode a filesystem image from bytes produced by {@link toBytes}. */
+  static async fromBytes(bytes: Uint8Array | ArrayBuffer): Promise<FilesystemImage> {
+    const engine = await getEngine();
+    const data = toBytes(bytes);
+    const handle = engine.withBytes(data, (ptr, len) =>
+      engine.exports.dinoe_fsimage_load(ptr, len),
+    );
+    if (handle === 0) throw new DinoeError("invalid filesystem image");
+    return new FilesystemImage(engine, handle);
+  }
+
+  #requireOpen(): number {
+    if (this.#handle === 0) throw new DinoeError("filesystem image is closed");
+    return this.#handle;
+  }
+
+  #errorMessage(fallback: string): string {
+    if (this.#handle === 0) return fallback;
+    try {
+      return readError(this.#engine, this.#handle) || fallback;
+    } catch {
+      return fallback;
+    }
+  }
+
+  /** Add or replace a regular file at `path`. */
+  addFile(path: string, data: Uint8Array | ArrayBuffer | string): void {
+    const handle = this.#requireOpen();
+    const pathBytes = encoder.encode(path);
+    const dataBytes = toBytes(data);
+    const code = this.#engine.withBytes(pathBytes, (pathPtr, pathLen) =>
+      this.#engine.withBytes(dataBytes, (dataPtr, dataLen) =>
+        this.#engine.exports.dinoe_fsimage_add_file(
+          handle,
+          pathPtr,
+          pathLen,
+          dataPtr,
+          dataLen,
+        ),
+      ),
+    );
+    if (code !== 0) {
+      throw new DinoeError(this.#errorMessage(`filesystem addFile failed (code ${code})`));
+    }
+  }
+
+  /** Create an empty directory at `path`. */
+  addDir(path: string): void {
+    const handle = this.#requireOpen();
+    const pathBytes = encoder.encode(path);
+    const code = this.#engine.withBytes(pathBytes, (ptr, len) =>
+      this.#engine.exports.dinoe_fsimage_add_dir(handle, ptr, len),
+    );
+    if (code !== 0) {
+      throw new DinoeError(this.#errorMessage(`filesystem addDir failed (code ${code})`));
+    }
+  }
+
+  /** Add a symbolic link at `path` pointing to `target` inside the guest root. */
+  addSymlink(path: string, target: string): void {
+    const handle = this.#requireOpen();
+    const pathBytes = encoder.encode(path);
+    const targetBytes = encoder.encode(target);
+    const code = this.#engine.withBytes(pathBytes, (pathPtr, pathLen) =>
+      this.#engine.withBytes(targetBytes, (targetPtr, targetLen) =>
+        this.#engine.exports.dinoe_fsimage_add_symlink(
+          handle,
+          pathPtr,
+          pathLen,
+          targetPtr,
+          targetLen,
+        ),
+      ),
+    );
+    if (code !== 0) {
+      throw new DinoeError(this.#errorMessage(`filesystem addSymlink failed (code ${code})`));
+    }
+  }
+
+  /** Read a regular file, expanding symlinks. Returns `undefined` when missing. */
+  readFile(path: string): Uint8Array | undefined {
+    const handle = this.#requireOpen();
+    const pathBytes = encoder.encode(path);
+    const ex = this.#engine.exports;
+    const len = this.#engine.withBytes(pathBytes, (ptr, pathLen) =>
+      ex.dinoe_fsimage_file_len(handle, ptr, pathLen),
+    );
+    if (len === -1) return undefined;
+    if (len < 0) throw new DinoeError(`filesystem readFile failed (code ${len})`);
+    if (len === 0) return new Uint8Array(0);
+    const { ptr, len: cap } = this.#engine.allocBytes(new Uint8Array(len));
+    try {
+      const copied = this.#engine.withBytes(pathBytes, (pathPtr, pathLen) =>
+        ex.dinoe_fsimage_file_copy(handle, pathPtr, pathLen, ptr, cap),
+      );
+      if (copied < 0) throw new DinoeError(`filesystem readFile failed (code ${copied})`);
+      return new Uint8Array(ex.memory.buffer, ptr, copied).slice();
+    } finally {
+      this.#engine.freeBytes(ptr, cap);
+    }
+  }
+
+  /** Encode the image into canonical bytes for storage or builder preloading. */
+  toBytes(): Uint8Array {
+    const handle = this.#requireOpen();
+    const ex = this.#engine.exports;
+    return this.#engine.readBuffer(
+      handle,
+      (h) => ex.dinoe_fsimage_encoded_len(h),
+      (h, ptr, cap) => ex.dinoe_fsimage_encoded_copy(h, ptr, cap),
+    );
+  }
+
+  /** Release the engine handle. Using the image afterwards throws. */
   close(): void {
     if (this.#handle !== 0) {
       this.#engine.exports.dinoe_sandbox_close(this.#handle);
