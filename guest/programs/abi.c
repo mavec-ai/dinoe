@@ -121,7 +121,11 @@ DINOE_ENTRY {
     puts("\n");
     sys1(SYS_close, fd);
 
-    line_u64("dir-open=", sys4(SYS_openat, AT_FDCWD, (i64)"/etc", O_RDONLY, 0));
+    i64 dir_fd = sys4(SYS_openat, AT_FDCWD, (i64)"/etc", O_RDONLY, 0);
+    line_u64("dir-open=", dir_fd >= 3);
+    if (dir_fd >= 0) {
+        sys1(SYS_close, dir_fd);
+    }
     line_u64("missing-open=", sys4(SYS_openat, AT_FDCWD, (i64)"/nope", O_RDONLY, 0));
 
     // writev / readv.

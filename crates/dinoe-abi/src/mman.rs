@@ -9,7 +9,7 @@ pub const PROT_WRITE: u64 = 2;
 /// Pages may be executed.
 pub const PROT_EXEC: u64 = 4;
 
-/// Share updates with other mappings (not supported for anonymous M0 mappings).
+/// Share updates with other mappings (unsupported; public/writable mappings are rejected).
 pub const MAP_SHARED: u64 = 1;
 /// Private copy-on-write mapping.
 pub const MAP_PRIVATE: u64 = 2;
@@ -20,7 +20,7 @@ pub const MAP_ANONYMOUS: u64 = 0x20;
 /// Do not reserve swap space (accepted for compatibility).
 pub const MAP_NORESERVE: u64 = 0x4000;
 
-/// `madvise(2)` advice values accepted by Dinoe M0.
+/// `madvise(2)` advice values accepted by Dinoe.
 pub const MADV_NORMAL: u64 = 0;
 /// Random access advice.
 pub const MADV_RANDOM: u64 = 1;

@@ -43,7 +43,7 @@ fn syscall_numbers_match_linux_asm_generic() {
     assert_eq!(
         Sysno::from_u64(221),
         None,
-        "execve is outside the M0 surface"
+        "execve is outside the implemented single-task surface"
     );
     assert_eq!(Sysno::from_u64(0), None);
     assert_eq!(Sysno::Openat.name(), "openat");

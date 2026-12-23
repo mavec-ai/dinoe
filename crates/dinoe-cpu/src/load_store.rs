@@ -187,6 +187,15 @@ fn exec_register(
     };
     let opc = (insn >> 22) & 0x3;
     let mode = (insn >> 24) & 0x3;
+    // LSE atomic memory operations share the register load/store group with
+    // bit 21 == 1 and bits[11:10] == 00. Bits[23:22] then hold the A/R
+    // ordering bits instead of a normal access opcode, so decode them before
+    // the plain load/store access check.
+    let bit21 = (insn >> 21) & 1 != 0;
+    if mode == 0 && bit21 && (insn >> 10) & 0x3 == 0 {
+        let width = size.bytes();
+        return crate::atomics::try_atomic_rmw(cpu, mem, insn, width);
+    }
     let access = match (size, opc) {
         (_, 0) => Access::Store,
         (_, 1) => Access::LoadZeroExtend,
@@ -199,11 +208,6 @@ fn exec_register(
     let rn = (insn >> 5) & 0x1f;
     let rt = insn & 0x1f;
     let base = cpu.gpr_or_sp(rn, true);
-    // Bit 21 separates the register-offset form (1) from the unscaled /
-    // pre-index / post-index forms (0). With bits[11:10] == 00 and bit 21 == 1
-    // the encoding is an atomic memory operation (LDADD/SWP/CAS/...), which M0
-    // does not implement: it must trap, never fall through as a plain LDUR/STUR.
-    let bit21 = (insn >> 21) & 1 != 0;
     let (address, writeback) = match mode {
         0b01 => {
             // Unsigned immediate offset.
@@ -213,13 +217,7 @@ fn exec_register(
         }
         0b00 => match (insn >> 10) & 0x3 {
             0b00 => {
-                // With bit 21 set and bits[11:10] == 00 this is an LSE atomic
-                // memory operation (LDADD/SWP/CAS/LDCLR/...), not LDUR/STUR.
-                if bit21 {
-                    let width = size.bytes();
-                    return crate::atomics::try_atomic_rmw(cpu, mem, insn, width);
-                }
-                // Unscaled immediate (LDUR/STUR).
+                // Unscaled immediate (LDUR/STUR); atomics were routed above.
                 let imm9 = sign_extend(((insn >> 12) & 0x1ff) as u64, 9);
                 (base.wrapping_add(imm9), None)
             }

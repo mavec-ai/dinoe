@@ -17,7 +17,10 @@ use std::fmt;
 
 use dinoe_abi::{PAGE_SIZE, PAGE_SIZE_U64};
 use dinoe_cpu::{CpuError, CpuState, Step};
-use dinoe_elf::{AT_EXECFN, AT_PAGESZ, AT_RANDOM, ElfError, StackSpec, load_elf, setup_stack};
+use dinoe_elf::{
+    AT_BASE, AT_ENTRY, AT_EXECFN, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PLATFORM, AT_RANDOM,
+    ElfError, StackSpec, load_elf, load_elf_dyn, setup_stack,
+};
 use dinoe_kernel::Kernel;
 pub use dinoe_kernel::Limits;
 use dinoe_kernel::vfs::MemFs;
@@ -27,13 +30,17 @@ use thiserror::Error;
 
 /// Top of the initial guest stack (2 GiB - 16 MiB region).
 pub const STACK_TOP: u64 = 0x0000_0000_7f00_0000;
+/// Deterministic load base for an `ET_DYN` main executable (PIE).
+pub const PIE_BASE: u64 = 0x0000_0000_2000_0000;
+/// Deterministic load base for the dynamic linker (`PT_INTERP`).
+pub const INTERP_BASE: u64 = 0x0000_0000_6000_0000;
 /// Size of the initial guest stack in bytes (1 MiB).
 pub const STACK_SIZE: usize = 1 << 20;
 /// Default seed for the sandbox-local deterministic RNG.
 pub const DEFAULT_SEED: u64 = 0xd1a0_0e5e_ed00_0001;
 /// Default instruction budget for one [`Sandbox::run`] call.
 pub const DEFAULT_STEP_LIMIT: u64 = 10_000_000;
-/// Guest process id (single process in M0).
+/// Guest process id (single task in M1).
 pub const GUEST_PID: u64 = 1;
 /// Guest user id.
 pub const GUEST_UID: u64 = 1000;
@@ -41,16 +48,17 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 2;
+const SNAPSHOT_VERSION: u16 = 3;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
-const AT_ENTRY: u64 = 9;
 const AT_UID: u64 = 11;
 const AT_EUID: u64 = 12;
 const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
 const AT_HWCAP: u64 = 16;
+const AT_CLKTCK: u64 = 17;
+const AT_SECURE: u64 = 23;
 
 const SIGILL: i32 = 4;
 const SIGTRAP: i32 = 5;
@@ -78,6 +86,9 @@ pub enum Error {
     /// The preloaded files or initial mappings exceed configured limits.
     #[error("sandbox exceeds configured limits: {0}")]
     LimitExceeded(String),
+    /// The ELF interpreter named by `PT_INTERP` is missing or invalid.
+    #[error("ELF interpreter error: {0}")]
+    Interpreter(String),
     /// A preloaded file could not be added to the filesystem.
     #[error("preloaded file error: {0}")]
     Filesystem(String),
@@ -136,7 +147,7 @@ pub struct RunResult {
     pub stdout: Vec<u8>,
     /// Standard error captured so far.
     pub stderr: Vec<u8>,
-    /// Syscall numbers outside the M0 surface that the guest attempted.
+    /// Syscall numbers outside the implemented surface that the guest attempted.
     pub unsupported_syscalls: Vec<u64>,
 }
 
@@ -169,6 +180,8 @@ pub struct SandboxBuilder {
     env: Vec<(String, String)>,
     stdin: Vec<u8>,
     files: Vec<(String, Vec<u8>)>,
+    dirs: Vec<String>,
+    symlinks: Vec<(String, String)>,
     seed: u64,
     limits: Limits,
     step_limit: u64,
@@ -183,6 +196,8 @@ impl Default for SandboxBuilder {
             env: Vec::new(),
             stdin: Vec::new(),
             files: Vec::new(),
+            dirs: Vec::new(),
+            symlinks: Vec::new(),
             seed: DEFAULT_SEED,
             limits: Limits::default(),
             step_limit: DEFAULT_STEP_LIMIT,
@@ -236,6 +251,22 @@ impl SandboxBuilder {
     #[must_use]
     pub fn file(mut self, path: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
         self.files.push((path.into(), data.into()));
+        self
+    }
+
+    /// Preload an empty directory into the sandbox filesystem (parents are
+    /// created). Existing directories are left untouched.
+    #[must_use]
+    pub fn dir(mut self, path: impl Into<String>) -> Self {
+        self.dirs.push(path.into());
+        self
+    }
+
+    /// Preload a symbolic link into the sandbox filesystem (parents are
+    /// created). The target is interpreted inside the sandbox root.
+    #[must_use]
+    pub fn symlink(mut self, path: impl Into<String>, target: impl Into<String>) -> Self {
+        self.symlinks.push((path.into(), target.into()));
         self
     }
 
@@ -303,6 +334,14 @@ impl SandboxBuilder {
             fs.add_file(path, data)
                 .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
         }
+        for path in &self.dirs {
+            fs.add_dir(path)
+                .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+        }
+        for (path, target) in &self.symlinks {
+            fs.add_symlink(path, target)
+                .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+        }
         if fs.total_bytes() > self.limits.max_fs_bytes {
             return Err(Error::LimitExceeded(
                 "preloaded files exceed max_fs_bytes".to_string(),
@@ -315,7 +354,11 @@ impl SandboxBuilder {
         }
 
         let mut memory = GuestMemory::new();
-        let loaded = load_elf(&mut memory, &program)?;
+        let loaded = match load_elf(&mut memory, &program) {
+            Ok(loaded) => loaded,
+            Err(ElfError::UnsupportedType(3)) => load_elf_dyn(&mut memory, &program, PIE_BASE)?,
+            Err(err) => return Err(err.into()),
+        };
         let stack_base = STACK_TOP - STACK_SIZE as u64;
         if loaded.image_end > stack_base || loaded.entry >= stack_base {
             return Err(Error::ImageOverlapsStack);
@@ -324,14 +367,54 @@ impl SandboxBuilder {
             return Err(Error::ImageAboveMmapBase);
         }
 
+        let mut entry = loaded.entry;
+        let mut interpreter_base = 0u64;
+        if let Some(interp_bytes) = &loaded.interp {
+            let interp_path = std::str::from_utf8(interp_bytes)
+                .map_err(|_| Error::Interpreter("interpreter path is not UTF-8".to_string()))?;
+            let canonical = fs
+                .resolve_path("/", interp_path, true)
+                .map_err(|err| Error::Interpreter(format!("{interp_path}: {err}")))?;
+            let size = fs
+                .file_len(&canonical)
+                .ok_or_else(|| Error::Interpreter(format!("{interp_path}: not a regular file")))?;
+            let size = usize::try_from(size)
+                .map_err(|_| Error::Interpreter(format!("{interp_path}: file too large")))?;
+            let interp_data = fs
+                .read_at(&canonical, 0, size)
+                .ok_or_else(|| Error::Interpreter(format!("{interp_path}: unreadable")))?
+                .to_vec();
+            let interp = load_elf_dyn(&mut memory, &interp_data, INTERP_BASE)?;
+            if interp.interp.is_some() {
+                return Err(Error::Interpreter(format!(
+                    "{interp_path}: interpreter itself has PT_INTERP"
+                )));
+            }
+            if interp.image_end > stack_base || interp.entry >= stack_base {
+                return Err(Error::ImageOverlapsStack);
+            }
+            if interp.image_end > dinoe_kernel::MMAP_BASE {
+                return Err(Error::ImageAboveMmapBase);
+            }
+            entry = interp.entry;
+            interpreter_base = interp.base;
+        }
+
         let auxv: Vec<(u64, u64)> = vec![
+            (AT_PHDR, loaded.phdr),
+            (AT_PHENT, u64::from(loaded.phentsize)),
+            (AT_PHNUM, u64::from(loaded.phnum)),
             (AT_PAGESZ, PAGE_SIZE_U64),
+            (AT_BASE, interpreter_base),
             (AT_ENTRY, loaded.entry),
             (AT_UID, GUEST_UID),
             (AT_EUID, GUEST_UID),
             (AT_GID, GUEST_GID),
             (AT_EGID, GUEST_GID),
             (AT_HWCAP, 0),
+            (AT_CLKTCK, 100),
+            (AT_SECURE, 0),
+            (AT_PLATFORM, 0),
             (AT_RANDOM, 0),
             (AT_EXECFN, 0),
             (AT_NULL, 0),
@@ -358,7 +441,7 @@ impl SandboxBuilder {
             )));
         }
 
-        let mut cpu = CpuState::new(loaded.entry, sp);
+        let mut cpu = CpuState::new(entry, sp);
         cpu.set_reg(0, 0);
         let kernel = Kernel::new(fs, self.stdin, loaded.brk_floor, self.limits, self.seed);
         Ok(Sandbox {
@@ -455,7 +538,7 @@ impl Sandbox {
         self.state.kernel.stderr()
     }
 
-    /// Syscall numbers outside M0 that the guest attempted.
+    /// Syscall numbers outside the implemented surface that the guest attempted.
     #[must_use]
     pub fn unsupported_syscalls(&self) -> Vec<u64> {
         self.state.kernel.unsupported_syscalls()

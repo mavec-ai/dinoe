@@ -1,8 +1,9 @@
 //! ELF64 AArch64 loader and initial Linux process stack builder.
 //!
-//! Only statically linked `ET_EXEC` images are accepted in M0. Every field is
-//! bounds-checked before a single guest page is mapped, so malformed input
-//! cannot leave a half-loaded address space behind.
+//! Supports static `ET_EXEC` images and `ET_DYN` images (used for the dynamic
+//! linker / PIE executables). Every field is bounds-checked before a single
+//! guest page is mapped, so malformed input cannot leave a half-loaded address
+//! space behind.
 
 #![forbid(unsafe_code)]
 
@@ -13,17 +14,33 @@ use thiserror::Error;
 const ELF_HEADER_LEN: usize = 64;
 const PROGRAM_HEADER_LEN: usize = 56;
 const PT_LOAD: u32 = 1;
+const PT_INTERP: u32 = 3;
+const PT_PHDR: u32 = 6;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
 const EM_AARCH64: u16 = 183;
 const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const MAX_PROGRAM_HEADERS: usize = 256;
+const MAX_INTERP_LEN: usize = 4096;
 
+/// Auxiliary vector key pointing to the program headers (`AT_PHDR`).
+pub const AT_PHDR: u64 = 3;
+/// Auxiliary vector key giving the program header entry size (`AT_PHENT`).
+pub const AT_PHENT: u64 = 4;
+/// Auxiliary vector key giving the program header count (`AT_PHNUM`).
+pub const AT_PHNUM: u64 = 5;
 /// Auxiliary vector key for the page size (`AT_PAGESZ`).
 pub const AT_PAGESZ: u64 = 6;
+/// Auxiliary vector key giving the interpreter base (`AT_BASE`).
+pub const AT_BASE: u64 = 7;
+/// Auxiliary vector key giving the main program entry (`AT_ENTRY`).
+pub const AT_ENTRY: u64 = 9;
+/// Auxiliary vector key pointing to the platform string (`AT_PLATFORM`).
+pub const AT_PLATFORM: u64 = 15;
 /// Auxiliary vector key pointing to 16 random bytes (`AT_RANDOM`).
-pub const AT_RANDOM: u64 = 3;
+pub const AT_RANDOM: u64 = 25;
 /// Auxiliary vector key pointing to the executable path (`AT_EXECFN`).
 pub const AT_EXECFN: u64 = 31;
 
@@ -45,7 +62,7 @@ pub enum ElfError {
     /// ELF version other than `EV_CURRENT`.
     #[error("unsupported ELF version {0}")]
     UnsupportedVersion(u8),
-    /// `e_type` other than `ET_EXEC`.
+    /// `e_type` is not supported by this loader entry point.
     #[error("unsupported ELF type {0}")]
     UnsupportedType(u16),
     /// `e_machine` other than `EM_AARCH64`.
@@ -84,6 +101,12 @@ pub enum ElfError {
     /// Entry point is not inside an executable segment.
     #[error("entry point 0x{0:x} is not executable")]
     EntryNotExecutable(u64),
+    /// A `PT_DYNAMIC`/`PT_INTERP` string is malformed.
+    #[error("invalid PT_INTERP string")]
+    InvalidInterp,
+    /// A requested `ET_DYN` load base is zero, unaligned, or out of range.
+    #[error("invalid ELF load base 0x{0:x}")]
+    InvalidLoadBase(u64),
     /// Guest memory rejected a mapping or write.
     #[error("guest memory error: {0}")]
     Memory(#[from] MemError),
@@ -98,7 +121,7 @@ pub enum ElfError {
 /// Result of loading an ELF image into a guest address space.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedElf {
-    /// Initial program counter (`e_entry`).
+    /// Initial program counter (absolute; includes the load bias for `ET_DYN`).
     pub entry: u64,
     /// Lowest loaded byte address.
     pub image_start: u64,
@@ -106,13 +129,42 @@ pub struct LoadedElf {
     pub image_end: u64,
     /// First page-aligned address after the image; the initial `brk(0)`.
     pub brk_floor: u64,
+    /// Load bias (0 for `ET_EXEC`, the chosen base for `ET_DYN`).
+    pub base: u64,
+    /// Absolute address of the program header table in memory (0 if not mapped).
+    pub phdr: u64,
+    /// Program header entry size (56).
+    pub phentsize: u16,
+    /// Number of program headers.
+    pub phnum: u16,
+    /// `PT_INTERP` path (without the trailing NUL) when the image is dynamic.
+    pub interp: Option<Vec<u8>>,
 }
 
-/// Validate and load an ELF64 AArch64 executable into `mem`.
+/// Validate and load an `ET_EXEC` ELF64 AArch64 image into `mem`.
 ///
 /// The load is transactional: all headers and segments are validated first,
 /// and pages mapped by this call are unmapped if a later mapping fails.
 pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfError> {
+    load_impl(mem, bytes, None)
+}
+
+/// Validate and load an `ET_DYN` ELF64 AArch64 image at `base` (a non-zero
+/// page-aligned load bias). Used for the dynamic linker and PIE executables.
+///
+/// The load is transactional with the same guarantees as [`load_elf`].
+pub fn load_elf_dyn(mem: &mut GuestMemory, bytes: &[u8], base: u64) -> Result<LoadedElf, ElfError> {
+    if base < PAGE_SIZE_U64 || !base.is_multiple_of(PAGE_SIZE_U64) || base >= (1u64 << 48) {
+        return Err(ElfError::InvalidLoadBase(base));
+    }
+    load_impl(mem, bytes, Some(base))
+}
+
+fn load_impl(
+    mem: &mut GuestMemory,
+    bytes: &[u8],
+    dyn_base: Option<u64>,
+) -> Result<LoadedElf, ElfError> {
     if bytes.len() < ELF_HEADER_LEN {
         return Err(ElfError::TooSmall);
     }
@@ -129,9 +181,11 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
         return Err(ElfError::UnsupportedVersion(bytes[6]));
     }
     let e_type = u16_at(bytes, 16)?;
-    if e_type != ET_EXEC {
-        return Err(ElfError::UnsupportedType(e_type));
-    }
+    let bias = match (e_type, dyn_base) {
+        (ET_EXEC, None) => 0u64,
+        (ET_DYN, Some(base)) => base,
+        (_, _) => return Err(ElfError::UnsupportedType(e_type)),
+    };
     let e_machine = u16_at(bytes, 18)?;
     if e_machine != EM_AARCH64 {
         return Err(ElfError::UnsupportedMachine(e_machine));
@@ -139,7 +193,7 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
     if u32_at(bytes, 20)? != 1 {
         return Err(ElfError::UnsupportedVersion(0));
     }
-    let entry = u64_at(bytes, 24)?;
+    let entry_file = u64_at(bytes, 24)?;
     let phoff = u64_at(bytes, 32)?;
     let phentsize = u16_at(bytes, 54)?;
     let phnum = u16_at(bytes, 56)?;
@@ -152,11 +206,11 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
     if phentsize as usize != PROGRAM_HEADER_LEN {
         return Err(ElfError::InvalidProgramHeaderSize(phentsize));
     }
-    let phoff = usize::try_from(phoff).map_err(|_| ElfError::ProgramHeadersOutOfBounds)?;
+    let phoff_usize = usize::try_from(phoff).map_err(|_| ElfError::ProgramHeadersOutOfBounds)?;
     let table_len = usize::from(phnum)
         .checked_mul(PROGRAM_HEADER_LEN)
         .ok_or(ElfError::ProgramHeadersOutOfBounds)?;
-    let table_end = phoff
+    let table_end = phoff_usize
         .checked_add(table_len)
         .ok_or(ElfError::ProgramHeadersOutOfBounds)?;
     if table_end > bytes.len() {
@@ -164,7 +218,7 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
     }
 
     struct Segment {
-        vaddr: u64,
+        vaddr: u64, // absolute (bias applied)
         offset: u64,
         filesz: u64,
         memsz: u64,
@@ -174,33 +228,67 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
     }
 
     let mut segments: Vec<Segment> = Vec::new();
+    let mut load_ranges: Vec<(u64, u64)> = Vec::new();
     let mut entry_ok = false;
+    let mut phdr_file: Option<u64> = None;
+    let mut interp: Option<Vec<u8>> = None;
     for index in 0..usize::from(phnum) {
-        let ph = phoff + index * PROGRAM_HEADER_LEN;
+        let ph = phoff_usize + index * PROGRAM_HEADER_LEN;
         let p_type = u32_at(bytes, ph)?;
-        if p_type != PT_LOAD {
-            continue;
-        }
         let flags = u32_at(bytes, ph + 4)?;
         let offset = u64_at(bytes, ph + 8)?;
-        let vaddr = u64_at(bytes, ph + 16)?;
+        let vaddr_file = u64_at(bytes, ph + 16)?;
         let filesz = u64_at(bytes, ph + 32)?;
         let memsz = u64_at(bytes, ph + 40)?;
         let align = u64_at(bytes, ph + 48)?;
+        match p_type {
+            PT_LOAD => {}
+            PT_INTERP => {
+                if interp.is_some() {
+                    return Err(ElfError::InvalidInterp);
+                }
+                if filesz == 0 || filesz as usize > MAX_INTERP_LEN {
+                    return Err(ElfError::InvalidInterp);
+                }
+                let start = usize::try_from(offset).map_err(|_| ElfError::InvalidInterp)?;
+                let end = start
+                    .checked_add(filesz as usize)
+                    .ok_or(ElfError::InvalidInterp)?;
+                let raw = bytes.get(start..end).ok_or(ElfError::InvalidInterp)?;
+                if raw.last() != Some(&0) {
+                    return Err(ElfError::InvalidInterp);
+                }
+                let text = &raw[..raw.len() - 1];
+                if text.is_empty() || text.contains(&0) {
+                    return Err(ElfError::InvalidInterp);
+                }
+                interp = Some(text.to_vec());
+                continue;
+            }
+            PT_PHDR => {
+                let phdr_vaddr = u64_at(bytes, ph + 16)?;
+                phdr_file = Some(phdr_vaddr);
+                continue;
+            }
+            _ => continue,
+        }
 
         if filesz > memsz || memsz == 0 {
             return Err(ElfError::InvalidSegment(index));
         }
+        let vaddr = bias
+            .checked_add(vaddr_file)
+            .ok_or(ElfError::InvalidSegment(index))?;
         let vaddr_end = vaddr
             .checked_add(memsz)
             .ok_or(ElfError::InvalidSegment(index))?;
-        if vaddr == 0 || vaddr_end > (1u64 << 48) {
+        if vaddr < PAGE_SIZE_U64 || vaddr_end > (1u64 << 48) {
             return Err(ElfError::InvalidSegment(index));
         }
         if align > 1 && (!align.is_power_of_two() || align > PAGE_SIZE_U64 * 1024) {
             return Err(ElfError::BadSegmentAlignment(index));
         }
-        if align > 1 && (vaddr % PAGE_SIZE_U64) != (offset % PAGE_SIZE_U64) {
+        if align > 1 && (vaddr_file % PAGE_SIZE_U64) != (offset % PAGE_SIZE_U64) {
             return Err(ElfError::BadSegmentAlignment(index));
         }
         let file_end = offset
@@ -218,9 +306,13 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
         let prot = prot_from_flags(flags);
         let page_start = vaddr & !(PAGE_SIZE_U64 - 1);
         let page_end = align_up_u64(vaddr_end)?;
-        if entry >= vaddr && entry < vaddr_end && flags & PF_X != 0 {
+        if entry_file >= vaddr_file
+            && entry_file < vaddr_file.saturating_add(memsz)
+            && flags & PF_X != 0
+        {
             entry_ok = true;
         }
+        load_ranges.push((vaddr, vaddr.saturating_add(filesz)));
         segments.push(Segment {
             vaddr,
             offset,
@@ -236,12 +328,13 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
         return Err(ElfError::NoLoadableSegment);
     }
     if !entry_ok {
-        return Err(ElfError::EntryNotExecutable(entry));
+        return Err(ElfError::EntryNotExecutable(entry_file));
     }
+    let entry = bias
+        .checked_add(entry_file)
+        .ok_or(ElfError::InvalidLoadBase(bias))?;
 
-    // Check for overlapping pages before mapping anything. Segments with the
-    // same protection that share only a boundary page are still rejected in M0;
-    // standard linkers place PT_LOAD segments on separate pages.
+    // Check for overlapping pages before mapping anything.
     let mut ordered: Vec<&Segment> = segments.iter().collect();
     ordered.sort_by_key(|s| s.page_start);
     for pair in ordered.windows(2) {
@@ -250,14 +343,43 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
         }
     }
 
+    // Locate the program header table in memory: PT_PHDR when present, else
+    // the PT_LOAD segment that maps e_phoff. Validate that a declared PT_PHDR
+    // actually lies inside a mapped readable segment.
+    let phdr = if let Some(v) = phdr_file {
+        let abs = bias.checked_add(v).ok_or(ElfError::InvalidSegment(0))?;
+        let mapped = ordered.iter().any(|seg| {
+            abs >= seg.vaddr
+                && abs < seg.vaddr.saturating_add(seg.filesz)
+                && seg.prot.contains(Prot::READ)
+        });
+        if !mapped {
+            return Err(ElfError::InvalidSegment(0));
+        }
+        abs
+    } else {
+        let mut found = 0u64;
+        for seg in &ordered {
+            let file_start = seg.offset;
+            let file_end = seg.offset.saturating_add(seg.filesz);
+            if phoff >= file_start && (phoff + table_len as u64) <= file_end {
+                let delta = phoff - file_start;
+                found = seg
+                    .vaddr
+                    .checked_add(delta)
+                    .ok_or(ElfError::InvalidSegment(0))?;
+                break;
+            }
+        }
+        found
+    };
+
     // Map everything from page_start to page_end with the segment protection.
     // Map and copy, rolling back the whole image if any step fails.
     let mut mapped: Vec<(u64, u64)> = Vec::new();
     let mut result: Result<(), ElfError> = Ok(());
     for seg in &ordered {
         let len = (seg.page_end - seg.page_start) as usize;
-        // Map writable long enough to copy the segment, then apply the final
-        // ELF protection. This keeps the loader on GuestMemory's checked API.
         if let Err(err) = mem.map(seg.page_start, len, Prot::READ_WRITE) {
             result = Err(ElfError::Memory(err));
             break;
@@ -296,6 +418,11 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
         image_start,
         image_end,
         brk_floor,
+        base: bias,
+        phdr,
+        phentsize,
+        phnum,
+        interp,
     })
 }
 
@@ -310,8 +437,8 @@ pub struct StackSpec<'a> {
     pub argv: &'a [Vec<u8>],
     /// Environment strings in `KEY=VALUE` form.
     pub envp: &'a [Vec<u8>],
-    /// Auxiliary vector pairs. Entries with `AT_RANDOM` or `AT_EXECFN` keys
-    /// and a zero value are filled in by [`setup_stack`].
+    /// Auxiliary vector pairs. Entries with `AT_RANDOM`, `AT_EXECFN`, or
+    /// `AT_PLATFORM` keys and a zero value are filled in by [`setup_stack`].
     pub auxv: &'a [(u64, u64)],
     /// 16 bytes placed on the stack and referenced by `AT_RANDOM`.
     pub random: [u8; 16],
@@ -364,6 +491,22 @@ pub fn setup_stack(mem: &mut GuestMemory, spec: &StackSpec<'_>) -> Result<u64, E
     }
     placements.extend(argv_addrs.iter().map(|(addr, s)| (*addr, *s)));
     placements.extend(env_addrs.iter().map(|(addr, s)| (*addr, *s)));
+    const PLATFORM: &[u8] = b"aarch64";
+    let need_platform = spec
+        .auxv
+        .iter()
+        .any(|(key, value)| *key == AT_PLATFORM && *value == 0);
+    let platform_addr = if need_platform {
+        let len = PLATFORM.len() as u64 + 1;
+        cursor = cursor.checked_sub(len).ok_or(ElfError::StackTooSmall)?;
+        if cursor < spec.base {
+            return Err(ElfError::StackTooSmall);
+        }
+        placements.push((cursor, PLATFORM));
+        cursor
+    } else {
+        0
+    };
 
     let mut words: Vec<u64> = Vec::new();
     words.push(spec.argv.len() as u64);
@@ -376,6 +519,7 @@ pub fn setup_stack(mem: &mut GuestMemory, spec: &StackSpec<'_>) -> Result<u64, E
         let value = match key {
             AT_RANDOM if value == 0 => random_addr,
             AT_EXECFN if value == 0 => execfn_ptr,
+            AT_PLATFORM if value == 0 => platform_addr,
             _ => value,
         };
         words.push(key);

@@ -42,6 +42,28 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(decoder.decode(result.stdout)).toBe("echo:one-shot\n");
   });
 
+  test("M1 fixture: SIMD, FP, LSE atomics, symlinks and directories over WASM", async () => {
+    const m1 = await guest("m1");
+    const sandbox = await Sandbox.builder()
+      .program(m1)
+      .file("/etc/motd", "hello\n")
+      .dir("/var/empty")
+      .symlink("/etc/link", "motd")
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe(
+        "aux=1\ndents=1\nreadlink=1\nstat=1 lstat=1\nvfs=1\nmmap=1\nsimd=1\nfp=1\natom=1\n",
+      );
+      expect(result.stderr.length).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+    } finally {
+      sandbox.close();
+    }
+  });
+
   test("args, env, stdin, files, clock, mmap, and unsupported syscalls cross the ABI", async () => {
     const abi = await guest("abi");
     const sandbox = await Sandbox.builder()

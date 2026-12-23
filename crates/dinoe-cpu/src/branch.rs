@@ -105,7 +105,7 @@ pub(crate) fn try_exec(
         return Ok(Some(Step::Continue));
     }
 
-    // Memory barriers and exclusive-monitor clear. Single-task M0/M1 execution
+    // Memory barriers and exclusive-monitor clear. Single-task M1 execution
     // needs no reordering barriers; CLREX clears a monitor M1 does not track.
     // DMB: 0xd50330bf | option<<8, DSB: 0xd503309f | option<<8,
     // ISB: 0xd50330df | option<<8, CLREX: 0xd503305f | option<<8.
@@ -117,7 +117,7 @@ pub(crate) fn try_exec(
         return Ok(Some(Step::Continue));
     }
 
-    // MRS / MSR for the system registers modelled in M0.
+    // MRS / MSR for the implemented system registers.
     const MRS_TPIDR_EL0: u32 = 0xd53b_d040;
     const MSR_TPIDR_EL0: u32 = 0xd51b_d040;
     const MRS_NZCV: u32 = 0xd53b_4200;

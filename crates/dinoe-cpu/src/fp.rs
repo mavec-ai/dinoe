@@ -19,6 +19,9 @@ use crate::{CpuError, Step};
 use crate::simd::vbytes;
 
 pub(crate) fn try_exec(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
+    if let Some(step) = fp_to_fp_or_int(cpu, insn)? {
+        return Ok(Some(step));
+    }
     // Fused multiply-add family: bits[31:24] == 0x1f.
     if insn >> 24 == 0x1f {
         return fmadd(cpu, insn);
@@ -333,4 +336,94 @@ fn convert_to_int(value: f64, sf: bool, is_unsigned: bool) -> u64 {
             (v as i32 as u32) as u64
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Scalar/vector FP <-> integer conversions held in FP/SIMD registers
+// (FCVTZS/FCVTZU/SCVTF/UCVTF): family 0x4e/0x5e/0x6e/0x7e with opcode
+// bits[15:10] == 0x2e (to integer) or 0x36 (from integer).
+// ---------------------------------------------------------------------------
+
+fn fp_to_fp_or_int(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
+    // Fixed bits: bit31=0, bits27:24=0xe, bits21:16=0x21, bits11:10=0b10.
+    // Free: bit30 (Q for vector), bit29 (unsigned), bit28 (scalar), bit23
+    // (to-integer direction), bit22 (single/double width), bits15:12 (op), Rn, Rd.
+    if insn & 0x8f3f_0c00 != 0x0e21_0800 {
+        return Ok(None);
+    }
+    let op = (insn >> 12) & 0xf;
+    let bit23 = (insn >> 23) & 1 != 0;
+    let to_int = match (op, bit23) {
+        (0xb, true) => true,   // FCVTZS/FCVTZU (bits15:10 == 0x2e)
+        (0xd, false) => false, // SCVTF/UCVTF (bits15:10 == 0x36)
+        _ => return Ok(None),
+    };
+    let is_unsigned = (insn >> 29) & 1 != 0;
+    let scalar = (insn >> 28) & 1 != 0;
+    let is_double = (insn >> 22) & 1 != 0;
+    let rn = ((insn >> 5) & 0x1f) as usize;
+    let rd = (insn & 0x1f) as usize;
+    if scalar {
+        let ebytes = if is_double { 8 } else { 4 };
+        let src = vbytes(cpu, rn);
+        let raw = read_lane(&src, 0, ebytes);
+        let result = convert_lane(raw, is_double, is_unsigned, to_int);
+        let mut out = [0u8; 16];
+        out[..ebytes].copy_from_slice(&result.to_le_bytes()[..ebytes]);
+        set_vbytes_reg(cpu, rd, &out);
+        return Ok(Some(Step::Continue));
+    }
+    let q = (insn >> 30) & 1 != 0;
+    let ebytes = if is_double { 8 } else { 4 };
+    if is_double && !q {
+        return Ok(None);
+    }
+    let width = if q { 16 } else { 8 };
+    let elems = width / ebytes;
+    let src = vbytes(cpu, rn);
+    let mut out = [0u8; 16];
+    for lane in 0..elems {
+        let raw = read_lane(&src, lane, ebytes);
+        let result = convert_lane(raw, is_double, is_unsigned, to_int);
+        out[lane * ebytes..lane * ebytes + ebytes].copy_from_slice(&result.to_le_bytes()[..ebytes]);
+    }
+    if !q {
+        out[8..].fill(0);
+    }
+    set_vbytes_reg(cpu, rd, &out);
+    Ok(Some(Step::Continue))
+}
+
+fn read_lane(bytes: &[u8; 16], lane: usize, ebytes: usize) -> u64 {
+    let start = lane * ebytes;
+    let mut buf = [0u8; 8];
+    buf[..ebytes].copy_from_slice(&bytes[start..start + ebytes]);
+    u64::from_le_bytes(buf)
+}
+
+fn convert_lane(raw: u64, is_double: bool, is_unsigned: bool, to_int: bool) -> u64 {
+    if to_int {
+        let value = if is_double {
+            f64::from_bits(raw)
+        } else {
+            f64::from(f32::from_bits(raw as u32))
+        };
+        convert_to_int(value, is_double, is_unsigned)
+    } else if is_double {
+        if is_unsigned {
+            (raw as f64).to_bits()
+        } else {
+            ((raw as i64) as f64).to_bits()
+        }
+    } else if is_unsigned {
+        u64::from((raw as u32 as f32).to_bits())
+    } else {
+        u64::from(((raw as u32 as i32) as f32).to_bits())
+    }
+}
+
+fn set_vbytes_reg(cpu: &mut CpuState, rd: usize, bytes: &[u8; 16]) {
+    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap_or([0; 8]));
+    let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap_or([0; 8]));
+    cpu.set_vreg(rd, [lo, hi]);
 }

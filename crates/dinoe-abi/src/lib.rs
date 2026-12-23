@@ -20,8 +20,10 @@ pub const PAGE_SIZE_U64: u64 = PAGE_SIZE as u64;
 pub const UTSNAME_LEN: usize = 65;
 /// Sentinel file descriptor for "current working directory" in `*at` syscalls.
 pub const AT_FDCWD: i64 = -100;
-/// `AT_SYMLINK_NOFOLLOW` flag for `newfstatat` (reserved for later milestones).
+/// `AT_SYMLINK_NOFOLLOW` flag for `newfstatat` / `faccessat` / `readlinkat`.
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+/// `AT_REMOVEDIR` flag for `unlinkat`.
+pub const AT_REMOVEDIR: u64 = 0x200;
 /// `AT_EMPTY_PATH` flag for `*at` syscalls.
 pub const AT_EMPTY_PATH: u64 = 0x1000;
 /// The most negative errno value the Linux ABI encodes in a return register.

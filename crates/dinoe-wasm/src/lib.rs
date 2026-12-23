@@ -48,6 +48,8 @@ struct BuildSpec {
     args: Vec<String>,
     stdin: Vec<u8>,
     files: Vec<(String, Vec<u8>)>,
+    dirs: Vec<String>,
+    symlinks: Vec<(String, String)>,
     max_steps: Option<u32>,
 }
 
@@ -299,6 +301,68 @@ pub unsafe extern "C" fn dinoe_sandbox_add_file(
     })
 }
 
+/// Preload an empty directory at `path`. Only valid while building.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_dir(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.dirs.push(path);
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Preload a symbolic link at `path` with `target`. Only valid while building.
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable regions of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_symlink(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    target_ptr: *const u8,
+    target_len: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    let target = match utf8_from_raw(target_ptr, target_len) {
+        Ok(target) => target,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.symlinks.push((path, target));
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
 /// Override the instruction budget used by `dinoe_sandbox_run`.
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_sandbox_set_max_steps(handle: u32, steps: u32) -> i32 {
@@ -355,6 +419,12 @@ fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
     }
     for (path, data) in spec.files {
         builder = builder.file(path, data);
+    }
+    for dir in spec.dirs {
+        builder = builder.dir(dir);
+    }
+    for (path, target) in spec.symlinks {
+        builder = builder.symlink(path, target);
     }
     if let Some(steps) = spec.max_steps {
         builder = builder.max_steps(u64::from(steps));

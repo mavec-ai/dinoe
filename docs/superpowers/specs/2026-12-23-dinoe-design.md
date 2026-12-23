@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0 implemented and verified (this document describes M0; later milestones are roadmap only)
+**Status:** M0 and M1 implemented and verified. Sections 3–7 describe the M0 baseline; §9 is the authoritative M1 addendum and roadmap update.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -15,9 +15,11 @@ products without a GPL kernel or a hypervisor requirement.
 **One-line vision:** a real Linux binary runs in a Dinoe sandbox wherever WebAssembly runs,
 with no daemon, no account, no guest kernel, and no host filesystem or network access.
 
-M0 is a complete, tested vertical slice of that engine plus its local CLI and TypeScript SDK.
-It is deliberately not a full Linux implementation yet; the exact M0 contract and gaps are
-listed below.
+M0 was the first complete, tested vertical slice of that engine plus its local CLI and
+TypeScript SDK. M1 extends it to real single-task musl userlands (dynamic linker, PIE, rootfs
+with symlinks, FP/NEON/LSE, file-backed private mmap and the wider VFS/stat syscall set); see
+§9 for the M1 delta and remaining gaps. Dinoe is still deliberately not a full Linux
+implementation.
 
 ## 2. Why (context from the conversation and research)
 
@@ -252,7 +254,7 @@ Integer subset emitted by Clang/Zig for `-mgeneral-regs-only` freestanding C on 
 ### 6.6 Host interfaces
 
 **Rust (`dinoe-core`)** — `Sandbox::builder().program(..).program_name(..).arg(..).env(..)
-.stdin(..).file(..).seed(..).limits(..).max_steps(..).build()?`, then `run()`,
+.stdin(..).file(..).dir(..).symlink(..).seed(..).limits(..).max_steps(..).build()?`, then `run()`,
 `run_steps(n)`, `fork()`, `snapshot()`, `restore(bytes)`, `replace_stdin(bytes)`, getters
 `status()`, `exit_code()`, `stdout()`, `stderr()`, `unsupported_syscalls()`.
 `RunResult { status, steps, stdout, stderr, unsupported_syscalls }`,
@@ -315,17 +317,22 @@ are host-provided and trusted; the **guest program and its syscalls** are untrus
 
 ## 7. Testing and verification
 
-- Unit/contract tests per crate: `dinoe-abi` (4), `dinoe-mem` (10), `dinoe-elf` (8),
-  `dinoe-cpu` (18 interpreter contract tests), `dinoe-kernel` (15 syscall/VFS contract tests).
-- `dinoe-core` integration tests (15) run compiled AArch64 ELF fixtures (`hello`, `echo`,
-  `exit_code`, `fault`, `abi`) through the real interpreter and kernel, covering syscalls,
-  faults, step limits, fork independence, snapshot determinism/restore, snapshot corruption,
-  builder validation, limits and output caps.
-- CLI integration tests (8) + one parser unit test exercise the real binary.
-- TypeScript SDK tests (10) load the generated no-import WASM module in Bun and cover the same
-  vertical slice, fork/replaceStdin, faults, step limit, errors and closed handles.
-- Guest fixtures are built by `guest/build.sh` (zig cc, freestanding AArch64) and committed;
-  `guest/programs/abi.c` is the executable ABI specification.
+- Unit/contract tests per crate (M1): `dinoe-abi` (4), `dinoe-mem` (10), `dinoe-elf` (11),
+  `dinoe-cpu` (28 interpreter contract tests), `dinoe-kernel` (20 syscall/VFS contract tests).
+- `dinoe-core` integration tests (18) run compiled AArch64 ELF fixtures (`hello`, `echo`,
+  `exit_code`, `fault`, `abi`, `m1`) and synthetic dynamic/PIE images through the real
+  interpreter and kernel, covering syscalls, FP/NEON/LSE, symlinks/stat/getdents, faults,
+  step limits, fork independence, snapshot determinism/restore, snapshot corruption, builder
+  validation, limits and output caps.
+- CLI integration tests (9) + one parser unit test exercise the real binary, including
+  `--rootfs` preloading and the committed M1 fixture.
+- TypeScript SDK tests (11) load the generated no-import WASM module in Bun and cover the same
+  vertical slice including M1 SIMD/FP/atomics/symlinks, fork/replaceStdin, faults, step
+  limit, errors and closed handles.
+- Guest fixtures are built by `guest/build.sh` (zig cc, AArch64) and committed;
+  `guest/programs/abi.c` is the executable M0 ABI specification and `guest/programs/m1.c`
+  (compiled without `-mgeneral-regs-only`, with `-mcpu=generic+lse`) covers M1 FP/NEON/LSE,
+  auxv and VFS/stat/getdents/file-mmap paths.
 - Quality gates: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D
   warnings`; `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`;
   `cargo test --workspace`; `cargo build -p dinoe-wasm --target wasm32-unknown-unknown
@@ -335,14 +342,18 @@ are host-provided and trusted; the **guest program and its syscalls** are untrus
 
 Ordered after M0, each as its own design + plan:
 
-1. **M1 — Real userlands (AArch64 musl first):** dynamic linker support, ELF `ET_DYN`,
-   TLS (`TPIDR_EL0`), wider A64 integer coverage (atomics, CRC, LSE), signals/sigreturn,
-   futex, clone/fork/execve/wait, pipes; goal: run static and dynamic AArch64 BusyBox/musl
-   binaries; then Alpine userland experiments.
-2. **M2 — Guest processes & control protocol:** fork/exec, wait, signals, PTY-ish stdio,
+1. **M1 — Real single-task userlands (done; see §9):** ELF `ET_DYN`/`PT_INTERP`, dynamic
+   linker execution, TLS (`TPIDR_EL0`), atomics/exclusives/LSE, scalar FP and AdvSIMD subset,
+   symlinks/directory fds/`getdents64`/`stat`/`rename`/`symlinkat`, file-backed private `mmap`,
+   rootfs preloading, and the 78-syscall single-task surface. Goal met locally with static and
+   dynamic AArch64 musl binaries and Alpine BusyBox PIE applets.
+2. **M2 — Guest processes & control protocol:** guest `clone`/`fork`/`execve`/`wait4`,
+   signal delivery/`sigreturn`, pipes/futex/epoll/eventfd/poll, multiple tasks and scheduling,
    long-lived named sandboxes, CLI `create/exec/fork/snap/ls/rm`, SDK parity, MCP server.
+   The shell needs this milestone to run external applets (`sh -c 'ls'` currently cannot fork).
 3. **M3 — Capabilities & images:** OCI image pull/flatten into overlay MemFs, network policy
-   + sockets (WASM host-mediated; no raw host passthrough), file-backed mmap, timers/epoll.
+   + sockets (WASM host-mediated; no raw host passthrough), shared/write-back mappings and
+   permission/ownership metadata, timers/epoll, `/proc` and device nodes.
 4. **M4 — Platform:** CLI snapshot artifacts, daemon/remote backend abstraction,
    optional KVM/HVF native backends via the same `CpuState`/kernel seam, x86-64 evaluation,
    browser demo page, fuzzing/differential testing against Linux.
@@ -350,7 +361,101 @@ Ordered after M0, each as its own design + plan:
    real Linux for covered syscalls; wall-clock eager cancellation; resource accounting
    (file count, task count); independent security review.
 
-Open questions for M1+: which guest ISA to deepen first given x86-64 container gravity; whether
-to prioritize dynamic musl or WASM-native toolchains; how snapshots become portable artifacts
-across native and WASM widths (`usize` fields in postcard are varint-encoded; keep limits well
-below 4 GiB).
+Open questions for M2+: which guest ISA to deepen first given x86-64 container gravity; how
+snapshots become portable artifacts across native and WASM widths (`usize` fields in postcard
+are varint-encoded; keep limits well below 4 GiB); and how to bound wall-clock execution of
+guest loops without breaking determinism.
+
+## 9. M1 addendum — single-task real userlands (implemented)
+
+M1's goal is to run real AArch64 musl userlands in the same deterministic, single-task,
+no-import-WASM engine. It deliberately stops short of guest processes/signals, which move to
+M2. This addendum supersedes M0 statements where they differ.
+
+### 9.1 Delivered
+
+- **CPU (`dinoe-cpu`)** — beyond the M0 integer subset:
+  - Atomics: `LDAR`/`STLR`, exclusives (`LDXR`/`LDAXR`/`STXR`/`STLXR`, pair forms),
+    `CAS`/`CASA`/`CASAL`/`CASL`, LSE RMW (`LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/
+    `LDUMAX`/`LDUMIN`/`SWP` with A/R/AL orderings), `DMB`/`DSB`/`ISB`/`CLREX`. Single-task
+    execution makes exclusives always succeed and orderings no-ops.
+  - Scalar FP: binary32/64 add/sub/mul/div, fused multiply-add family (evaluated non-fused),
+    compare/select, neg/abs/sqrt/floor, FP↔integer conversions in both GPR and FP-register
+    forms (`FCVTZS`/`FCVTZU`/`SCVTF`/`UCVTF` scalar and vector), single↔double conversion,
+    FMOV GPR/lane/scalar moves and immediates.
+  - AdvSIMD (NEON) integer subset: Q/D/S/H/B loads/stores, literal and pair forms; structured
+    `LD1`/`ST1`/`LD2`/`ST2`/`LD3`/`ST3`/`LD4`/`ST4` (multiple and single structures, lane
+    moves, `LD1R` replicate, post-index immediate/register); `MOVI`/`MVNI`/`ORR`/`BIC`/`FMOV`
+    immediates; `DUP` (general/element); `INS`/`UMOV`/`SMOV` lane moves; vector logical ops;
+    `EXT`/`CNT`; `UADDLP`/`UADALP`/`SADDLP`/`SADALP`/`ADDV`/`ADDP`; `XTN`/`UZP`/`ZIP`/`TRN`;
+    widening shifts/multiplies; vector add/sub/compare; vector shifts; immediate shifts
+    (`SHL`/`SSHR`/`USHR`/`SRSHR`/`URSHR`/`SHRN`/`RSHRN`).
+  - System registers: `TPIDR_EL0` (TLS), `NZCV`, `FPCR`, `FPSR`, `DCZID_EL0` (`DZP=1`),
+    `CTR_EL0`, `CLIDR_EL0`. `CpuState` now carries the 32 vector registers, FPCR and FPSR;
+    snapshot schema version is 3.
+  - Documented limits: round-to-nearest only (FPCR modes/FPSR flags stored, not modeled),
+    non-fused FMA, host NaN payload propagation, no SVE/SME, PAuth semantics, or privilege
+    instructions; unallocated encodings trap.
+- **ELF (`dinoe-elf`)** — `ET_EXEC` and `ET_DYN` loaders; `ET_DYN` accepts a page-aligned
+  non-zero bias (`PIE_BASE = 0x2000_0000`, `INTERP_BASE = 0x6000_0000` in core); `PT_INTERP`
+  validation and interpreter loading from the guest filesystem; `PT_PHDR` / mapped-phdr
+  resolution (`phdr`, `phentsize`, `phnum` in `LoadedElf`); transactional W^X checks preserved.
+  `setup_stack` fills `AT_PHDR`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ`, `AT_BASE`, `AT_ENTRY`,
+  `AT_PLATFORM` ("aarch64"), `AT_RANDOM` (correct key 25, fixing an M0 constant bug),
+  `AT_EXECFN`, UID/GID, `AT_HWCAP`, `AT_CLKTCK`, `AT_SECURE`. The guest dynamic linker
+  (`ld-musl`) resolves and maps libraries itself.
+- **Kernel/VFS (`dinoe-kernel`)** — 78 asm-generic syscalls (the 27 M0 calls plus: `getcwd`,
+  `dup`, `dup3`, `fcntl` flag/F_DUPFD subset, `ioctl` ENOTTY, `mkdirat`, `unlinkat`,
+  `ftruncate`, `faccessat`/`faccessat2`, `chdir`/`fchdir`, `fchmod`/`fchmodat`, `fchown`/
+  `fchownat`, `getdents64`, `readlinkat`, `newfstatat`, `fstat`, `renameat`/`renameat2`
+  (`RENAME_NOREPLACE`), `symlinkat`, `utimensat`, `sendfile`, `clock_nanosleep`,
+  `gettimeofday`, `getrlimit`/`setrlimit`/`prlimit64`, `umask`, `prctl`, `getgroups`/
+  `setgroups`, `sigaltstack`, `rt_sigaction`, `rt_sigprocmask`, `sched_getaffinity`,
+  `sched_yield`, `mlock`/`mlockall`/`madvise`/`membarrier`, credential no-ops, `setfsuid`).
+  - `MemFs` now stores `File`, `Dir`, and `Symlink` nodes; `resolve_path` expands symlinks
+    inside the tree with a 40-link limit (`ELOOP`), handles `.`/`..` after symlinks, and is
+    used by all `*at` path calls with cwd/dirfd semantics. Adding symlinks/dirs is supported
+    by the builder, CLI `--rootfs`, and WASM/TS SDK.
+  - Directory fds (`FdEntry::Dir`) support `getdents64` (`.`, `..`, sorted children,
+    synthetic inodes/d_type), `lseek` rewind, relative `*at` calls, and `fchdir`.
+  - `newfstatat`/`fstat`/lstat fill the 128-byte aarch64 `struct stat` with synthetic modes
+    (0644/0755/0777), uid/gid 1000, sizes, virtual timestamps, and hash-based inodes.
+  - `mmap` adds `MAP_PRIVATE` file-backed mappings by eagerly copying file bytes (bounded by
+    page limits) and applying the final protection; `MAP_SHARED` is rejected with `EINVAL`.
+  - `Kernel` state adds `cwd` and `umask`; snapshot schema version is 3.
+  - Stubs (explicitly documented): no signal delivery; credential setters are no-ops;
+    getgroups returns zero supplementary groups; rlimits are synthetic and fixed; umask is
+    stored but file modes are synthesized; chmod/chown validate but change nothing.
+- **Core/CLI/WASM/SDK (`dinoe-core`, `dinoe-cli`, `dinoe-wasm`, `sdk/typescript`)**:
+  - Builder adds `.dir()` and `.symlink()`; dynamic `PT_INTERP` lookup reads the interpreter
+    from the preloaded guest filesystem and reports `Error::Interpreter` when missing/invalid.
+  - CLI adds `--rootfs DIR` (recursive host copy of files, dirs, symlinks; sorted deterministic
+    walk; lexical guest path becomes `argv[0]` when the program is inside rootfs so BusyBox
+    applet symlinks dispatch correctly).
+  - WASM adds `dinoe_sandbox_add_dir` and `dinoe_sandbox_add_symlink` exports (additive within
+    ABI version 1); TS SDK adds `.dir(path)` / `.symlink(path, target)` and one-shot options.
+  - New committed fixture `guest/programs/m1.c` → `guest/fixtures/m1.elf`, compiled without
+    `-mgeneral-regs-only` and with `-mcpu=generic+lse`, exercises auxv, getdents/stat/
+    readlink/symlinkat/mkdir/renameat2/unlinkat, file-backed mmap, vector ALU/compare/branch,
+    scalar FP and `LDADDAL`/`SWPAL`/`CASAL` atomics end-to-end.
+- **Deviation introduced in M1:** `dup`/`dup3`/`fcntl(F_DUPFD)` copy descriptor state rather
+  than sharing the open-file-description offset. Opening a read-only directory now returns a
+  directory fd (M0 returned `EISDIR`).
+- **Verification (local, not committed):** zig-built static and dynamic musl 1.2.5 hello
+  programs (static exits 3 with expected output; dynamic resolved via Alpine's real
+  `ld-musl-aarch64.so.1`), and Alpine 3.22 dynamic PIE BusyBox applets (`ls`, `stat`,
+  `sha256sum`, `awk`, `sed`, `grep`, `cat`, `id`, `readlink`, `sleep`, `seq`, `wc`, `find`,
+  `printf`, `sh` builtins) and static BusyBox applets all run with zero unsupported syscalls.
+  These third-party binaries stay out of the repository (BusyBox is GPL-2.0; musl is MIT).
+
+### 9.2 Still missing after M1 (moved to M2/M3)
+
+- Guest processes/threads (`clone`, `fork`, `execve`, `wait4`), scheduling, `futex`, pipes
+  (`pipe2`), `epoll`/`eventfd`/`poll`, and shell fork/exec (so `sh -c 'ls'` fails with
+  `ENOSYS` today; builtins work).
+- Signal delivery (`rt_sigaction`/`rt_sigprocmask`/`sigaltstack` are bookkeeping stubs),
+  `sigreturn`, `tgkill`/`kill`.
+- Shared/write-back mappings, file permission/ownership metadata, hard links/`linkat`,
+  `/proc`, device nodes, `O_PATH`/`O_TMPFILE`.
+- Sockets/networking, OCI images, glibc dynamic support (unverified), x86-64, KVM/HVF,
+  browser demo, MCP server, named persistent sandboxes, wall-clock cancellation.

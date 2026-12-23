@@ -248,4 +248,32 @@ fn version_and_help_are_available() {
     let help = stdout(&out);
     assert!(help.contains("--stdin-file"), "{help}");
     assert!(help.contains("--max-output-bytes"), "{help}");
+    assert!(help.contains("--rootfs"), "{help}");
+}
+
+#[test]
+#[cfg(unix)]
+fn rootfs_flag_preloads_tree_and_runs_m1_fixture() {
+    let root = std::env::temp_dir().join(format!("dinoe-cli-rootfs-m1-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::write(root.join("etc/motd"), b"hello\n").unwrap();
+    std::os::unix::fs::symlink("motd", root.join("etc/link")).unwrap();
+    fs::copy(fixture("m1.elf"), root.join("bin/m1")).unwrap();
+
+    let m1 = root.join("bin/m1");
+    let out = dinoe(&[
+        "run",
+        "--rootfs",
+        root.to_str().unwrap(),
+        m1.to_str().unwrap(),
+    ]);
+    let _ = fs::remove_dir_all(&root);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "aux=1\ndents=1\nreadlink=1\nstat=1 lstat=1\nvfs=1\nmmap=1\nsimd=1\nfp=1\natom=1\n"
+    );
+    assert_eq!(stderr(&out), "");
 }

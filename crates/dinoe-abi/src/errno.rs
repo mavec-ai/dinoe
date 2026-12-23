@@ -55,6 +55,8 @@ pub enum Errno {
     NoSys = 38,
     /// Directory not empty.
     NotEmpty = 39,
+    /// Too many levels of symbolic links.
+    Loop = 40,
     /// Value too large for defined data type.
     Overflow = 75,
     /// Operation not supported.
@@ -100,6 +102,7 @@ impl Errno {
             36 => Self::NameTooLong,
             38 => Self::NoSys,
             39 => Self::NotEmpty,
+            40 => Self::Loop,
             75 => Self::Overflow,
             95 => Self::NotSup,
             _ => return None,
@@ -135,6 +138,7 @@ impl Errno {
             Self::NameTooLong => "ENAMETOOLONG",
             Self::NoSys => "ENOSYS",
             Self::NotEmpty => "ENOTEMPTY",
+            Self::Loop => "ELOOP",
             Self::Overflow => "EOVERFLOW",
             Self::NotSup => "EOPNOTSUPP",
         }

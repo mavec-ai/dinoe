@@ -77,11 +77,220 @@ pub(crate) fn try_mem(
     pc: u64,
 ) -> Result<Option<Step>, CpuError> {
     match (insn >> 27) & 0x7 {
+        0b001 => simd_structures(cpu, mem, insn),
         0b011 => simd_literal(cpu, mem, insn, pc),
         0b101 => simd_pair(cpu, mem, insn, pc),
         0b111 => simd_register(cpu, mem, insn),
         _ => Ok(None),
     }
+}
+
+/// Advanced SIMD structured loads/stores: LD1/ST1 (multiple structures) and
+/// LD1/ST1/LD1R/... (single structure, including single-lane moves).
+fn simd_structures(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    insn: u32,
+) -> Result<Option<Step>, CpuError> {
+    match (insn >> 24) & 0x3f {
+        0x0c => simd_multiple_structures(cpu, mem, insn),
+        0x0d => simd_single_structure(cpu, mem, insn),
+        _ => Ok(None),
+    }
+}
+
+fn simd_multiple_structures(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    insn: u32,
+) -> Result<Option<Step>, CpuError> {
+    let q = (insn >> 30) & 1 != 0;
+    let is_load = (insn >> 22) & 1 != 0;
+    let post_index = (insn >> 23) & 1 != 0;
+    let rm = ((insn >> 16) & 0x1f) as usize;
+    if !post_index && rm != 0 {
+        return Ok(None);
+    }
+    let opcode = (insn >> 12) & 0xf;
+    let (rpt, selem) = match opcode {
+        0b0000 => (1usize, 4usize),
+        0b0010 => (4, 1),
+        0b0100 => (1, 3),
+        0b0110 => (3, 1),
+        0b0111 => (1, 1),
+        0b1000 => (1, 2),
+        0b1010 => (2, 1),
+        _ => return Ok(None),
+    };
+    let size = (insn >> 10) & 0x3;
+    let datasize = if q { 16usize } else { 8usize };
+    let ebytes = 1usize << size;
+    if ebytes > datasize {
+        return Ok(None);
+    }
+    if size == 3 && !q && selem != 1 {
+        return Ok(None);
+    }
+    let elements = datasize / ebytes;
+    let rn = ((insn >> 5) & 0x1f) as usize;
+    let rt = (insn & 0x1f) as usize;
+    let base = cpu.gpr_or_sp(rn as u32, true);
+    let total = rpt * selem * datasize;
+    let nregs = rpt * selem;
+    if is_load {
+        let data = mem
+            .read(base, total)
+            .map_err(|source| CpuError::Memory { addr: base, source })?;
+        let mut regs = vec![[0u8; 16]; nregs];
+        let mut off = 0usize;
+        for r in 0..rpt {
+            for e in 0..elements {
+                for s in 0..selem {
+                    let local = r * selem + s;
+                    let dst = e * ebytes;
+                    regs[local][dst..dst + ebytes].copy_from_slice(&data[off..off + ebytes]);
+                    off += ebytes;
+                }
+            }
+        }
+        for (local, out) in regs.iter_mut().enumerate() {
+            if !q {
+                out[8..].fill(0);
+            }
+            cpu.set_vreg((rt + local) % 32, half_words(out));
+        }
+    } else {
+        let mut out = Vec::with_capacity(total);
+        for r in 0..rpt {
+            for e in 0..elements {
+                for s in 0..selem {
+                    let local = r * selem + s;
+                    let tt = (rt + local) % 32;
+                    let reg = vbytes(cpu, tt);
+                    let src = e * ebytes;
+                    out.extend_from_slice(&reg[src..src + ebytes]);
+                }
+            }
+        }
+        mem.write(base, &out)
+            .map_err(|source| CpuError::Memory { addr: base, source })?;
+    }
+    if post_index {
+        let delta = if rm == 31 {
+            total as u64
+        } else {
+            cpu.gpr(rm as u32)
+        };
+        cpu.set_gpr_or_sp(rn as u32, base.wrapping_add(delta), true);
+    }
+    Ok(Some(Step::Continue))
+}
+
+fn simd_single_structure(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    insn: u32,
+) -> Result<Option<Step>, CpuError> {
+    let q = (insn >> 30) & 1 != 0;
+    let is_load = (insn >> 22) & 1 != 0;
+    let rbit = (insn >> 21) & 1 != 0;
+    let post_index = (insn >> 23) & 1 != 0;
+    let rm = ((insn >> 16) & 0x1f) as usize;
+    if !post_index && rm != 0 {
+        return Ok(None);
+    }
+    let opcode = (insn >> 13) & 0x7;
+    let s_bit = (insn >> 12) & 1 != 0;
+    let size = (insn >> 10) & 0x3;
+    let selem = ((((opcode & 1) << 1) | u32::from(rbit)) as usize) + 1;
+    let init_scale = (opcode >> 1) & 0x3;
+    let replicate = init_scale == 3;
+    let scale;
+    let index;
+    if replicate {
+        if !is_load || s_bit {
+            return Ok(None);
+        }
+        scale = size;
+        index = 0;
+    } else if init_scale == 0 {
+        scale = 0;
+        index = ((q as u32) << 3) | ((s_bit as u32) << 2) | size;
+    } else if init_scale == 1 {
+        if size & 1 != 0 {
+            return Ok(None);
+        }
+        scale = 1;
+        index = ((q as u32) << 2) | ((s_bit as u32) << 1) | (size >> 1);
+    } else {
+        if size & 2 != 0 {
+            return Ok(None);
+        }
+        if size & 1 == 0 {
+            scale = 2;
+            index = ((q as u32) << 1) | u32::from(s_bit);
+        } else {
+            if s_bit {
+                return Ok(None);
+            }
+            scale = 3;
+            index = u32::from(q);
+        }
+    }
+    let ebytes = 1usize << scale;
+    let index = index as usize;
+    if !replicate && index * ebytes >= 16 {
+        return Ok(None);
+    }
+    let rn = ((insn >> 5) & 0x1f) as usize;
+    let rt = (insn & 0x1f) as usize;
+    let base = cpu.gpr_or_sp(rn as u32, true);
+    let total = selem * ebytes;
+    if is_load {
+        let data = mem
+            .read(base, total)
+            .map_err(|source| CpuError::Memory { addr: base, source })?;
+        for s in 0..selem {
+            let tt = (rt + s) % 32;
+            let element = &data[s * ebytes..(s + 1) * ebytes];
+            if replicate {
+                let mut out = [0u8; 16];
+                let fill = if q { 16 } else { 8 };
+                let mut off = 0;
+                while off < fill {
+                    let take = ebytes.min(fill - off);
+                    out[off..off + take].copy_from_slice(&element[..take]);
+                    off += take;
+                }
+                cpu.set_vreg(tt, half_words(&out));
+            } else {
+                let mut out = vbytes(cpu, tt);
+                let dst = index * ebytes;
+                out[dst..dst + ebytes].copy_from_slice(element);
+                cpu.set_vreg(tt, half_words(&out));
+            }
+        }
+    } else {
+        let mut out = vec![0u8; total];
+        for s in 0..selem {
+            let tt = (rt + s) % 32;
+            let reg = vbytes(cpu, tt);
+            let src = index * ebytes;
+            let dst = s * ebytes;
+            out[dst..dst + ebytes].copy_from_slice(&reg[src..src + ebytes]);
+        }
+        mem.write(base, &out)
+            .map_err(|source| CpuError::Memory { addr: base, source })?;
+    }
+    if post_index {
+        let delta = if rm == 31 {
+            total as u64
+        } else {
+            cpu.gpr(rm as u32)
+        };
+        cpu.set_gpr_or_sp(rn as u32, base.wrapping_add(delta), true);
+    }
+    Ok(Some(Step::Continue))
 }
 
 fn simd_literal(
@@ -368,6 +577,12 @@ pub(crate) fn try_dp(cpu: &mut CpuState, insn: u32, _pc: u64) -> Result<Option<S
     // Shift left long (USHLL/SSHLL) has its own fixed bit layout.
     if insn & 0x9f80_0000 == 0x0f00_0000 && (insn >> 10) & 0x3f == 0x29 {
         return simd_shift_long(cpu, insn);
+    }
+    // Advanced SIMD shift by immediate (SHL/SSHR/USHR/SRSHR/URSHR/SHRN/RSHRN).
+    if insn & 0x8f00_0400 == 0x0f00_0400 && ((insn >> 19) & 0xf) != 0 {
+        if let Some(step) = simd_shift_imm(cpu, insn)? {
+            return Ok(Some(step));
+        }
     }
     // Three-same arithmetic/logical-shift group.
     if insn & 0x9f20_0000 == 0x0e20_0000 {
@@ -812,6 +1027,119 @@ fn simd_shift_long(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuErr
             sign_extend(raw, src_bits)
         };
         write_elem(&mut out, i, dst_bytes, ext.wrapping_shl(shift));
+    }
+    cpu.set_vreg(rd, half_words(&out));
+    Ok(Some(Step::Continue))
+}
+
+fn simd_shift_imm(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
+    let q = (insn >> 30) & 1 != 0;
+    let u = (insn >> 29) & 1 != 0;
+    let scalar = (insn >> 28) & 1 != 0;
+    let immh = (insn >> 19) & 0xf;
+    let immb = (insn >> 16) & 0x7;
+    if immh == 0 {
+        return Ok(None);
+    }
+    let k = 31 - immh.leading_zeros();
+    let esize_bits = 8u32 << k;
+    let esize_bytes = (esize_bits / 8) as usize;
+    let imm7 = (immh << 3) | immb;
+    let opcode = (insn >> 11) & 0x1f;
+    let rn = ((insn >> 5) & 0x1f) as usize;
+    let rd = (insn & 0x1f) as usize;
+    if scalar {
+        if esize_bits != 64 || !q {
+            return Ok(None);
+        }
+    } else {
+        let datasize = if q { 128u32 } else { 64u32 };
+        if esize_bits > datasize {
+            return Ok(None);
+        }
+    }
+    let src = vbytes(cpu, rn);
+    let elem_mask = mask(esize_bits);
+
+    // Narrowing shifts write 64 bits of the destination (upper or lower half).
+    if opcode == 0x10 || opcode == 0x11 {
+        if scalar || esize_bits > 32 {
+            return Ok(None);
+        }
+        if imm7 < esize_bits || imm7 >= 2 * esize_bits {
+            return Ok(None);
+        }
+        let shift = 2 * esize_bits - imm7;
+        let rounding = opcode == 0x11;
+        let count = (64 / esize_bits) as usize;
+        let src_elem_bytes = esize_bytes * 2;
+        let mut out = if q { vbytes(cpu, rd) } else { [0u8; 16] };
+        let dest_base = if q { count } else { 0 };
+        for i in 0..count {
+            let raw = read_elem(&src, i, src_elem_bytes) as u128;
+            let shifted = if rounding {
+                (raw + (1u128 << (shift - 1))) >> shift
+            } else {
+                raw >> shift
+            };
+            write_elem(
+                &mut out,
+                dest_base + i,
+                esize_bytes,
+                (shifted as u64) & elem_mask,
+            );
+        }
+        cpu.set_vreg(rd, half_words(&out));
+        return Ok(Some(Step::Continue));
+    }
+
+    // Remaining forms are lane-wise shifts (or a single 64-bit scalar).
+    if imm7 < esize_bits || imm7 >= 2 * esize_bits {
+        return Ok(None);
+    }
+    let (left_shift, round, shift) = match opcode {
+        0x0a => (true, false, imm7 - esize_bits),
+        0x00 => (false, false, 2 * esize_bits - imm7),
+        0x04 => (false, true, 2 * esize_bits - imm7),
+        _ => return Ok(None),
+    };
+    if left_shift && shift >= esize_bits {
+        return Ok(None);
+    }
+    let lanes = if scalar {
+        1
+    } else {
+        (if q { 128 } else { 64 }) / esize_bits
+    } as usize;
+    let mut out = [0u8; 16];
+    for lane in 0..lanes {
+        let value = read_elem(&src, lane, esize_bytes);
+        let result = if left_shift {
+            value.wrapping_shl(shift) & elem_mask
+        } else if round {
+            if u {
+                let r = (u128::from(value) + (1u128 << (shift - 1))) >> shift;
+                (r as u64) & elem_mask
+            } else {
+                let sv = i128::from(sign_extend(value, esize_bits) as i64) + (1i128 << (shift - 1));
+                ((sv >> shift) as u64) & elem_mask
+            }
+        } else if u {
+            if shift >= esize_bits {
+                0
+            } else {
+                value >> shift
+            }
+        } else if shift >= esize_bits {
+            if (sign_extend(value, esize_bits) as i64) < 0 {
+                elem_mask
+            } else {
+                0
+            }
+        } else {
+            ((sign_extend(value, esize_bits) as i64) >> shift) as u64 & elem_mask
+        };
+        write_elem(&mut out, lane, esize_bytes, result);
     }
     cpu.set_vreg(rd, half_words(&out));
     Ok(Some(Step::Continue))

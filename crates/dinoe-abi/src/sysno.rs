@@ -1,4 +1,4 @@
-//! Linux `asm-generic` syscall numbers implemented by Dinoe's M0 kernel.
+//! Linux `asm-generic` syscall numbers implemented by Dinoe's kernel.
 
 use serde::{Deserialize, Serialize};
 
@@ -12,14 +12,40 @@ use serde::{Deserialize, Serialize};
 pub enum Sysno {
     /// `getcwd(2)`
     Getcwd = 17,
+    /// `dup(2)`
+    Dup = 23,
+    /// `dup3(2)`
+    Dup3 = 24,
+    /// `fcntl(2)` (file descriptor and status flag subset)
+    Fcntl = 25,
+    /// `ioctl(2)` (terminal probes return `ENOTTY`)
+    Ioctl = 29,
+    /// `mkdirat(2)`
+    Mkdirat = 34,
+    /// `unlinkat(2)`
+    Unlinkat = 35,
+    /// `ftruncate(2)`
+    Ftruncate = 46,
+    /// `faccessat(2)`
+    Faccessat = 48,
+    /// `chdir(2)`
+    Chdir = 49,
+    /// `fchdir(2)`
+    Fchdir = 50,
+    /// `fchmod(2)` (permission bits are not modelled; validates the fd)
+    Fchmod = 52,
+    /// `fchmodat(2)` (permission bits are not modelled)
+    Fchmodat = 53,
+    /// `fchownat(2)` (ownership is fixed; validates the path)
+    Fchownat = 54,
+    /// `fchown(2)` (ownership is fixed; validates the fd)
+    Fchown = 55,
     /// `openat(2)`
     Openat = 56,
-    /// `fcntl(2)` (M1 subset: FD flags and file status flags)
-    Fcntl = 25,
-    /// `ioctl(2)` (M1: terminal probes return ENOTTY)
-    Ioctl = 29,
     /// `close(2)`
     Close = 57,
+    /// `getdents64(2)`
+    Getdents64 = 61,
     /// `lseek(2)`
     Lseek = 62,
     /// `read(2)`
@@ -30,6 +56,14 @@ pub enum Sysno {
     Readv = 65,
     /// `writev(2)`
     Writev = 66,
+    /// `readlinkat(2)`
+    Readlinkat = 78,
+    /// `newfstatat(2)`
+    Newfstatat = 79,
+    /// `fstat(2)`
+    Fstat = 80,
+    /// `utimensat(2)` (timestamps are not stored; validates the path)
+    Utimensat = 88,
     /// `exit(2)`
     Exit = 93,
     /// `exit_group(2)`
@@ -42,15 +76,21 @@ pub enum Sysno {
     Nanosleep = 101,
     /// `clock_gettime(2)`
     ClockGettime = 113,
+    /// `clock_getres(2)`
+    ClockGetres = 114,
+    /// `clock_nanosleep(2)`
+    ClockNanosleep = 115,
     /// `sched_getaffinity(2)`
     SchedGetaffinity = 123,
     /// `sched_yield(2)`
     SchedYield = 124,
-    /// `rt_sigaction(2)` (M1: bookkeeping stub, no delivery)
+    /// `sigaltstack(2)` (bookkeeping stub, no signal delivery)
+    Sigaltstack = 132,
+    /// `rt_sigaction(2)` (bookkeeping stub, no delivery)
     RtSigaction = 134,
-    /// `rt_sigprocmask(2)` (M1: reports an empty mask)
+    /// `rt_sigprocmask(2)` (reports an empty mask)
     RtSigprocmask = 135,
-    /// `setregid(2)` (M1 no-op; single uid/gid model)
+    /// `setregid(2)` (fixed single uid/gid model)
     Setregid = 143,
     /// `setgid(2)`
     Setgid = 144,
@@ -66,14 +106,18 @@ pub enum Sysno {
     Setfsuid = 151,
     /// `setfsgid(2)`
     Setfsgid = 152,
-    /// `clock_getres(2)`
-    ClockGetres = 114,
     /// `uname(2)`
     Uname = 160,
+    /// `getrlimit(2)` (fixed synthetic limits)
+    Getrlimit = 163,
+    /// `setrlimit(2)` (accepts within fixed maxima)
+    Setrlimit = 164,
     /// `umask(2)`
     Umask = 166,
-    /// `prctl(2)` (M1: benign probes succeed)
+    /// `prctl(2)` (benign probes succeed)
     Prctl = 167,
+    /// `gettimeofday(2)`
+    Gettimeofday = 169,
     /// `getpid(2)`
     Getpid = 172,
     /// `getppid(2)`
@@ -92,38 +136,71 @@ pub enum Sysno {
     Brk = 214,
     /// `munmap(2)`
     Munmap = 215,
-    /// `mmap(2)`
+    /// `mmap(2)` (anonymous and read-only file-backed private mappings)
     Mmap = 222,
     /// `mprotect(2)`
     Mprotect = 226,
-    /// `mlock(2)` (M1 no-op)
+    /// `mlock(2)` (no-op)
     Mlock = 228,
-    /// `mlockall(2)` (M1 no-op)
+    /// `mlockall(2)` (no-op)
     Mlockall = 230,
-    /// `madvise(2)` (M1 no-op)
+    /// `madvise(2)` (no-op)
     Madvise = 233,
-    /// `membarrier(2)` (M1 no-op, single task)
-    Membarrier = 283,
+    /// `prlimit64(2)` (fixed synthetic limits)
+    Prlimit64 = 261,
     /// `getrandom(2)`
     Getrandom = 278,
+    /// `membarrier(2)` (no-op, single task)
+    Membarrier = 283,
+    /// `faccessat2(2)`
+    Faccessat2 = 439,
+    /// `sendfile(2)` (regular files and captured stdio)
+    Sendfile = 71,
+    /// `symlinkat(2)`
+    Symlinkat = 36,
+    /// `renameat(2)`
+    Renameat = 38,
+    /// `getgroups(2)` (supplementary group list is empty)
+    Getgroups = 158,
+    /// `setgroups(2)` (fixed single gid model)
+    Setgroups = 159,
+    /// `renameat2(2)` (`RENAME_NOREPLACE` only)
+    Renameat2 = 276,
 }
 
 impl Sysno {
     /// Decode a raw syscall number. Returns `None` for numbers outside the
-    /// implemented M0 surface.
+    /// implemented surface.
     #[must_use]
     pub const fn from_u64(nr: u64) -> Option<Self> {
         match nr {
             17 => Some(Self::Getcwd),
+            23 => Some(Self::Dup),
+            24 => Some(Self::Dup3),
             25 => Some(Self::Fcntl),
             29 => Some(Self::Ioctl),
+            34 => Some(Self::Mkdirat),
+            35 => Some(Self::Unlinkat),
+            46 => Some(Self::Ftruncate),
+            48 => Some(Self::Faccessat),
+            49 => Some(Self::Chdir),
+            50 => Some(Self::Fchdir),
+            52 => Some(Self::Fchmod),
+            53 => Some(Self::Fchmodat),
+            54 => Some(Self::Fchownat),
+            55 => Some(Self::Fchown),
             56 => Some(Self::Openat),
             57 => Some(Self::Close),
+            61 => Some(Self::Getdents64),
             62 => Some(Self::Lseek),
             63 => Some(Self::Read),
             64 => Some(Self::Write),
             65 => Some(Self::Readv),
             66 => Some(Self::Writev),
+            78 => Some(Self::Readlinkat),
+            79 => Some(Self::Newfstatat),
+            80 => Some(Self::Fstat),
+            88 => Some(Self::Utimensat),
             93 => Some(Self::Exit),
             94 => Some(Self::ExitGroup),
             96 => Some(Self::SetTidAddress),
@@ -131,8 +208,10 @@ impl Sysno {
             101 => Some(Self::Nanosleep),
             113 => Some(Self::ClockGettime),
             114 => Some(Self::ClockGetres),
+            115 => Some(Self::ClockNanosleep),
             123 => Some(Self::SchedGetaffinity),
             124 => Some(Self::SchedYield),
+            132 => Some(Self::Sigaltstack),
             134 => Some(Self::RtSigaction),
             135 => Some(Self::RtSigprocmask),
             143 => Some(Self::Setregid),
@@ -144,8 +223,11 @@ impl Sysno {
             151 => Some(Self::Setfsuid),
             152 => Some(Self::Setfsgid),
             160 => Some(Self::Uname),
+            163 => Some(Self::Getrlimit),
+            164 => Some(Self::Setrlimit),
             166 => Some(Self::Umask),
             167 => Some(Self::Prctl),
+            169 => Some(Self::Gettimeofday),
             172 => Some(Self::Getpid),
             173 => Some(Self::Getppid),
             174 => Some(Self::Getuid),
@@ -160,8 +242,16 @@ impl Sysno {
             228 => Some(Self::Mlock),
             230 => Some(Self::Mlockall),
             233 => Some(Self::Madvise),
+            261 => Some(Self::Prlimit64),
             278 => Some(Self::Getrandom),
             283 => Some(Self::Membarrier),
+            439 => Some(Self::Faccessat2),
+            71 => Some(Self::Sendfile),
+            36 => Some(Self::Symlinkat),
+            38 => Some(Self::Renameat),
+            158 => Some(Self::Getgroups),
+            159 => Some(Self::Setgroups),
+            276 => Some(Self::Renameat2),
             _ => None,
         }
     }
@@ -177,15 +267,32 @@ impl Sysno {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Getcwd => "getcwd",
+            Self::Dup => "dup",
+            Self::Dup3 => "dup3",
             Self::Fcntl => "fcntl",
             Self::Ioctl => "ioctl",
+            Self::Mkdirat => "mkdirat",
+            Self::Unlinkat => "unlinkat",
+            Self::Ftruncate => "ftruncate",
+            Self::Faccessat => "faccessat",
+            Self::Chdir => "chdir",
+            Self::Fchdir => "fchdir",
+            Self::Fchmod => "fchmod",
+            Self::Fchmodat => "fchmodat",
+            Self::Fchownat => "fchownat",
+            Self::Fchown => "fchown",
             Self::Openat => "openat",
             Self::Close => "close",
+            Self::Getdents64 => "getdents64",
             Self::Lseek => "lseek",
             Self::Read => "read",
             Self::Write => "write",
             Self::Readv => "readv",
             Self::Writev => "writev",
+            Self::Readlinkat => "readlinkat",
+            Self::Newfstatat => "newfstatat",
+            Self::Fstat => "fstat",
+            Self::Utimensat => "utimensat",
             Self::Exit => "exit",
             Self::ExitGroup => "exit_group",
             Self::SetTidAddress => "set_tid_address",
@@ -193,8 +300,10 @@ impl Sysno {
             Self::Nanosleep => "nanosleep",
             Self::ClockGettime => "clock_gettime",
             Self::ClockGetres => "clock_getres",
+            Self::ClockNanosleep => "clock_nanosleep",
             Self::SchedGetaffinity => "sched_getaffinity",
             Self::SchedYield => "sched_yield",
+            Self::Sigaltstack => "sigaltstack",
             Self::RtSigaction => "rt_sigaction",
             Self::RtSigprocmask => "rt_sigprocmask",
             Self::Setregid => "setregid",
@@ -206,8 +315,11 @@ impl Sysno {
             Self::Setfsuid => "setfsuid",
             Self::Setfsgid => "setfsgid",
             Self::Uname => "uname",
+            Self::Getrlimit => "getrlimit",
+            Self::Setrlimit => "setrlimit",
             Self::Umask => "umask",
             Self::Prctl => "prctl",
+            Self::Gettimeofday => "gettimeofday",
             Self::Getpid => "getpid",
             Self::Getppid => "getppid",
             Self::Getuid => "getuid",
@@ -222,8 +334,16 @@ impl Sysno {
             Self::Mlock => "mlock",
             Self::Mlockall => "mlockall",
             Self::Madvise => "madvise",
+            Self::Prlimit64 => "prlimit64",
             Self::Getrandom => "getrandom",
             Self::Membarrier => "membarrier",
+            Self::Faccessat2 => "faccessat2",
+            Self::Sendfile => "sendfile",
+            Self::Symlinkat => "symlinkat",
+            Self::Renameat => "renameat",
+            Self::Getgroups => "getgroups",
+            Self::Setgroups => "setgroups",
+            Self::Renameat2 => "renameat2",
         }
     }
 }

@@ -1,5 +1,7 @@
 # DX landscape: Daytona vs microsandbox (and what Dinoe adopts in M0)
 
+> Historical note: these notes were written during M0; Dinoe M1 now adds dynamic musl userlands, PIE/PT_INTERP, rootfs with symlinks and file-backed private mmap. See README and design §9 for the current scope.
+
 **Date:** 2026-12-23
 **Sources checked:** Daytona docs (`daytona.com/docs`, CLI reference, TypeScript SDK reference,
 v0.251 docs navigation) and microsandbox docs (`docs.microsandbox.dev/cli/overview`,

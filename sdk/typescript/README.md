@@ -4,9 +4,11 @@ Typed, zero-runtime-dependency SDK over the Dinoe WASM engine (ABI version 1). T
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M0 scope: single-task freestanding AArch64 ELF64 `ET_EXEC` guests with the 27-syscall M0
-> Linux ABI subset (see the repository README and design doc). No dynamic linker, guest
-> processes/threads/signals, networking, OCI images, or host filesystem access yet.
+> M1 scope: single-task AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, and
+> dynamic musl binaries with a preloaded `PT_INTERP`), the 78-syscall single-task Linux ABI
+> subset, FP/NEON/LSE execution, preloaded files/dirs/symlinks, and file-backed private
+> `mmap` (see the repository README and design doc). No guest processes/threads/signals,
+> networking, OCI images, or host filesystem access yet.
 
 ## Build and test
 
@@ -36,6 +38,8 @@ const sandbox = await Sandbox.builder()
   .arg("guest-arg")                // appended after argv[0] (argv[0] defaults to "guest")
   .stdin("hello\n")               // Uint8Array | ArrayBuffer | string
   .file("/etc/motd", "hi\n")       // in-memory preloaded file
+  .dir("/var/empty")               // in-memory preloaded empty directory
+  .symlink("/etc/alias", "motd")   // symlink resolved inside the guest root
   .maxSteps(1_000_000)             // optional instruction budget (default 10,000,000)
   .create();
 

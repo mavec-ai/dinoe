@@ -46,6 +46,8 @@ export interface SandboxRunOptions {
   args?: readonly string[];
   stdin?: Uint8Array | ArrayBuffer | string;
   files?: Record<string, Uint8Array | ArrayBuffer | string>;
+  dirs?: readonly string[];
+  symlinks?: Record<string, string>;
   maxSteps?: number;
 }
 
@@ -73,6 +75,14 @@ interface DinoeExports {
     pathLen: number,
     dataPtr: number,
     dataLen: number,
+  ): number;
+  dinoe_sandbox_add_dir(handle: number, pathPtr: number, pathLen: number): number;
+  dinoe_sandbox_add_symlink(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    targetPtr: number,
+    targetLen: number,
   ): number;
   dinoe_sandbox_set_max_steps(handle: number, steps: number): number;
   dinoe_sandbox_build(handle: number): number;
@@ -229,6 +239,8 @@ export class SandboxBuilder {
   readonly #args: string[] = [];
   #stdin: Uint8Array | undefined;
   readonly #files: Array<{ path: string; data: Uint8Array }> = [];
+  readonly #dirs: string[] = [];
+  readonly #symlinks: Array<{ path: string; target: string }> = [];
   #maxSteps: number | undefined;
 
   /** Supply the AArch64 Linux ELF64 guest executable. Required. */
@@ -255,6 +267,18 @@ export class SandboxBuilder {
   /** Preload a file at an absolute guest path. */
   file(path: string, data: Uint8Array | ArrayBuffer | string): this {
     this.#files.push({ path, data: toBytes(data).slice() });
+    return this;
+  }
+
+  /** Preload an empty directory at an absolute guest path. */
+  dir(path: string): this {
+    this.#dirs.push(path);
+    return this;
+  }
+
+  /** Preload a symbolic link inside the guest root filesystem. */
+  symlink(path: string, target: string): this {
+    this.#symlinks.push({ path, target });
     return this;
   }
 
@@ -301,6 +325,28 @@ export class SandboxBuilder {
           });
         });
       }
+      for (const dir of this.#dirs) {
+        const pathBytes = encoder.encode(dir);
+        engine.withBytes(pathBytes, (pathPtr, pathLen) => {
+          ok = ex.dinoe_sandbox_add_dir(handle, pathPtr, pathLen) === 0 && ok;
+        });
+      }
+      for (const { path, target } of this.#symlinks) {
+        const pathBytes = encoder.encode(path);
+        const targetBytes = encoder.encode(target);
+        engine.withBytes(pathBytes, (pathPtr, pathLen) => {
+          engine.withBytes(targetBytes, (targetPtr, targetLen) => {
+            ok =
+              ex.dinoe_sandbox_add_symlink(
+                handle,
+                pathPtr,
+                pathLen,
+                targetPtr,
+                targetLen,
+              ) === 0 && ok;
+          });
+        });
+      }
       if (this.#maxSteps !== undefined) {
         ok = ex.dinoe_sandbox_set_max_steps(handle, this.#maxSteps) === 0 && ok;
       }
@@ -340,6 +386,14 @@ export class Sandbox {
     if (options.stdin !== undefined) builder = builder.stdin(options.stdin);
     if (options.files) {
       for (const [path, data] of Object.entries(options.files)) builder = builder.file(path, data);
+    }
+    if (options.dirs) {
+      for (const dir of options.dirs) builder = builder.dir(dir);
+    }
+    if (options.symlinks) {
+      for (const [path, target] of Object.entries(options.symlinks)) {
+        builder = builder.symlink(path, target);
+      }
     }
     if (options.maxSteps !== undefined) builder = builder.maxSteps(options.maxSteps);
     const sandbox = await builder.create();

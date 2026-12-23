@@ -1,4 +1,4 @@
-//! Syscall dispatch and handlers for Dinoe's M0 Linux ABI.
+//! Syscall dispatch and handlers for Dinoe's Linux ABI.
 //!
 //! Every handler returns `Ok(value)` for a successful syscall or `Err(errno)`
 //! for a Linux error. Guest pointers are never dereferenced directly; all
@@ -16,14 +16,25 @@ use dinoe_abi::sysno::Sysno;
 use dinoe_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, NANOS_PER_SEC, REALTIME_EPOCH_NS,
 };
-use dinoe_abi::{AT_FDCWD, PAGE_SIZE_U64, UTSNAME_LEN};
+use dinoe_abi::{
+    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, PAGE_SIZE_U64, UTSNAME_LEN,
+};
 use dinoe_mem::{GuestMemory, MemError, Prot};
 
-use crate::vfs::{FileKind, FsError, MemFs};
+use crate::vfs::{FileKind, FsError, NodeInfo};
 use crate::{
     Access, FdEntry, GUEST_GID, GUEST_UID, Kernel, MAX_IO_CHUNK, MAX_IOVECS, MAX_OPEN_FDS,
-    MAX_RANDOM_CHUNK, MMAP_BASE, MMAP_TOP, OpenFile, PATH_MAX,
+    MAX_RANDOM_CHUNK, MMAP_BASE, MMAP_TOP, OpenDir, OpenFile, PATH_MAX,
 };
+
+const STAT_SIZE: usize = 128;
+const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+const AT_EACCESS: u64 = 0x200;
+const AT_NO_AUTOMOUNT: u64 = 0x800;
+const RLIM_INFINITY: u64 = u64::MAX;
 
 impl Kernel {
     pub(crate) fn dispatch(
@@ -34,23 +45,48 @@ impl Kernel {
     ) -> Result<u64, Errno> {
         match sysno {
             Sysno::Getcwd => self.sys_getcwd(args, mem),
+            Sysno::Dup => self.sys_dup(args),
+            Sysno::Dup3 => self.sys_dup3(args),
             Sysno::Fcntl => self.sys_fcntl(args),
             Sysno::Ioctl => self.sys_ioctl(args),
+            Sysno::Sendfile => self.sys_sendfile(args, mem),
+            Sysno::Symlinkat => self.sys_symlinkat(args, mem),
+            Sysno::Renameat => self.sys_renameat(args, mem, None),
+            Sysno::Renameat2 => self.sys_renameat(args, mem, Some(args[4])),
+            Sysno::Getgroups | Sysno::Setgroups => self.sys_groups(args, mem),
+            Sysno::Mkdirat => self.sys_mkdirat(args, mem),
+            Sysno::Unlinkat => self.sys_unlinkat(args, mem),
+            Sysno::Ftruncate => self.sys_ftruncate(args),
+            Sysno::Faccessat => self.sys_faccessat(args, mem, false),
+            Sysno::Faccessat2 => self.sys_faccessat(args, mem, true),
+            Sysno::Chdir => self.sys_chdir(args, mem),
+            Sysno::Fchdir => self.sys_fchdir(args),
+            Sysno::Fchmod => self.sys_fchmod(args),
+            Sysno::Fchmodat => self.sys_fchmodat(args, mem),
+            Sysno::Fchownat => self.sys_fchownat(args, mem),
+            Sysno::Fchown => self.sys_fchown(args),
             Sysno::Openat => self.sys_openat(args, mem),
             Sysno::Close => self.sys_close(args),
+            Sysno::Getdents64 => self.sys_getdents64(args, mem),
             Sysno::Lseek => self.sys_lseek(args),
             Sysno::Read => self.sys_read(args, mem),
             Sysno::Write => self.sys_write(args, mem),
             Sysno::Readv => self.sys_readv(args, mem),
             Sysno::Writev => self.sys_writev(args, mem),
+            Sysno::Readlinkat => self.sys_readlinkat(args, mem),
+            Sysno::Newfstatat => self.sys_newfstatat(args, mem),
+            Sysno::Fstat => self.sys_fstat(args, mem),
+            Sysno::Utimensat => self.sys_utimensat(args, mem),
             Sysno::Exit | Sysno::ExitGroup => self.sys_exit(args),
             Sysno::SetTidAddress => Ok(1),
             Sysno::SetRobustList => self.sys_set_robust_list(args),
             Sysno::Nanosleep => self.sys_nanosleep(args, mem),
             Sysno::ClockGettime => self.sys_clock_gettime(args, mem),
             Sysno::ClockGetres => self.sys_clock_getres(args, mem),
+            Sysno::ClockNanosleep => self.sys_clock_nanosleep(args, mem),
             Sysno::SchedGetaffinity => self.sys_sched_getaffinity(args, mem),
             Sysno::SchedYield => Ok(0),
+            Sysno::Sigaltstack => self.sys_sigaltstack(args, mem),
             Sysno::RtSigaction => self.sys_rt_sigaction(args, mem),
             Sysno::RtSigprocmask => self.sys_rt_sigprocmask(args, mem),
             Sysno::Setregid
@@ -62,8 +98,15 @@ impl Kernel {
             | Sysno::Setfsgid => Ok(0),
             Sysno::Setfsuid => Ok(GUEST_UID),
             Sysno::Uname => self.sys_uname(args, mem),
-            Sysno::Umask => Ok(0o022),
+            Sysno::Getrlimit => self.sys_getrlimit(args, mem),
+            Sysno::Setrlimit => self.sys_setrlimit(args, mem),
+            Sysno::Umask => {
+                let old = u64::from(self.umask);
+                self.umask = (args[0] as u32) & 0o777;
+                Ok(old)
+            }
             Sysno::Prctl => Ok(0),
+            Sysno::Gettimeofday => self.sys_gettimeofday(args, mem),
             Sysno::Getpid | Sysno::Gettid => Ok(1),
             Sysno::Getppid => Ok(0),
             Sysno::Getuid | Sysno::Geteuid => Ok(GUEST_UID),
@@ -73,29 +116,122 @@ impl Kernel {
             Sysno::Mmap => self.sys_mmap(args, mem),
             Sysno::Mprotect => self.sys_mprotect(args, mem),
             Sysno::Mlock | Sysno::Mlockall | Sysno::Madvise | Sysno::Membarrier => Ok(0),
+            Sysno::Prlimit64 => self.sys_prlimit64(args, mem),
             Sysno::Getrandom => self.sys_getrandom(args, mem),
         }
     }
 
+    // -----------------------------------------------------------------
+    // Helpers
+    // -----------------------------------------------------------------
+
+    fn resolve_at(&self, dirfd: i32, raw: &str, follow_final: bool) -> Result<String, Errno> {
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        if raw.starts_with('/') {
+            return self
+                .fs
+                .resolve_path("/", raw, follow_final)
+                .map_err(fs_errno);
+        }
+        if i64::from(dirfd) == AT_FDCWD {
+            return self
+                .fs
+                .resolve_path(&self.cwd, raw, follow_final)
+                .map_err(fs_errno);
+        }
+        let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
+        match self.fds.get(&fd).ok_or(Errno::BadF)? {
+            FdEntry::Dir(dir) => self
+                .fs
+                .resolve_path(&dir.path, raw, follow_final)
+                .map_err(fs_errno),
+            FdEntry::File(_) | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
+                Err(Errno::NotDir)
+            }
+        }
+    }
+
+    fn alloc_fd_from(&self, start: u32) -> Result<u32, Errno> {
+        if start as usize >= MAX_OPEN_FDS {
+            return Err(Errno::Inval);
+        }
+        if self.fds.len() >= MAX_OPEN_FDS {
+            return Err(Errno::MFile);
+        }
+        let mut fd = start;
+        while self.fds.contains_key(&fd) {
+            fd = fd.checked_add(1).ok_or(Errno::MFile)?;
+            if fd as usize >= MAX_OPEN_FDS {
+                return Err(Errno::MFile);
+            }
+        }
+        Ok(fd)
+    }
+
+    // -----------------------------------------------------------------
+    // File descriptors and basic I/O
+    // -----------------------------------------------------------------
+
     fn sys_getcwd(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
-        // M1 has a fixed cwd of "/". The buffer must hold "/\0" (2 bytes).
-        let size = args[1];
-        if size < 2 {
+        let bytes = self.cwd.as_bytes();
+        let need = bytes.len() + 1;
+        if args[1] < need as u64 {
             return Err(Errno::Range);
         }
-        mem.write(args[0], b"/\0").map_err(|_| Errno::Fault)?;
+        let mut buf = bytes.to_vec();
+        buf.push(0);
+        mem.write(args[0], &buf).map_err(|_| Errno::Fault)?;
         Ok(args[0])
+    }
+
+    fn sys_dup(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let oldfd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        let entry = self.fds.get(&oldfd).ok_or(Errno::BadF)?.clone();
+        let newfd = self.alloc_fd_from(0)?;
+        self.fds.insert(newfd, entry);
+        Ok(u64::from(newfd))
+    }
+
+    fn sys_dup3(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let oldfd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        let newfd = u32::try_from(args[1]).map_err(|_| Errno::BadF)?;
+        let flags = args[2] as u32;
+        if flags & !O_CLOEXEC != 0 {
+            return Err(Errno::Inval);
+        }
+        if oldfd == newfd {
+            return Err(Errno::Inval);
+        }
+        if newfd as usize >= MAX_OPEN_FDS {
+            return Err(Errno::BadF);
+        }
+        let entry = self.fds.get(&oldfd).ok_or(Errno::BadF)?.clone();
+        self.fds.insert(newfd, entry);
+        Ok(u64::from(newfd))
     }
 
     fn sys_fcntl(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         let cmd = args[1] as u32;
-        let entry = self.fds.get(&fd).ok_or(Errno::BadF)?;
         match cmd {
-            1 => Ok(0), // F_GETFD: no close-on-exec bits tracked in M1
-            2 => Ok(0), // F_SETFD
+            0 | 1030 => {
+                // F_DUPFD / F_DUPFD_CLOEXEC
+                let min = u32::try_from(args[2]).map_err(|_| Errno::Inval)?;
+                let entry = self.fds.get(&fd).ok_or(Errno::BadF)?.clone();
+                let newfd = self.alloc_fd_from(min)?;
+                self.fds.insert(newfd, entry);
+                Ok(u64::from(newfd))
+            }
+            1 | 2 => {
+                // F_GETFD / F_SETFD: close-on-exec bits are not tracked.
+                self.fds.get(&fd).ok_or(Errno::BadF)?;
+                Ok(0)
+            }
             3 => {
                 // F_GETFL
+                let entry = self.fds.get(&fd).ok_or(Errno::BadF)?;
                 let flags = match entry {
                     FdEntry::File(file) => {
                         let access = match file.access {
@@ -105,11 +241,16 @@ impl Kernel {
                         };
                         u64::from(access | if file.append { O_APPEND } else { 0 })
                     }
+                    FdEntry::Dir(_) => u64::from(O_RDONLY | O_DIRECTORY),
                     FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => u64::from(O_RDWR),
                 };
                 Ok(flags)
             }
-            4 => Ok(0), // F_SETFL: O_NONBLOCK has no effect in M1; accept
+            4 => {
+                // F_SETFL: O_NONBLOCK has no effect; accept after validation.
+                self.fds.get(&fd).ok_or(Errno::BadF)?;
+                Ok(0)
+            }
             _ => Err(Errno::Inval),
         }
     }
@@ -146,9 +287,31 @@ impl Kernel {
         Ok(write_len as u64)
     }
 
+    fn sys_sigaltstack(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        if args[1] != 0 {
+            // Old stack: disabled (SS_DISABLE = 2 at offset 8).
+            let mut old = [0u8; 24];
+            old[8..12].copy_from_slice(&2i32.to_le_bytes());
+            mem.write(args[1], &old).map_err(|_| Errno::Fault)?;
+        }
+        if args[0] != 0 {
+            // Validate the incoming struct; signal delivery is not implemented,
+            // so the stack is recorded only as "accepted" and never used.
+            mem.read(args[0], 24).map_err(|_| Errno::Fault)?;
+        }
+        Ok(0)
+    }
+
     fn sys_rt_sigaction(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
-        // M1 has no signal delivery. Keep the ABI shape: a 32-byte
-        // kernel_sigaction is reported as "all default handlers" when queried.
+        // Signals are not delivered in M1. Keep the ABI shape: validate the
+        // sigsetsize and incoming action, and report default handlers when the
+        // old action is queried.
+        if args[3] != 8 {
+            return Err(Errno::Inval);
+        }
+        if args[1] != 0 {
+            mem.read(args[1], 32).map_err(|_| Errno::Fault)?;
+        }
         if args[2] != 0 {
             mem.write(args[2], &[0u8; 32]).map_err(|_| Errno::Fault)?;
         }
@@ -159,6 +322,9 @@ impl Kernel {
         if args[3] != 8 {
             return Err(Errno::Inval);
         }
+        if args[0] != 0 {
+            mem.read(args[0], 8).map_err(|_| Errno::Fault)?;
+        }
         if args[2] != 0 {
             mem.write(args[2], &[0u8; 8]).map_err(|_| Errno::Fault)?;
         }
@@ -167,9 +333,6 @@ impl Kernel {
 
     fn sys_openat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let dirfd = args[0] as u32 as i32;
-        if i64::from(dirfd) != AT_FDCWD {
-            return Err(Errno::BadF);
-        }
         let raw_path = read_path(mem, args[1])?;
         if raw_path.is_empty() {
             return Err(Errno::NoEnt);
@@ -177,8 +340,8 @@ impl Kernel {
         let flags = args[2] as u32;
         // Flags that carry no semantics for the in-memory filesystem are
         // accepted and ignored (O_NOCTTY, O_DSYNC, O_DIRECT, O_LARGEFILE,
-        // O_SYNC, O_NOFOLLOW), matching how Linux ignores hints it does not
-        // need. O_PATH/O_TMPFILE/O_DIRECT-after-open edge cases stay rejected.
+        // O_SYNC), matching how Linux ignores hints it does not need.
+        // O_PATH/O_TMPFILE stay rejected as unimplemented.
         let allowed = O_ACCMODE
             | O_CREAT
             | O_EXCL
@@ -202,16 +365,28 @@ impl Kernel {
             O_RDWR => Access::ReadWrite,
             _ => return Err(Errno::Inval),
         };
-        let path = MemFs::normalize("/", &raw_path);
-        match self.fs.kind(&path) {
-            Some(FileKind::Dir) => {
+        let follow = flags & O_NOFOLLOW == 0;
+        let path = self.resolve_at(dirfd, &raw_path, follow)?;
+        let info = self.fs.node_info(&path);
+        match info {
+            Some(NodeInfo {
+                kind: FileKind::Dir,
+                ..
+            }) => {
                 if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                     return Err(Errno::Exists);
                 }
-                // M0 has no directory descriptors (getdents is not implemented).
-                return Err(Errno::IsDir);
+                if flags & O_TRUNC != 0 || access != Access::ReadOnly {
+                    return Err(Errno::IsDir);
+                }
+                let fd = self.alloc_fd_from(3)?;
+                self.fds.insert(fd, FdEntry::Dir(OpenDir { path, pos: 0 }));
+                Ok(u64::from(fd))
             }
-            Some(FileKind::File) => {
+            Some(NodeInfo {
+                kind: FileKind::File,
+                ..
+            }) => {
                 if flags & O_DIRECTORY != 0 {
                     return Err(Errno::NotDir);
                 }
@@ -224,28 +399,31 @@ impl Kernel {
                     }
                     self.fs.truncate(&path).map_err(fs_errno)?;
                 }
+                self.open_file(path, access, flags & O_APPEND != 0)
+            }
+            Some(NodeInfo {
+                kind: FileKind::Symlink,
+                ..
+            }) => {
+                // Only reachable with O_NOFOLLOW: opening a symlink without
+                // following it is ELOOP on Linux (O_PATH is unsupported).
+                Err(Errno::Loop)
             }
             None => {
-                if flags & O_CREAT == 0 {
-                    return Err(Errno::NoEnt);
-                }
-                if flags & O_DIRECTORY != 0 {
+                if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 {
                     return Err(Errno::NoEnt);
                 }
                 if self.fs.entry_count() >= self.limits.max_files {
                     return Err(Errno::NoSpc);
                 }
                 self.fs.create_file(&path).map_err(fs_errno)?;
+                self.open_file(path, access, flags & O_APPEND != 0)
             }
         }
-        if self.fds.len() >= MAX_OPEN_FDS {
-            return Err(Errno::MFile);
-        }
-        let mut fd = 3u32;
-        while self.fds.contains_key(&fd) {
-            fd = fd.checked_add(1).ok_or(Errno::MFile)?;
-        }
-        let append = flags & O_APPEND != 0;
+    }
+
+    fn open_file(&mut self, path: String, access: Access, append: bool) -> Result<u64, Errno> {
+        let fd = self.alloc_fd_from(3)?;
         let offset = if append {
             self.fs.file_len(&path).ok_or(Errno::NoEnt)?
         } else {
@@ -266,6 +444,186 @@ impl Kernel {
     fn sys_close(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         self.fds.remove(&fd).ok_or(Errno::BadF)?;
+        Ok(0)
+    }
+
+    fn sys_mkdirat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let path = self.resolve_at(dirfd, &raw, false)?;
+        if self.fs.node_info(&path).is_some() {
+            return Err(Errno::Exists);
+        }
+        if self.fs.entry_count() >= self.limits.max_files {
+            return Err(Errno::NoSpc);
+        }
+        match self.fs.create_dir(&path) {
+            Ok(()) => Ok(0),
+            Err(FsError::Exists) => Err(Errno::Exists),
+            Err(err) => Err(fs_errno(err)),
+        }
+    }
+
+    fn sys_unlinkat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let flags = args[2];
+        if flags & !AT_REMOVEDIR != 0 {
+            return Err(Errno::Inval);
+        }
+        let path = self.resolve_at(dirfd, &raw, false)?;
+        if path == "/" || path == "/tmp" {
+            // /tmp is a base directory of the sandbox; keep it present.
+            return Err(if flags & AT_REMOVEDIR != 0 {
+                Errno::Busy
+            } else {
+                Errno::IsDir
+            });
+        }
+        if flags & AT_REMOVEDIR != 0 {
+            self.fs.remove_dir(&path).map_err(fs_errno)?;
+        } else {
+            self.fs.unlink_file(&path).map_err(fs_errno)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_ftruncate(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        let length = args[1] as i64;
+        if length < 0 {
+            return Err(Errno::Inval);
+        }
+        let path = match self.fds.get(&fd).ok_or(Errno::BadF)? {
+            FdEntry::File(file) => {
+                if !file.access.can_write() {
+                    return Err(Errno::Inval);
+                }
+                file.path.clone()
+            }
+            FdEntry::Dir(_) => return Err(Errno::IsDir),
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::Inval),
+        };
+        self.fs
+            .set_len(
+                &path,
+                length as u64,
+                self.limits.max_file_bytes,
+                self.limits.max_fs_bytes,
+            )
+            .map_err(fs_errno)?;
+        Ok(0)
+    }
+
+    fn sys_faccessat(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+        check_flags: bool,
+    ) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        let mode = args[2];
+        if mode & !7 != 0 {
+            return Err(Errno::Inval);
+        }
+        let flags = if check_flags { args[3] } else { 0 };
+        let allowed = AT_SYMLINK_NOFOLLOW | AT_EACCESS | AT_EMPTY_PATH;
+        if flags & !allowed != 0 {
+            return Err(Errno::Inval);
+        }
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        if self.fs.node_info(&path).is_some() {
+            Ok(0)
+        } else {
+            Err(Errno::NoEnt)
+        }
+    }
+
+    fn sys_chdir(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let raw = read_path(mem, args[0])?;
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let path = self.resolve_at(AT_FDCWD as i32, &raw, true)?;
+        match self.fs.node_info(&path) {
+            Some(NodeInfo {
+                kind: FileKind::Dir,
+                ..
+            }) => {
+                self.cwd = path;
+                Ok(0)
+            }
+            Some(_) => Err(Errno::NotDir),
+            None => Err(Errno::NoEnt),
+        }
+    }
+
+    fn sys_fchdir(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        let path = match self.fds.get(&fd).ok_or(Errno::BadF)? {
+            FdEntry::Dir(dir) => dir.path.clone(),
+            FdEntry::File(_) => return Err(Errno::NotDir),
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::BadF),
+        };
+        self.cwd = path;
+        Ok(0)
+    }
+
+    fn sys_fchmod(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if !self.fds.contains_key(&fd) {
+            return Err(Errno::BadF);
+        }
+        // Permission bits are synthesised (files 0644, dirs 0755) and not
+        // stored per entry; accept the call so chmod-style setup scripts work.
+        Ok(0)
+    }
+
+    fn sys_fchmodat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        let path = self.resolve_at(dirfd, &raw, true)?;
+        if self.fs.node_info(&path).is_some() {
+            Ok(0)
+        } else {
+            Err(Errno::NoEnt)
+        }
+    }
+
+    fn sys_fchownat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        let flags = args[4];
+        let allowed = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
+        if flags & !allowed != 0 {
+            return Err(Errno::Inval);
+        }
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        if self.fs.node_info(&path).is_some() {
+            Ok(0)
+        } else {
+            Err(Errno::NoEnt)
+        }
+    }
+
+    fn sys_fchown(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if !self.fds.contains_key(&fd) {
+            return Err(Errno::BadF);
+        }
         Ok(0)
     }
 
@@ -301,6 +659,7 @@ impl Kernel {
                     offset: file.offset,
                 }
             }
+            FdEntry::Dir(_) => return Err(Errno::IsDir),
             FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::BadF),
         };
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
@@ -359,6 +718,7 @@ impl Kernel {
                     append: file.append,
                 }
             }
+            FdEntry::Dir(_) => return Err(Errno::BadF),
         };
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
         match plan {
@@ -419,6 +779,13 @@ impl Kernel {
                     Err(Errno::BadF)
                 } else {
                     Ok(())
+                }
+            }
+            Some(FdEntry::Dir(_)) => {
+                if for_write {
+                    Err(Errno::BadF)
+                } else {
+                    Err(Errno::IsDir)
                 }
             }
             Some(FdEntry::Stdin) if for_write => Err(Errno::BadF),
@@ -489,9 +856,26 @@ impl Kernel {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         let offset = args[1] as i64;
         let whence = args[2];
+        if let Some(FdEntry::Dir(dir)) = self.fds.get(&fd) {
+            let base: i128 = match whence {
+                0 => 0,
+                1 => i128::from(dir.pos),
+                _ => return Err(Errno::Inval),
+            };
+            let target = base + i128::from(offset);
+            if target < 0 {
+                return Err(Errno::Inval);
+            }
+            let pos = u64::try_from(target).map_err(|_| Errno::Overflow)?;
+            if let Some(FdEntry::Dir(dir)) = self.fds.get_mut(&fd) {
+                dir.pos = pos;
+            }
+            return Ok(pos);
+        }
         let (path, current_offset) = match self.fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::File(file) => (file.path.clone(), file.offset),
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::SPipe),
+            FdEntry::Dir(_) => unreachable!(),
         };
         let base: i128 = match whence {
             0 => 0,
@@ -509,6 +893,333 @@ impl Kernel {
         }
         Ok(target)
     }
+
+    fn sys_getdents64(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        let (path, mut pos) = match self.fds.get(&fd).ok_or(Errno::BadF)? {
+            FdEntry::Dir(dir) => (dir.path.clone(), dir.pos),
+            FdEntry::File(_) | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
+                return Err(Errno::NotDir);
+            }
+        };
+        let limit = args[2].min(MAX_IO_CHUNK as u64) as usize;
+        let children = self.fs.list_dir(&path).ok_or(Errno::NoEnt)?;
+        // Virtual entries first, then sorted children.
+        let total_entries = 2usize.saturating_add(children.len());
+        let mut out: Vec<u8> = Vec::new();
+        while (pos as usize) < total_entries {
+            let idx = pos as usize;
+            let (name, kind, ino) = match idx {
+                0 => (".".to_string(), FileKind::Dir, path_ino(&path)),
+                1 => ("..".to_string(), FileKind::Dir, path_ino(parent_of(&path))),
+                n => {
+                    let (name, kind) = &children[n - 2];
+                    let full = if path == "/" {
+                        format!("/{name}")
+                    } else {
+                        format!("{path}/{name}")
+                    };
+                    (name.clone(), *kind, path_ino(&full))
+                }
+            };
+            let name_bytes = name.as_bytes();
+            let reclen = (19 + name_bytes.len() + 1 + 7) & !7;
+            if out.len() + reclen > limit {
+                if out.is_empty() {
+                    return Err(Errno::Inval);
+                }
+                break;
+            }
+            let mut entry = vec![0u8; reclen];
+            entry[0..8].copy_from_slice(&ino.to_le_bytes());
+            entry[8..16].copy_from_slice(&((pos + 1) as i64).to_le_bytes());
+            entry[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            entry[18] = match kind {
+                FileKind::Dir => 4,
+                FileKind::File => 8,
+                FileKind::Symlink => 10,
+            };
+            entry[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
+            out.extend_from_slice(&entry);
+            pos += 1;
+        }
+        mem.write(args[1], &out).map_err(|_| Errno::Fault)?;
+        if let Some(FdEntry::Dir(dir)) = self.fds.get_mut(&fd) {
+            dir.pos = pos;
+        }
+        Ok(out.len() as u64)
+    }
+
+    fn sys_sendfile(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let out_fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        let in_fd = u32::try_from(args[1]).map_err(|_| Errno::BadF)?;
+        let offset_ptr = args[2];
+        let count = args[3];
+        if count == 0 {
+            return Ok(0);
+        }
+        let want = count.min(MAX_IO_CHUNK as u64) as usize;
+        let (in_path, mut in_offset) = match self.fds.get(&in_fd).ok_or(Errno::BadF)? {
+            FdEntry::File(file) => {
+                if !file.access.can_read() {
+                    return Err(Errno::BadF);
+                }
+                (file.path.clone(), file.offset)
+            }
+            FdEntry::Dir(_) => return Err(Errno::IsDir),
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::Inval),
+        };
+        if offset_ptr != 0 {
+            in_offset = mem.read_u64(offset_ptr).map_err(|_| Errno::Fault)?;
+        }
+        let data = self
+            .fs
+            .read_at(&in_path, in_offset, want)
+            .ok_or(Errno::NoEnt)?
+            .to_vec();
+        if data.is_empty() {
+            return Ok(0);
+        }
+        enum Out {
+            Stdout,
+            Stderr,
+            File {
+                path: String,
+                offset: u64,
+                append: bool,
+            },
+        }
+        let out = match self.fds.get(&out_fd).ok_or(Errno::BadF)? {
+            FdEntry::Stdout => Out::Stdout,
+            FdEntry::Stderr => Out::Stderr,
+            FdEntry::File(file) => {
+                if !file.access.can_write() {
+                    return Err(Errno::BadF);
+                }
+                Out::File {
+                    path: file.path.clone(),
+                    offset: file.offset,
+                    append: file.append,
+                }
+            }
+            FdEntry::Dir(_) | FdEntry::Stdin => return Err(Errno::BadF),
+        };
+        let written = match out {
+            Out::Stdout => self.write_stream(&data, true)?,
+            Out::Stderr => self.write_stream(&data, false)?,
+            Out::File {
+                path,
+                offset,
+                append,
+            } => {
+                let write_offset = if append {
+                    self.fs.file_len(&path).ok_or(Errno::NoEnt)?
+                } else {
+                    offset
+                };
+                let n = self
+                    .fs
+                    .write_at(
+                        &path,
+                        write_offset,
+                        &data,
+                        self.limits.max_file_bytes,
+                        self.limits.max_fs_bytes,
+                    )
+                    .map_err(fs_errno)?;
+                if let Some(FdEntry::File(file)) = self.fds.get_mut(&out_fd) {
+                    file.offset = write_offset + n as u64;
+                }
+                n
+            }
+        };
+        let new_in_offset = in_offset + written as u64;
+        if offset_ptr != 0 {
+            mem.write_u64(offset_ptr, new_in_offset)
+                .map_err(|_| Errno::Fault)?;
+        } else if let Some(FdEntry::File(file)) = self.fds.get_mut(&in_fd) {
+            file.offset = new_in_offset;
+        }
+        Ok(written as u64)
+    }
+
+    fn write_stream(&mut self, data: &[u8], is_stdout: bool) -> Result<usize, Errno> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let used = self.stdout.len().saturating_add(self.stderr.len());
+        let available = self.limits.max_output_bytes.saturating_sub(used);
+        if available == 0 {
+            return Err(Errno::NoSpc);
+        }
+        let take = data.len().min(available);
+        if is_stdout {
+            self.stdout.extend_from_slice(&data[..take]);
+        } else {
+            self.stderr.extend_from_slice(&data[..take]);
+        }
+        Ok(take)
+    }
+
+    fn sys_symlinkat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let target = read_path(mem, args[0])?;
+        if target.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let newdirfd = args[1] as u32 as i32;
+        let raw_link = read_path(mem, args[2])?;
+        if raw_link.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let path = self.resolve_at(newdirfd, &raw_link, false)?;
+        if self.fs.node_info(&path).is_some() {
+            return Err(Errno::Exists);
+        }
+        if self.fs.entry_count() >= self.limits.max_files {
+            return Err(Errno::NoSpc);
+        }
+        self.fs.create_symlink(&path, &target).map_err(fs_errno)?;
+        Ok(0)
+    }
+
+    fn sys_renameat(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+        flags: Option<u64>,
+    ) -> Result<u64, Errno> {
+        let olddirfd = args[0] as u32 as i32;
+        let old_raw = read_path(mem, args[1])?;
+        let newdirfd = args[2] as u32 as i32;
+        let new_raw = read_path(mem, args[3])?;
+        if old_raw.is_empty() || new_raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let flags = flags.unwrap_or(0);
+        if flags & !1 != 0 {
+            return Err(Errno::Inval);
+        }
+        let old = self.resolve_at(olddirfd, &old_raw, false)?;
+        let new = self.resolve_at(newdirfd, &new_raw, false)?;
+        self.fs
+            .rename(&old, &new, flags & 1 != 0)
+            .map_err(fs_errno)?;
+        Ok(0)
+    }
+
+    fn sys_groups(&mut self, args: [u64; 6], _mem: &mut GuestMemory) -> Result<u64, Errno> {
+        // Supplementary groups are empty: every guest credential reports gid 1000.
+        let size = args[0] as u32 as i32;
+        if size < 0 {
+            return Err(Errno::Inval);
+        }
+        Ok(0)
+    }
+
+    fn sys_readlinkat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let bufsiz = usize::try_from(args[3]).map_err(|_| Errno::Inval)?;
+        if bufsiz == 0 {
+            return Err(Errno::Inval);
+        }
+        let path = self.resolve_at(dirfd, &raw, false)?;
+        let target = self.fs.read_link(&path).map_err(fs_errno)?;
+        let bytes = target.as_bytes();
+        let take = bytes.len().min(bufsiz);
+        mem.write(args[2], &bytes[..take])
+            .map_err(|_| Errno::Fault)?;
+        Ok(take as u64)
+    }
+
+    fn sys_newfstatat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        let flags = args[3];
+        let allowed = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH | AT_NO_AUTOMOUNT;
+        if flags & !allowed != 0 {
+            return Err(Errno::Inval);
+        }
+        if raw.is_empty() {
+            if flags & AT_EMPTY_PATH != 0 {
+                let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
+                return self.fstat_fd(fd, args[2], mem);
+            }
+            return Err(Errno::NoEnt);
+        }
+        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let stat = encode_stat(&path, &info, self.clock_value(CLOCK_REALTIME)?);
+        mem.write(args[2], &stat).map_err(|_| Errno::Fault)?;
+        Ok(0)
+    }
+
+    fn sys_fstat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        self.fstat_fd(fd, args[1], mem)
+    }
+
+    fn fstat_fd(&self, fd: u32, buf: u64, mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let entry = self.fds.get(&fd).ok_or(Errno::BadF)?;
+        let path = match entry {
+            FdEntry::File(file) => file.path.as_str(),
+            FdEntry::Dir(dir) => dir.path.as_str(),
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
+                let now = self.clock_value(CLOCK_REALTIME)?;
+                let mut stat = encode_stat(
+                    "/dev/console",
+                    &NodeInfo {
+                        kind: FileKind::File,
+                        size: 0,
+                    },
+                    now,
+                );
+                // Present stdio as a character device (mode S_IFCHR|0666).
+                stat[16..20].copy_from_slice(&(S_IFCHR | 0o666).to_le_bytes());
+                stat[8..16].copy_from_slice(&(0x100u64 + u64::from(fd)).to_le_bytes());
+                mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
+                return Ok(0);
+            }
+        };
+        let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
+        let stat = encode_stat(path, &info, self.clock_value(CLOCK_REALTIME)?);
+        mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
+        Ok(0)
+    }
+
+    fn sys_utimensat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let flags = args[3];
+        let allowed = AT_SYMLINK_NOFOLLOW;
+        if flags & !allowed != 0 {
+            return Err(Errno::Inval);
+        }
+        if args[1] == 0 {
+            // futimens-style call: operate on dirfd.
+            let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+            if !self.fds.contains_key(&fd) {
+                return Err(Errno::BadF);
+            }
+            return Ok(0);
+        }
+        let raw = read_path(mem, args[1])?;
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let dirfd = args[0] as u32 as i32;
+        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
+        if self.fs.node_info(&path).is_some() {
+            Ok(0)
+        } else {
+            Err(Errno::NoEnt)
+        }
+    }
+
+    // -----------------------------------------------------------------
+    // Memory
+    // -----------------------------------------------------------------
 
     fn sys_brk(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let requested = args[0];
@@ -547,8 +1258,6 @@ impl Kernel {
             self.heap_end = requested;
             return Ok(requested);
         }
-        // Shrinking the break never fails. Pages fully above the new break are
-        // returned to the address space.
         let Some(new_mapped_end) = align_up_page(requested) else {
             return Ok(old);
         };
@@ -567,17 +1276,41 @@ impl Kernel {
         let length = args[1];
         let prot_bits = args[2];
         let flags = args[3];
+        let fd_arg = args[4];
+        let offset = args[5];
         if length == 0 {
             return Err(Errno::Inval);
         }
         let allowed = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE;
-        if flags & !allowed != 0 || flags & MAP_ANONYMOUS == 0 || flags & MAP_PRIVATE == 0 {
+        if flags & !allowed != 0 || flags & MAP_PRIVATE == 0 {
             return Err(Errno::Inval);
         }
         let prot = Prot::from_mmap_bits(prot_bits).ok_or(Errno::Inval)?;
         if prot.contains(Prot::WRITE) && prot.contains(Prot::EXEC) {
             return Err(Errno::Acces);
         }
+        let anonymous = flags & MAP_ANONYMOUS != 0;
+        let file_data = if anonymous {
+            None
+        } else {
+            if fd_arg > u64::from(u32::MAX) {
+                return Err(Errno::BadF);
+            }
+            let fd = fd_arg as u32;
+            if !offset.is_multiple_of(PAGE_SIZE_U64) {
+                return Err(Errno::Inval);
+            }
+            let (path, can_read) = match self.fds.get(&fd).ok_or(Errno::BadF)? {
+                FdEntry::File(file) => (file.path.clone(), file.access.can_read()),
+                FdEntry::Dir(_) | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
+                    return Err(Errno::BadF);
+                }
+            };
+            if !can_read {
+                return Err(Errno::Acces);
+            }
+            Some((path, offset))
+        };
         let pages_u64 = length.checked_add(PAGE_SIZE_U64 - 1).ok_or(Errno::NoMem)? / PAGE_SIZE_U64;
         if pages_u64 > self.limits.max_guest_pages as u64 {
             return Err(Errno::NoMem);
@@ -588,7 +1321,12 @@ impl Kernel {
         }
         let bytes_u64 = pages_u64.checked_mul(PAGE_SIZE_U64).ok_or(Errno::NoMem)?;
         let bytes = usize::try_from(bytes_u64).map_err(|_| Errno::NoMem)?;
-        if flags & MAP_FIXED != 0 {
+        let map_prot = if file_data.is_some() {
+            Prot::READ_WRITE
+        } else {
+            prot
+        };
+        let addr = if flags & MAP_FIXED != 0 {
             if hint == 0 || !hint.is_multiple_of(PAGE_SIZE_U64) {
                 return Err(Errno::Inval);
             }
@@ -597,15 +1335,35 @@ impl Kernel {
                 return Err(Errno::NoMem);
             }
             mem.unmap(hint, bytes).map_err(|_| Errno::Inval)?;
-            mem.map(hint, bytes, prot).map_err(|_| Errno::NoMem)?;
-            Ok(hint)
+            if let Err(err) = mem.map(hint, bytes, map_prot) {
+                return Err(mem_map_errno(err));
+            }
+            hint
         } else {
             let addr = mem
                 .find_free(MMAP_BASE, bytes, MMAP_TOP)
                 .map_err(|_| Errno::NoMem)?;
-            mem.map(addr, bytes, prot).map_err(|_| Errno::NoMem)?;
-            Ok(addr)
+            if let Err(err) = mem.map(addr, bytes, map_prot) {
+                return Err(mem_map_errno(err));
+            }
+            addr
+        };
+        if let Some((path, offset)) = file_data {
+            let data = self
+                .fs
+                .read_at(&path, offset, bytes)
+                .ok_or(Errno::NoEnt)?
+                .to_vec();
+            if let Err(err) = mem.write(addr, &data) {
+                let _ = mem.unmap(addr, bytes);
+                return Err(mem_map_errno(err));
+            }
+            if let Err(err) = mem.protect(addr, bytes, prot) {
+                let _ = mem.unmap(addr, bytes);
+                return Err(mem_map_errno(err));
+            }
         }
+        Ok(addr)
     }
 
     fn sys_munmap(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
@@ -639,6 +1397,10 @@ impl Kernel {
         })?;
         Ok(0)
     }
+
+    // -----------------------------------------------------------------
+    // Time, resources, identity
+    // -----------------------------------------------------------------
 
     fn sys_exit(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         // Linux exposes only the low 8 bits of the exit status to the parent.
@@ -691,6 +1453,38 @@ impl Kernel {
         Ok(0)
     }
 
+    fn sys_clock_nanosleep(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let clock_id = args[0];
+        let flags = args[1];
+        if flags & !1 != 0 {
+            return Err(Errno::Inval);
+        }
+        let now = self.clock_value(clock_id)?;
+        let raw = mem.read(args[2], 16).map_err(|_| Errno::Fault)?;
+        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+        let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+        if sec < 0 || !(0..NANOS_PER_SEC as i64).contains(&nsec) {
+            return Err(Errno::Inval);
+        }
+        let duration = (sec as u64)
+            .checked_mul(NANOS_PER_SEC)
+            .and_then(|v| v.checked_add(nsec as u64))
+            .ok_or(Errno::Inval)?;
+        let target = if flags & 1 != 0 {
+            duration
+        } else {
+            now.saturating_add(duration)
+        };
+        if target > now {
+            self.clock_ns = self.clock_ns.saturating_add(target - now);
+        }
+        if args[3] != 0 {
+            // Sleep is never interrupted in the single-task sandbox.
+            mem.write(args[3], &[0u8; 16]).map_err(|_| Errno::Fault)?;
+        }
+        Ok(0)
+    }
+
     fn clock_value(&self, clock_id: u64) -> Result<u64, Errno> {
         match clock_id {
             CLOCK_REALTIME => Ok(REALTIME_EPOCH_NS.saturating_add(self.clock_ns)),
@@ -711,10 +1505,88 @@ impl Kernel {
             .and_then(|v| v.checked_add(nsec as u64))
             .ok_or(Errno::Inval)?;
         if args[1] != 0 {
-            // M0 never interrupts a sleep, so the remaining time is always zero.
             mem.write(args[1], &[0u8; 16]).map_err(|_| Errno::Fault)?;
         }
         self.clock_ns = self.clock_ns.saturating_add(duration);
+        Ok(0)
+    }
+
+    fn sys_gettimeofday(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        if args[0] != 0 {
+            let ns = self.clock_value(CLOCK_REALTIME)?;
+            let mut tv = [0u8; 16];
+            tv[0..8].copy_from_slice(&((ns / NANOS_PER_SEC) as i64).to_le_bytes());
+            tv[8..16].copy_from_slice(&(((ns % NANOS_PER_SEC) / 1000) as i64).to_le_bytes());
+            mem.write(args[0], &tv).map_err(|_| Errno::Fault)?;
+        }
+        if args[1] != 0 {
+            mem.write(args[1], &[0u8; 8]).map_err(|_| Errno::Fault)?;
+        }
+        Ok(0)
+    }
+
+    fn rlimit_for(&self, resource: u64) -> Result<(u64, u64), Errno> {
+        match resource {
+            0 => Ok((RLIM_INFINITY, RLIM_INFINITY)), // RLIMIT_CPU
+            1 => Ok((self.limits.max_file_bytes, self.limits.max_file_bytes)), // RLIMIT_FSIZE
+            2 => Ok((RLIM_INFINITY, RLIM_INFINITY)), // RLIMIT_DATA
+            3 => Ok((8 * 1024 * 1024, 8 * 1024 * 1024)), // RLIMIT_STACK
+            4 => Ok((0, 0)),                         // RLIMIT_CORE
+            5 => Ok((RLIM_INFINITY, RLIM_INFINITY)), // RLIMIT_RSS
+            6 => Ok((1, 1)),                         // RLIMIT_NPROC
+            7 => Ok((MAX_OPEN_FDS as u64, MAX_OPEN_FDS as u64)), // RLIMIT_NOFILE
+            8 => Ok((RLIM_INFINITY, RLIM_INFINITY)), // RLIMIT_MEMLOCK
+            9 => Ok((
+                self.limits.max_guest_pages as u64 * PAGE_SIZE_U64,
+                self.limits.max_guest_pages as u64 * PAGE_SIZE_U64,
+            )), // RLIMIT_AS
+            10..=15 => Ok((RLIM_INFINITY, RLIM_INFINITY)),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    fn sys_getrlimit(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let (cur, max) = self.rlimit_for(args[0])?;
+        let mut buf = [0u8; 16];
+        buf[0..8].copy_from_slice(&cur.to_le_bytes());
+        buf[8..16].copy_from_slice(&max.to_le_bytes());
+        mem.write(args[1], &buf).map_err(|_| Errno::Fault)?;
+        Ok(0)
+    }
+
+    fn sys_setrlimit(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let _ = self.rlimit_for(args[0])?;
+        let raw = mem.read(args[1], 16).map_err(|_| Errno::Fault)?;
+        let cur = u64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+        let max = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+        if cur > max {
+            return Err(Errno::Inval);
+        }
+        // Limits are fixed to the sandbox configuration; report success so
+        // programs that raise or lower soft limits proceed predictably.
+        Ok(0)
+    }
+
+    fn sys_prlimit64(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let pid = args[0] as u32 as i32;
+        if pid != 0 && pid != 1 {
+            return Err(Errno::NoEnt);
+        }
+        let (cur, max) = self.rlimit_for(args[1])?;
+        if args[2] != 0 {
+            let raw = mem.read(args[2], 16).map_err(|_| Errno::Fault)?;
+            let new_cur = u64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+            let new_max = u64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+            if new_cur > new_max {
+                return Err(Errno::Inval);
+            }
+        }
+        if args[3] != 0 {
+            let mut buf = [0u8; 16];
+            buf[0..8].copy_from_slice(&cur.to_le_bytes());
+            buf[8..16].copy_from_slice(&max.to_le_bytes());
+            mem.write(args[3], &buf).map_err(|_| Errno::Fault)?;
+        }
         Ok(0)
     }
 
@@ -740,6 +1612,52 @@ impl Kernel {
         mem.write(args[0], &bytes).map_err(|_| Errno::Fault)?;
         self.rng = state;
         Ok(take as u64)
+    }
+}
+
+fn encode_stat(path: &str, info: &NodeInfo, now_ns: u64) -> [u8; STAT_SIZE] {
+    let (mode_type, perm) = match info.kind {
+        FileKind::Dir => (S_IFDIR, 0o755u32),
+        FileKind::File => (S_IFREG, 0o644u32),
+        FileKind::Symlink => (S_IFLNK, 0o777u32),
+    };
+    let mut out = [0u8; STAT_SIZE];
+    out[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
+    out[8..16].copy_from_slice(&path_ino(path).to_le_bytes()); // st_ino
+    out[16..20].copy_from_slice(&(mode_type | perm).to_le_bytes());
+    let nlink: u32 = if matches!(info.kind, FileKind::Dir) {
+        2
+    } else {
+        1
+    };
+    out[20..24].copy_from_slice(&nlink.to_le_bytes());
+    out[24..28].copy_from_slice(&(GUEST_UID as u32).to_le_bytes());
+    out[28..32].copy_from_slice(&(GUEST_GID as u32).to_le_bytes());
+    // st_rdev (32..40) and pad (40..48) stay zero.
+    out[48..56].copy_from_slice(&(info.size as i64).to_le_bytes());
+    out[56..60].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
+    let blocks = info.size.div_ceil(512) as i64;
+    out[64..72].copy_from_slice(&blocks.to_le_bytes());
+    for base in [72usize, 88, 104] {
+        out[base..base + 8].copy_from_slice(&((now_ns / NANOS_PER_SEC) as i64).to_le_bytes());
+        out[base + 8..base + 16].copy_from_slice(&((now_ns % NANOS_PER_SEC) as i64).to_le_bytes());
+    }
+    out
+}
+
+fn path_ino(path: &str) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in path.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash | 1
+}
+
+fn parent_of(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &path[..idx],
     }
 }
 
@@ -775,6 +1693,18 @@ fn fs_errno(err: FsError) -> Errno {
         FsError::NoSpace => Errno::NoSpc,
         FsError::TooBig => Errno::FBig,
         FsError::InvalidPath => Errno::Inval,
+        FsError::SymlinkLoop => Errno::Loop,
+        FsError::NotEmpty => Errno::NotEmpty,
+        FsError::NotSymlink => Errno::Inval,
+    }
+}
+
+fn mem_map_errno(err: MemError) -> Errno {
+    match err {
+        MemError::AlreadyMapped(_) | MemError::InvalidRange | MemError::Unaligned(_) => {
+            Errno::Inval
+        }
+        _ => Errno::NoMem,
     }
 }
 

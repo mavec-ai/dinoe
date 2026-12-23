@@ -6,6 +6,7 @@ const ABI: &[u8] = include_bytes!("../../../guest/fixtures/abi.elf");
 const ECHO: &[u8] = include_bytes!("../../../guest/fixtures/echo.elf");
 const EXIT_CODE: &[u8] = include_bytes!("../../../guest/fixtures/exit_code.elf");
 const FAULT: &[u8] = include_bytes!("../../../guest/fixtures/fault.elf");
+const M1: &[u8] = include_bytes!("../../../guest/fixtures/m1.elf");
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
@@ -72,7 +73,7 @@ fn abi_guest_exercises_the_m0_linux_surface() {
         "motd=motd-ok",
         "file=9:file-data",
         "appended=13:file-data-app",
-        "dir-open=-21",
+        "dir-open=1",
         "missing-open=-2",
         "vec-ok",
         "writev=7",
@@ -499,4 +500,150 @@ fn default_and_zero_step_limit_behaviour() {
     let result = sb.run_steps(100_000);
     assert_eq!(result.status, RunStatus::Exited(0));
     assert_eq!(result.stdout, b"hello from dinoe\n");
+}
+
+// Build a tiny AArch64 ELF with one RX PT_LOAD at `vaddr` (file offset 0,
+// code at 0x80) and an optional PT_INTERP path stored at file offset 0x180.
+fn synthetic_elf(e_type: u16, vaddr: u64, code: &[u32], interp: Option<&str>) -> Vec<u8> {
+    let mut buf = vec![0u8; 0x200];
+    buf[..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    buf[16..18].copy_from_slice(&e_type.to_le_bytes());
+    buf[18..20].copy_from_slice(&183u16.to_le_bytes());
+    buf[20..24].copy_from_slice(&1u32.to_le_bytes());
+    buf[24..32].copy_from_slice(&(vaddr + 0x80).to_le_bytes());
+    buf[32..40].copy_from_slice(&64u64.to_le_bytes());
+    buf[52..54].copy_from_slice(&64u16.to_le_bytes());
+    buf[54..56].copy_from_slice(&56u16.to_le_bytes());
+    let phnum: u16 = if interp.is_some() { 2 } else { 1 };
+    buf[56..58].copy_from_slice(&phnum.to_le_bytes());
+    let ph = 64;
+    buf[ph..ph + 4].copy_from_slice(&1u32.to_le_bytes());
+    buf[ph + 4..ph + 8].copy_from_slice(&5u32.to_le_bytes());
+    buf[ph + 8..ph + 16].copy_from_slice(&0u64.to_le_bytes());
+    buf[ph + 16..ph + 24].copy_from_slice(&vaddr.to_le_bytes());
+    buf[ph + 24..ph + 32].copy_from_slice(&vaddr.to_le_bytes());
+    buf[ph + 32..ph + 40].copy_from_slice(&0x100u64.to_le_bytes());
+    buf[ph + 40..ph + 48].copy_from_slice(&0x100u64.to_le_bytes());
+    buf[ph + 48..ph + 56].copy_from_slice(&0x1000u64.to_le_bytes());
+    for (i, word) in code.iter().enumerate() {
+        buf[0x80 + 4 * i..0x80 + 4 * i + 4].copy_from_slice(&word.to_le_bytes());
+    }
+    if let Some(path) = interp {
+        let ph = 64 + 56;
+        let bytes = path.as_bytes();
+        buf[ph..ph + 4].copy_from_slice(&3u32.to_le_bytes());
+        buf[ph + 4..ph + 8].copy_from_slice(&4u32.to_le_bytes());
+        buf[ph + 8..ph + 16].copy_from_slice(&0x180u64.to_le_bytes());
+        buf[ph + 32..ph + 40].copy_from_slice(&((bytes.len() + 1) as u64).to_le_bytes());
+        buf[ph + 40..ph + 48].copy_from_slice(&((bytes.len() + 1) as u64).to_le_bytes());
+        buf[ph + 48..ph + 56].copy_from_slice(&1u64.to_le_bytes());
+        buf[0x180..0x180 + bytes.len()].copy_from_slice(bytes);
+        buf[0x180 + bytes.len()] = 0;
+    }
+    buf
+}
+
+const CODE_EXIT_42: [u32; 3] = [0xd280_0540, 0xd280_0ba8, 0xd400_0001];
+const CODE_EXIT_1: [u32; 3] = [0xd280_0020, 0xd280_0ba8, 0xd400_0001];
+const CODE_EXIT_7: [u32; 3] = [0xd280_00e0, 0xd280_0ba8, 0xd400_0001];
+
+#[test]
+fn dynamic_exec_loads_the_interpreter_from_the_guest_rootfs() {
+    let main = synthetic_elf(2, 0x0100_0000, &CODE_EXIT_1, Some("/lib/ld-test.so"));
+    let interp = synthetic_elf(3, 0, &CODE_EXIT_42, None);
+    let mut sb = Sandbox::builder()
+        .program(main)
+        .file("/lib/ld-test.so", interp.clone())
+        .build()
+        .unwrap();
+    let result = run_ok_exit(&mut sb, 42);
+    assert!(result.stdout.is_empty());
+    assert!(result.stderr.is_empty());
+    assert!(result.unsupported_syscalls.is_empty());
+    assert_eq!(result.steps, 3);
+
+    // PIE executable (ET_DYN) without an interpreter runs at PIE_BASE.
+    let pie = synthetic_elf(3, 0, &CODE_EXIT_7, None);
+    let mut sb = Sandbox::builder().program(pie).build().unwrap();
+    let _ = run_ok_exit(&mut sb, 7);
+
+    // Missing interpreter is a build error that names the path.
+    let main = synthetic_elf(2, 0x0100_0000, &CODE_EXIT_1, Some("/lib/ld-test.so"));
+    let err = Sandbox::builder().program(main).build().unwrap_err();
+    assert!(matches!(err, Error::Interpreter(msg) if msg.contains("/lib/ld-test.so")));
+
+    // An ET_EXEC image cannot serve as the interpreter.
+    let main = synthetic_elf(2, 0x0100_0000, &CODE_EXIT_1, Some("/lib/ld-test.so"));
+    let err = Sandbox::builder()
+        .program(main)
+        .file(
+            "/lib/ld-test.so",
+            synthetic_elf(2, 0x0100_0000, &CODE_EXIT_42, None),
+        )
+        .build()
+        .unwrap_err();
+    assert!(matches!(err, Error::Elf(_)));
+}
+
+#[test]
+fn builder_preloads_dirs_and_symlinks_inside_guest_root() {
+    let elf = synthetic_elf(3, 0, &CODE_EXIT_7, None);
+    let mut sb = Sandbox::builder()
+        .program(elf.clone())
+        .dir("/var/empty")
+        .file("/etc/motd", b"hi".to_vec())
+        .symlink("/etc/alias", "motd")
+        .build()
+        .unwrap();
+    let _ = run_ok_exit(&mut sb, 7);
+    let err = Sandbox::builder()
+        .program(elf.clone())
+        .file("/etc/x", b"a".to_vec())
+        .symlink("/etc/x", "y")
+        .build()
+        .unwrap_err();
+    assert!(matches!(err, Error::Filesystem(_)));
+    let err = Sandbox::builder()
+        .program(elf)
+        .file("/etc/x", b"a".to_vec())
+        .dir("/etc/x")
+        .build()
+        .unwrap_err();
+    assert!(matches!(err, Error::Filesystem(_)));
+}
+
+fn run_ok_exit(sandbox: &mut Sandbox, code: i32) -> dinoe_core::RunResult {
+    let result = sandbox.run();
+    assert_eq!(
+        result.status,
+        RunStatus::Exited(code),
+        "stdout={} stderr={}",
+        text(&result.stdout),
+        text(&result.stderr)
+    );
+    result
+}
+
+#[test]
+fn m1_guest_exercises_simd_fp_atomics_vfs_and_auxv() {
+    let mut sb = Sandbox::builder()
+        .program(M1)
+        .program_name("/bin/m1")
+        .file("/etc/motd", b"hello\n".to_vec())
+        .symlink("/etc/link", "motd")
+        .build()
+        .unwrap();
+    let result = run_ok(&mut sb);
+    let out = text(&result.stdout);
+    assert_eq!(
+        out,
+        "aux=1\ndents=1\nreadlink=1\nstat=1 lstat=1\nvfs=1\nmmap=1\nsimd=1\nfp=1\natom=1\n",
+        "stdout was:\n{out}\nstderr: {}",
+        text(&result.stderr)
+    );
+    assert!(result.stderr.is_empty());
+    assert!(result.unsupported_syscalls.is_empty());
 }

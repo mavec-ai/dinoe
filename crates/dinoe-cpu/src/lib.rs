@@ -5,12 +5,14 @@
 //! and snapshots exact: cloning or serializing [`CpuState`] captures everything
 //! the CPU needs to resume.
 //!
-//! M0 implements the general-purpose integer subset emitted by Clang/Zig for
-//! `-mgeneral-regs-only` Linux userland code, plus `svc` and the handful of
-//! system registers Linux startup code touches (`TPIDR_EL0`, `NZCV`). Floating
-//! point, SIMD, atomics/exclusives, pointer authentication semantics, and
-//! privilege instructions are rejected as illegal instructions rather than
-//! silently mis-executed.
+//! M1 implements the general-purpose integer subset plus the practical
+//! AArch64 userland surface used by static and dynamic musl binaries:
+//! LSE/CAS/exclusive atomics and barriers, scalar IEEE-754 floating point and
+//! conversions, an Advanced SIMD (NEON) integer subset, TLS (`TPIDR_EL0`),
+//! `svc`, and the system registers Linux startup code touches (`NZCV`, `FPCR`,
+//! `FPSR`, `DCZID_EL0`, `CTR_EL0`, `CLIDR_EL0`). SVE/SME, pointer
+//! authentication semantics, privilege instructions and unallocated encodings
+//! still trap as illegal instructions rather than being mis-executed.
 
 #![forbid(unsafe_code)]
 

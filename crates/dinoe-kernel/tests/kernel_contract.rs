@@ -1,8 +1,12 @@
 use dinoe_abi::errno::Errno;
-use dinoe_abi::fcntl::{O_APPEND, O_CREAT, O_EXCL, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY};
+use dinoe_abi::fcntl::{
+    O_APPEND, O_CREAT, O_DIRECTORY, O_EXCL, O_NOFOLLOW, O_RDONLY, O_RDWR, O_TRUNC, O_WRONLY,
+};
 use dinoe_abi::sysno::Sysno;
 use dinoe_abi::time::{CLOCK_MONOTONIC, CLOCK_REALTIME, REALTIME_EPOCH_NS};
-use dinoe_abi::{AT_FDCWD, PAGE_SIZE, UTSNAME_LEN};
+use dinoe_abi::{
+    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, PAGE_SIZE, UTSNAME_LEN,
+};
 use dinoe_cpu::CpuState;
 use dinoe_kernel::vfs::{FileKind, FsError, MemFs};
 use dinoe_kernel::{Access, FdEntry, Kernel, Limits, MMAP_BASE, OpenFile};
@@ -17,17 +21,27 @@ struct H {
     k: Kernel,
     cpu: CpuState,
     mem: GuestMemory,
+    cstr_next: usize,
 }
 
 fn setup_with(limits: Limits, stdin: &[u8], seed: u64) -> H {
     let mut fs = MemFs::new();
     fs.add_file("/etc/motd", b"welcome\n").unwrap();
+    setup_fs_with(fs, limits, stdin, seed)
+}
+
+fn setup_fs(fs: MemFs) -> H {
+    setup_fs_with(fs, Limits::default(), b"", 7)
+}
+
+fn setup_fs_with(fs: MemFs, limits: Limits, stdin: &[u8], seed: u64) -> H {
     let mut mem = GuestMemory::new();
     mem.map(DATA, 4 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
     H {
         k: Kernel::new(fs, stdin.to_vec(), HEAP, limits, seed),
         cpu: CpuState::new(CODE, DATA + 0x3000),
         mem,
+        cstr_next: 0,
     }
 }
 
@@ -50,7 +64,10 @@ impl H {
         self.cpu.reg(0) as i64
     }
     fn cstr(&mut self, s: &str) -> u64 {
-        let addr = SCRATCH + 0x100;
+        // Rotate through 24 slots so tests that keep several path pointers
+        // alive at once do not overwrite each other.
+        let addr = SCRATCH + 0x100 + (self.cstr_next % 24) as u64 * 0x100;
+        self.cstr_next += 1;
         self.mem.write(addr, s.as_bytes()).unwrap();
         self.mem.write(addr + s.len() as u64, &[0]).unwrap();
         addr
@@ -142,8 +159,11 @@ fn open_flags_permissions_and_errors() {
     let mut h = setup();
     assert_eq!(neg(Errno::NoEnt), h.open("/missing", O_RDONLY));
     assert_eq!(neg(Errno::NoEnt), h.open("", O_RDONLY));
-    assert_eq!(neg(Errno::IsDir), h.open("/etc", O_RDONLY));
-    assert_eq!(neg(Errno::IsDir), h.open("/", O_RDONLY));
+    // Read-only directory opens return a directory descriptor.
+    assert_eq!(h.open("/etc", O_RDONLY), 3);
+    assert_eq!(h.open("/", O_RDONLY), 4);
+    assert_eq!(h.sys(Sysno::Close, [3, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(h.sys(Sysno::Close, [4, 0, 0, 0, 0, 0]), 0);
     assert_eq!(neg(Errno::NotDir), h.open("/etc/motd", O_RDONLY | 0o200000));
     assert_eq!(h.open("/etc/motd", O_RDONLY), 3);
     assert_eq!(
@@ -162,10 +182,10 @@ fn open_flags_permissions_and_errors() {
 
     assert_eq!(neg(Errno::Inval), h.open("/x", 0o10000000)); // O_PATH is not implemented
     // Bad dirfd (not AT_FDCWD and not an open dir fd).
-    let ptr = h.cstr("/etc/motd");
+    let ptr = h.cstr("etc/motd");
     assert_eq!(
         neg(Errno::BadF),
-        h.sys(Sysno::Openat, [5, ptr, u64::from(O_RDONLY), 0, 0, 0])
+        h.sys(Sysno::Openat, [77, ptr, u64::from(O_RDONLY), 0, 0, 0])
     );
     // Unmapped path pointer -> EFAULT.
     assert_eq!(
@@ -579,9 +599,13 @@ fn mmap_mprotect_munmap_and_wx_enforcement() {
         h.sys(Sysno::Mmap, [0, 0, rw, 0x22, u64::MAX, 0])
     );
     assert_eq!(
-        neg(Errno::Inval),
+        neg(Errno::BadF),
         h.sys(Sysno::Mmap, [0, 4096, rw, 0x02, 3, 0])
-    ); // missing MAP_ANONYMOUS
+    ); // file-backed mapping with a closed fd
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Mmap, [0, 4096, rw, 0x01, 3, 0])
+    ); // MAP_SHARED is unsupported
     assert_eq!(
         neg(Errno::Inval),
         h.sys(Sysno::Mmap, [0, 4096, 8, 0x22, u64::MAX, 0])
@@ -625,7 +649,7 @@ fn mmap_mprotect_munmap_and_wx_enforcement() {
 #[test]
 fn unknown_syscalls_return_enosys_and_are_recorded_once() {
     let mut h = setup();
-    assert_eq!(neg(Errno::NoSys), h.sys_raw(221, [0; 6])); // execve not in M0
+    assert_eq!(neg(Errno::NoSys), h.sys_raw(221, [0; 6])); // execve arrives with M2 processes
     assert_eq!(neg(Errno::NoSys), h.sys_raw(221, [0; 6]));
     assert_eq!(neg(Errno::NoSys), h.sys_raw(9999, [0; 6]));
     assert_eq!(h.k.unsupported_syscalls(), vec![221, 9999]);
@@ -661,4 +685,536 @@ fn fd_entry_types_are_serializable_shapes() {
         append: false,
     });
     assert!(matches!(entry, FdEntry::File(_)));
+}
+
+fn parse_dirents(bytes: &[u8]) -> Vec<(String, u8, u64)> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off < bytes.len() {
+        let reclen = u16::from_le_bytes([bytes[off + 16], bytes[off + 17]]) as usize;
+        assert!(reclen >= 24 && reclen.is_multiple_of(8));
+        let ino = u64::from_le_bytes(bytes[off..off + 8].try_into().unwrap());
+        let dtype = bytes[off + 18];
+        let name_end = bytes[off + 19..off + reclen]
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap()
+            + 19;
+        let name = String::from_utf8(bytes[off + 19..off + name_end].to_vec()).unwrap();
+        out.push((name, dtype, ino));
+        off += reclen;
+    }
+    out
+}
+
+#[test]
+fn symlinks_are_resolved_read_and_created_inside_the_tree() {
+    let mut fs = MemFs::new();
+    fs.add_file("/etc/motd", b"hello\n").unwrap();
+    fs.add_dir("/etc/sub").unwrap();
+    fs.add_symlink("/etc/alias", "motd").unwrap();
+    fs.add_symlink("/etc/abs", "/etc/motd").unwrap();
+    fs.add_symlink("/etc/dead", "missing").unwrap();
+    fs.add_symlink("/etc/loop1", "loop2").unwrap();
+    fs.add_symlink("/etc/loop2", "loop1").unwrap();
+    fs.add_symlink("/etc/up", "../etc").unwrap();
+    let mut h = setup_fs(fs);
+
+    // readlinkat returns the stored target without following it.
+    let path = h.cstr("/etc/alias");
+    assert_eq!(
+        h.sys(
+            Sysno::Readlinkat,
+            [AT_FDCWD as u64, path, SCRATCH, 64, 0, 0]
+        ),
+        4
+    );
+    assert_eq!(h.mem.read(SCRATCH, 4).unwrap(), b"motd");
+    let path = h.cstr("/etc/up");
+    assert_eq!(
+        h.sys(
+            Sysno::Readlinkat,
+            [AT_FDCWD as u64, path, SCRATCH, 64, 0, 0]
+        ),
+        6
+    );
+    assert_eq!(h.mem.read(SCRATCH, 6).unwrap(), b"../etc");
+    let path = h.cstr("/etc/motd");
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Readlinkat,
+            [AT_FDCWD as u64, path, SCRATCH, 64, 0, 0]
+        )
+    );
+    // Buffer truncation without NUL and bufsiz == 0 rejected.
+    let path = h.cstr("/etc/abs");
+    assert_eq!(
+        h.sys(Sysno::Readlinkat, [AT_FDCWD as u64, path, SCRATCH, 4, 0, 0]),
+        4
+    );
+    assert_eq!(h.mem.read(SCRATCH, 4).unwrap(), b"/etc");
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Readlinkat, [AT_FDCWD as u64, path, SCRATCH, 0, 0, 0])
+    );
+    let path = h.cstr("/etc/loop1");
+    assert_eq!(
+        h.sys(
+            Sysno::Readlinkat,
+            [AT_FDCWD as u64, path, SCRATCH, 64, 0, 0]
+        ),
+        5
+    );
+    assert_eq!(h.mem.read(SCRATCH, 5).unwrap(), b"loop2");
+
+    // open follows symlinks (relative, absolute, through "..").
+    let fd = h.open("/etc/alias", O_RDONLY);
+    assert!(fd >= 3);
+    assert_eq!(h.read_fd(fd, SCRATCH, 64), 6);
+    assert_eq!(h.mem.read(SCRATCH, 6).unwrap(), b"hello\n");
+    let fd_abs = h.open("/etc/abs", O_RDONLY);
+    assert!(fd_abs >= 3);
+    let fd_up = h.open("/etc/sub/../alias", O_RDONLY);
+    assert!(fd_up >= 3);
+    let fd_via = h.open("/etc/up/alias", O_RDONLY);
+    assert!(fd_via >= 3);
+
+    // O_NOFOLLOW returns ELOOP for a final symlink; dangling links fail open
+    // unless O_CREAT creates the target.
+    assert_eq!(
+        neg(Errno::Loop),
+        h.open("/etc/alias", O_RDONLY | O_NOFOLLOW)
+    );
+    assert_eq!(neg(Errno::NoEnt), h.open("/etc/dead", O_RDONLY));
+    assert_eq!(neg(Errno::Loop), h.open("/etc/loop1", O_RDONLY));
+    let fd = h.open("/etc/dead", O_CREAT | O_RDWR);
+    assert!(fd >= 3);
+    h.mem.write(SCRATCH + 0x100, b"x").unwrap();
+    assert_eq!(h.write_fd(fd, SCRATCH + 0x100, 1), 1);
+    assert_eq!(h.k.fs().read_at("/etc/missing", 0, 10), Some(&b"x"[..]));
+
+    // symlinkat creates links relative to dirfd/cwd.
+    let target = h.cstr("/etc/motd");
+    let link = h.cstr("newlink");
+    assert_eq!(
+        h.sys(Sysno::Symlinkat, [target, AT_FDCWD as u64, link, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        neg(Errno::Exists),
+        h.sys(Sysno::Symlinkat, [target, AT_FDCWD as u64, link, 0, 0, 0])
+    );
+    assert_eq!(
+        h.k.fs().read_link("/newlink").unwrap(),
+        "/etc/motd".to_string()
+    );
+}
+
+#[test]
+fn directory_fds_getdents_stat_and_chdir() {
+    let mut fs = MemFs::new();
+    fs.add_file("/etc/motd", b"hello\n").unwrap();
+    fs.add_dir("/etc/sub").unwrap();
+    fs.add_symlink("/etc/alias", "motd").unwrap();
+    let mut h = setup_fs(fs);
+
+    let dirfd = h.open("/etc", O_RDONLY | O_DIRECTORY);
+    assert!(dirfd >= 3);
+    assert_eq!(neg(Errno::IsDir), h.open("/etc", O_WRONLY));
+    assert_eq!(neg(Errno::IsDir), h.open("/etc", O_RDONLY | O_TRUNC));
+    assert_eq!(
+        neg(Errno::NotDir),
+        h.open("/etc/motd", O_RDONLY | O_DIRECTORY)
+    );
+    assert_eq!(neg(Errno::IsDir), h.read_fd(dirfd, SCRATCH, 16));
+    assert_eq!(neg(Errno::BadF), h.write_fd(dirfd, SCRATCH, 1));
+
+    let n = h.sys(Sysno::Getdents64, [dirfd as u64, SCRATCH, 256, 0, 0, 0]);
+    assert!(n > 0);
+    let entries = parse_dirents(&h.mem.read(SCRATCH, n as usize).unwrap());
+    let names: Vec<(&str, u8)> = entries
+        .iter()
+        .map(|(name, dtype, ino)| {
+            assert_ne!(*ino, 0);
+            (name.as_str(), *dtype)
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![(".", 4), ("..", 4), ("alias", 10), ("motd", 8), ("sub", 4),]
+    );
+    assert_eq!(
+        h.sys(Sysno::Getdents64, [dirfd as u64, SCRATCH, 256, 0, 0, 0]),
+        0
+    );
+
+    // Rewind through lseek on a directory visits entries again.
+    assert_eq!(h.sys(Sysno::Lseek, [dirfd as u64, 0, 0, 0, 0, 0]), 0);
+    assert!(h.sys(Sysno::Getdents64, [dirfd as u64, SCRATCH, 256, 0, 0, 0]) > 0);
+    // Tiny buffer cannot hold even the first entry.
+    assert_eq!(h.sys(Sysno::Lseek, [dirfd as u64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Getdents64, [dirfd as u64, SCRATCH, 8, 0, 0, 0])
+    );
+
+    // newfstatat / fstat / lstat layouts (aarch64 struct stat).
+    let path = h.cstr("/etc/motd");
+    assert_eq!(
+        h.sys(Sysno::Newfstatat, [AT_FDCWD as u64, path, SCRATCH, 0, 0, 0]),
+        0
+    );
+    let st = h.mem.read(SCRATCH, 128).unwrap();
+    let mode = u32::from_le_bytes(st[16..20].try_into().unwrap());
+    assert_eq!(mode, 0o100644);
+    assert_eq!(u32::from_le_bytes(st[20..24].try_into().unwrap()), 1);
+    assert_eq!(u32::from_le_bytes(st[24..28].try_into().unwrap()), 1000);
+    assert_eq!(i64::from_le_bytes(st[48..56].try_into().unwrap()), 6);
+    assert_eq!(
+        i64::from_le_bytes(st[72..80].try_into().unwrap()),
+        1_700_000_000
+    );
+    let file_ino = u64::from_le_bytes(st[8..16].try_into().unwrap());
+    assert_ne!(file_ino, 0);
+
+    let path = h.cstr("/etc/alias");
+    assert_eq!(
+        h.sys(
+            Sysno::Newfstatat,
+            [AT_FDCWD as u64, path, SCRATCH, AT_SYMLINK_NOFOLLOW, 0, 0]
+        ),
+        0
+    );
+    let st = h.mem.read(SCRATCH, 128).unwrap();
+    let mode = u32::from_le_bytes(st[16..20].try_into().unwrap());
+    assert_eq!(mode & 0o170000, 0o120000);
+    assert_eq!(i64::from_le_bytes(st[48..56].try_into().unwrap()), 4);
+
+    let fd = h.open("/etc/motd", O_RDONLY);
+    assert_eq!(h.sys(Sysno::Fstat, [fd as u64, SCRATCH, 0, 0, 0, 0]), 0);
+    let st2 = h.mem.read(SCRATCH, 128).unwrap();
+    assert_eq!(u64::from_le_bytes(st2[8..16].try_into().unwrap()), file_ino);
+    assert_eq!(
+        u32::from_le_bytes(st2[16..20].try_into().unwrap()),
+        0o100644
+    );
+    let empty = h.cstr("");
+    assert_eq!(
+        h.sys(
+            Sysno::Newfstatat,
+            [fd as u64, empty, SCRATCH, AT_EMPTY_PATH, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Newfstatat,
+            [AT_FDCWD as u64, empty, SCRATCH, 0, 0, 0]
+        )
+    );
+    assert_eq!(
+        neg(Errno::BadF),
+        h.sys(Sysno::Fstat, [99, SCRATCH, 0, 0, 0, 0])
+    );
+
+    // chdir/getcwd/fchdir and relative openat.
+    let path = h.cstr("/etc");
+    assert_eq!(h.sys(Sysno::Chdir, [path, 0, 0, 0, 0, 0]), 0);
+    let cwd_buf = SCRATCH;
+    assert_eq!(
+        h.sys(Sysno::Getcwd, [cwd_buf, 64, 0, 0, 0, 0]),
+        cwd_buf as i64
+    );
+    assert_eq!(h.mem.read_cstr(cwd_buf, 64).unwrap(), b"/etc");
+    assert_eq!(
+        neg(Errno::Range),
+        h.sys(Sysno::Getcwd, [cwd_buf, 2, 0, 0, 0, 0])
+    );
+    let rel = h.cstr("motd");
+    let fd = h.sys(
+        Sysno::Openat,
+        [AT_FDCWD as u64, rel, u64::from(O_RDONLY), 0, 0, 0],
+    );
+    assert!(fd >= 3);
+    let file_path = h.cstr("/etc/motd");
+    assert_eq!(
+        neg(Errno::NotDir),
+        h.sys(Sysno::Chdir, [file_path, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(h.sys(Sysno::Fchdir, [dirfd as u64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        h.sys(Sysno::Getcwd, [cwd_buf, 64, 0, 0, 0, 0]),
+        cwd_buf as i64
+    );
+    assert_eq!(h.mem.read_cstr(cwd_buf, 64).unwrap(), b"/etc");
+
+    // Relative path through a directory fd.
+    let fd = h.sys(
+        Sysno::Openat,
+        [dirfd as u64, rel, u64::from(O_RDONLY), 0, 0, 0],
+    );
+    assert!(fd >= 3);
+}
+
+#[test]
+fn mkdir_symlink_rename_unlink_faccessat_dup_and_ftruncate() {
+    let mut fs = MemFs::new();
+    fs.add_file("/a.txt", b"abc").unwrap();
+    fs.add_dir("/dir").unwrap();
+    let mut h = setup_fs(fs);
+
+    // mkdirat / unlinkat.
+    let sub = h.cstr("/dir/sub");
+    assert_eq!(
+        h.sys(Sysno::Mkdirat, [AT_FDCWD as u64, sub, 0o755, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        neg(Errno::Exists),
+        h.sys(Sysno::Mkdirat, [AT_FDCWD as u64, sub, 0o755, 0, 0, 0])
+    );
+    assert_eq!(
+        neg(Errno::IsDir),
+        h.sys(Sysno::Unlinkat, [AT_FDCWD as u64, sub, 0, 0, 0, 0])
+    );
+    let leaf_fd = h.open("/dir/sub/leaf", O_CREAT | O_WRONLY);
+    assert!(leaf_fd >= 3);
+    let sub = h.cstr("/dir/sub");
+    assert_eq!(
+        neg(Errno::NotEmpty),
+        h.sys(
+            Sysno::Unlinkat,
+            [AT_FDCWD as u64, sub, AT_REMOVEDIR, 0, 0, 0]
+        )
+    );
+    let nested = h.cstr("/dir/sub/leaf");
+    assert_eq!(
+        h.sys(Sysno::Unlinkat, [AT_FDCWD as u64, nested, 0, 0, 0, 0]),
+        0
+    );
+    let sub = h.cstr("/dir/sub");
+    assert_eq!(
+        h.sys(
+            Sysno::Unlinkat,
+            [AT_FDCWD as u64, sub, AT_REMOVEDIR, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Unlinkat,
+            [AT_FDCWD as u64, sub, AT_REMOVEDIR, 0, 0, 0]
+        )
+    );
+
+    // renameat / renameat2.
+    let old = h.cstr("/a.txt");
+    let new = h.cstr("/b.txt");
+    assert_eq!(
+        h.sys(
+            Sysno::Renameat,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, new, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(h.k.fs().read_at("/b.txt", 0, 10), Some(&b"abc"[..]));
+    assert_eq!(h.k.fs().read_at("/a.txt", 0, 10), None);
+    let c = h.cstr("/c.txt");
+    let fd = h.open("/c.txt", O_CREAT | O_WRONLY);
+    assert!(fd >= 3);
+    assert_eq!(
+        neg(Errno::Exists),
+        h.sys(
+            Sysno::Renameat2,
+            [AT_FDCWD as u64, new, AT_FDCWD as u64, c, 1, 0]
+        )
+    );
+    // Renaming a directory into its own subtree is rejected.
+    let dir = h.cstr("/dir");
+    let inside = h.cstr("/dir/inside");
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Renameat,
+            [AT_FDCWD as u64, dir, AT_FDCWD as u64, inside, 0, 0]
+        )
+    );
+    // Unsupported rename flags (RENAME_EXCHANGE) are rejected.
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Renameat2,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, new, 2, 0]
+        )
+    );
+
+    // faccessat / faccessat2.
+    let path = h.cstr("/b.txt");
+    assert_eq!(
+        h.sys(Sysno::Faccessat, [AT_FDCWD as u64, path, 4, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        h.sys(Sysno::Faccessat2, [AT_FDCWD as u64, path, 7, 0, 0, 0]),
+        0
+    );
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(Sysno::Faccessat, [AT_FDCWD as u64, missing, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Faccessat, [AT_FDCWD as u64, path, 8, 0, 0, 0])
+    );
+
+    // dup / dup3 / fcntl F_DUPFD.
+    let fd = h.open("/b.txt", O_RDONLY);
+    let dup_fd = h.sys(Sysno::Dup, [fd as u64, 0, 0, 0, 0, 0]);
+    assert!(dup_fd >= 3 && dup_fd != fd);
+    assert_eq!(h.read_fd(dup_fd, SCRATCH, 2), 2);
+    assert_eq!(h.mem.read(SCRATCH, 2).unwrap(), b"ab");
+    let dup3_fd = h.sys(Sysno::Dup3, [fd as u64, 20, 0, 0, 0, 0]);
+    assert_eq!(dup3_fd, 20);
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Dup3, [fd as u64, 21, 1, 0, 0, 0])
+    );
+    assert_eq!(h.sys(Sysno::Dup3, [fd as u64, 21, 0o2000000, 0, 0, 0]), 21);
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Dup3, [fd as u64, fd as u64, 0, 0, 0, 0])
+    );
+    assert_eq!(neg(Errno::BadF), h.sys(Sysno::Dup, [99, 0, 0, 0, 0, 0]));
+    let fdup = h.sys(Sysno::Fcntl, [fd as u64, 0, 10, 0, 0, 0]);
+    assert_eq!(fdup, 10);
+
+    // ftruncate shrinks and zero-extends.
+    let rw = h.open("/b.txt", O_RDWR);
+    assert_eq!(h.sys(Sysno::Ftruncate, [rw as u64, 1, 0, 0, 0, 0]), 0);
+    assert_eq!(h.k.fs().read_at("/b.txt", 0, 10), Some(&b"a"[..]));
+    assert_eq!(h.sys(Sysno::Ftruncate, [rw as u64, 5, 0, 0, 0, 0]), 0);
+    assert_eq!(h.k.fs().read_at("/b.txt", 0, 10), Some(&b"a\0\0\0\0"[..]));
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Ftruncate, [rw as u64, (-1i64) as u64, 0, 0, 0, 0])
+    );
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Ftruncate, [fd as u64, 1, 0, 0, 0, 0])
+    );
+}
+
+#[test]
+fn file_backed_mmap_sendfile_limits_and_groups() {
+    use dinoe_abi::mman::{MAP_ANONYMOUS, MAP_PRIVATE, MAP_SHARED};
+    let mut fs = MemFs::new();
+    fs.add_file("/f.bin", b"abcdef").unwrap();
+    let mut h = setup_fs(fs);
+
+    // File-backed private mmap copies the initial contents.
+    let fd = h.open("/f.bin", O_RDONLY);
+    let addr = h.sys(Sysno::Mmap, [0, 8192, 1, MAP_PRIVATE, fd as u64, 0]);
+    assert_eq!(addr, MMAP_BASE as i64);
+    assert_eq!(h.mem.read(MMAP_BASE, 6).unwrap(), b"abcdef");
+    assert_eq!(h.mem.read(MMAP_BASE + 6, 2).unwrap(), [0, 0]);
+    assert!(h.mem.write(MMAP_BASE, b"X").is_err());
+    assert_eq!(h.sys(Sysno::Mprotect, [MMAP_BASE, 8192, 3, 0, 0, 0]), 0);
+    h.mem.write(MMAP_BASE, b"ZZ").unwrap();
+    assert_eq!(h.k.fs().read_at("/f.bin", 0, 10), Some(&b"abcdef"[..]));
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Mmap, [0, 4096, 1, MAP_PRIVATE, fd as u64, 1])
+    );
+    assert_eq!(
+        neg(Errno::BadF),
+        h.sys(Sysno::Mmap, [0, 4096, 1, MAP_PRIVATE, 99, 0])
+    );
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Mmap, [0, 4096, 1, MAP_SHARED, fd as u64, 0])
+    );
+    // Anonymous mappings ignore fd/offset, so a non-(-1) fd still succeeds.
+    assert_eq!(
+        h.sys(
+            Sysno::Mmap,
+            [0, 4096, 1, MAP_PRIVATE | MAP_ANONYMOUS, fd as u64, 0]
+        ),
+        (MMAP_BASE + 0x2000) as i64
+    );
+
+    // sendfile between files, with explicit offset, and to stdout.
+    let fd_in = h.open("/f.bin", O_RDONLY);
+    let fd_out = h.open("/dst", O_CREAT | O_WRONLY);
+    assert_eq!(
+        h.sys(Sysno::Sendfile, [fd_out as u64, fd_in as u64, 0, 3, 0, 0]),
+        3
+    );
+    assert_eq!(h.k.fs().read_at("/dst", 0, 10), Some(&b"abc"[..]));
+    // fd_in advanced to 3, so the next copy from the current offset is "def".
+    assert_eq!(
+        h.sys(Sysno::Sendfile, [fd_out as u64, fd_in as u64, 0, 10, 0, 0]),
+        3
+    );
+    assert_eq!(h.k.fs().read_at("/dst", 0, 10), Some(&b"abcdef"[..]));
+    // Explicit offset pointer does not advance the input fd, and writes back
+    // the new offset.
+    h.mem.write_u64(SCRATCH, 1).unwrap();
+    assert_eq!(
+        h.sys(
+            Sysno::Sendfile,
+            [fd_out as u64, fd_in as u64, SCRATCH, 2, 0, 0]
+        ),
+        2
+    );
+    assert_eq!(h.mem.read_u64(SCRATCH).unwrap(), 3);
+    assert_eq!(h.sys(Sysno::Sendfile, [1, fd_in as u64, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        neg(Errno::BadF),
+        h.sys(Sysno::Sendfile, [fd_in as u64, fd_out as u64, 0, 1, 0, 0])
+    );
+
+    // prlimit64 / getrlimit and prctl/umask/getgroups.
+    assert_eq!(h.sys(Sysno::Prlimit64, [0, 7, 0, SCRATCH, 0, 0]), 0);
+    assert_eq!(h.mem.read_u64(SCRATCH).unwrap(), 1024);
+    assert_eq!(h.mem.read_u64(SCRATCH + 8).unwrap(), 1024);
+    assert_eq!(h.sys(Sysno::Getrlimit, [7, SCRATCH, 0, 0, 0, 0]), 0);
+    assert_eq!(h.mem.read_u64(SCRATCH).unwrap(), 1024);
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Prlimit64, [0, 99, 0, SCRATCH, 0, 0])
+    );
+    assert_eq!(h.sys(Sysno::Getgroups, [0, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(h.sys(Sysno::Getgroups, [4, SCRATCH, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Getgroups, [(-1i64) as u64, 0, 0, 0, 0, 0])
+    );
+    assert_eq!(h.sys(Sysno::Umask, [0o077, 0, 0, 0, 0, 0]), 0o022);
+    assert_eq!(h.sys(Sysno::Umask, [0o022, 0, 0, 0, 0, 0]), 0o077);
+    assert_eq!(h.sys(Sysno::Getuid, [0, 0, 0, 0, 0, 0]), 1000);
+    assert_eq!(h.sys(Sysno::Setfsuid, [0, 0, 0, 0, 0, 0]), 1000);
+
+    // gettimeofday and clock_nanosleep advance the virtual clock.
+    assert_eq!(h.sys(Sysno::Gettimeofday, [SCRATCH, 0, 0, 0, 0, 0]), 0);
+    let sec = i64::from_le_bytes(h.mem.read(SCRATCH, 8).unwrap().try_into().unwrap());
+    assert_eq!(sec, 1_700_000_000);
+    let mut req = [0u8; 16];
+    req[0..8].copy_from_slice(&1i64.to_le_bytes());
+    h.mem.write(SCRATCH + 0x100, &req).unwrap();
+    let req_addr = SCRATCH + 0x100;
+    assert_eq!(h.sys(Sysno::ClockNanosleep, [1, 0, req_addr, 0, 0, 0]), 0);
+    // A second call with an absolute monotonic deadline in the past returns immediately.
+    let mut abs_req = [0u8; 16];
+    abs_req[0..8].copy_from_slice(&0i64.to_le_bytes());
+    h.mem.write(SCRATCH + 0x200, &abs_req).unwrap();
+    let abs_addr = SCRATCH + 0x200;
+    assert_eq!(h.sys(Sysno::ClockNanosleep, [1, 1, abs_addr, 0, 0, 0]), 0);
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::ClockNanosleep, [99, 0, req_addr, 0, 0, 0])
+    );
 }

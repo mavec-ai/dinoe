@@ -105,6 +105,15 @@ pub struct OpenFile {
     pub append: bool,
 }
 
+/// An open directory description (used by `getdents64`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDir {
+    /// Canonical absolute path in the sandbox filesystem.
+    pub path: String,
+    /// Next entry index (`.` is 0, `..` is 1, then sorted children).
+    pub pos: u64,
+}
+
 /// One entry in the per-sandbox file descriptor table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FdEntry {
@@ -116,6 +125,8 @@ pub enum FdEntry {
     Stderr,
     /// Regular file.
     File(OpenFile),
+    /// Open directory.
+    Dir(OpenDir),
 }
 
 /// Complete, serializable state of a Dinoe user-space kernel.
@@ -139,6 +150,8 @@ pub struct Kernel {
     pub(crate) exit_code: Option<i32>,
     pub(crate) unsupported: BTreeSet<u64>,
     pub(crate) limits: Limits,
+    pub(crate) cwd: String,
+    pub(crate) umask: u32,
 }
 
 impl Kernel {
@@ -165,6 +178,8 @@ impl Kernel {
             exit_code: None,
             unsupported: BTreeSet::new(),
             limits,
+            cwd: "/".to_string(),
+            umask: 0o022,
         }
     }
 
@@ -186,7 +201,7 @@ impl Kernel {
         &self.stderr
     }
 
-    /// Syscall numbers the guest attempted that are outside the M0 surface,
+    /// Syscall numbers the guest attempted that are outside the implemented surface,
     /// in ascending order and without duplicates.
     #[must_use]
     pub fn unsupported_syscalls(&self) -> Vec<u64> {

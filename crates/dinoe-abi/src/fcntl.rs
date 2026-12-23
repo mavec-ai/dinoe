@@ -16,7 +16,7 @@ pub const O_EXCL: u32 = 0o200;
 pub const O_TRUNC: u32 = 0o1000;
 /// Append writes to the end of the file.
 pub const O_APPEND: u32 = 0o2000;
-/// Non-blocking mode (accepted; Dinoe M0 has no blocking I/O).
+/// Non-blocking mode (accepted; single-task execution never blocks).
 pub const O_NONBLOCK: u32 = 0o4000;
 /// Fail unless the path is a directory.
 pub const O_DIRECTORY: u32 = 0o200000;
@@ -32,7 +32,7 @@ pub const O_LARGEFILE: u32 = 0o100000;
 pub const O_SYNC: u32 = 0o4010000;
 /// Do not follow symlinks (accepted; MemFs has no symlinks).
 pub const O_NOFOLLOW: u32 = 0o400000;
-/// Close-on-exec flag (accepted; single-process M1 does not exec).
+/// Close-on-exec flag (accepted; single-task M1 does not exec).
 pub const O_CLOEXEC: u32 = 0o2000000;
 
 /// Special `dirfd` value meaning "interpret the path relative to cwd".

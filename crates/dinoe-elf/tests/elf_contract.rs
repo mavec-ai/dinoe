@@ -248,7 +248,12 @@ fn stack_layout_is_aligned_and_matches_the_linux_aarch64_abi() {
     let stack_size = 0x4000usize;
     let argv = vec![b"prog".to_vec(), b"alpha".to_vec()];
     let envp = vec![b"K=V".to_vec()];
-    let auxv = vec![(6u64, 4096u64), (3, 0), (31, 0), (0, 0)];
+    let auxv = vec![
+        (dinoe_elf::AT_PAGESZ, 4096u64),
+        (dinoe_elf::AT_RANDOM, 0),
+        (dinoe_elf::AT_EXECFN, 0),
+        (0, 0),
+    ];
     let random = [7u8; 16];
     let sp = setup_stack(
         &mut mem,
@@ -287,13 +292,13 @@ fn stack_layout_is_aligned_and_matches_the_linux_aarch64_abi() {
             break;
         }
     }
-    assert_eq!(seen[0], (6, 4096));
+    assert_eq!(seen[0], (dinoe_elf::AT_PAGESZ, 4096));
     let random_ptr = seen[1].1;
-    assert_eq!(seen[1].0, 3);
+    assert_eq!(seen[1].0, dinoe_elf::AT_RANDOM);
     assert!(random_ptr >= stack_base && random_ptr + 16 <= stack_base + stack_size as u64);
     assert_eq!(mem.read(random_ptr, 16).unwrap(), random);
     let execfn_ptr = seen[2].1;
-    assert_eq!(seen[2].0, 31);
+    assert_eq!(seen[2].0, dinoe_elf::AT_EXECFN);
     assert_eq!(mem.read_cstr(execfn_ptr, 64).unwrap(), b"prog");
     assert_eq!(seen[3], (0, 0));
 }
@@ -360,4 +365,146 @@ fn protections_map_from_p_flags_and_non_exec_segments_can_be_written() {
         mem.fetch_u32(BASE + 0x2000),
         Err(dinoe_mem::MemError::Permission(BASE + 0x2000))
     );
+}
+
+fn valid_et_dyn() -> Vec<u8> {
+    let mut buf = vec![0u8; 0x200];
+    buf[..4].copy_from_slice(b"\x7fELF");
+    buf[4] = 2;
+    buf[5] = 1;
+    buf[6] = 1;
+    put_u16(&mut buf, 16, 3); // ET_DYN
+    put_u16(&mut buf, 18, 183);
+    put_u32(&mut buf, 20, 1);
+    put_u64(&mut buf, 24, 0x80); // entry (relative)
+    put_u64(&mut buf, 32, 64);
+    put_u16(&mut buf, 52, 64);
+    put_u16(&mut buf, 54, 56);
+    put_u16(&mut buf, 56, 1);
+    phdr(&mut buf[64..120], 1, 5, 0, 0, 0x200, 0x200, 0x1000);
+    buf[0x80..0x88].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44]);
+    buf
+}
+
+#[test]
+fn loads_et_dyn_at_a_bias_and_locates_program_headers() {
+    let elf = valid_et_dyn();
+    let base = 0x2000_0000u64;
+    let mut mem = GuestMemory::new();
+    let loaded = dinoe_elf::load_elf_dyn(&mut mem, &elf, base).unwrap();
+    assert_eq!(loaded.base, base);
+    assert_eq!(loaded.entry, base + 0x80);
+    assert_eq!(loaded.image_start, base);
+    assert_eq!(loaded.image_end, base + 0x200);
+    assert_eq!(loaded.brk_floor, base + PAGE_SIZE as u64);
+    assert_eq!(loaded.phdr, base + 64);
+    assert_eq!(loaded.phentsize, 56);
+    assert_eq!(loaded.phnum, 1);
+    assert!(loaded.interp.is_none());
+    assert_eq!(mem.read(base, 4).unwrap(), b"\x7fELF");
+    assert_eq!(
+        mem.read(base + 0x80, 8).unwrap(),
+        [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44]
+    );
+    assert!(mem.write(base + 0x80, b"x").is_err());
+
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        dinoe_elf::load_elf(&mut mem, &elf),
+        Err(ElfError::UnsupportedType(3))
+    ));
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        dinoe_elf::load_elf_dyn(&mut mem, &valid_elf(), base),
+        Err(ElfError::UnsupportedType(2))
+    ));
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        dinoe_elf::load_elf_dyn(&mut mem, &elf, 0),
+        Err(ElfError::InvalidLoadBase(0))
+    ));
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        dinoe_elf::load_elf_dyn(&mut mem, &elf, base + 8),
+        Err(ElfError::InvalidLoadBase(_))
+    ));
+    assert_eq!(mem.page_count(), 0);
+}
+
+#[test]
+fn parses_pt_interp_and_validates_its_string() {
+    let mut elf = valid_elf();
+    // Add a second program header for PT_INTERP pointing at offset 0x200.
+    put_u16(&mut elf, 56, 2);
+    let ph = 64 + 56;
+    phdr(&mut elf[ph..ph + 56], 3, 4, 0x200, 0, 11, 11, 1);
+    elf[0x200..0x200 + 11].copy_from_slice(b"/lib/ld.so\0");
+    let mut mem = GuestMemory::new();
+    let loaded = load_elf(&mut mem, &elf).unwrap();
+    assert_eq!(loaded.interp.as_deref(), Some(&b"/lib/ld.so"[..]));
+
+    // Missing trailing NUL is rejected.
+    let mut bad = elf.clone();
+    bad[0x200 + 10] = b'x';
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        load_elf(&mut mem, &bad),
+        Err(ElfError::InvalidInterp)
+    ));
+    assert_eq!(mem.page_count(), 0);
+
+    // Empty path is rejected.
+    let mut bad = elf.clone();
+    bad[0x200] = 0;
+    put_u64(&mut bad, ph + 32, 1);
+    put_u64(&mut bad, ph + 40, 1);
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        load_elf(&mut mem, &bad),
+        Err(ElfError::InvalidInterp)
+    ));
+}
+
+#[test]
+fn stack_fills_platform_string_and_auxv_identity() {
+    let mut mem = GuestMemory::new();
+    let argv = vec![b"prog".to_vec()];
+    let auxv = vec![
+        (dinoe_elf::AT_PHDR, 0x10040),
+        (dinoe_elf::AT_PHENT, 56),
+        (dinoe_elf::AT_PHNUM, 7),
+        (dinoe_elf::AT_PAGESZ, 4096),
+        (dinoe_elf::AT_PLATFORM, 0),
+        (dinoe_elf::AT_RANDOM, 0),
+        (0, 0),
+    ];
+    let sp = setup_stack(
+        &mut mem,
+        &StackSpec {
+            base: 0x7000_0000,
+            size: 0x4000,
+            argv: &argv,
+            envp: &[],
+            auxv: &auxv,
+            random: [1u8; 16],
+        },
+    )
+    .unwrap();
+    let mut cur = sp + 8 + 8 + 8 + 8; // argc, argv[0], null, envp null
+    let mut seen = Vec::new();
+    loop {
+        let key = mem.read_u64(cur).unwrap();
+        let value = mem.read_u64(cur + 8).unwrap();
+        seen.push((key, value));
+        cur += 16;
+        if key == 0 {
+            break;
+        }
+    }
+    assert_eq!(seen[0], (dinoe_elf::AT_PHDR, 0x10040));
+    assert_eq!(seen[1], (dinoe_elf::AT_PHENT, 56));
+    assert_eq!(seen[2], (dinoe_elf::AT_PHNUM, 7));
+    assert_eq!(seen[3], (dinoe_elf::AT_PAGESZ, 4096));
+    assert_eq!(seen[4].0, dinoe_elf::AT_PLATFORM);
+    assert_eq!(mem.read_cstr(seen[4].1, 64).unwrap(), b"aarch64");
 }

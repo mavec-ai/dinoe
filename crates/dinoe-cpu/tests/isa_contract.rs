@@ -1156,3 +1156,287 @@ fn scalar_fp_arithmetic_compare_convert() {
     assert_eq!(h.cpu.vreg(2)[0] as u32, 1.25f32.to_bits());
     assert_eq!(h.cpu.vreg(2)[1], 0);
 }
+
+#[test]
+fn simd_structured_loads_stores_and_lanes() {
+    let base = DATA + 0x400;
+    // ld1 {v0.16b,v1.16b},[x1]; ld1 {v0.16b},[x1],x2; st1 {v0,q1},[x1],#32
+    let mut h = host(&[0x4c40_a020, 0x4cc2_7020, 0x4c9f_a020]);
+    h.cpu.set_reg(1, base);
+    let data: [u8; 32] = std::array::from_fn(|i| i as u8);
+    h.mem.write(base, &data).unwrap();
+    run(&mut h, 1);
+    assert_eq!(get_v(&h, 0), data[..16]);
+    assert_eq!(get_v(&h, 1), data[16..]);
+
+    // Register post-index: x2 = 8 moves base by 8 after loading 16 bytes.
+    h.cpu.set_reg(2, 8);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(1), base + 8);
+    assert_eq!(get_v(&h, 0), data[..16]);
+
+    // Store both registers starting at base and bump x1 by 32.
+    h.cpu.set_reg(1, base);
+    set_v(&mut h, 0, data[..16].try_into().unwrap());
+    set_v(&mut h, 1, data[16..].try_into().unwrap());
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(1), base + 32);
+    assert_eq!(h.mem.read(base, 32).unwrap(), data);
+
+    // ld2 {v0.4s, v1.4s}, [x1] deinterleaves 32-bit lanes.
+    let mut h = host(&[0x4c40_8820]);
+    h.cpu.set_reg(1, base);
+    let words: [u32; 8] = std::array::from_fn(|i| 0x1000_0000 + i as u32);
+    let mut bytes = [0u8; 32];
+    for (i, w) in words.iter().enumerate() {
+        bytes[4 * i..4 * i + 4].copy_from_slice(&w.to_le_bytes());
+    }
+    h.mem.write(base, &bytes).unwrap();
+    run(&mut h, 1);
+    let v0 = get_v(&h, 0);
+    let v1 = get_v(&h, 1);
+    for i in 0..4 {
+        let got0 = u32::from_le_bytes(v0[4 * i..4 * i + 4].try_into().unwrap());
+        let got1 = u32::from_le_bytes(v1[4 * i..4 * i + 4].try_into().unwrap());
+        assert_eq!(got0, words[2 * i]);
+        assert_eq!(got1, words[2 * i + 1]);
+    }
+
+    // st2 {v0.16b, v1.16b}, [x1] interleaves bytes of the two registers.
+    let mut h = host(&[0x4c00_8020]);
+    h.cpu.set_reg(1, base);
+    let a: [u8; 16] = std::array::from_fn(|i| 0xa0 + i as u8);
+    let b: [u8; 16] = std::array::from_fn(|i| 0xb0 + i as u8);
+    set_v(&mut h, 0, a);
+    set_v(&mut h, 1, b);
+    run(&mut h, 1);
+    let out = h.mem.read(base, 32).unwrap();
+    for i in 0..16 {
+        assert_eq!(out[2 * i], a[i]);
+        assert_eq!(out[2 * i + 1], b[i]);
+    }
+
+    // ld1r {v0.16b}, [x1] replicates the first byte to all 16 lanes; the 8B
+    // form replicates 8 bytes and zeroes the upper half of the register.
+    let mut h = host(&[0x4d40_c020, 0x0d40_c020]);
+    h.cpu.set_reg(1, base);
+    h.mem.write(base, &[0x7eu8; 16]).unwrap();
+    run(&mut h, 1);
+    assert_eq!(get_v(&h, 0), [0x7e; 16]);
+    set_v(&mut h, 0, [0xff; 16]);
+    run(&mut h, 1);
+    assert_eq!(
+        get_v(&h, 0),
+        [0x7e; 8]
+            .into_iter()
+            .chain([0u8; 8])
+            .collect::<Vec<u8>>()
+            .as_slice()
+    );
+
+    // ld1 {v0.b}[3], [x1] and st1 {v0.s}[2], [x1].
+    let mut h = host(&[0x0d40_0c20, 0x4d00_8020]);
+    h.cpu.set_reg(1, base);
+    h.mem.write(base, &[0x55]).unwrap();
+    set_v(&mut h, 0, [0xaa; 16]);
+    run(&mut h, 1);
+    let mut expected = [0xaa; 16];
+    expected[3] = 0x55;
+    assert_eq!(get_v(&h, 0), expected);
+    let v0: [u8; 16] = std::array::from_fn(|i| 0x10 + i as u8);
+    set_v(&mut h, 0, v0);
+    run(&mut h, 1);
+    assert_eq!(h.mem.read(base, 4).unwrap(), v0[8..12]);
+}
+
+#[test]
+fn simd_fp_register_conversions_and_immediate_shifts() {
+    // fcvtzs d0,d1; fcvtzu s0,s1; scvtf d0,d1; ucvtf s0,s1
+    let mut h = host(&[0x5ee1_b820, 0x7ea1_b820, 0x5e61_d820, 0x7e21_d820]);
+    h.cpu.set_vreg(1, [(-12.75f64).to_bits(), 0xdead]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.vreg(0), [(-12i64) as u64, 0]);
+    h.cpu.set_vreg(1, [u64::from(7.9f32.to_bits()), 0xdead]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.vreg(0), [7, 0]);
+    h.cpu.set_vreg(1, [(-7i64) as u64, 0xdead]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.vreg(0), [(-7.0f64).to_bits(), 0]);
+    h.cpu.set_vreg(1, [42, 0xdead]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.vreg(0), [u64::from(42.0f32.to_bits()), 0]);
+
+    // Vector conversions: fcvtzs 4s, fcvtzu 2d, scvtf 2d, ucvtf 4s.
+    let mut h = host(&[0x4ea1_b820, 0x6ee1_b820, 0x4e61_d820, 0x6e21_d820]);
+    let floats = [-1.9f32, 2.2, f32::NAN, 1e10];
+    let mut bytes = [0u8; 16];
+    for (i, f) in floats.iter().enumerate() {
+        bytes[4 * i..4 * i + 4].copy_from_slice(&f.to_bits().to_le_bytes());
+    }
+    set_v(&mut h, 1, bytes);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    let got: [i32; 4] =
+        std::array::from_fn(|i| i32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap()));
+    assert_eq!(got, [-1, 2, 0, i32::MAX]);
+
+    let doubles = [-5.0f64, 1e20];
+    let mut bytes = [0u8; 16];
+    for (i, d) in doubles.iter().enumerate() {
+        bytes[8 * i..8 * i + 8].copy_from_slice(&d.to_bits().to_le_bytes());
+    }
+    set_v(&mut h, 1, bytes);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    let got: [u64; 2] =
+        std::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()));
+    assert_eq!(got, [0, u64::MAX]);
+
+    h.cpu.set_vreg(1, [(-3i64) as u64, 5]);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    assert_eq!(
+        f64::from_bits(u64::from_le_bytes(out[0..8].try_into().unwrap())),
+        -3.0
+    );
+    assert_eq!(
+        f64::from_bits(u64::from_le_bytes(out[8..16].try_into().unwrap())),
+        5.0
+    );
+
+    h.cpu.set_vreg(
+        1,
+        [
+            u64::from(1u32) | (u64::from(2u32) << 32),
+            u64::from(3u32) | (u64::from(4u32) << 32),
+        ],
+    );
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    for i in 0..4 {
+        let got = f32::from_bits(u32::from_le_bytes(
+            out[4 * i..4 * i + 4].try_into().unwrap(),
+        ));
+        assert_eq!(got, (i + 1) as f32);
+    }
+
+    // Immediate shifts: shl d, sshr d, shl 4s, ushr 2d, srshr 4s, shrn, shrn2, rshrn.
+    let mut h = host(&[
+        0x5f74_5420,
+        0x5f4c_0420,
+        0x4f23_5420,
+        0x6f4c_0420,
+        0x4f3d_2420,
+        0x0f20_8420,
+        0x4f20_8420,
+        0x0f20_8c20,
+    ]);
+    h.cpu.set_vreg(1, [1, 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.vreg(0), [1u64 << 52, 0]);
+    h.cpu.set_vreg(1, [0x8000_0000_0000_0000, 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.vreg(0), [0xffff_ffff_ffff_f800, 0]);
+    h.cpu.set_vreg(
+        1,
+        [
+            u64::from(1u32) | (u64::from(0x8000_0000u32) << 32),
+            u64::from(0xffff_ffffu32) | (u64::from(16u32) << 32),
+        ],
+    );
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    let lanes: [u32; 4] =
+        std::array::from_fn(|i| u32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap()));
+    assert_eq!(lanes, [8, 0, 0xffff_fff8, 128]);
+    h.cpu.set_vreg(1, [0xf000_0000_0000_0001, 42]);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    let lanes: [u64; 2] =
+        std::array::from_fn(|i| u64::from_le_bytes(out[8 * i..8 * i + 8].try_into().unwrap()));
+    assert_eq!(lanes, [0x0f00, 0]);
+    // srshr 4s #3 with [-8, -1, 7, 8].
+    let s = [-8i32, -1, 7, 8];
+    let mut bytes = [0u8; 16];
+    for (i, v) in s.iter().enumerate() {
+        bytes[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    set_v(&mut h, 1, bytes);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    let lanes: [i32; 4] =
+        std::array::from_fn(|i| i32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap()));
+    assert_eq!(lanes, [-1, 0, 1, 1]);
+    // shrn v0.2s, v1.2d, #32; shrn2 v0.4s, v1.2d, #32; rshrn.
+    h.cpu
+        .set_vreg(1, [0x1122_3344_5566_7788, 0xaabb_ccdd_eeff_0011]);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    assert_eq!(&out[0..4], &0x1122_3344u32.to_le_bytes());
+    assert_eq!(&out[4..8], &0xaabb_ccddu32.to_le_bytes());
+    assert_eq!(&out[8..16], &[0u8; 8]);
+    set_v(&mut h, 0, [0xee; 16]);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    assert_eq!(&out[0..8], &[0xee; 8]);
+    assert_eq!(&out[8..12], &0x1122_3344u32.to_le_bytes());
+    assert_eq!(&out[12..16], &0xaabb_ccddu32.to_le_bytes());
+    h.cpu.set_vreg(1, [0x0000_0001_8000_0000, 0]);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    assert_eq!(&out[0..4], &2u32.to_le_bytes());
+    assert_eq!(&out[4..8], &0u32.to_le_bytes());
+    assert_eq!(&out[8..16], &[0u8; 8]);
+}
+
+#[test]
+fn lse_acquire_release_and_cas_variants() {
+    let base = DATA + 0x100;
+    // ldaddal w12,w12,[x11]; swpal w8,w14,[x11]; casal w8,w13,[x11]
+    let mut h = host(&[0xb8ec_016c, 0xb8e8_816e, 0x88e8_fd6d]);
+    h.cpu.set_reg(11, base);
+    h.mem.write_u32(base, 0).unwrap();
+    h.cpu.set_reg(12, 5);
+    run(&mut h, 1);
+    assert_eq!(h.mem.read_u32(base).unwrap(), 5);
+    assert_eq!(h.cpu.reg(12), 0); // old value returned in the same register
+
+    h.cpu.set_reg(8, 0x1234);
+    run(&mut h, 1);
+    assert_eq!(h.mem.read_u32(base).unwrap(), 0x1234);
+    assert_eq!(h.cpu.reg(14), 5);
+
+    h.cpu.set_reg(8, 0x1234);
+    h.cpu.set_reg(13, 0x5678);
+    run(&mut h, 1);
+    assert_eq!(h.mem.read_u32(base).unwrap(), 0x5678);
+    assert_eq!(h.cpu.reg(8), 0x1234);
+
+    // Failing compare-and-swap leaves memory untouched and returns the
+    // observed old value in Rs.
+    h.cpu.set_pc(CODE + 8);
+    h.cpu.set_reg(8, 0xbad);
+    h.cpu.set_reg(13, 0x9999);
+    run(&mut h, 1);
+    assert_eq!(h.mem.read_u32(base).unwrap(), 0x5678);
+    assert_eq!(h.cpu.reg(8), 0x5678);
+}
+
+#[test]
+fn unsigned_offset_load_with_high_imm12_is_not_misdecoded_as_atomic() {
+    // ldrb w0, [x1, #0xb08] (imm12 has bit 11 set and bits[11:10] == 00, which
+    // overlaps the bit pattern of an LSE atomic; only mode == 0 is atomic).
+    let mut h = host(&[0x396c_2020, 0xb8ec_016c]);
+    h.cpu.set_reg(1, DATA);
+    h.mem.write(DATA + 0xb08, &[0x5a]).unwrap();
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), 0x5a);
+
+    // The actual LSE atomic (ldaddal w12,w12,[x11]) still executes.
+    h.cpu.set_reg(11, DATA);
+    h.mem.write_u32(DATA, 0).unwrap();
+    h.cpu.set_reg(12, 5);
+    run(&mut h, 1);
+    assert_eq!(h.mem.read_u32(DATA).unwrap(), 5);
+    assert_eq!(h.cpu.reg(12), 0);
+}

@@ -1,5 +1,7 @@
 # Engine landscape: gVisor, nixvm, microsandbox, and the unkernel line
 
+> Historical note: these notes were written during M0; Dinoe M1 now adds dynamic musl userlands, PIE/PT_INTERP, rootfs with symlinks and file-backed private mmap. See README and design §9 for the current scope.
+
 **Date:** 2026-12-23
 **Author:** Dinoe engineering (Mavec)
 **Method:** shallow source checkouts and README/code reading on 2026-12-23. No source code from
