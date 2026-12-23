@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0 and M1 implemented and verified. Sections 3–7 describe the M0 baseline; §9 is the authoritative M1 addendum and roadmap update.
+**Status:** M0, M1 and M2a implemented and verified (0.3.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum and §10 is the authoritative M2a addendum and remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -160,12 +160,13 @@ Engine crates (`dinoe-abi`, `dinoe-mem`, `dinoe-elf`, `dinoe-cpu`, `dinoe-kernel
   SplitMix64 streams.
 - `Sandbox::fork()` returns an independent deep clone. `replace_stdin()` rewinds/replaces stdin
   so branches (or the WASM SDK) can feed different inputs.
-- Snapshot blob layout: magic `DINOESNP` (8 bytes) · version `u16` LE (`1`) · FNV-1a 64-bit
-  checksum LE over payload · postcard payload of `{ step_limit, state }`. The checksum detects
-  accidental corruption; snapshots are trusted embedder artifacts, not authenticated. Restore
-  validates the magic/version/checksum, page table invariants (aligned non-zero keys, exactly
-  4 KiB per page), and the page-count limit before accepting a machine. Snapshot encoding is
-  deterministic, so re-snapshotting an unmodified restored machine yields identical bytes.
+- Snapshot blob layout: magic `DINOESNP` (8 bytes) · version `u16` LE (`4` current; M0 used
+  `1`, M1 used `3`) · FNV-1a 64-bit checksum LE over payload · postcard payload of
+  `{ step_limit, state }`. The checksum detects accidental corruption; snapshots are trusted
+  embedder artifacts, not authenticated. Restore validates magic/version/checksum (plus
+  M2a task/process/address-space/pipe/scheduler/status consistency; see §10.1) and the
+  page-count limit before accepting a machine. Snapshot encoding is deterministic, so
+  re-snapshotting an unmodified restored machine yields identical bytes.
 
 ### 6.4 M0 Linux ABI (27 syscalls, asm-generic numbers)
 
@@ -258,7 +259,7 @@ Integer subset emitted by Clang/Zig for `-mgeneral-regs-only` freestanding C on 
 `run_steps(n)`, `fork()`, `snapshot()`, `restore(bytes)`, `replace_stdin(bytes)`, getters
 `status()`, `exit_code()`, `stdout()`, `stderr()`, `unsupported_syscalls()`.
 `RunResult { status, steps, stdout, stderr, unsupported_syscalls }`,
-`RunStatus::{Exited(i32), StepLimit, Fault(Fault)}`.
+`RunStatus::{Exited(i32), StepLimit, Fault(Fault), Deadlock}` (M0/M1 signatures extended by M2a).
 
 **CLI (`dinoe run`)** — options must precede guest arguments that start with `-` (use `--`):
 
@@ -268,11 +269,12 @@ dinoe run [--stdin TEXT | --stdin-file PATH] [--file GUEST=HOST]... [--env KEY=V
           PROGRAM [ARGS]...
 ```
 
-Exit codes: guest exit status (0..255) · `124` step limit · `128+signal` guest fault
-(SIGILL→132, SIGTRAP→133, SIGBUS→135, SIGSEGV→139) · `1` host/build/IO error · `2` clap usage
-error. Human mode writes guest stdout/stderr bytes verbatim and diagnostics to stderr. JSON
-mode writes one object to stdout (`status`, `exitCode`, `steps`, base64 `stdout`/`stderr`,
-`unsupportedSyscalls`, `fault` or null) and nothing to stderr on success/fault.
+Exit codes: guest exit status (0..255) · `124` step limit · `125` deadlock · `128+signal`
+guest fault (SIGILL→132, SIGTRAP→133, SIGBUS→135, SIGSEGV→139) · `1` host/build/IO error ·
+`2` clap usage error. Human mode writes guest stdout/stderr bytes verbatim and diagnostics
+to stderr. JSON mode writes one object to stdout (`status`, `exitCode`, `steps`, base64
+`stdout`/`stderr`, `unsupportedSyscalls`, `fault` or null) and nothing to stderr on
+success/fault/deadlock. `status` includes `"deadlock"` since M2a.
 
 **WASM C ABI (`dinoe-wasm`)** — ABI version 1. No imports (no WASI), exports `memory`,
 `dinoe_alloc/free`, `dinoe_abi_version`, `dinoe_sandbox_{new,close,build,run,fork}`,
@@ -347,17 +349,22 @@ Ordered after M0, each as its own design + plan:
    symlinks/directory fds/`getdents64`/`stat`/`rename`/`symlinkat`, file-backed private `mmap`,
    rootfs preloading, and the 78-syscall single-task surface. Goal met locally with static and
    dynamic AArch64 musl binaries and Alpine BusyBox PIE applets.
-2. **M2 — Guest processes & control protocol:** guest `clone`/`fork`/`execve`/`wait4`,
-   signal delivery/`sigreturn`, pipes/futex/epoll/eventfd/poll, multiple tasks and scheduling,
-   long-lived named sandboxes, CLI `create/exec/fork/snap/ls/rm`, SDK parity, MCP server.
-   The shell needs this milestone to run external applets (`sh -c 'ls'` currently cannot fork).
-3. **M3 — Capabilities & images:** OCI image pull/flatten into overlay MemFs, network policy
+2. **M2a — Guest processes, pipes, signals and `execve` (done; see §10):** process-fork
+   `clone`/`wait4`/`exit`, transactional `execve` + single-level shebang, blocking bounded
+   pipes, `ppoll`, basic signal delivery/`rt_sigframe`/`rt_sigreturn`, deterministic
+   round-robin scheduler and `Deadlock`; real multi-process BusyBox shells run pipelines,
+   background jobs, traps and external applets.
+3. **M2b — Threads & control protocol (next):** guest threads (`CLONE_VM`/`CLONE_THREAD`)
+   and `futex`, `epoll`/`eventfd`/`poll`, long-lived named sandboxes, CLI
+   `create/exec/fork/snap/ls/rm`, SDK control-plane parity, MCP server. Not yet implemented
+   or advertised.
+4. **M3 — Capabilities & images:** OCI image pull/flatten into overlay MemFs, network policy
    + sockets (WASM host-mediated; no raw host passthrough), shared/write-back mappings and
    permission/ownership metadata, timers/epoll, `/proc` and device nodes.
-4. **M4 — Platform:** CLI snapshot artifacts, daemon/remote backend abstraction,
+5. **M4 — Platform:** CLI snapshot artifacts, daemon/remote backend abstraction,
    optional KVM/HVF native backends via the same `CpuState`/kernel seam, x86-64 evaluation,
    browser demo page, fuzzing/differential testing against Linux.
-5. **Hardening:** fuzz ELF loader, syscall paths, interpreter decoder; differential tests vs
+6. **Hardening:** fuzz ELF loader, syscall paths, interpreter decoder; differential tests vs
    real Linux for covered syscalls; wall-clock eager cancellation; resource accounting
    (file count, task count); independent security review.
 
@@ -448,14 +455,193 @@ M2. This addendum supersedes M0 statements where they differ.
   `printf`, `sh` builtins) and static BusyBox applets all run with zero unsupported syscalls.
   These third-party binaries stay out of the repository (BusyBox is GPL-2.0; musl is MIT).
 
-### 9.2 Still missing after M1 (moved to M2/M3)
+### 9.2 Missing after M1 (delivered in M2a where noted; remainder in M2b/M3+)
 
-- Guest processes/threads (`clone`, `fork`, `execve`, `wait4`), scheduling, `futex`, pipes
-  (`pipe2`), `epoll`/`eventfd`/`poll`, and shell fork/exec (so `sh -c 'ls'` fails with
-  `ENOSYS` today; builtins work).
-- Signal delivery (`rt_sigaction`/`rt_sigprocmask`/`sigaltstack` are bookkeeping stubs),
-  `sigreturn`, `tgkill`/`kill`.
-- Shared/write-back mappings, file permission/ownership metadata, hard links/`linkat`,
-  `/proc`, device nodes, `O_PATH`/`O_TMPFILE`.
-- Sockets/networking, OCI images, glibc dynamic support (unverified), x86-64, KVM/HVF,
-  browser demo, MCP server, named persistent sandboxes, wall-clock cancellation.
+- **Delivered in M2a (§10):** process-fork `clone`/`fork`/`execve`/`wait4`/`exit`, scheduling,
+  blocking `pipe2` with `dup`/`dup3`/`fcntl` refcounts and `ppoll`/`rt_sigsuspend`, basic
+  signal delivery and `rt_sigreturn`, shell fork/exec/pipelines/background jobs/scripts/
+  traps, `kill`/`tkill`/`tgkill`, process groups `setpgid`/`getpgid`/`setsid`/`getsid`.
+- **Still missing (M2b/M3+):** guest threads (`CLONE_VM`/`CLONE_THREAD`) and `futex`,
+  `epoll`/`eventfd`/`poll`, named persistent sandboxes/control protocol/CLI verbs/SDK
+  control parity/MCP server, shared/write-back mappings, file permission/ownership metadata,
+  hard links/`linkat`, `/proc`, real device nodes, `O_PATH`/`O_TMPFILE`, sockets/networking,
+  OCI images, glibc dynamic support (unverified), x86-64, KVM/HVF, browser demo, wall-clock
+  cancellation.
+
+
+## 10. M2a addendum — guest processes, pipes, signals and `execve` (implemented, 0.3.0)
+
+M2 was split into M2a (delivered here) and M2b (threads and the control protocol, not
+implemented or advertised). M2a keeps every invariant from §§6 and 9: deterministic plain
+data, checked guest memory, `#![forbid(unsafe_code)]` engine crates, zero host I/O, bounded
+resources. This section is authoritative where it differs from §§6–9.
+
+### 10.1 Delivered
+
+- **ABI (`dinoe-abi`)** — 92 implemented AArch64 asm-generic syscalls (78 + 14):
+  `pipe2(59)`, `ppoll(73)`, `kill(129)`, `tkill(130)`, `tgkill(131)`, `rt_sigsuspend(133)`,
+  `rt_sigreturn(139)`, `getpgid(155)`, `setpgid(154)`, `getsid(156)`, `setsid(157)`,
+  `clone(220)`, `execve(221)`, `wait4(260)`. New errno encodings: `ESRCH=3`, `EINTR=4`,
+  `E2BIG=7`, `ENOEXEC=8`, `ECHILD=10`, `EPIPE=32`. `Limits` adds `max_processes=64` and
+  `max_pipes=64`. Unknown syscalls, and known syscalls whose handler returns `-ENOSYS` for an
+  unsupported shape (for example thread-clone flags), are recorded in the unsupported set.
+- **Kernel state (`dinoe-kernel`)** —
+  - `active: Process` plus `suspended: BTreeMap<pid, Process>` and a global pipe table;
+    `Process` carries pid/ppid/pgid/sid/exit-signal, fd map, CLOEXEC set, cwd, umask, heap
+    bounds, `SignalState`, zombie status, optional `BlockReason` and retry/timed-out flags.
+  - `ProcessStatus::{Running, Zombie { status }}` with `ExitStatus::{Exited(i32),
+    Signaled(u8)}` encoded as `(code & 0xff) << 8` or `signal & 0x7f`.
+  - `BlockReason::{Wait4, PipeRead, PipeWrite { pipe, needed }, Poll { watches, deadline,
+    old_mask }, SignalSuspend { old_mask }}`. A blocked syscall leaves PC on `svc` and X0
+    untouched; core retries it through `take_syscall_retry` without counting another step.
+  - Blocked syscalls wake on matching zombie, pipe data/EOF/space/reader-close, `ppoll`
+    readiness/deadline, or a deliverable signal. Default-ignored pending signals (such as
+    `SIGCHLD`) are cleared and never interrupt blocked syscalls.
+  - Descriptors allocate from the lowest free number including 0/1/2; pipe references are
+    counted exactly across fork/dup/dup3/F_DUPFD/close/fd replacement/exit/exec. `O_CLOEXEC`
+    and `FD_CLOEXEC` are tracked and closed only by a successful `execve`; `F_GETFL` reports
+    pipe read/write access and `O_NONBLOCK`; `fstat` presents pipes as FIFOs.
+  - Pipes hold at most 64 KiB and 64 live pipes exist by default (`ENFILE`); reads/writes
+    block unless `O_NONBLOCK` (`EAGAIN`); EOF when all writers close; `EPIPE` plus queued
+    `SIGPIPE` when all readers close; writes <=4096 bytes reserve enough free space to make
+    progress atomically, writes >4096 bytes may partially fill.
+  - `clone` supports only the process-fork shape: low-byte exit signal (0..=64), `stack==0`,
+    no thread/vfork flags (those return `ENOSYS` and are recorded). It enforces
+    `max_processes` (`EAGAIN`) and the global page budget (`ENOMEM`), clones the fd table with
+    pipe refs plus cwd/umask/heap/signal dispositions/mask, and clears child pending signals.
+  - `execve` parses path/argv/envp with checked guest memory (`MAX_ARG_STRINGS=4096`,
+    `MAX_ARG_BYTES=1 MiB`), resolves paths through cwd/root, validates the target and returns
+    an `ExecRequest` with no kernel side effects. Core commits transactionally: a fresh
+    bounded image/stack is built before the old address space is replaced; failures leave
+    image, fds, cwd, signals and RNG untouched and return `ENOENT`/`EACCES`/`ENOEXEC`/
+    `E2BIG`/`ENOMEM`/`ELOOP`/`EFAULT`. Success closes CLOEXEC fds, resets caught handlers to
+    default while preserving ignored ones, clears the altstack/pending ignored signals,
+    resets heap bounds and installs the new CPU/stack. Single-level `#!` scripts pass the
+    interpreter, optional argument as one trimmed string, script path and original arguments
+    (minus argv[0]); a missing interpreter is `ENOENT`, a non-ELF interpreter `ENOEXEC`.
+  - `wait4` supports pid>0, 0 (same pgid), -1, and pid<-1 (pgid=-pid), `WNOHANG`, blocking
+    wakeups, status encoding, 144-byte zeroed `rusage`, `ECHILD` with no matching child, and
+    reaps zombies exactly once. `WUNTRACED`/`__WALL`/`__WNOTHREAD` are accepted but there is
+    no stopped state. `exit`/`exit_group` store an 8-bit status, close all fds (releasing pipe
+    refs), mark a zombie, reparent children to pid 1 and queue the stored clone exit signal
+    on the parent; pid 1's exit records `kernel.exit_code`.
+  - Signals: `rt_sigaction` (32-byte AArch64 `k_sigaction`, `sigset_t` size 8, SIGKILL/SIGSTOP
+    cannot be caught), `rt_sigprocmask` (block/unblock/setmask with unblockable bits masked
+    off), `sigaltstack` (24-byte layout, 16-byte aligned sp, minimum 6144, flags validated),
+    `kill`/`tkill`/`tgkill` (pid/group/all selectors, sig 0 existence, explicit errors),
+    `rt_sigsuspend`, and `rt_sigreturn`. Pending signals are a 64-bit bitmask; delivery picks
+    the lowest deliverable signal. Default-fatal and default-ignore tables follow Linux;
+    stop signals (`SIGSTOP`/`SIGTSTP`/`SIGTTIN`/`SIGTTOU`) are documented no-ops in M2a.
+    A caught signal builds a 4688-byte AArch64 frame at a 16-byte-aligned sp below the current
+    (or alt, with `SA_ONSTACK`) stack: `siginfo_t` 128 bytes (`si_signo`, `si_code=SI_USER`),
+    `ucontext_t` 4560 bytes with `uc_stack`, `uc_sigmask` at +40, `uc_mcontext` at +176,
+    `sigcontext` regs at +8, sp +256, pc +264, pstate +272, reserved +288 holding an
+    `fpsimd_context` (magic `0x46508001`, size `0x210`, FPSR/FPCR/vregs) and NZCV bits.
+    Handler registers are x0=sig, x1=&siginfo, x2=&ucontext, x30=sa_restorer, sp=frame,
+    pc=handler; the mask gains the handler mask and signal bit unless `SA_NODEFER`;
+    `SA_RESETHAND` resets to default. `rt_sigreturn` validates/restores x0..x30/sp/pc/NZCV,
+    FP/SIMD state and the saved mask; malformed frames terminate with SIGSEGV. If a task was
+    blocked, delivery first advances past `svc` with X0=`-EINTR` and clears its blocked/retry
+    state before building the frame. Synchronous CPU faults are delivered to an installed,
+    unmasked handler (PC reset to the faulting instruction) or forced fatal, so a child keeps
+    its existing task/zombie invariants (`SIGILL=4`, `SIGTRAP=5`, `SIGBUS=7`, `SIGSEGV=11`).
+  - `ppoll` accepts up to 1024 `pollfd`s (8 KiB max), a relative timeout interpreted against
+    the virtual monotonic clock, and a temporary signal mask (`sigsetsize=8`). Readiness covers
+    pipes, stdin, captured stdout/stderr budgets, files, and directories. If a pending signal
+    becomes deliverable under the temporary mask, the call returns `EINTR` immediately;
+    otherwise the temporary mask is applied while blocked and restored on wake, timeout or
+    signal delivery; timeout retries return 0 with revents cleared. When every task is blocked,
+    the scheduler advances the virtual clock to the earliest pending `ppoll` deadline.
+- **Core (`dinoe-core`)** —
+  - `Task { pid, asid, cpu }`, `address_spaces: BTreeMap<asid, GuestMemory>` with a separate
+    address space per process (ready for future shared spaces), `next_asid`, persistent
+    `SchedulerState { current_pid, quantum_used }`, and `SCHED_QUANTUM=1024`. Round-robin
+    selection is by ascending pid after quantum expiry/blocking/exit, with deterministic
+    signal delivery before a task's next instruction.
+  - `SyscallOutcome::{Completed, Blocked, Fork, Execve, Sigreturn, Exited}` handling: fork
+    clones parent CPU/memory into a new task/asid with child X0=0; blocked calls retry
+    without a new instruction; exit drops the task/address space while the kernel zombie
+    remains; pid 1 exit/fault stop the sandbox. All guest pages across address spaces are
+    counted against `max_guest_pages`.
+  - `RunStatus::Deadlock`: set when live tasks exist, none is runnable (all blocked or
+    zombies), and no deliverable signal or `ppoll` deadline exists. `Display`, CLI human/JSON
+    (`"deadlock"`, exit 125), WASM status 3 and TS `RunStatus` are updated. `StepLimit` remains
+    resumable and counts retired instructions only.
+  - Transactional `execve` uses shared `load_image` with the bounded ELF loaders and checks
+    image+stack pages before mapping; failed `execve` rolls back RNG state as well. Shebang
+    arguments follow Linux's single-optional-argument rule. The `dinoe-elf` loader gained
+    `load_elf_bounded`/`load_elf_dyn_bounded` (`ElfError::ImageTooLarge`) so huge `p_memsz`
+    headers are rejected before any page is allocated.
+  - Snapshot schema version 4. `validate_machine` verifies CPU memory, total pages, task pids,
+    asid references/next_asid, kernel process count/limits, pid uniqueness/page budget,
+    every task ↔ live process bijection (zombies own no task, blocked/retry state or fds),
+    ppid existence, descriptor bounds/CLOEXEC subset, pipe references/refcounts/buffer caps,
+    blocked-wait pipe existence, `ppoll` watch counts/descriptors/temporary masks, scheduler
+    current pid/quantum, and terminal stop/exit-code consistency. Restore normalizes
+    a completed pid 1 exit into `RunStatus::Exited`.
+  - Builder rejects `max_processes=0`; `SchedulerState`/fork cloning and hidden private
+    process/address-space state remain plain serializable data.
+- **CLI/WASM/SDK** — CLI exit 125 and human/JSON deadlock reporting; WASM `STATUS_DEADLOCK=3`
+  and the additive TS status union `"deadlock"`; CLI rootfs integration test runs `m2a.elf` +
+  `exit_code.elf`; WASM/TS tests run the M2a fixture and `deadlock.elf` over the real module.
+  The wasm release module is 406,426 bytes with zero imports at M2a.
+- **Fixtures/tests** — new committed AArch64 C fixtures: `m2a.elf` (fork/wait4/ECHILD/
+  WNOHANG/reparenting/pipes/dup3/ppoll/exec success+failure/EINTR/ignored SIGCHLD/sigsuspend/
+  SIGPIPE/SIGTERM/child fault/fault handler), `deadlock.elf`, `pid1_exit.elf`, `shebang.elf`,
+  `argv_dump.elf`. Kernel `process_contract.rs` (18 tests), core `process_contract.rs` (6)
+  plus 4 validation unit tests, and ELF bounded-loader tests cover every review focus in the
+  M2a plan. Current totals: **131 Rust tests** (4 ABI, 10 memory, 12 ELF, 28 CPU, 38 kernel,
+  28 core, 11 CLI) and **12 Bun SDK tests**; `cargo clippy` native + wasm clean;
+  `cargo fmt --check` clean.
+- **Real-userland verification (local, third-party binaries not committed):** Alpine 3.22
+  dynamic PIE BusyBox with real `ld-musl-aarch64.so.1` ran shells, pipelines, `read` loops,
+  background jobs and `wait`, redirections, `&&`/`||`, functions, command substitution,
+  subshells, `exec`, `trap`/SIGUSR1, `sleep`, `seq | head`, `yes | head`, `sort | tr`,
+  `cut`, `wc`, `sha256sum`, `awk`, `sed`, `grep`, script `#!` files, e.g.
+  `sh -c 'true & wait; echo done'` and
+  `sh -c 'echo "x=$(echo sub)"; i=0; while [ $i -lt 3 ]; do echo $i; i=$((i+1)); done'`
+  with zero unsupported syscalls. Static BusyBox pipelines/traps/background jobs also run
+  with zero unsupported syscalls. A `/dev/null` regular file was manually preloaded into the
+  local verification rootfs for shell redirections (device nodes are not modeled).
+
+### 10.2 M2a deviations and explicit limits
+
+- **Threads/control protocol deferred:** one task per process (`pid == tid`); `CLONE_VM`,
+  `CLONE_THREAD`, `CLONE_VFORK`, `futex`, `epoll`/`eventfd`/`poll`, named persistent
+  sandboxes, CLI control verbs, SDK control parity and the MCP server are not implemented or
+  advertised. Process groups/sessions are simplified bookkeeping (no tty/job-control
+  permission model; `setsid`/`setpgid` deterministic).
+- **Fork/memory:** fork deep-clones memory and fds (no copy-on-write); pids are allocated
+  deterministically skipping live ids; the page budget covers all address spaces. Open file
+  descriptions are copied per descriptor rather than shared between fork/dup, so regular-file
+  offsets are independent copies (pipes are kernel-shared with exact refcounts).
+- **Signals:** pending signals coalesce by number (no realtime queued payloads); `siginfo_t`
+  only carries `si_signo` and `si_code=SI_USER` (no sender pid/uid or fault `si_addr`);
+  `SA_RESTART` is not honored (caught signals return `-EINTR` from blocked syscalls);
+  `SA_NOCLDSTOP`/`SA_NOCLDWAIT` are no-ops (children remain zombies); `SS_AUTODISARM` is
+  stored but not acted on; handler return requires the `sa_restorer` supplied in
+  `k_sigaction`; stop signals are documented no-ops with no stopped status; fault signals
+  whose handler is masked/ignored are forced fatal. `rt_sigtimedwait`, `clone3`, `vfork` and
+  `pidfd_*` are absent.
+- **Clocks/blocking:** `nanosleep`/`clock_nanosleep` advance virtual time atomically rather
+  than suspending a task, so they never return `EINTR` and do not advance real time;
+  `ppoll` deadlines use the same virtual clock (when all tasks block, time jumps to the
+  nearest deadline). `ppoll` is the only readiness syscall; no `epoll`/`eventfd`/`poll`.
+- **Exec/pipes:** `execve` supports one `#!` level, resolves interpreters from the guest root
+  and does not check mode execute bits; ELF args/env are capped at 1 MiB total/4096 strings;
+  `sendfile` involving pipes is rejected; fcntl only implements the documented subset;
+  pipe writes >4096 bytes are not atomic; `ppoll` on captured stdout/stderr reports `POLLERR`
+  when output budget is full. Device nodes/`/proc` are absent: `/dev/null` preloaded from
+  `--rootfs` is an ordinary regular file whose writes stay in MemFs and are discarded.
+- **Snapshots:** version 4 rejects M0/M1 blobs; checksum is FNV-1a (not authentication), and
+  snapshots remain trusted host artifacts. `Limits` bounds (pages/processes/pipes/fds/output/
+  fs) are enforced at runtime and validated on restore.
+
+### 10.3 Verification
+
+- Local gates at M2a: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+  -- -D warnings`; `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D
+  warnings`; `cargo test --workspace` (131 tests); wasm32 release build (406,426 bytes, zero
+  imports); SDK script build, `bun run typecheck`, `bun test` (12 tests); release CLI build
+  and fixture/rootfs smoke tests; real BusyBox shell battery described in §10.1. CI runs the
+  same gates on pushed `main`.

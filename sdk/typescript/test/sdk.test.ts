@@ -64,6 +64,36 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     }
   });
 
+  test("M2a fixture: fork, pipes, signals, execve, and deadlock over WASM", async () => {
+    const m2a = await guest("m2a");
+    const exitCode = await guest("exit_code");
+    const sandbox = await Sandbox.builder()
+      .program(m2a)
+      .file("/bin/exec_child", exitCode)
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe(
+        "fork=1\nechild=1\nwnohang=1\nreparent=1\npipe=1\ndup=1\nppoll=1\nbye\nexec=1\nexec_fail=1\nsignal=1\nsigmask=1\neintr=1\nsigchld=1\nsigsuspend=1\nsigpipe=1\nsigterm=1\nchild_fault=1\nfault_handler=1\n",
+      );
+      expect(decoder.decode(result.stderr)).toBe("err\n");
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(result.fault).toBeUndefined();
+    } finally {
+      sandbox.close();
+    }
+
+    const deadlock = await guest("deadlock");
+    const stuck = await Sandbox.run({ program: deadlock });
+    expect(stuck.status).toBe("deadlock");
+    expect(stuck.exitCode).toBeNull();
+    expect(stuck.steps).toBeGreaterThan(0);
+    expect(stuck.unsupportedSyscalls).toEqual([]);
+    expect(stuck.fault).toBeUndefined();
+  });
+
   test("args, env, stdin, files, clock, mmap, and unsupported syscalls cross the ABI", async () => {
     const abi = await guest("abi");
     const sandbox = await Sandbox.builder()

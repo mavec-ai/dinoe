@@ -277,3 +277,46 @@ fn rootfs_flag_preloads_tree_and_runs_m1_fixture() {
     );
     assert_eq!(stderr(&out), "");
 }
+
+#[test]
+fn multi_process_fixture_runs_over_rootfs_and_deadlock_maps_to_125() {
+    let root = std::env::temp_dir().join(format!("dinoe-cli-m2a-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::copy(fixture("m2a.elf"), root.join("bin/m2a")).unwrap();
+    fs::copy(fixture("exit_code.elf"), root.join("bin/exec_child")).unwrap();
+    let program = root.join("bin/m2a");
+    let out = dinoe(&[
+        "run",
+        "--rootfs",
+        root.to_str().unwrap(),
+        "--json",
+        program.to_str().unwrap(),
+    ]);
+    let _ = fs::remove_dir_all(&root);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "exited");
+    assert_eq!(report["exitCode"], 0);
+    assert_eq!(report["unsupportedSyscalls"], serde_json::json!([]));
+    let stdout_bytes = BASE64.decode(report["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&stdout_bytes),
+        "fork=1\nechild=1\nwnohang=1\nreparent=1\npipe=1\ndup=1\nppoll=1\nbye\nexec=1\nexec_fail=1\nsignal=1\nsigmask=1\neintr=1\nsigchld=1\nsigsuspend=1\nsigpipe=1\nsigterm=1\nchild_fault=1\nfault_handler=1\n"
+    );
+    let stderr_bytes = BASE64.decode(report["stderr"].as_str().unwrap()).unwrap();
+    assert_eq!(stderr_bytes, b"err\n");
+
+    let deadlock = fixture("deadlock.elf");
+    let out = dinoe(&["run", deadlock.to_str().unwrap(), "--json"]);
+    assert_eq!(out.status.code(), Some(125));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "deadlock");
+    assert_eq!(report["exitCode"], Value::Null);
+    assert_eq!(report["fault"], Value::Null);
+
+    let out = dinoe(&["run", deadlock.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(125));
+    assert!(stderr(&out).contains("deadlocked"), "{}", stderr(&out));
+}

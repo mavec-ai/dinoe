@@ -119,6 +119,28 @@ impl CpuState {
         self.nzcv = value & NZCV_MASK;
     }
 
+    /// Floating-point control register (`FPCR`).
+    #[must_use]
+    pub fn fpcr(&self) -> u32 {
+        self.fpcr
+    }
+
+    /// Replace `FPCR` (used by `rt_sigreturn` state restoration).
+    pub fn set_fpcr(&mut self, value: u32) {
+        self.fpcr = value;
+    }
+
+    /// Floating-point status register (`FPSR`).
+    #[must_use]
+    pub fn fpsr(&self) -> u32 {
+        self.fpsr
+    }
+
+    /// Replace `FPSR` (used by `rt_sigreturn` state restoration).
+    pub fn set_fpsr(&mut self, value: u32) {
+        self.fpsr = value;
+    }
+
     pub(crate) fn flag(&self, bit: u32) -> bool {
         self.nzcv & bit != 0
     }

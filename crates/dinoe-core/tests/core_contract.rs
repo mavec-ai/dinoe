@@ -470,6 +470,18 @@ fn builder_validation_and_limits() {
         Sandbox::builder().program(HELLO).limits(tiny_mem).build(),
         Err(Error::LimitExceeded(_))
     ));
+
+    let no_processes = Limits {
+        max_processes: 0,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Sandbox::builder()
+            .program(HELLO)
+            .limits(no_processes)
+            .build(),
+        Err(Error::LimitExceeded(_))
+    ));
 }
 
 #[test]

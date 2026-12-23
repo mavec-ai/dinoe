@@ -107,6 +107,9 @@ pub enum ElfError {
     /// A requested `ET_DYN` load base is zero, unaligned, or out of range.
     #[error("invalid ELF load base 0x{0:x}")]
     InvalidLoadBase(u64),
+    /// The sum of loadable segment pages exceeds the caller's page budget.
+    #[error("ELF image exceeds the page budget")]
+    ImageTooLarge,
     /// Guest memory rejected a mapping or write.
     #[error("guest memory error: {0}")]
     Memory(#[from] MemError),
@@ -146,7 +149,17 @@ pub struct LoadedElf {
 /// The load is transactional: all headers and segments are validated first,
 /// and pages mapped by this call are unmapped if a later mapping fails.
 pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfError> {
-    load_impl(mem, bytes, None)
+    load_impl(mem, bytes, None, usize::MAX)
+}
+
+/// Validate and load an `ET_EXEC` image, rejecting it before mapping anything
+/// if its loadable segments need more than `max_pages` 4 KiB pages.
+pub fn load_elf_bounded(
+    mem: &mut GuestMemory,
+    bytes: &[u8],
+    max_pages: usize,
+) -> Result<LoadedElf, ElfError> {
+    load_impl(mem, bytes, None, max_pages)
 }
 
 /// Validate and load an `ET_DYN` ELF64 AArch64 image at `base` (a non-zero
@@ -154,16 +167,28 @@ pub fn load_elf(mem: &mut GuestMemory, bytes: &[u8]) -> Result<LoadedElf, ElfErr
 ///
 /// The load is transactional with the same guarantees as [`load_elf`].
 pub fn load_elf_dyn(mem: &mut GuestMemory, bytes: &[u8], base: u64) -> Result<LoadedElf, ElfError> {
+    load_elf_dyn_bounded(mem, bytes, base, usize::MAX)
+}
+
+/// Bounded variant of [`load_elf_dyn`]. Rejects an image whose loadable
+/// segments need more than `max_pages` 4 KiB pages before mapping anything.
+pub fn load_elf_dyn_bounded(
+    mem: &mut GuestMemory,
+    bytes: &[u8],
+    base: u64,
+    max_pages: usize,
+) -> Result<LoadedElf, ElfError> {
     if base < PAGE_SIZE_U64 || !base.is_multiple_of(PAGE_SIZE_U64) || base >= (1u64 << 48) {
         return Err(ElfError::InvalidLoadBase(base));
     }
-    load_impl(mem, bytes, Some(base))
+    load_impl(mem, bytes, Some(base), max_pages)
 }
 
 fn load_impl(
     mem: &mut GuestMemory,
     bytes: &[u8],
     dyn_base: Option<u64>,
+    max_pages: usize,
 ) -> Result<LoadedElf, ElfError> {
     if bytes.len() < ELF_HEADER_LEN {
         return Err(ElfError::TooSmall);
@@ -341,6 +366,17 @@ fn load_impl(
         if pair[1].page_start < pair[0].page_end {
             return Err(ElfError::OverlappingSegments(pair[1].page_start));
         }
+    }
+    let mut required_pages = 0usize;
+    for seg in &ordered {
+        let pages = usize::try_from((seg.page_end - seg.page_start) / PAGE_SIZE_U64)
+            .map_err(|_| ElfError::ImageTooLarge)?;
+        required_pages = required_pages
+            .checked_add(pages)
+            .ok_or(ElfError::ImageTooLarge)?;
+    }
+    if required_pages > max_pages {
+        return Err(ElfError::ImageTooLarge);
     }
 
     // Locate the program header table in memory: PT_PHDR when present, else

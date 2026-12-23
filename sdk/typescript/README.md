@@ -4,11 +4,14 @@ Typed, zero-runtime-dependency SDK over the Dinoe WASM engine (ABI version 1). T
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M1 scope: single-task AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, and
-> dynamic musl binaries with a preloaded `PT_INTERP`), the 78-syscall single-task Linux ABI
-> subset, FP/NEON/LSE execution, preloaded files/dirs/symlinks, and file-backed private
-> `mmap` (see the repository README and design doc). No guest processes/threads/signals,
-> networking, OCI images, or host filesystem access yet.
+> M2a scope: AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, dynamic musl
+> binaries with a preloaded `PT_INTERP`, and `#!` scripts), guest processes via
+> `clone`/`fork`/`execve`/`wait4`/`exit`, blocking pipes, basic POSIX signals with AArch64
+> `rt_sigframe`/`rt_sigreturn`, `ppoll` readiness/timeouts, a deterministic round-robin
+> scheduler with `Deadlock` detection, FP/NEON/LSE execution, preloaded
+> files/dirs/symlinks, and file-backed private `mmap`. Threads (`CLONE_VM`), `futex`,
+> `epoll`/`eventfd`, networking/sockets, OCI images, and host filesystem access are not
+> implemented yet (see the repository README and design doc).
 
 ## Build and test
 
@@ -44,7 +47,7 @@ const sandbox = await Sandbox.builder()
   .create();
 
 const result = await sandbox.run();
-// result.status: "exited" | "step_limit" | "fault"
+// result.status: "exited" | "step_limit" | "fault" | "deadlock"
 // result.exitCode: number | null
 // result.steps: number
 // result.stdout / result.stderr: Uint8Array
@@ -79,9 +82,11 @@ clock, RNG state and limits. `replaceStdin()` rewinds the branch's input stream.
 - Configuration/build/FFI failures throw `DinoeError` (for example no program, invalid ELF,
   NUL in an argument, closed handle, invalid `maxSteps`). `.maxSteps()` and `.arg()` validate
   synchronously; `.create()` and `.run()` reject/throw asynchronously where applicable.
-- Guest exits, faults and step-limit stops are **data** in `RunResult`, not exceptions. A
-  fault carries a Linux-like `signal` (SIGILL=4, SIGTRAP=5, SIGBUS=7, SIGSEGV=11), `pc`, and
-  optional `address`.
+- Guest exits, faults, step-limit stops and deterministic deadlocks are **data** in
+  `RunResult`, not exceptions. A fault carries a Linux-like `signal` (SIGILL=4, SIGTRAP=5,
+  SIGBUS=7, SIGSEGV=11), `pc`, and optional `address`. `status: "deadlock"` means every live
+  guest task is blocked with no possible wakeup or pending deliverable signal; `exitCode` is
+  `null` and `fault` is absent.
 
 ### Runtime compatibility
 
@@ -99,6 +104,7 @@ closed sandbox throws `DinoeError`. `replaceStdin`/`fork` after close also throw
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md`. Defaults: 64 MiB guest pages, 4 MiB
-captured stdout+stderr, 16 MiB filesystem, 8 MiB per file, 4,096 filesystem entries, 10,000,000
+`docs/superpowers/specs/2026-12-23-dinoe-design.md`. Defaults: 64 MiB guest pages across all
+address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file, 4,096
+filesystem entries, 64 guest processes, 64 live pipes (64 KiB buffer each), and 10,000,000
 steps per `run()` call.

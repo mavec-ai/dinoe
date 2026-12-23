@@ -11,10 +11,20 @@ pub enum Errno {
     Perm = 1,
     /// No such file or directory.
     NoEnt = 2,
+    /// No such process.
+    Srch = 3,
+    /// Interrupted system call.
+    Intr = 4,
     /// I/O error.
     Io = 5,
+    /// Argument list too long.
+    Big = 7,
+    /// Exec format error.
+    NoExec = 8,
     /// Bad file descriptor.
     BadF = 9,
+    /// No child processes.
+    Child = 10,
     /// Resource temporarily unavailable.
     Again = 11,
     /// Out of memory.
@@ -47,6 +57,8 @@ pub enum Errno {
     SPipe = 29,
     /// Read-only file system.
     Rofs = 30,
+    /// Broken pipe.
+    Pipe = 32,
     /// Result too large / domain error.
     Range = 34,
     /// File name too long.
@@ -80,8 +92,13 @@ impl Errno {
         let errno = match code {
             1 => Self::Perm,
             2 => Self::NoEnt,
+            3 => Self::Srch,
+            4 => Self::Intr,
             5 => Self::Io,
+            7 => Self::Big,
+            8 => Self::NoExec,
             9 => Self::BadF,
+            10 => Self::Child,
             11 => Self::Again,
             12 => Self::NoMem,
             13 => Self::Acces,
@@ -98,6 +115,7 @@ impl Errno {
             28 => Self::NoSpc,
             29 => Self::SPipe,
             30 => Self::Rofs,
+            32 => Self::Pipe,
             34 => Self::Range,
             36 => Self::NameTooLong,
             38 => Self::NoSys,
@@ -116,8 +134,13 @@ impl Errno {
         match self {
             Self::Perm => "EPERM",
             Self::NoEnt => "ENOENT",
+            Self::Srch => "ESRCH",
+            Self::Intr => "EINTR",
             Self::Io => "EIO",
+            Self::Big => "E2BIG",
+            Self::NoExec => "ENOEXEC",
             Self::BadF => "EBADF",
+            Self::Child => "ECHILD",
             Self::Again => "EAGAIN",
             Self::NoMem => "ENOMEM",
             Self::Acces => "EACCES",
@@ -134,6 +157,7 @@ impl Errno {
             Self::NoSpc => "ENOSPC",
             Self::SPipe => "ESPIPE",
             Self::Rofs => "EROFS",
+            Self::Pipe => "EPIPE",
             Self::Range => "ERANGE",
             Self::NameTooLong => "ENAMETOOLONG",
             Self::NoSys => "ENOSYS",

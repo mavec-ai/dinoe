@@ -1,5 +1,5 @@
 use dinoe_abi::PAGE_SIZE;
-use dinoe_elf::{ElfError, StackSpec, load_elf, setup_stack};
+use dinoe_elf::{ElfError, StackSpec, load_elf, load_elf_bounded, setup_stack};
 use dinoe_mem::GuestMemory;
 
 const BASE: u64 = 0x1_0000;
@@ -73,6 +73,31 @@ fn loads_an_executable_segment_with_rx_permissions_and_zeroed_bss() {
         Err(dinoe_mem::MemError::Permission(BASE))
     );
     assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x1111_1111);
+}
+
+#[test]
+fn bounded_loader_rejects_oversized_images_before_mapping_anything() {
+    let elf = valid_elf();
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        load_elf_bounded(&mut mem, &elf, 0),
+        Err(ElfError::ImageTooLarge)
+    ));
+    assert_eq!(mem.page_count(), 0);
+    let loaded = load_elf_bounded(&mut mem, &elf, 1).unwrap();
+    assert_eq!(loaded.entry, BASE);
+    assert_eq!(mem.page_count(), 1);
+
+    // A tiny file declaring a huge BSS must be rejected from header-derived
+    // page counts rather than allocating the declared memory.
+    let mut huge = valid_elf();
+    put_u64(&mut huge, 64 + 40, 1u64 << 40); // p_memsz
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        load_elf_bounded(&mut mem, &huge, 16),
+        Err(ElfError::ImageTooLarge)
+    ));
+    assert_eq!(mem.page_count(), 0);
 }
 
 #[test]

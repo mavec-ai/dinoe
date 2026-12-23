@@ -136,14 +136,14 @@ checksum = "790eea4361631c5e7d22598ecd5723ff611904e3344ce8720784c93e3d83d40b"
 
 [[package]]
 name = "dinoe-abi"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "dinoe-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "clap",
@@ -154,7 +154,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-core"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -168,7 +168,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-cpu"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-elf"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -187,7 +187,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-kernel"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -198,7 +198,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-mem"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dinoe-abi",
  "serde",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-wasm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "dinoe-core",
 ]

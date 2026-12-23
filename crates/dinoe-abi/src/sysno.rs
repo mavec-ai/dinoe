@@ -166,6 +166,34 @@ pub enum Sysno {
     Setgroups = 159,
     /// `renameat2(2)` (`RENAME_NOREPLACE` only)
     Renameat2 = 276,
+    /// `clone(2)` (M2a: process fork with exit-signal flags; thread flags return `ENOSYS`)
+    Clone = 220,
+    /// `execve(2)`
+    Execve = 221,
+    /// `wait4(2)`
+    Wait4 = 260,
+    /// `pipe2(2)`
+    Pipe2 = 59,
+    /// `kill(2)`
+    Kill = 129,
+    /// `tkill(2)`
+    Tkill = 130,
+    /// `tgkill(2)`
+    Tgkill = 131,
+    /// `rt_sigreturn(2)`
+    RtSigreturn = 139,
+    /// `getpgid(2)`
+    Getpgid = 155,
+    /// `setpgid(2)`
+    Setpgid = 154,
+    /// `getsid(2)`
+    Getsid = 156,
+    /// `setsid(2)`
+    Setsid = 157,
+    /// `ppoll(2)` (poll over fds; timeout supported, sigmask must be NULL)
+    Ppoll = 73,
+    /// `rt_sigsuspend(2)`
+    RtSigsuspend = 133,
 }
 
 impl Sysno {
@@ -252,6 +280,20 @@ impl Sysno {
             158 => Some(Self::Getgroups),
             159 => Some(Self::Setgroups),
             276 => Some(Self::Renameat2),
+            220 => Some(Self::Clone),
+            221 => Some(Self::Execve),
+            260 => Some(Self::Wait4),
+            59 => Some(Self::Pipe2),
+            129 => Some(Self::Kill),
+            130 => Some(Self::Tkill),
+            131 => Some(Self::Tgkill),
+            139 => Some(Self::RtSigreturn),
+            155 => Some(Self::Getpgid),
+            154 => Some(Self::Setpgid),
+            156 => Some(Self::Getsid),
+            157 => Some(Self::Setsid),
+            73 => Some(Self::Ppoll),
+            133 => Some(Self::RtSigsuspend),
             _ => None,
         }
     }
@@ -344,6 +386,20 @@ impl Sysno {
             Self::Getgroups => "getgroups",
             Self::Setgroups => "setgroups",
             Self::Renameat2 => "renameat2",
+            Self::Clone => "clone",
+            Self::Execve => "execve",
+            Self::Wait4 => "wait4",
+            Self::Pipe2 => "pipe2",
+            Self::Kill => "kill",
+            Self::Tkill => "tkill",
+            Self::Tgkill => "tgkill",
+            Self::RtSigreturn => "rt_sigreturn",
+            Self::Getpgid => "getpgid",
+            Self::Setpgid => "setpgid",
+            Self::Getsid => "getsid",
+            Self::Setsid => "setsid",
+            Self::Ppoll => "ppoll",
+            Self::RtSigsuspend => "rt_sigsuspend",
         }
     }
 }

@@ -9,6 +9,18 @@ fn syscall_numbers_match_linux_asm_generic() {
     // Values from Linux include/uapi/asm-generic/unistd.h (AArch64 uses this table).
     let cases = [
         (Sysno::Openat, 56),
+        (Sysno::Pipe2, 59),
+        (Sysno::Kill, 129),
+        (Sysno::Tkill, 130),
+        (Sysno::Tgkill, 131),
+        (Sysno::RtSigreturn, 139),
+        (Sysno::Setpgid, 154),
+        (Sysno::Getpgid, 155),
+        (Sysno::Getsid, 156),
+        (Sysno::Setsid, 157),
+        (Sysno::Clone, 220),
+        (Sysno::Execve, 221),
+        (Sysno::Wait4, 260),
         (Sysno::Close, 57),
         (Sysno::Lseek, 62),
         (Sysno::Read, 63),
@@ -40,20 +52,23 @@ fn syscall_numbers_match_linux_asm_generic() {
         assert_eq!(sysno.as_u64(), expected, "{sysno:?}");
         assert_eq!(Sysno::from_u64(expected), Some(sysno), "{expected}");
     }
-    assert_eq!(
-        Sysno::from_u64(221),
-        None,
-        "execve is outside the implemented single-task surface"
-    );
     assert_eq!(Sysno::from_u64(0), None);
+    assert_eq!(Sysno::from_u64(98), None, "futex is M2b");
     assert_eq!(Sysno::Openat.name(), "openat");
+    assert_eq!(Sysno::Clone.name(), "clone");
+    assert_eq!(Sysno::Wait4.name(), "wait4");
 }
 
 #[test]
 fn errno_values_and_negative_encoding_match_linux() {
     assert_eq!(Errno::Perm as i32, 1);
     assert_eq!(Errno::NoEnt as i32, 2);
+    assert_eq!(Errno::Srch as i32, 3);
+    assert_eq!(Errno::Intr as i32, 4);
+    assert_eq!(Errno::Big as i32, 7);
+    assert_eq!(Errno::NoExec as i32, 8);
     assert_eq!(Errno::BadF as i32, 9);
+    assert_eq!(Errno::Child as i32, 10);
     assert_eq!(Errno::NoMem as i32, 12);
     assert_eq!(Errno::Acces as i32, 13);
     assert_eq!(Errno::Fault as i32, 14);
@@ -62,6 +77,7 @@ fn errno_values_and_negative_encoding_match_linux() {
     assert_eq!(Errno::IsDir as i32, 21);
     assert_eq!(Errno::Inval as i32, 22);
     assert_eq!(Errno::NoSpc as i32, 28);
+    assert_eq!(Errno::Pipe as i32, 32);
     assert_eq!(Errno::Range as i32, 34);
     assert_eq!(Errno::NameTooLong as i32, 36);
     assert_eq!(Errno::NoSys as i32, 38);

@@ -11,7 +11,7 @@ import { WASM_BASE64 } from "./wasm.generated";
 const EXPECTED_ABI = 1;
 
 /** Status returned by `Sandbox.run()`. */
-export type RunStatus = "exited" | "step_limit" | "fault";
+export type RunStatus = "exited" | "step_limit" | "fault" | "deadlock";
 
 /** Fault categories reported by the interpreter/kernel. */
 export type FaultKind =
@@ -438,7 +438,11 @@ export class Sandbox {
         message === "" ? `sandbox run failed (code ${statusCode})` : `sandbox run failed: ${message}`,
       );
     }
-    const status: RunStatus = statusCode === 0 ? "exited" : statusCode === 1 ? "step_limit" : "fault";
+    if (statusCode !== 0 && statusCode !== 1 && statusCode !== 2 && statusCode !== 3) {
+      throw new DinoeError(`engine returned unknown run status code ${statusCode}`);
+    }
+    const status: RunStatus =
+      statusCode === 0 ? "exited" : statusCode === 1 ? "step_limit" : statusCode === 2 ? "fault" : "deadlock";
     const stdout = this.#engine.readBuffer(
       handle,
       (h) => ex.dinoe_sandbox_stdout_len(h),

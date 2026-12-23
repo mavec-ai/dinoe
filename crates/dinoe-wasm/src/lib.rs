@@ -41,6 +41,7 @@ const ERR_NULL_POINTER: i32 = -4;
 const STATUS_EXITED: i32 = 0;
 const STATUS_STEP_LIMIT: i32 = 1;
 const STATUS_FAULT: i32 = 2;
+const STATUS_DEADLOCK: i32 = 3;
 
 #[derive(Default)]
 struct BuildSpec {
@@ -455,6 +456,7 @@ pub extern "C" fn dinoe_sandbox_run(handle: u32) -> i32 {
             RunStatus::Exited(_) => STATUS_EXITED,
             RunStatus::StepLimit => STATUS_STEP_LIMIT,
             RunStatus::Fault(_) => STATUS_FAULT,
+            RunStatus::Deadlock => STATUS_DEADLOCK,
         }
     })
 }
