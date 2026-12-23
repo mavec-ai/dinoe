@@ -1,0 +1,658 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use dinoe_control::{
+    ControlError, ExecOptions, HostTree, MANIFEST_FILE, NameKind, SANDBOXES_DIR, SNAPSHOTS_DIR,
+    SandboxStore, build_image, collect_rootfs, validate_name,
+};
+use dinoe_core::{FilesystemImage, Limits, RunStatus};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "dinoe-control-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../guest/fixtures")
+        .join(format!("{name}.elf"));
+    fs::read(&path).unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()))
+}
+
+fn test_image() -> FilesystemImage {
+    let mut image = FilesystemImage::new();
+    image.add_dir("/bin").unwrap();
+    image.add_file("/bin/echo", &fixture("echo")).unwrap();
+    image.add_file("/bin/persist", &fixture("persist")).unwrap();
+    image.add_file("/bin/abi", &fixture("abi")).unwrap();
+    image.add_file("/bin/exit", &fixture("exit_code")).unwrap();
+    image.add_file("/bin/fault", &fixture("fault")).unwrap();
+    image.add_symlink("/bin/echo-link", "echo").unwrap();
+    image.add_file("/etc/motd", b"host-motd\n").unwrap();
+    image
+}
+
+fn simple_image() -> FilesystemImage {
+    let mut image = FilesystemImage::new();
+    image.add_file("/bin/echo", &fixture("echo")).unwrap();
+    image.add_file("/bin/persist", &fixture("persist")).unwrap();
+    image
+}
+
+fn stdout(result: &dinoe_core::RunResult) -> String {
+    String::from_utf8_lossy(&result.stdout).into_owned()
+}
+
+fn info_by_name<'a>(
+    infos: &'a [dinoe_control::SandboxInfo],
+    name: &str,
+) -> &'a dinoe_control::SandboxInfo {
+    infos
+        .iter()
+        .find(|info| info.name == name)
+        .unwrap_or_else(|| panic!("missing info for {name}"))
+}
+
+#[test]
+fn name_validation_is_strict_and_path_safe() {
+    for name in ["a", "worker-1", "a_b", "0", "a".repeat(64).as_str(), "1abc"] {
+        validate_name(NameKind::Sandbox, name).unwrap();
+        validate_name(NameKind::Snapshot, name).unwrap();
+    }
+    let invalid = [
+        String::new(),
+        ".".to_string(),
+        "..".to_string(),
+        "../x".to_string(),
+        "a/b".to_string(),
+        "a\\b".to_string(),
+        ".hidden".to_string(),
+        "-bad".to_string(),
+        "_bad".to_string(),
+        "UPPER".to_string(),
+        "with space".to_string(),
+        "snap.dot".to_string(),
+        "é".to_string(),
+        "a".repeat(65),
+    ];
+    for name in invalid {
+        assert!(
+            matches!(
+                validate_name(NameKind::Sandbox, &name),
+                Err(ControlError::InvalidName { .. })
+            ),
+            "expected invalid sandbox name {name:?}"
+        );
+        assert!(
+            matches!(
+                validate_name(NameKind::Snapshot, &name),
+                Err(ControlError::InvalidName { .. })
+            ),
+            "expected invalid snapshot name {name:?}"
+        );
+    }
+}
+
+#[test]
+fn create_exec_persistence_snapshots_forks_and_rm() {
+    let temp = TempDir::new("lifecycle");
+    let store = SandboxStore::new(&temp.path);
+    assert!(store.ls().unwrap().is_empty());
+
+    let info = store.create("dev", test_image(), 7).unwrap();
+    assert_eq!(info.name, "dev");
+    assert_eq!(info.seed, 7);
+    assert!(info.snapshots.is_empty());
+    let dir = temp.path.join(SANDBOXES_DIR).join("dev");
+    assert_eq!(
+        fs::read(dir.join(MANIFEST_FILE)).unwrap(),
+        b"{\"format\":1,\"name\":\"dev\",\"seed\":\"7\"}"
+    );
+    assert!(dir.join("fs.dinoefs").is_file());
+    assert!(dir.join(SNAPSHOTS_DIR).is_dir());
+    assert!(matches!(
+        store.create("dev", test_image(), 8),
+        Err(ControlError::AlreadyExists(_))
+    ));
+    let mut too_many = FilesystemImage::new();
+    for i in 0..=Limits::default().max_files {
+        too_many.add_file(&format!("/f{i}"), b"").unwrap();
+    }
+    assert!(matches!(
+        store.create("too-big", too_many, 0),
+        Err(ControlError::LimitExceeded(_))
+    ));
+    assert!(!temp.path.join(SANDBOXES_DIR).join("too-big").exists());
+
+    let listed = store.ls().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "dev");
+    assert_eq!(listed[0].seed, 7);
+    assert!(listed[0].snapshots.is_empty());
+
+    // Basic exec + stdin + symlink program resolution.
+    let echo = store
+        .exec(
+            "dev",
+            "/bin/echo",
+            &ExecOptions {
+                stdin: b"hi\n".to_vec(),
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(echo.status, RunStatus::Exited(0));
+    assert_eq!(echo.stdout, b"echo:hi\n");
+    assert!(echo.stderr.is_empty());
+    assert!(echo.unsupported_syscalls.is_empty());
+
+    let echo_link = store
+        .exec(
+            "dev",
+            "/bin/echo-link",
+            &ExecOptions {
+                stdin: b"via-link\n".to_vec(),
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(echo_link.status, RunStatus::Exited(0));
+    assert_eq!(echo_link.stdout, b"echo:via-link\n");
+
+    // Filesystem writes persist across exec calls.
+    let first = store
+        .exec("dev", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(first.status, RunStatus::Exited(0));
+    assert_eq!(stdout(&first), "count=0\n");
+    let second = store
+        .exec("dev", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(stdout(&second), "count=1\n");
+
+    // Args/env/programName/seed work through the control plane.
+    let abi = store
+        .exec(
+            "dev",
+            "/bin/abi",
+            &ExecOptions {
+                args: vec!["--arg".to_string()],
+                env: vec![("DINOE_TEST".to_string(), "yes".to_string())],
+                stdin: b"abcde".to_vec(),
+                seed: Some(9),
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(abi.status, RunStatus::Exited(0), "{}", stdout(&abi));
+    let abi_out = stdout(&abi);
+    assert!(abi_out.contains("argv0=/bin/abi\n"), "{abi_out}");
+    assert!(abi_out.contains("argv1=--arg\n"), "{abi_out}");
+    assert!(abi_out.contains("env=DINOE_TEST=yes\n"), "{abi_out}");
+    assert!(abi_out.contains("motd=host-motd\n"), "{abi_out}");
+
+    // Guest nonzero exit and fault are data; state remains usable.
+    let exit = store
+        .exec(
+            "dev",
+            "/bin/exit",
+            &ExecOptions {
+                args: vec!["300".to_string()],
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(exit.status, RunStatus::Exited(44));
+    assert_eq!(exit.stdout, b"bye\n");
+    assert_eq!(exit.stderr, b"err\n");
+    let fault = store
+        .exec(
+            "dev",
+            "/bin/fault",
+            &ExecOptions {
+                args: vec!["ill".to_string()],
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(fault.status, RunStatus::Fault(_)));
+
+    // Writes made before step-limit/fault stops are persisted.
+    let spin = store
+        .exec(
+            "dev",
+            "/bin/persist",
+            &ExecOptions {
+                args: vec!["spin".to_string()],
+                max_steps: 2_000,
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(spin.status, RunStatus::StepLimit);
+    assert_eq!(stdout(&spin), "count=2\n");
+    let fault_write = store
+        .exec(
+            "dev",
+            "/bin/persist",
+            &ExecOptions {
+                args: vec!["fault".to_string()],
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert!(matches!(fault_write.status, RunStatus::Fault(_)));
+    assert_eq!(stdout(&fault_write), "count=3\n");
+
+    // Missing program leaves the stored image unchanged.
+    assert!(matches!(
+        store.exec("dev", "/no/such/program", &ExecOptions::default()),
+        Err(ControlError::ProgramNotFound { .. })
+    ));
+    let after_missing = store
+        .exec("dev", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(stdout(&after_missing), "count=4\n");
+
+    // Snapshot after count file reaches 5; snapshot is immutable and forkable.
+    let snap = store.snap("dev", "clean").unwrap();
+    assert_eq!(snap.snapshots, vec!["clean".to_string()]);
+    assert!(matches!(
+        store.snap("dev", "clean"),
+        Err(ControlError::SnapshotExists { .. })
+    ));
+    assert!(matches!(
+        store.snap("dev", "Bad.Snapshot"),
+        Err(ControlError::InvalidName { .. })
+    ));
+    assert_eq!(store.snapshots("dev").unwrap(), vec!["clean".to_string()]);
+
+    let current = store
+        .exec("dev", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(stdout(&current), "count=5\n");
+
+    let copy = store.fork("dev", "copy", Some("clean")).unwrap();
+    assert_eq!(copy.name, "copy");
+    assert_eq!(copy.seed, 7);
+    assert!(copy.snapshots.is_empty());
+    let copy_first = store
+        .exec("copy", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(stdout(&copy_first), "count=5\n");
+    let copy_second = store
+        .exec("copy", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(stdout(&copy_second), "count=6\n");
+
+    // Dev branch is independent (it had count=6 after snapshot).
+    let dev_after = store
+        .exec("dev", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(stdout(&dev_after), "count=6\n");
+
+    // Fork current state (no snapshot) and duplicate/missing errors.
+    let copy2 = store.fork("dev", "copy2", None).unwrap();
+    assert!(copy2.snapshots.is_empty());
+    let copy2_first = store
+        .exec("copy2", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(stdout(&copy2_first), "count=7\n");
+    assert!(matches!(
+        store.fork("dev", "copy", None),
+        Err(ControlError::AlreadyExists(_))
+    ));
+    assert!(matches!(
+        store.fork("dev", "copy3", Some("missing")),
+        Err(ControlError::SnapshotNotFound { .. })
+    ));
+    assert!(matches!(
+        store.fork("missing", "copy3", None),
+        Err(ControlError::NotFound(_))
+    ));
+    assert!(matches!(
+        store.fork("dev", "Bad Name", None),
+        Err(ControlError::InvalidName { .. })
+    ));
+
+    let listed = store.ls().unwrap();
+    assert_eq!(
+        listed.iter().map(|i| i.name.as_str()).collect::<Vec<_>>(),
+        vec!["copy", "copy2", "dev"]
+    );
+    assert_eq!(info_by_name(&listed, "dev").snapshots, vec!["clean"]);
+    assert!(info_by_name(&listed, "copy").snapshots.is_empty());
+
+    store.rm("copy2").unwrap();
+    assert!(matches!(store.rm("copy2"), Err(ControlError::NotFound(_))));
+    store.rm("dev").unwrap();
+    assert!(!temp.path.join(SANDBOXES_DIR).join("dev").exists());
+    let listed = store.ls().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].name, "copy");
+    assert!(matches!(store.ls().unwrap()[0].seed, 7));
+}
+
+#[test]
+fn exec_with_small_step_limit_keeps_store_valid() {
+    let temp = TempDir::new("limits");
+    let store = SandboxStore::new(&temp.path);
+    store.create("dev", test_image(), 0).unwrap();
+    let result = store
+        .exec(
+            "dev",
+            "/bin/persist",
+            &ExecOptions {
+                max_steps: 20,
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    // 20 instructions are not enough to finish the program; the filesystem
+    // write may or may not have happened yet, but the store stays valid.
+    assert_eq!(result.status, RunStatus::StepLimit);
+    let next = store
+        .exec("dev", "/bin/persist", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(next.status, RunStatus::Exited(0));
+}
+
+#[cfg(unix)]
+#[test]
+fn rootfs_collection_is_bounded_and_symlinks_are_not_followed() {
+    let temp = TempDir::new("rootfs");
+    let root = temp.path.join("root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("var/empty")).unwrap();
+    fs::write(root.join("bin/echo"), fixture("echo")).unwrap();
+    fs::write(root.join("etc/motd"), b"host-motd\n").unwrap();
+    std::os::unix::fs::symlink("motd", root.join("etc/link")).unwrap();
+    std::os::unix::fs::symlink("/etc/motd", root.join("etc/abs-link")).unwrap();
+    std::os::unix::fs::symlink("/etc", root.join("etc-dir-link")).unwrap();
+
+    let limits = Limits::default();
+    let tree = collect_rootfs(&root, &limits).unwrap();
+    assert_eq!(
+        tree.files
+            .iter()
+            .map(|(path, _)| path.as_str())
+            .collect::<Vec<_>>(),
+        vec!["/bin/echo", "/etc/motd"]
+    );
+    assert_eq!(
+        tree.symlinks,
+        vec![
+            ("/etc/abs-link".to_string(), "/etc/motd".to_string()),
+            ("/etc/link".to_string(), "motd".to_string()),
+            ("/etc-dir-link".to_string(), "/etc".to_string()),
+        ]
+    );
+    assert!(tree.dirs.contains(&"/var/empty".to_string()));
+
+    let image = build_image(
+        Some(&tree),
+        &[("/etc/override".to_string(), b"extra".to_vec())],
+        &["/new-empty".to_string()],
+        &[("/etc/extra-link".to_string(), "motd".to_string())],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(image.read_file("/etc/link"), Some(b"host-motd\n".to_vec()));
+    assert_eq!(
+        image.read_file("/etc/abs-link"),
+        Some(b"host-motd\n".to_vec())
+    );
+    assert_eq!(image.read_file("/etc/override"), Some(b"extra".to_vec()));
+
+    // Extra files replace rootfs files when the same path is provided.
+    let mut root2 = root.clone();
+    root2.push("etc/motd");
+    let image2 = build_image(
+        Some(&tree),
+        &[("/etc/motd".to_string(), b"replaced\n".to_vec())],
+        &[],
+        &[],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(image2.read_file("/etc/motd"), Some(b"replaced\n".to_vec()));
+
+    // Limit enforcement happens before reading unbounded data.
+    let tiny_file = Limits {
+        max_file_bytes: 4,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        collect_rootfs(&root, &tiny_file),
+        Err(ControlError::LimitExceeded(_))
+    ));
+    let tiny_total = Limits {
+        max_fs_bytes: 4,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        collect_rootfs(&root, &tiny_total),
+        Err(ControlError::LimitExceeded(_))
+    ));
+    let tiny_entries = Limits {
+        max_files: 2,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        collect_rootfs(&root, &tiny_entries),
+        Err(ControlError::LimitExceeded(_))
+    ));
+
+    // Non-regular host entries are rejected.
+    let socket_dir = temp.path.join("socket-root");
+    fs::create_dir_all(&socket_dir).unwrap();
+    let _listener = std::os::unix::net::UnixListener::bind(socket_dir.join("sock")).unwrap();
+    assert!(matches!(
+        collect_rootfs(&socket_dir, &limits),
+        Err(ControlError::HostEntry { .. })
+    ));
+
+    // A file rootfs is rejected.
+    let file = temp.path.join("not-a-dir");
+    fs::write(&file, b"x").unwrap();
+    assert!(matches!(
+        collect_rootfs(&file, &limits),
+        Err(ControlError::HostEntry { .. })
+    ));
+    assert!(matches!(
+        collect_rootfs(&temp.path.join("missing"), &limits),
+        Err(ControlError::HostIo { .. })
+    ));
+
+    // Missing/extra build_image validation.
+    let tree = HostTree::default();
+    assert!(
+        build_image(
+            Some(&tree),
+            &[("/".to_string(), b"x".to_vec())],
+            &[],
+            &[],
+            &limits
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn corrupt_store_and_manifest_data_is_rejected_without_panics() {
+    let temp = TempDir::new("corrupt");
+    let store = SandboxStore::new(&temp.path);
+    store.create("dev", simple_image(), 42).unwrap();
+    let dir = temp.path.join(SANDBOXES_DIR).join("dev");
+    let meta_path = dir.join(MANIFEST_FILE);
+    let image_path = dir.join("fs.dinoefs");
+    let original_meta = fs::read(&meta_path).unwrap();
+    let original_image = fs::read(&image_path).unwrap();
+
+    // Manifest validation.
+    fs::write(&meta_path, b"not json").unwrap();
+    assert!(matches!(
+        store.exec("dev", "/bin/echo", &ExecOptions::default()),
+        Err(ControlError::InvalidManifest { .. })
+    ));
+    assert!(matches!(
+        store.ls(),
+        Err(ControlError::InvalidManifest { .. })
+    ));
+    let bad_cases: &[&[u8]] = &[
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\"}",
+        b"{\"format\":1,\"name\":\"other\",\"seed\":\"42\"}",
+        b"{\"format\":1,\"name\":\"dev\",\"seed\":\"042\"}",
+        b"{\"format\":1,\"name\":\"dev\",\"seed\":\"-1\"}",
+        b"{\"format\":1,\"name\":\"dev\",\"seed\":\"18446744073709551616\"}",
+        b"{\"format\":1,\"name\":\"dev\",\"seed\":\"abc\"}",
+        b"{\"format\":1,\"name\":\"dev\",\"seed\":\"42\",\"extra\":1}",
+        b"{\"format\":1,\"name\":\"dev\"}",
+        b"",
+    ];
+    for raw in bad_cases {
+        fs::write(&meta_path, raw).unwrap();
+        assert!(
+            matches!(
+                store.snapshots("dev"),
+                Err(ControlError::InvalidManifest { .. })
+            ),
+            "meta case {:?}",
+            String::from_utf8_lossy(raw)
+        );
+    }
+    fs::write(&meta_path, &original_meta).unwrap();
+    assert!(store.snapshots("dev").unwrap().is_empty());
+
+    // Corrupt image data.
+    let mut bad = original_image.clone();
+    let last = bad.len() - 1;
+    bad[last] ^= 0xff;
+    fs::write(&image_path, &bad).unwrap();
+    assert!(matches!(
+        store.exec("dev", "/bin/echo", &ExecOptions::default()),
+        Err(ControlError::CorruptImage { .. })
+    ));
+    assert!(matches!(
+        store.snap("dev", "s"),
+        Err(ControlError::CorruptImage { .. })
+    ));
+    fs::write(&image_path, &original_image[..10]).unwrap();
+    assert!(matches!(
+        store.snap("dev", "s"),
+        Err(ControlError::CorruptImage { .. })
+    ));
+    fs::write(&image_path, &original_image).unwrap();
+
+    // Missing fs/meta and non-directory entries.
+    fs::remove_file(&image_path).unwrap();
+    assert!(matches!(
+        store.exec("dev", "/bin/echo", &ExecOptions::default()),
+        Err(ControlError::CorruptImage { .. })
+    ));
+    fs::write(&image_path, &original_image).unwrap();
+    fs::remove_file(&meta_path).unwrap();
+    assert!(matches!(
+        store.ls(),
+        Err(ControlError::InvalidManifest { .. })
+    ));
+    fs::write(&meta_path, &original_meta).unwrap();
+
+    // Corrupt snapshot data.
+    store.snap("dev", "good").unwrap();
+    let snap_path = dir.join(SNAPSHOTS_DIR).join("good.dinoefs");
+    let mut snap = fs::read(&snap_path).unwrap();
+    let last = snap.len() - 1;
+    snap[last] ^= 0xff;
+    fs::write(&snap_path, snap).unwrap();
+    assert!(matches!(
+        store.fork("dev", "copy", Some("good")),
+        Err(ControlError::CorruptImage { .. })
+    ));
+
+    // Unexpected entries in store directories and temp files.
+    fs::create_dir_all(temp.path.join(SANDBOXES_DIR).join(".tmp-123")).unwrap();
+    let listed = store.ls().unwrap();
+    assert_eq!(listed.len(), 1);
+    fs::create_dir_all(temp.path.join(SANDBOXES_DIR).join("Bad Name")).unwrap();
+    assert!(matches!(store.ls(), Err(ControlError::CorruptStore(_))));
+    fs::remove_dir_all(temp.path.join(SANDBOXES_DIR).join("Bad Name")).unwrap();
+    fs::write(dir.join(SNAPSHOTS_DIR).join("unexpected.txt"), b"x").unwrap();
+    assert!(matches!(
+        store.snapshots("dev"),
+        Err(ControlError::CorruptStore(_))
+    ));
+    fs::remove_file(dir.join(SNAPSHOTS_DIR).join("unexpected.txt")).unwrap();
+    fs::remove_dir_all(temp.path.join(SANDBOXES_DIR).join(".tmp-123")).unwrap();
+
+    // Symlinked manifest/image are not regular files.
+    #[cfg(unix)]
+    {
+        let outside = temp.path.join("outside");
+        fs::write(&outside, &original_meta).unwrap();
+        fs::remove_file(&meta_path).unwrap();
+        std::os::unix::fs::symlink(&outside, &meta_path).unwrap();
+        assert!(matches!(
+            store.ls(),
+            Err(ControlError::InvalidManifest { .. })
+        ));
+        fs::remove_file(&meta_path).unwrap();
+        fs::write(&meta_path, &original_meta).unwrap();
+        let outside_img = temp.path.join("outside-img");
+        fs::write(&outside_img, &original_image).unwrap();
+        fs::remove_file(&image_path).unwrap();
+        std::os::unix::fs::symlink(&outside_img, &image_path).unwrap();
+        assert!(matches!(
+            store.exec("dev", "/bin/echo", &ExecOptions::default()),
+            Err(ControlError::CorruptImage { .. })
+        ));
+    }
+}
+
+#[test]
+fn store_sandboxes_dir_symlink_or_sandbox_symlink_is_not_followed() {
+    let temp = TempDir::new("dir-safety");
+    let store = SandboxStore::new(&temp.path);
+    store.create("real", simple_image(), 0).unwrap();
+    #[cfg(unix)]
+    {
+        let outside = TempDir::new("outside");
+        fs::create_dir_all(outside.path.join("victim")).unwrap();
+        let link = temp.path.join(SANDBOXES_DIR).join("link");
+        std::os::unix::fs::symlink(outside.path.join("victim"), &link).unwrap();
+        // ls sees the name but read_manifest/ls reject a symlink sandbox dir.
+        assert!(matches!(
+            store.ls(),
+            Err(ControlError::InvalidManifest { .. })
+        ));
+        assert!(matches!(
+            store.rm("link"),
+            Err(ControlError::CorruptStore(_))
+        ));
+        assert!(outside.path.join("victim").is_dir());
+    }
+    store.rm("real").unwrap();
+}
