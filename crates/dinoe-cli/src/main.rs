@@ -57,6 +57,8 @@ enum Command {
     Ls(LsArgs),
     /// Remove a named sandbox and its snapshots
     Rm(RmArgs),
+    /// Run the MCP stdio server for named sandboxes
+    Mcp,
 }
 
 #[derive(Debug, Parser)]
@@ -247,6 +249,7 @@ fn main() -> ExitCode {
         Command::Fork(args) => fork(args, store_dir.as_deref()),
         Command::Ls(args) => ls(args, store_dir.as_deref()),
         Command::Rm(args) => rm(args, store_dir.as_deref()),
+        Command::Mcp => mcp(store_dir.as_deref()),
     };
     match result {
         Ok(code) => ExitCode::from(code),
@@ -441,6 +444,14 @@ fn rm(args: RmArgs, cli_store: Option<&Path>) -> Result<u8, String> {
             removed: true,
         })?;
     }
+    Ok(0)
+}
+
+fn mcp(cli_store: Option<&Path>) -> Result<u8, String> {
+    let store = open_store(cli_store)?;
+    let stdin = io::stdin();
+    let stdout = io::stdout();
+    dinoe_mcp::serve_stdio(store, stdin.lock(), stdout.lock()).map_err(|err| err.to_string())?;
     Ok(0)
 }
 

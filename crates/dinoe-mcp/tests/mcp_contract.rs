@@ -1,0 +1,684 @@
+use std::fs;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use dinoe_control::SandboxStore;
+use dinoe_core::FilesystemImage;
+use dinoe_mcp::{McpServer, serve_stdio};
+use serde_json::{Value, json};
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(tag: &str) -> Self {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "dinoe-mcp-{tag}-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../guest/fixtures")
+        .join(format!("{name}.elf"));
+    fs::read(&path).unwrap_or_else(|err| panic!("cannot read {}: {err}", path.display()))
+}
+
+fn test_image() -> FilesystemImage {
+    let mut image = FilesystemImage::new();
+    image.add_dir("/bin").unwrap();
+    image.add_file("/bin/echo", &fixture("echo")).unwrap();
+    image.add_file("/bin/persist", &fixture("persist")).unwrap();
+    image.add_file("/bin/abi", &fixture("abi")).unwrap();
+    image.add_file("/bin/fail", &fixture("exit_code")).unwrap();
+    image.add_file("/etc/motd", b"host-motd\n").unwrap();
+    image.add_symlink("/bin/echo-link", "echo").unwrap();
+    image
+}
+
+fn setup() -> (TempDir, SandboxStore, McpServer) {
+    let temp = TempDir::new("contract");
+    let store = SandboxStore::new(temp.path.join("store"));
+    store.create("dev", test_image(), 7).unwrap();
+    let server = McpServer::new(store.clone());
+    (temp, store, server)
+}
+
+fn send(server: &mut McpServer, message: Value) -> Option<Value> {
+    let line = serde_json::to_string(&message).unwrap();
+    let response = server.handle_line(&line)?;
+    assert!(!response.contains('\n'), "response must be one line");
+    Some(serde_json::from_str(&response).unwrap())
+}
+
+fn request(server: &mut McpServer, id: u64, method: &str, params: Value) -> Value {
+    let mut message = json!({"jsonrpc": "2.0", "id": id, "method": method});
+    if !params.is_null() {
+        message["params"] = params;
+    }
+    send(server, message).unwrap_or_else(|| panic!("expected response for {method}"))
+}
+
+fn legacy_initialize(server: &mut McpServer, version: &str) -> Value {
+    let response = request(
+        server,
+        1,
+        "initialize",
+        json!({
+            "protocolVersion": version,
+            "capabilities": {},
+            "clientInfo": {"name": "test", "version": "1.0"}
+        }),
+    );
+    // Notifications produce no response.
+    assert!(
+        send(
+            server,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        )
+        .is_none()
+    );
+    response
+}
+
+fn modern_meta() -> Value {
+    json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1.0"}
+    })
+}
+
+fn modern_params(mut params: Value) -> Value {
+    params["_meta"] = modern_meta();
+    params
+}
+
+fn modern_request(server: &mut McpServer, id: u64, method: &str, params: Value) -> Value {
+    request(server, id, method, modern_params(params))
+}
+
+fn tool_result_structured(response: &Value) -> Value {
+    assert_eq!(response["result"]["isError"], false, "response: {response}");
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .expect("text content");
+    let parsed: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(response["result"]["structuredContent"], parsed);
+    parsed
+}
+
+#[test]
+fn legacy_handshake_tools_errors_and_notifications() {
+    let (_temp, _store, mut server) = setup();
+
+    // Requests before initialization require modern _meta (and fail clearly).
+    let before = request(&mut server, 1, "tools/list", json!({}));
+    assert_eq!(before["error"]["code"], -32602);
+
+    // Legacy requests with the wrong handshake shape are rejected.
+    let bad_init = request(
+        &mut server,
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18"}),
+    );
+    assert_eq!(bad_init["error"]["code"], -32602);
+
+    let init = legacy_initialize(&mut server, "2025-06-18");
+    assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
+    assert_eq!(init["result"]["serverInfo"]["name"], "dinoe");
+    assert_eq!(init["result"]["serverInfo"]["version"], "0.5.0");
+    assert!(init["result"].get("resultType").is_none());
+
+    // The previous initialize failed, then succeeded; tools now work.
+    let list = request(&mut server, 2, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "sandbox_create",
+            "sandbox_exec",
+            "sandbox_fork",
+            "sandbox_ls",
+            "sandbox_rm",
+            "sandbox_snap"
+        ]
+    );
+    for tool in tools {
+        assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
+        assert_eq!(tool["inputSchema"]["type"], "object");
+    }
+    assert!(list["result"].get("resultType").is_none());
+    assert!(list["result"].get("ttlMs").is_none());
+
+    let ls = request(
+        &mut server,
+        3,
+        "tools/call",
+        json!({"name": "sandbox_ls", "arguments": {}}),
+    );
+    let ls_value = tool_result_structured(&ls);
+    assert_eq!(ls_value["sandboxes"][0]["name"], "dev");
+    assert_eq!(ls_value["sandboxes"][0]["seed"], "7");
+    assert!(ls["result"].get("resultType").is_none());
+
+    let exec = request(
+        &mut server,
+        4,
+        "tools/call",
+        json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "dev", "program": "/bin/echo", "stdin": "mcp\n"}
+        }),
+    );
+    let value = tool_result_structured(&exec);
+    assert_eq!(value["sandbox"], "dev");
+    assert_eq!(value["status"], "exited");
+    assert_eq!(value["exitCode"], 0);
+    assert_eq!(
+        BASE64.decode(value["stdout"].as_str().unwrap()).unwrap(),
+        b"echo:mcp\n"
+    );
+    assert_eq!(value["stderr"], "");
+    assert_eq!(value["fault"], Value::Null);
+
+    let fault = request(
+        &mut server,
+        5,
+        "tools/call",
+        json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "dev", "program": "/bin/fail", "args": ["300"]}
+        }),
+    );
+    let value = tool_result_structured(&fault);
+    assert_eq!(value["status"], "exited");
+    assert_eq!(value["exitCode"], 44);
+    assert_eq!(
+        BASE64.decode(value["stderr"].as_str().unwrap()).unwrap(),
+        b"err\n"
+    );
+
+    // Ping and notifications.
+    let ping = request(&mut server, 6, "ping", json!({}));
+    assert_eq!(ping["result"], json!({}));
+    assert!(
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "method": "notifications/cancelled", "params": {"requestId": 1}})
+        )
+        .is_none()
+    );
+    assert!(
+        send(
+            &mut server,
+            json!({"jsonrpc": "2.0", "method": "notifications/unknown"})
+        )
+        .is_none()
+    );
+
+    // Protocol errors vs tool execution errors.
+    let unknown_method = request(&mut server, 7, "resources/list", modern_params(json!({})));
+    assert_eq!(unknown_method["error"]["code"], -32601);
+    let unknown_tool = request(
+        &mut server,
+        8,
+        "tools/call",
+        modern_params(json!({"name": "nope", "arguments": {}})),
+    );
+    assert_eq!(unknown_tool["error"]["code"], -32602);
+    assert_eq!(unknown_tool["error"]["message"], "Unknown tool: nope");
+    let invalid_args = request(
+        &mut server,
+        9,
+        "tools/call",
+        json!({"name": "sandbox_exec", "arguments": {"name": "dev"}}),
+    );
+    assert_eq!(invalid_args["result"]["isError"], true);
+    assert!(
+        invalid_args["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid arguments")
+    );
+    assert!(invalid_args["result"].get("structuredContent").is_none());
+    let missing_name = request(&mut server, 10, "tools/call", json!({"arguments": {}}));
+    assert_eq!(missing_name["error"]["code"], -32602);
+    let bad_args_type = request(
+        &mut server,
+        11,
+        "tools/call",
+        json!({"name": "sandbox_ls", "arguments": []}),
+    );
+    assert_eq!(bad_args_type["error"]["code"], -32602);
+
+    // Parse/invalid request handling and legacy version negotiation.
+    let parse = server.handle_line("not json").unwrap();
+    let parse: Value = serde_json::from_str(&parse).unwrap();
+    assert_eq!(parse["error"]["code"], -32700);
+    assert_eq!(parse["id"], Value::Null);
+    let invalid = send(&mut server, json!({"id": 12, "method": "ping"})).unwrap();
+    assert_eq!(invalid["error"]["code"], -32600);
+
+    let mut fresh = McpServer::new(_store.clone());
+    let init_newer = legacy_initialize(&mut fresh, "2025-11-25");
+    assert_eq!(init_newer["result"]["protocolVersion"], "2025-11-25");
+    let mut fresh2 = McpServer::new(_store.clone());
+    let init_other = legacy_initialize(&mut fresh2, "1999-01-01");
+    assert_eq!(init_other["result"]["protocolVersion"], "2025-11-25");
+}
+
+#[test]
+fn modern_discover_tools_lifecycle_and_validation() {
+    let (_temp, _store, mut server) = setup();
+
+    // Modern works without any legacy initialize handshake.
+    let discover = modern_request(&mut server, 1, "server/discover", json!({}));
+    assert_eq!(discover["result"]["resultType"], "complete");
+    assert_eq!(
+        discover["result"]["supportedVersions"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(discover["result"]["capabilities"]["tools"], json!({}));
+    assert_eq!(
+        discover["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "dinoe"
+    );
+    assert_eq!(discover["result"]["ttlMs"], 60000);
+    assert_eq!(discover["result"]["cacheScope"], "public");
+
+    let list = modern_request(&mut server, 2, "tools/list", json!({}));
+    assert_eq!(list["result"]["resultType"], "complete");
+    assert_eq!(list["result"]["ttlMs"], 60000);
+    assert_eq!(list["result"]["cacheScope"], "public");
+    assert_eq!(
+        list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
+        "0.5.0"
+    );
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "sandbox_create",
+            "sandbox_exec",
+            "sandbox_fork",
+            "sandbox_ls",
+            "sandbox_rm",
+            "sandbox_snap"
+        ]
+    );
+    // Deterministic list order across repeated calls.
+    let list_again = modern_request(&mut server, 3, "tools/list", json!({}));
+    assert_eq!(list["result"]["tools"], list_again["result"]["tools"]);
+
+    // Create a sandbox using only inline files (base64 ELF + UTF-8 text), dirs and symlinks.
+    let create = modern_request(
+        &mut server,
+        4,
+        "tools/call",
+        json!({
+            "name": "sandbox_create",
+            "arguments": {
+                "name": "agent",
+                "seed": "42",
+                "dirs": ["/var/empty"],
+                "files": [
+                    {"path": "/bin/echo", "content": BASE64.encode(fixture("echo")), "encoding": "base64"},
+                    {"path": "/bin/persist", "content": BASE64.encode(fixture("persist")), "encoding": "base64"},
+                    {"path": "/etc/msg", "content": "hello"}
+                ],
+                "symlinks": [{"path": "/bin/e", "target": "echo"}]
+            }
+        }),
+    );
+    let created = tool_result_structured(&create);
+    assert_eq!(create["result"]["resultType"], "complete");
+    assert_eq!(
+        create["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+        "dinoe"
+    );
+    assert_eq!(created["name"], "agent");
+    assert_eq!(created["seed"], "42");
+    assert_eq!(created["snapshots"], json!([]));
+
+    let exec = modern_request(
+        &mut server,
+        5,
+        "tools/call",
+        json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "agent", "program": "/bin/e", "stdin": "agent\n"}
+        }),
+    );
+    let value = tool_result_structured(&exec);
+    assert_eq!(
+        BASE64.decode(value["stdout"].as_str().unwrap()).unwrap(),
+        b"echo:agent\n"
+    );
+
+    let p0 = modern_request(
+        &mut server,
+        6,
+        "tools/call",
+        json!({"name": "sandbox_exec", "arguments": {"name": "agent", "program": "/bin/persist"}}),
+    );
+    assert_eq!(
+        BASE64
+            .decode(tool_result_structured(&p0)["stdout"].as_str().unwrap())
+            .unwrap(),
+        b"count=0\n"
+    );
+    let p1 = modern_request(
+        &mut server,
+        7,
+        "tools/call",
+        json!({"name": "sandbox_exec", "arguments": {"name": "agent", "program": "/bin/persist"}}),
+    );
+    assert_eq!(
+        BASE64
+            .decode(tool_result_structured(&p1)["stdout"].as_str().unwrap())
+            .unwrap(),
+        b"count=1\n"
+    );
+
+    let snap = modern_request(
+        &mut server,
+        8,
+        "tools/call",
+        json!({"name": "sandbox_snap", "arguments": {"name": "agent", "snapshot": "base"}}),
+    );
+    let snap_value = tool_result_structured(&snap);
+    assert_eq!(snap_value["snapshots"], json!(["base"]));
+
+    let fork = modern_request(
+        &mut server,
+        9,
+        "tools/call",
+        json!({"name": "sandbox_fork", "arguments": {"name": "agent", "into": "copy", "snapshot": "base"}}),
+    );
+    let fork_value = tool_result_structured(&fork);
+    assert_eq!(fork_value["name"], "copy");
+    assert_eq!(fork_value["seed"], "42");
+    assert_eq!(fork_value["snapshots"], json!([]));
+
+    let p2 = modern_request(
+        &mut server,
+        10,
+        "tools/call",
+        json!({"name": "sandbox_exec", "arguments": {"name": "agent", "program": "/bin/persist"}}),
+    );
+    assert_eq!(
+        BASE64
+            .decode(tool_result_structured(&p2)["stdout"].as_str().unwrap())
+            .unwrap(),
+        b"count=2\n"
+    );
+    let copy_first = modern_request(
+        &mut server,
+        11,
+        "tools/call",
+        json!({"name": "sandbox_exec", "arguments": {"name": "copy", "program": "/bin/persist"}}),
+    );
+    assert_eq!(
+        BASE64
+            .decode(
+                tool_result_structured(&copy_first)["stdout"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap(),
+        b"count=2\n"
+    );
+
+    let ls = modern_request(
+        &mut server,
+        12,
+        "tools/call",
+        json!({"name": "sandbox_ls", "arguments": {}}),
+    );
+    let ls_value = tool_result_structured(&ls);
+    assert_eq!(ls_value["sandboxes"].as_array().unwrap().len(), 3);
+    assert_eq!(ls_value["sandboxes"][0]["name"], "agent");
+    assert_eq!(ls_value["sandboxes"][0]["snapshots"], json!(["base"]));
+    assert_eq!(ls_value["sandboxes"][1]["name"], "copy");
+    assert_eq!(ls_value["sandboxes"][2]["name"], "dev");
+
+    let rm = modern_request(
+        &mut server,
+        13,
+        "tools/call",
+        json!({"name": "sandbox_rm", "arguments": {"name": "copy"}}),
+    );
+    assert_eq!(
+        tool_result_structured(&rm),
+        json!({"name": "copy", "removed": true})
+    );
+    let rm_again = modern_request(
+        &mut server,
+        14,
+        "tools/call",
+        json!({"name": "sandbox_rm", "arguments": {"name": "copy"}}),
+    );
+    assert_eq!(rm_again["result"]["isError"], true);
+    assert!(
+        rm_again["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not found")
+    );
+
+    // Tool input errors: bad base64/encoding, duplicate, invalid arguments.
+    let bad_base64 = modern_request(
+        &mut server,
+        15,
+        "tools/call",
+        json!({
+            "name": "sandbox_create",
+            "arguments": {"name": "bad64", "files": [{"path": "/x", "content": "!!not-base64!!", "encoding": "base64"}]}
+        }),
+    );
+    assert_eq!(bad_base64["result"]["isError"], true);
+    assert!(
+        bad_base64["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid base64")
+    );
+    let bad_encoding = modern_request(
+        &mut server,
+        16,
+        "tools/call",
+        json!({
+            "name": "sandbox_create",
+            "arguments": {"name": "badenc", "files": [{"path": "/x", "content": "x", "encoding": "hex"}]}
+        }),
+    );
+    assert_eq!(bad_encoding["result"]["isError"], true);
+    let duplicate = modern_request(
+        &mut server,
+        17,
+        "tools/call",
+        json!({"name": "sandbox_create", "arguments": {"name": "agent"}}),
+    );
+    assert_eq!(duplicate["result"]["isError"], true);
+    assert!(
+        duplicate["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("already exists")
+    );
+
+    // Modern protocol validation errors.
+    let missing_meta = request(&mut server, 18, "tools/list", json!({}));
+    assert_eq!(missing_meta["error"]["code"], -32602);
+    let missing_caps = request(
+        &mut server,
+        19,
+        "tools/list",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+    );
+    assert_eq!(missing_caps["error"]["code"], -32602);
+    let bad_version = request(
+        &mut server,
+        20,
+        "tools/list",
+        json!({"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "1900-01-01",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}),
+    );
+    assert_eq!(bad_version["error"]["code"], -32022);
+    assert_eq!(
+        bad_version["error"]["data"]["supported"],
+        json!(["2026-07-28"])
+    );
+    assert_eq!(bad_version["error"]["data"]["requested"], "1900-01-01");
+    let non_string_version = request(
+        &mut server,
+        21,
+        "tools/list",
+        json!({"_meta": {
+            "io.modelcontextprotocol/protocolVersion": 20260728,
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}),
+    );
+    assert_eq!(non_string_version["error"]["code"], -32602);
+    let bad_meta = request(&mut server, 22, "tools/list", json!({"_meta": "nope"}));
+    assert_eq!(bad_meta["error"]["code"], -32602);
+    let bad_params = request(&mut server, 23, "tools/list", json!(["nope"]));
+    assert_eq!(bad_params["error"]["code"], -32602);
+    let bad_arguments = modern_request(
+        &mut server,
+        24,
+        "tools/call",
+        json!({"name": "sandbox_ls", "arguments": "nope"}),
+    );
+    assert_eq!(bad_arguments["error"]["code"], -32602);
+    let unknown_modern_tool = modern_request(
+        &mut server,
+        25,
+        "tools/call",
+        json!({"name": "nope", "arguments": {}}),
+    );
+    assert_eq!(unknown_modern_tool["error"]["code"], -32602);
+    let discover_bad_version = request(
+        &mut server,
+        26,
+        "server/discover",
+        json!({"_meta": {
+            "io.modelcontextprotocol/protocolVersion": "1900-01-01",
+            "io.modelcontextprotocol/clientCapabilities": {}
+        }}),
+    );
+    assert_eq!(discover_bad_version["error"]["code"], -32022);
+}
+
+#[test]
+fn dual_era_server_can_serve_both_legacy_and_modern_clients() {
+    let (_temp, _store, mut server) = setup();
+    legacy_initialize(&mut server, "2025-06-18");
+    let legacy_list = request(&mut server, 2, "tools/list", json!({}));
+    assert!(legacy_list["result"].get("resultType").is_none());
+    assert_eq!(legacy_list["result"]["tools"].as_array().unwrap().len(), 6);
+    let modern_list = modern_request(&mut server, 3, "tools/list", json!({}));
+    assert_eq!(modern_list["result"]["resultType"], "complete");
+    assert_eq!(modern_list["result"]["ttlMs"], 60000);
+}
+
+#[test]
+fn serve_stdio_writes_only_newline_delimited_messages_and_exits_on_eof() {
+    let temp = TempDir::new("stdio");
+    let store = SandboxStore::new(temp.path.join("store"));
+    store.create("dev", test_image(), 7).unwrap();
+
+    let mut input = String::new();
+    input.push_str(
+        &serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "stdio", "version": "1"}
+            }
+        }))
+        .unwrap(),
+    );
+    input.push('\n');
+    input.push_str(
+        &serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized"
+        }))
+        .unwrap(),
+    );
+    input.push('\n');
+    input.push_str(
+        &serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {"name": "sandbox_ls", "arguments": {}}
+        }))
+        .unwrap(),
+    );
+    input.push('\n');
+    input.push_str("not json\n");
+    input.push_str(
+        &serde_json::to_string(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/list",
+            "params": {"_meta": modern_meta()}
+        }))
+        .unwrap(),
+    );
+    input.push('\n');
+
+    let mut output = Vec::new();
+    serve_stdio(store, Cursor::new(input.into_bytes()), &mut output).unwrap();
+    let text = String::from_utf8(output).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "notification produces no line: {text}");
+    for line in &lines {
+        assert!(!line.is_empty());
+        let value: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(value["jsonrpc"], "2.0");
+    }
+    assert_eq!(lines.iter().filter(|l| l.contains("\"error\"")).count(), 1);
+    let parse_error: Value = serde_json::from_str(lines[2]).unwrap();
+    assert_eq!(parse_error["error"]["code"], -32700);
+    let modern_list: Value = serde_json::from_str(lines[3]).unwrap();
+    assert_eq!(modern_list["result"]["resultType"], "complete");
+}

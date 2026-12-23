@@ -149,6 +149,7 @@ dependencies = [
  "clap",
  "dinoe-control",
  "dinoe-core",
+ "dinoe-mcp",
  "serde",
  "serde_json",
 ]
@@ -204,6 +205,18 @@ dependencies = [
  "dinoe-cpu",
  "dinoe-mem",
  "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "dinoe-mcp"
+version = "0.5.0"
+dependencies = [
+ "base64",
+ "dinoe-control",
+ "dinoe-core",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

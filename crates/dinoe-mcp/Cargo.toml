@@ -1,0 +1,17 @@
+[package]
+name = "dinoe-mcp"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Dual-era MCP stdio server exposing the Dinoe named-sandbox control plane."
+
+[dependencies]
+base64 = { workspace = true }
+dinoe-control = { workspace = true }
+dinoe-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }

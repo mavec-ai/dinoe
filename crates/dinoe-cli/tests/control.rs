@@ -389,3 +389,76 @@ fn help_lists_control_verbs_and_store_flag() {
         assert!(out.status.success(), "help failed for {verb}");
     }
 }
+
+#[test]
+fn mcp_stdio_server_smoke_via_cli() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let temp = TempDir::new("mcp");
+    let store = temp.path.join("store");
+    let root = make_rootfs(&temp);
+    let out = dinoe_with_store(
+        &store,
+        &["create", "dev", "--rootfs", root.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(["--store", store.to_str().unwrap(), "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn dinoe mcp");
+    let meta = serde_json::json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientCapabilities": {},
+        "io.modelcontextprotocol/clientInfo": {"name": "cli-test", "version": "1"}
+    });
+    let messages = [
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "server/discover",
+            "params": {"_meta": meta}
+        }),
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "sandbox_exec",
+                "arguments": {"name": "dev", "program": "/bin/echo", "stdin": "mcp-cli\n"},
+                "_meta": meta
+            }
+        }),
+    ];
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        for message in &messages {
+            writeln!(stdin, "{message}").unwrap();
+        }
+        drop(stdin);
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let text = stdout(&out);
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "stdout: {text}");
+    let discover: Value = serde_json::from_str(lines[0]).unwrap();
+    assert_eq!(discover["result"]["resultType"], "complete");
+    assert_eq!(discover["result"]["supportedVersions"][0], "2026-07-28");
+    let exec: Value = serde_json::from_str(lines[1]).unwrap();
+    assert_eq!(exec["result"]["isError"], false);
+    let structured = &exec["result"]["structuredContent"];
+    assert_eq!(structured["status"], "exited");
+    assert_eq!(structured["exitCode"], 0);
+    assert_eq!(
+        BASE64
+            .decode(structured["stdout"].as_str().unwrap())
+            .unwrap(),
+        b"echo:mcp-cli\n"
+    );
+}
