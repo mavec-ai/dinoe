@@ -190,10 +190,22 @@ pub enum Sysno {
     Getsid = 156,
     /// `setsid(2)`
     Setsid = 157,
-    /// `ppoll(2)` (poll over fds; timeout supported, sigmask must be NULL)
+    /// `ppoll(2)` (readiness, virtual-clock timeout and temporary sigmask)
     Ppoll = 73,
     /// `rt_sigsuspend(2)`
     RtSigsuspend = 133,
+    /// `eventfd2(2)`
+    Eventfd2 = 19,
+    /// `epoll_create1(2)`
+    EpollCreate1 = 20,
+    /// `epoll_ctl(2)`
+    EpollCtl = 21,
+    /// `epoll_pwait(2)`
+    EpollPwait = 22,
+    /// `futex(2)`
+    Futex = 98,
+    /// `epoll_pwait2(2)`
+    EpollPwait2 = 441,
 }
 
 impl Sysno {
@@ -294,6 +306,12 @@ impl Sysno {
             157 => Some(Self::Setsid),
             73 => Some(Self::Ppoll),
             133 => Some(Self::RtSigsuspend),
+            19 => Some(Self::Eventfd2),
+            20 => Some(Self::EpollCreate1),
+            21 => Some(Self::EpollCtl),
+            22 => Some(Self::EpollPwait),
+            98 => Some(Self::Futex),
+            441 => Some(Self::EpollPwait2),
             _ => None,
         }
     }
@@ -400,6 +418,12 @@ impl Sysno {
             Self::Setsid => "setsid",
             Self::Ppoll => "ppoll",
             Self::RtSigsuspend => "rt_sigsuspend",
+            Self::Eventfd2 => "eventfd2",
+            Self::EpollCreate1 => "epoll_create1",
+            Self::EpollCtl => "epoll_ctl",
+            Self::EpollPwait => "epoll_pwait",
+            Self::EpollPwait2 => "epoll_pwait2",
+            Self::Futex => "futex",
         }
     }
 }

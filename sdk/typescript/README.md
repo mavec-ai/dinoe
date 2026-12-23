@@ -4,14 +4,15 @@ Typed, zero-runtime-dependency SDK over the Dinoe WASM engine (ABI version 1). T
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M2a scope: AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, dynamic musl
-> binaries with a preloaded `PT_INTERP`, and `#!` scripts), guest processes via
-> `clone`/`fork`/`execve`/`wait4`/`exit`, blocking pipes, basic POSIX signals with AArch64
-> `rt_sigframe`/`rt_sigreturn`, `ppoll` readiness/timeouts, a deterministic round-robin
-> scheduler with `Deadlock` detection, FP/NEON/LSE execution, preloaded
-> files/dirs/symlinks, and file-backed private `mmap`. Threads (`CLONE_VM`), `futex`,
-> `epoll`/`eventfd`, networking/sockets, OCI images, and host filesystem access are not
-> implemented yet (see the repository README and design doc).
+> M2b1 scope: AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, dynamic musl
+> binaries with a preloaded `PT_INTERP`, and `#!` scripts), guest processes and threads via
+> `clone`/`fork`/`execve`/`wait4`/`exit`/`exit_group`, blocking pipes, `futex`, `eventfd2`,
+> `epoll_create1`/`epoll_ctl`/`epoll_pwait`/`epoll_pwait2`, `ppoll`, thread-aware POSIX
+> signals with AArch64 `rt_sigframe`/`rt_sigreturn`, a deterministic round-robin scheduler
+> with `Deadlock` detection, FP/NEON/LSE execution, preloaded files/dirs/symlinks, and
+> file-backed private `mmap`. Named persistent sandboxes/control protocol (M2b2),
+> networking/sockets, OCI images, and host filesystem access are not implemented yet (see
+> the repository README and design doc).
 
 ## Build and test
 
@@ -106,5 +107,6 @@ closed sandbox throws `DinoeError`. `replaceStdin`/`fork` after close also throw
 See the repository README (`Security model`, `Known gaps and deviations`) and
 `docs/superpowers/specs/2026-12-23-dinoe-design.md`. Defaults: 64 MiB guest pages across all
 address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file, 4,096
-filesystem entries, 64 guest processes, 64 live pipes (64 KiB buffer each), and 10,000,000
-steps per `run()` call.
+filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB buffer
+each), 64 eventfd objects, 64 epoll instances (1024 interests each), and 10,000,000 steps
+per `run()` call.

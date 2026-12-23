@@ -1,4 +1,5 @@
-//! Signal syscalls and AArch64 `rt_sigframe` delivery/restore.
+//! Signal syscalls and AArch64 `rt_sigframe` delivery/restore for processes and
+//! threads.
 //!
 //! The frame layout follows the Linux AArch64 UAPI facts: `siginfo_t` (128
 //! bytes), `ucontext_t` (4560 bytes, `uc_mcontext` at +176), `sigcontext`
@@ -10,8 +11,9 @@ use dinoe_cpu::CpuState;
 use dinoe_mem::GuestMemory;
 
 use crate::process::{
-    BlockReason, NSIG, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SIG_IGN, SIGKILL, SIGSEGV, SIGSTOP,
-    SignalAction, SignalDelivery, UNBLOCKABLE_MASK, default_fatal, default_ignored,
+    BlockReason, ExitStatus, NSIG, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SIG_DFL, SIG_IGN, SIGKILL,
+    SIGSEGV, SIGSTOP, SignalAction, SignalDelivery, UNBLOCKABLE_MASK, default_fatal,
+    default_ignored,
 };
 use crate::{Kernel, SyscallReply};
 
@@ -50,7 +52,8 @@ impl Kernel {
         if args[1] != 0 && (sig == SIGKILL || sig == SIGSTOP) {
             return Err(Errno::Inval);
         }
-        let old = self.active.signal.action(sig);
+        let tgid = self.active_tgid();
+        let old = self.active_process().action(sig);
         let new_action = if args[1] != 0 {
             let bytes = mem.read(args[1], 32).map_err(|_| Errno::Fault)?;
             let mut act = SignalAction::from_bytes(&bytes).ok_or(Errno::Fault)?;
@@ -64,7 +67,22 @@ impl Kernel {
                 .map_err(|_| Errno::Fault)?;
         }
         if let Some(act) = new_action {
-            self.active.signal.set_action(sig, act);
+            if let Some(process) = self.process_mut(tgid) {
+                process.set_action(sig, act);
+            }
+            let ignored =
+                act.handler == SIG_IGN || (act.handler == SIG_DFL && default_ignored(sig));
+            if ignored {
+                let bit = 1u64 << (sig - 1);
+                if let Some(process) = self.process_mut(tgid) {
+                    process.shared_pending &= !bit;
+                }
+                for thread in self.threads.values_mut() {
+                    if thread.tgid == tgid {
+                        thread.signal.pending &= !bit;
+                    }
+                }
+            }
         }
         Ok(0)
     }
@@ -87,18 +105,18 @@ impl Kernel {
         } else {
             None
         };
-        let old = self.active.signal.blocked;
+        let old = self.active_thread().signal.blocked;
         if args[2] != 0 {
             mem.write(args[2], &old.to_le_bytes())
                 .map_err(|_| Errno::Fault)?;
         }
         if let Some(set) = set {
             let new_mask = match how {
-                0 => old | set,  // SIG_BLOCK
-                1 => old & !set, // SIG_UNBLOCK
-                _ => set,        // SIG_SETMASK
+                0 => old | set,
+                1 => old & !set,
+                _ => set,
             };
-            self.active.signal.blocked = new_mask & !UNBLOCKABLE_MASK;
+            self.active_thread_mut().signal.blocked = new_mask & !UNBLOCKABLE_MASK;
         }
         Ok(0)
     }
@@ -109,10 +127,11 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<u64, Errno> {
         if args[1] != 0 {
+            let state = &self.active_thread().signal;
             let mut old = [0u8; 24];
-            old[0..8].copy_from_slice(&self.active.signal.altstack_sp.to_le_bytes());
-            old[8..12].copy_from_slice(&self.active.signal.altstack_flags.to_le_bytes());
-            old[16..24].copy_from_slice(&self.active.signal.altstack_size.to_le_bytes());
+            old[0..8].copy_from_slice(&state.altstack_sp.to_le_bytes());
+            old[8..12].copy_from_slice(&state.altstack_flags.to_le_bytes());
+            old[16..24].copy_from_slice(&state.altstack_size.to_le_bytes());
             mem.write(args[1], &old).map_err(|_| Errno::Fault)?;
         }
         if args[0] != 0 {
@@ -127,9 +146,10 @@ impl Kernel {
                 return Err(Errno::Inval);
             }
             if flags & SS_DISABLE != 0 {
-                self.active.signal.altstack_sp = 0;
-                self.active.signal.altstack_flags = SS_DISABLE;
-                self.active.signal.altstack_size = 0;
+                let state = &mut self.active_thread_mut().signal;
+                state.altstack_sp = 0;
+                state.altstack_flags = SS_DISABLE;
+                state.altstack_size = 0;
             } else {
                 if sp == 0 || size < MINSIGSTKSZ {
                     return Err(Errno::Inval);
@@ -137,9 +157,10 @@ impl Kernel {
                 if sp.checked_add(size).is_none() {
                     return Err(Errno::Inval);
                 }
-                self.active.signal.altstack_sp = sp;
-                self.active.signal.altstack_flags = flags;
-                self.active.signal.altstack_size = size;
+                let state = &mut self.active_thread_mut().signal;
+                state.altstack_sp = sp;
+                state.altstack_flags = flags;
+                state.altstack_size = size;
             }
         }
         Ok(0)
@@ -155,9 +176,9 @@ impl Kernel {
         }
         let raw = mem.read(args[0], 8).map_err(|_| Errno::Fault)?;
         let new_mask = u64::from_le_bytes(raw.try_into().unwrap_or([0; 8])) & !UNBLOCKABLE_MASK;
-        let old_mask = self.active.signal.blocked;
-        self.active.signal.blocked = new_mask;
-        self.active.blocked = Some(BlockReason::SignalSuspend { old_mask });
+        let old_mask = self.active_thread().signal.blocked;
+        self.active_thread_mut().signal.blocked = new_mask;
+        self.set_blocked_reason(BlockReason::SignalSuspend { old_mask });
         Ok(SyscallReply::Blocked)
     }
 
@@ -168,35 +189,34 @@ impl Kernel {
             return Err(Errno::Inval);
         }
         let sig8 = sig as u8;
-        let pids = self.pids();
-        let active_pid = self.active.pid;
-        let active_pgid = self.active.pgid;
-        let mut targets = Vec::new();
+        let active_tgid = self.active_tgid();
+        let active_pgid = self.active_process().pgid;
+        let mut targets: Vec<u64> = Vec::new();
         match raw_pid {
             p if p > 0 => {
-                if self.process(p as u64).is_some() {
-                    targets.push(p as u64);
+                if let Some(tgid) = self.process_id_for(p as u64) {
+                    targets.push(tgid);
                 }
             }
             0 => {
-                for pid in pids {
-                    if self.process(pid).is_some_and(|p| p.pgid == active_pgid) {
-                        targets.push(pid);
+                for process in self.processes.values() {
+                    if process.pgid == active_pgid {
+                        targets.push(process.pid);
                     }
                 }
             }
             -1 => {
-                for pid in pids {
-                    if pid != 1 && pid != active_pid {
-                        targets.push(pid);
+                for process in self.processes.values() {
+                    if process.pid != 1 && process.pid != active_tgid {
+                        targets.push(process.pid);
                     }
                 }
             }
             p => {
                 let pgid = p.unsigned_abs() as u64;
-                for pid in pids {
-                    if self.process(pid).is_some_and(|p| p.pgid == pgid) {
-                        targets.push(pid);
+                for process in self.processes.values() {
+                    if process.pgid == pgid {
+                        targets.push(process.pid);
                     }
                 }
             }
@@ -204,8 +224,8 @@ impl Kernel {
         if targets.is_empty() {
             return Err(Errno::Srch);
         }
-        for pid in targets {
-            let _ = self.raise_signal(pid, sig8);
+        for tgid in targets {
+            let _ = self.raise_signal(tgid, sig8);
         }
         Ok(0)
     }
@@ -219,7 +239,7 @@ impl Kernel {
         if sig > u64::from(NSIG) {
             return Err(Errno::Inval);
         }
-        self.raise_signal(raw_tid as u64, sig as u8)?;
+        self.raise_thread_signal(raw_tid as u64, sig as u8)?;
         Ok(0)
     }
 
@@ -230,10 +250,16 @@ impl Kernel {
         if sig > u64::from(NSIG) {
             return Err(Errno::Inval);
         }
-        if raw_tgid <= 0 || raw_tgid != raw_tid {
+        if raw_tgid <= 0 || raw_tid <= 0 {
             return Err(Errno::Srch);
         }
-        self.raise_signal(raw_tid as u64, sig as u8)?;
+        let Some(thread) = self.thread(raw_tid as u64) else {
+            return Err(Errno::Srch);
+        };
+        if thread.tgid != raw_tgid as u64 {
+            return Err(Errno::Srch);
+        }
+        self.raise_thread_signal(raw_tid as u64, sig as u8)?;
         Ok(0)
     }
 
@@ -242,13 +268,15 @@ impl Kernel {
         cpu: &mut CpuState,
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
+        let tid = self.active_tid;
+        let tgid = self.active_tgid();
         let sp = cpu.sp();
         if !sp.is_multiple_of(16) {
-            self.terminate_process(self.active.pid, SIGSEGV);
+            self.finalize_group_exit(tgid, ExitStatus::Signaled(SIGSEGV), Some(mem));
             return Ok(SyscallReply::Exited);
         }
         let Ok(frame) = mem.read(sp, FRAME_SIZE) else {
-            self.terminate_process(self.active.pid, SIGSEGV);
+            self.finalize_group_exit(tgid, ExitStatus::Signaled(SIGSEGV), Some(mem));
             return Ok(SyscallReply::Exited);
         };
         let uc = SIGINFO_SIZE;
@@ -280,7 +308,6 @@ impl Kernel {
         let mask = u64::from_le_bytes(frame[uc + 40..uc + 48].try_into().unwrap_or([0; 8]))
             & !UNBLOCKABLE_MASK;
 
-        // FPSIMD context record (optional but always generated by our frames).
         let fpsimd = mc + MC_RESERVED;
         let magic = u32::from_le_bytes(frame[fpsimd..fpsimd + 4].try_into().unwrap_or([0; 4]));
         let size = u32::from_le_bytes(frame[fpsimd + 4..fpsimd + 8].try_into().unwrap_or([0; 4]));
@@ -310,77 +337,115 @@ impl Kernel {
         cpu.set_sp(new_sp);
         cpu.set_pc(new_pc);
         cpu.set_nzcv((pstate as u32) & 0xf000_0000);
-        self.active.signal.blocked = mask;
+        let previous_block = if let Some(thread) = self.thread_mut(tid) {
+            thread.signal.blocked = mask;
+            thread.retry_syscall = false;
+            thread.retry_timed_out = false;
+            thread.futex_woken = false;
+            thread.blocked.take()
+        } else {
+            None
+        };
+        if let Some(reason) = previous_block {
+            self.release_block_ref(&reason);
+        }
         Ok(SyscallReply::Sigreturn)
     }
 
-    /// Deliver at most one pending deliverable signal to `pid`. If the task was
-    /// blocked in a syscall, the syscall is aborted with `-EINTR` before the
-    /// frame is built so the handler returns after the `svc`.
+    /// Deliver at most one pending deliverable signal to thread `tid`.
     pub fn deliver_pending_signal(
         &mut self,
-        pid: u64,
+        tid: u64,
         cpu: &mut CpuState,
         mem: &mut GuestMemory,
     ) -> SignalDelivery {
-        let Some(proc) = self.process(pid) else {
+        let Some(thread) = self.thread(tid) else {
             return SignalDelivery::None;
         };
-        if proc.is_zombie() {
+        let Some(process) = self.process(thread.tgid) else {
+            return SignalDelivery::None;
+        };
+        if process.is_zombie() {
             return SignalDelivery::None;
         }
-        let mask = proc.signal.deliverable_mask();
+        let mask = thread
+            .signal
+            .deliverable_mask_from(process.shared_pending, &process.actions);
         if mask == 0 {
             return SignalDelivery::None;
         }
         let sig = (mask.trailing_zeros() + 1) as u8;
-        let action = proc.signal.action(sig);
-        let suspend_old_mask = match proc.blocked.as_ref() {
+        let tgid = thread.tgid;
+        let action = process.action(sig);
+        let bin = 1u64 << (sig - 1);
+        let restore_old_mask = match thread.blocked.as_ref() {
             Some(BlockReason::SignalSuspend { old_mask }) => Some(*old_mask),
             Some(BlockReason::Poll {
+                old_mask: Some(mask),
+                ..
+            })
+            | Some(BlockReason::EpollWait {
                 old_mask: Some(mask),
                 ..
             }) => Some(*mask),
             _ => None,
         };
-        let old_blocked = suspend_old_mask.unwrap_or(proc.signal.blocked);
+        let old_blocked = restore_old_mask.unwrap_or(thread.signal.blocked);
         let old_altstack = (
-            proc.signal.altstack_sp,
-            proc.signal.altstack_flags,
-            proc.signal.altstack_size,
+            thread.signal.altstack_sp,
+            thread.signal.altstack_flags,
+            thread.signal.altstack_size,
         );
-        if let Some(proc) = self.process_mut(pid) {
-            proc.signal.pending &= !(1u64 << (sig - 1));
+        // Dequeue from the private pending set first, then shared pending.
+        let was_private = thread.signal.pending & bin != 0;
+        if was_private {
+            if let Some(thread) = self.thread_mut(tid) {
+                thread.signal.pending &= !bin;
+            }
+        } else if let Some(process) = self.process_mut(tgid) {
+            process.shared_pending &= !bin;
         }
         if sig == SIGKILL {
-            self.terminate_process(pid, sig);
+            self.finalize_group_exit(tgid, ExitStatus::Signaled(sig), Some(mem));
             return SignalDelivery::Terminated;
         }
-        let ignored = action.handler == SIG_IGN
-            || (action.handler == crate::process::SIG_DFL && default_ignored(sig));
+        let ignored =
+            action.handler == SIG_IGN || (action.handler == SIG_DFL && default_ignored(sig));
         if ignored {
             return SignalDelivery::Handled;
         }
-        if action.handler == crate::process::SIG_DFL {
+        if action.handler == SIG_DFL {
             if default_fatal(sig) {
-                self.terminate_process(pid, sig);
+                self.finalize_group_exit(tgid, ExitStatus::Signaled(sig), Some(mem));
                 return SignalDelivery::Terminated;
             }
             return SignalDelivery::Handled;
         }
 
-        // Interrupt a blocked syscall before saving the context.
-        let was_blocked = self.process(pid).is_some_and(|p| p.blocked.is_some());
+        let was_blocked = self
+            .thread(tid)
+            .is_some_and(|thread| thread.blocked.is_some());
         if was_blocked {
             cpu.set_syscall_return(Errno::Intr.return_value());
             cpu.advance_pc_after_syscall();
         }
-        if let Some(proc) = self.process_mut(pid) {
-            if let Some(restore) = suspend_old_mask {
-                proc.signal.blocked = restore;
+        let cleared_block = if let Some(thread) = self.thread_mut(tid) {
+            if let Some(mask) = restore_old_mask {
+                thread.signal.blocked = mask;
             }
-            proc.blocked = None;
-            proc.retry_syscall = false;
+            if was_blocked {
+                thread.retry_syscall = false;
+                thread.retry_timed_out = false;
+                thread.futex_woken = false;
+                thread.blocked.take()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(reason) = cleared_block {
+            self.release_block_ref(&reason);
         }
 
         let orig_sp = cpu.sp();
@@ -391,7 +456,6 @@ impl Kernel {
         let orig_x30 = cpu.reg(30);
         let pstate = u64::from(cpu.nzcv());
 
-        // Frame stack: altstack when requested and available, else current sp.
         let (alt_sp, alt_flags, alt_size) = old_altstack;
         let use_alt = action.flags & SA_ONSTACK != 0
             && alt_sp != 0
@@ -403,21 +467,17 @@ impl Kernel {
             orig_sp
         };
         let Some(frame_addr) = stack_top.checked_sub(FRAME_SIZE as u64).map(|v| v & !0xF) else {
-            self.terminate_process(pid, SIGSEGV);
+            self.finalize_group_exit(tgid, ExitStatus::Signaled(SIGSEGV), Some(mem));
             return SignalDelivery::Terminated;
         };
 
         let mut frame = vec![0u8; FRAME_SIZE];
-        // siginfo_t: si_signo, si_errno, si_code
         frame[0..4].copy_from_slice(&i32::from(sig).to_le_bytes());
-        // SI_USER = 0 (all signal sources are kernel/user generated here).
         frame[8..12].copy_from_slice(&0i32.to_le_bytes());
         let uc = SIGINFO_SIZE;
-        // ucontext: uc_stack reflects current altstack state.
         frame[uc + 16..uc + 24].copy_from_slice(&alt_sp.to_le_bytes());
         frame[uc + 24..uc + 28].copy_from_slice(&alt_flags.to_le_bytes());
         frame[uc + 32..uc + 40].copy_from_slice(&alt_size.to_le_bytes());
-        // uc_sigmask stores the mask before handler auto-blocking.
         frame[uc + 40..uc + 48].copy_from_slice(&old_blocked.to_le_bytes());
 
         let mc = uc + UC_CONTEXT;
@@ -451,23 +511,23 @@ impl Kernel {
         }
 
         if mem.write(frame_addr, &frame).is_err() {
-            self.terminate_process(pid, SIGSEGV);
+            self.finalize_group_exit(tgid, ExitStatus::Signaled(SIGSEGV), Some(mem));
             return SignalDelivery::Terminated;
         }
 
-        // Update the process signal mask and disposition.
-        if let Some(proc) = self.process_mut(pid) {
+        if let Some(thread) = self.thread_mut(tid) {
             let mut new_mask = old_blocked | action.mask;
             if action.flags & SA_NODEFER == 0 {
                 new_mask |= 1u64 << (sig - 1);
             }
-            proc.signal.blocked = new_mask & !UNBLOCKABLE_MASK;
-            if action.flags & SA_RESETHAND != 0 {
-                proc.signal.set_action(sig, SignalAction::default());
+            thread.signal.blocked = new_mask & !UNBLOCKABLE_MASK;
+        }
+        if action.flags & SA_RESETHAND != 0 {
+            if let Some(process) = self.process_mut(tgid) {
+                process.set_action(sig, SignalAction::default());
             }
         }
 
-        // Enter the handler.
         cpu.set_reg(0, u64::from(sig));
         cpu.set_reg(1, frame_addr);
         cpu.set_reg(2, frame_addr + SIGINFO_SIZE as u64);
@@ -477,45 +537,50 @@ impl Kernel {
         SignalDelivery::Handled
     }
 
-    /// Deliver a synchronous fault signal to a process. Returns true when the
-    /// process got a handler frame; false when it was terminated/default-fatal
-    /// (or no process).
+    /// Deliver a synchronous fault signal to thread `tid`. Returns true when
+    /// the thread got a handler frame; false when the thread group was
+    /// terminated (or missing).
     pub fn deliver_fault_signal(
         &mut self,
-        pid: u64,
+        tid: u64,
         sig: u8,
         cpu: &mut CpuState,
         mem: &mut GuestMemory,
     ) -> bool {
-        let Some(proc) = self.process(pid) else {
+        let Some(thread) = self.thread(tid) else {
             return false;
         };
-        let action = proc.signal.action(sig);
-        if action.handler > SIG_IGN && sig != SIGKILL && sig != SIGSTOP {
-            if let Some(proc) = self.process_mut(pid) {
-                proc.signal.queue(sig);
+        let tgid = thread.tgid;
+        let Some(process) = self.process(tgid) else {
+            return false;
+        };
+        if process.is_zombie() {
+            return false;
+        }
+        let action = process.action(sig);
+        let blocked = thread.signal.blocked & if sig == 0 { 0 } else { 1u64 << (sig - 1) };
+        if action.handler > SIG_IGN && sig != SIGKILL && sig != SIGSTOP && blocked == 0 {
+            if let Some(thread) = self.thread_mut(tid) {
+                thread.signal.queue(sig);
             }
-            if self.deliver_pending_signal(pid, cpu, mem) == SignalDelivery::Handled {
+            if self.deliver_pending_signal(tid, cpu, mem) == SignalDelivery::Handled {
                 return true;
             }
         }
-        // Default, ignored-synchronous, or un-deliverable (masked) faults are
-        // forced fatal so a dropped task never leaves a live kernel process.
-        self.terminate_process(pid, sig);
+        self.finalize_group_exit(tgid, ExitStatus::Signaled(sig), Some(mem));
         false
     }
 
-    /// True when process `pid` has a caught (handler) disposition for `sig`.
+    /// True when thread `tid`'s process has a caught disposition for `sig`.
     #[must_use]
-    pub fn has_signal_handler(&self, pid: u64, sig: u8) -> bool {
-        self.process(pid)
-            .map(|p| {
-                if p.is_zombie() {
-                    return false;
-                }
-                let act = p.signal.action(sig);
-                act.handler > SIG_IGN && sig != SIGKILL && sig != SIGSTOP
-            })
-            .unwrap_or(false)
+    pub fn has_signal_handler(&self, tid: u64, sig: u8) -> bool {
+        let Some(thread) = self.thread(tid) else {
+            return false;
+        };
+        let Some(process) = self.process(thread.tgid) else {
+            return false;
+        };
+        let act = process.action(sig);
+        act.handler > SIG_IGN && sig != SIGKILL && sig != SIGSTOP
     }
 }

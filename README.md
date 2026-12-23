@@ -7,23 +7,24 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M2a (0.3.0) — guest processes, pipes, signals and `execve`.**
-> Dinoe runs real multi-process AArch64 Linux userlands: `clone`/fork, `execve` (ELF and
-> single-level `#!` scripts), `wait4`/`exit`, blocking 64 KiB pipes, `ppoll` readiness and
-> virtual-clock timeouts, basic POSIX signals with an AArch64 `rt_sigframe`/`rt_sigreturn`,
-> and a deterministic round-robin scheduler with `Deadlock` detection. Verified locally with
-> static/dynamic musl binaries, the real `ld-musl-aarch64.so.1` dynamic linker, and Alpine
-> BusyBox shells running pipelines, background jobs, traps, redirections, scripts and
-> external applets with zero unsupported syscalls on exercised paths. It implements 92 Linux
-> asm-generic syscalls plus rootfs preloading, file-backed private `mmap`, scalar FP, an
-> AdvSIMD (NEON) subset, and atomics.
+> **Status: M2b1 (0.4.0) — threads, futex, eventfd and epoll.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands: process-fork and
+> thread `clone` (shared VM/files/fs/signal actions, TLS, child-tid/clear-tid), `execve` (ELF
+> and single-level `#!` scripts), `wait4`/`exit`/`exit_group`, blocking pipes, `futex`
+> wait/wake/bitset/requeue/timeout operations, `eventfd2`, `epoll_create1`/`epoll_ctl`/
+> `epoll_pwait`/`epoll_pwait2`, `ppoll`, and thread-aware POSIX signals with an AArch64
+> `rt_sigframe`/`rt_sigreturn`. Verified locally with static/dynamic musl pthread programs
+> (mutex, condvar, timed wait, recursive mutex, `pthread_once`, TLS, detached threads,
+> thread signals), eventfd/epoll programs with the real `ld-musl-aarch64.so.1` dynamic
+> linker, and Alpine BusyBox multi-process shells with zero unsupported syscalls on exercised
+> paths. It implements 98 Linux asm-generic syscalls plus rootfs preloading, file-backed
+> private `mmap`, scalar FP, an AdvSIMD (NEON) subset, and atomics.
 >
-> **Not yet implemented (M2b/M3+):** guest threads (`CLONE_VM`/`CLONE_THREAD`), `futex`,
-> `epoll`/`eventfd`, named persistent sandboxes and the control protocol (CLI control verbs,
-> SDK control parity, MCP server), sockets/networking, shared/write-back mappings, OCI
-> images, `/proc` and real device nodes, file permission ownership metadata, x86-64, and
-> KVM/HVF. Dinoe is not yet a drop-in replacement for gVisor, nixvm, microsandbox, or
-> unkernel; it is a clean-room Apache-2.0 engine built to get there.
+> **Not yet implemented (M2b2/M3+):** named persistent sandboxes and the control protocol
+> (CLI control verbs, SDK control parity, MCP server), sockets/networking, shared/write-back
+> mappings, OCI images, `/proc` and real device nodes, file permission ownership metadata,
+> x86-64, and KVM/HVF. Dinoe is not yet a drop-in replacement for gVisor, nixvm,
+> microsandbox, or unkernel; it is a clean-room Apache-2.0 engine built to get there.
 
 ## Quick start
 
@@ -74,7 +75,7 @@ bun test
   `.symlink()` entries into the guest root filesystem. A machine owns a task table and
   per-task address spaces, with a deterministic round-robin scheduler (`SCHED_QUANTUM=1024`)
   and explicit `RunStatus::Deadlock` detection.
-- **Linux ABI (92 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
+- **Linux ABI (98 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
   `chdir`, `fchdir`, `mkdirat`, `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
   `symlinkat`, `readlinkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`, `stat`-layout
   metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl` (`F_GETFD`/`F_SETFD`/
@@ -87,8 +88,9 @@ bun test
   `setfsgid`, `getgroups` (empty list), `setgroups`, `getrlimit`, `setrlimit`, `prlimit64`,
   `umask`, `prctl`, `sched_getaffinity`, `sched_yield`, `sigaltstack`, `rt_sigaction`,
   `rt_sigprocmask`, `rt_sigsuspend`, `rt_sigreturn`, `kill`, `tkill`, `tgkill`, `clone`,
-  `execve`, `wait4`, `pipe2`, `ppoll`, `setpgid`, `getpgid`, `setsid`, `getsid`, `brk`,
-  `mmap`, `munmap`, `mprotect`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`.
+  `execve`, `wait4`, `pipe2`, `ppoll`, `setpgid`, `getpgid`, `setsid`, `getsid`, `futex`,
+  `eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `brk`, `mmap`,
+  `munmap`, `mprotect`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`.
   Unknown syscalls and known calls returning `-ENOSYS` (for example thread-clone flags) are
   recorded in the unsupported-syscall set.
 - **Guest processes, pipes and signals** — `clone`/fork creates a child process with a
@@ -107,6 +109,21 @@ bun test
   descriptors with virtual-clock deadlines and a temporary signal mask. Deterministic
   `Deadlock` is reported when every live task is blocked with no deliverable signal or
   deadline.
+- **Threads, synchronization and event multiplexing** — `clone` creates real threads that
+  share the process address space, fd table, cwd/umask, heap and signal actions while owning
+  per-thread masks, private pending signals, altstack, TLS (`TPIDR_EL0`), stack pointer and
+  `clear_child_tid`. `getpid` returns the TGID and `gettid` returns the TID; thread exit
+  removes one task, `exit_group`/fatal signals kill the group, `wait4` reports only dead
+  groups, `set_tid_address`/`CLONE_CHILD_CLEARTID` clear and futex-wake the tid word, and
+  `execve` from any thread kills siblings and rekeys the caller to TID == TGID. `futex`
+  implements WAIT/WAKE, WAIT_BITSET/WAKE_BITSET, REQUEUE and CMP_REQUEUE with relative and
+  absolute virtual-clock timeouts, EAGAIN/ETIMEDOUT/EINTR and deterministic TID wake order.
+  `eventfd2` implements counter/semaphore descriptors with blocking, nonblocking and
+  overflow semantics, exact object refcounts across fork/dup/exec/epoll, and poll readiness.
+  `epoll` implements `epoll_create1`, `epoll_ctl` ADD/MOD/DEL, level/edge/one-shot
+  notification, round-robin ready delivery, AArch64 16-byte `epoll_event` layout, virtual
+  timeouts and temporary signal masks. Signals now distinguish process-directed pending sets
+  from thread-directed private pending sets and select a deterministic deliverable thread.
 - **AArch64 interpreter** — the M0 integer subset (moves, add/sub, logical, bitfields,
   conditional select/compare, multiply/divide, shifts, bit operations, loads/stores, branches,
   `SVC`, `BRK`, hints, TLS `TPIDR_EL0`, `NZCV`) plus M1:
@@ -143,18 +160,20 @@ bun test
 - **Deterministic sandbox** — virtual monotonic/realtime clock (including `ppoll` deadlines),
   seeded SplitMix64 guest entropy, in-memory filesystem, captured stdout/stderr, and plain
   serializable state. No host clock, RNG, threads, or filesystem are consulted at run time.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 4),
-  checksummed, consistency- and page-validated snapshot blobs that include tasks, address
-  spaces, process table, signal state, pipes and fd refcounts; resumable step budgets
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 5),
+  checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
+  address spaces, process/thread tables, signals, futex waiters, pipes, eventfds, epoll
+  interests, round-robin cursors and all fd/object refcounts; resumable step budgets
   (`StepLimit`).
 - **Resource limits** — total guest pages across all address spaces, processes (64 default,
-  zombies included until reaped), live pipes (64 default, 64 KiB buffer each), instruction
+  zombies included until reaped), threads (256 default), live pipes (64 default, 64 KiB
+  buffer each), eventfds (64 default), epolls (64 default, 1024 interests each), instruction
   budget, stdout+stderr bytes, file and filesystem bytes, filesystem entry count, open fds,
   iovec count, per-call I/O, getrandom chunk, path length. W^X and non-mappable page zero.
 - **CLI (`dinoe run`)** — byte-accurate stdio, `--file`/`--rootfs` preloading (files, dirs,
   symlinks), env/stdin/seed/limits, JSON report with base64 streams, shell-style fault exit
   codes, no daemon/account.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~397 KiB (406,426 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~500 KiB (512,332 bytes) no-import
   `wasm32-unknown-unknown` module; typed `Sandbox.builder()` with `program`/`arg`/`stdin`/
   `file`/`dir`/`symlink`/`maxSteps`, `Sandbox.run()`, `fork()`, `replaceStdin()`, `close()`;
   guest exits, faults, step limits and deadlocks (`status: "deadlock"`) are returned as typed
@@ -165,24 +184,30 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **131 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
-  interpreter, 38 kernel (20 syscall/VFS + 18 process/signal/pipe), 28 core (18 M0/M1
-  integration + 6 process integration + 4 snapshot-validation unit), 11 CLI (10 integration
-  + 1 unit).
-- `bun run typecheck` clean; `bun test` — **12 tests pass** against the real WASM module,
-  including the M2a process fixture and deadlock status.
+- `cargo test --workspace` — **155 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
+  interpreter, 51 kernel (20 syscall/VFS + 18 process/signal/pipe + 13 thread/futex/event/
+  epoll), 38 core (18 M0/M1 integration + 6 process integration + 6 thread/event integration
+  + 8 snapshot-validation unit), 12 CLI (11 integration + 1 unit).
+- `bun run typecheck` clean; `bun test` — **13 tests pass** against the real WASM module,
+  including the M2b1 thread/futex/eventfd/epoll fixture, non-leader `execve`, and futex
+  deadlock status.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`).
 - **Real-userland check (not committed; third-party binaries are downloaded locally):** musl
-  1.2.5 static and dynamic zig-built programs, the real Alpine `ld-musl-aarch64.so.1` dynamic
-  linker, and Alpine 3.22 dynamic PIE BusyBox shells run with zero unsupported syscalls:
-  external applets over fork/exec/wait (`ls`, `stat`, `sha256sum`, `wc`, `sort`, `tr`,
-  `cut`, `sed`, `grep`, `awk`, `head`, `seq`, `yes`, `cat`, `sleep`), pipelines, background
-  jobs and `wait`, `read` builtins, redirections, `&&`/`||`, loops, functions, command
-  substitution, subshells, `exec`, `trap`/`SIGUSR1` handlers, killing children, and
-  `/tmp` scripts. Static BusyBox shells also run the same basic process/pipeline/trap
-  paths with zero unsupported syscalls. Guest binaries are not stored in this repository;
-  committed `m2a.elf`, `deadlock.elf`, `pid1_exit.elf`, `shebang.elf` and `argv_dump.elf`
-  fixtures exercise the M2a paths with our own C source.
+  1.2.5 static and dynamic zig-built pthread programs, eventfd/epoll programs, the real
+  Alpine `ld-musl-aarch64.so.1` dynamic linker, and Alpine 3.22 dynamic PIE BusyBox shells
+  run with zero unsupported syscalls: pthread create/join, normal/recursive mutexes,
+  condvar wait/broadcast/timedwait, `pthread_once`, TLS, detached threads, `pthread_kill`
+  signals, `epoll_pwait` with temporary sigmask/EINTR, eventfd semaphore/nonblock, epoll
+  level/edge/one-shot; external applets over fork/exec/wait (`ls`, `stat`, `sha256sum`,
+  `wc`, `sort`, `tr`, `cut`, `sed`, `grep`, `awk`, `head`, `seq`, `yes`, `cat`, `sleep`),
+  pipelines, background jobs and `wait`, `read` builtins, redirections, `&&`/`||`, loops,
+  functions, command substitution, subshells, `exec`, `trap`/`SIGUSR1` handlers, killing
+  children, and `/tmp` scripts. Static BusyBox shells also run the same basic
+  process/pipeline/trap paths with zero unsupported syscalls. Guest binaries are not stored
+  in this repository; committed `m2b1.elf`, `thread_exec.elf`, `retry_signal.elf`,
+  `mmap_budget.elf`, `close_blocked.elf`, `futex_deadlock.elf`, `epoll_deadlock.elf`,
+  `eventfd_deadlock.elf`, `m2a.elf`, `deadlock.elf`, `pid1_exit.elf`, `shebang.elf` and
+  `argv_dump.elf` fixtures exercise these paths with our own C source.
 
 ## CLI
 
@@ -379,18 +404,20 @@ Every engine crate is `#![forbid(unsafe_code)]`; `dinoe-wasm` is the only crate 
 - `fork()` deep-clones CPU (including FP/SIMD registers, FPCR/FPSR, TLS), memory, filesystem,
   all tasks/address spaces, process table, signals, pipe buffers/refcounts, outputs, clock,
   RNG and limits. A machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version 4 (`u16` LE) · FNV-1a 64 checksum LE ·
-  postcard payload `{ step_limit, state }` where state includes tasks, address spaces,
-  scheduler state, kernel processes/signals/pipes and stop status. Re-snapshotting an
-  untouched restored machine is byte-identical. Restore validates magic/version/checksum,
-  page-table invariants and total page limit, task/live-process bijection (zombies own no
-  task/fds), address-space references/non-emptiness/next-asid, process/pipe limits, pipe
-  descriptor refcounts and buffer caps, descriptor/CLOEXEC bounds, scheduler pid/quantum,
-  and terminal stop/exit-code consistency before accepting the machine.
+- Snapshot format: `DINOESNP` magic · version 5 (`u16` LE) · FNV-1a 64 checksum LE ·
+  postcard payload `{ step_limit, state }` where state includes tasks, shared address
+  spaces, scheduler state, kernel processes/threads/signals, pipes, eventfds, epoll
+  instances/interests/cursors and stop status. Re-snapshotting an untouched restored machine
+  is byte-identical. Restore validates magic/version/checksum, page-table invariants and
+  total page limit, task/live-thread bijection (zombies own no thread/fds), address-space
+  references/non-emptiness/next-asid, process/thread limits, pipe/eventfd/epoll limits and
+  object refcounts (including epoll interest targets), descriptor/CLOEXEC bounds,
+  futex/blocked-wait state, scheduler tid/quantum, and terminal stop/exit-code consistency
+  before accepting the machine.
 - The checksum detects corruption only; **snapshots are trusted host artifacts**, not
   authenticated messages. Do not feed untrusted snapshot blobs to `restore()`.
 
-## Security model (M2a)
+## Security model (M2b1)
 
 - **Threat model:** the host/embedder and snapshots are trusted; the guest program and its
   syscalls are not. Guests never name host paths, sockets, host processes, env vars, or host
@@ -406,95 +433,153 @@ Every engine crate is `#![forbid(unsafe_code)]`; `dinoe-wasm` is the only crate 
   (`EACCES`); `MAP_SHARED` is rejected.
 - Work is bounded: instruction budget per `run` (default 10M steps; `StepLimit` is resumable),
   16,384 guest pages (64 MiB across all address spaces including ELF, interpreters, stacks,
-  heaps and mmaps), 64 processes (zombies count until reaped), 64 live pipes (64 KiB buffer
-  each), 4 MiB captured output, 8 MiB per guest file, 16 MiB and 4,096 entries total
-  filesystem, 1024 fds per process, 1024 iovecs, 1 MiB per read/write/sendfile call, 64 KiB
-  per `getrandom`, 1024 `ppoll` descriptors, bounded argv/envp. Pipe refcounts, process
-  limits, page budgets and `ppoll` watch lists are validated on snapshot restore.
-- Audit scope M2a: deterministic cooperative execution on a single host thread (no host
-  concurrency/threads); no networking/sockets or host filesystem access; guest processes can
-  block only through modeled kernel objects (pipes, `wait4`, `ppoll`, `rt_sigsuspend`), and
-  all-blocked states terminate as `Deadlock`. The interpreter is not constant-time;
-  deterministic RNG is not for secrets. This code has not had an independent production
-  security audit.
+  heaps and mmaps), 64 processes (zombies count until reaped), 256 live threads, 64 live
+  pipes (64 KiB buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each),
+  4 MiB captured output, 8 MiB per guest file, 16 MiB and 4,096 entries total filesystem,
+  1024 fds per process, 1024 iovecs, 1 MiB per read/write/sendfile call, 64 KiB per
+  `getrandom`, 1024 `ppoll` descriptors, bounded argv/envp. Process/thread/task bijection,
+  one address space per thread group, global page budgets, pipe/eventfd/epoll object
+  refcounts including blocked-wait pins and epoll interest targets, epoll interest
+  masks/exclusive/armed state/cursor, futex keys, retry-flag consistency, blocked-syscall
+  descriptors and all object limits are validated on snapshot restore.
+- Audit scope M2b1: deterministic cooperative execution on a single host thread (no host
+  concurrency/threads); no networking/sockets or host filesystem access; guest threads and
+  processes can block only through modeled kernel objects (pipes, eventfd, `wait4`, `ppoll`,
+  `epoll`, `futex`, `rt_sigsuspend`), and all-blocked states terminate as `Deadlock`. The
+  interpreter is not constant-time; deterministic RNG is not for secrets. This code has not
+  had an independent production security audit.
 
 ## Known gaps and deviations
 
-Not yet implemented (see the design doc roadmap): guest threads (`CLONE_VM`/`CLONE_THREAD`)
-and `futex`, `epoll`/`eventfd`, sockets/networking, shared or write-back file mappings,
-permission/ownership metadata (files synthesize 0644, dirs 0755, symlinks 0777;
-`chmod`/`chown` validate but do not change bits), hard links/`linkat`, `/proc` and real device
-nodes, `O_PATH`/`O_TMPFILE`, OCI images, x86-64, KVM/HVF, wall-clock cancellation, a browser
-demo page, MCP server, named persistent sandboxes, CLI control verbs, SDK control parity, and
-hosted/remote backends. glibc dynamic binaries are untested and not claimed; dynamic userland
-support is verified for AArch64 musl (`ld-musl`, PIE and non-PIE) only.
+Not yet implemented (see the design doc roadmap): M2b2's named persistent sandboxes/control
+protocol (CLI control verbs, SDK control parity, MCP server), sockets/networking, shared or
+write-back file mappings, permission/ownership metadata (files synthesize 0644, dirs 0755,
+symlinks 0777; `chmod`/`chown` validate but do not change bits), hard links/`linkat`,
+`/proc` and real device nodes, `O_PATH`/`O_TMPFILE`, OCI images, x86-64, KVM/HVF, wall-clock
+cancellation, a browser demo page, and hosted/remote backends. glibc dynamic binaries are
+untested and not claimed; dynamic userland support is verified for AArch64 musl (`ld-musl`,
+PIE and non-PIE) only.
 
-Intentional M2a deviations and limits:
+Intentional M2b1 / M2a deviations and limits:
+
+- **Threads/clone:** thread creation requires `CLONE_THREAD|CLONE_SIGHAND|CLONE_VM|
+  CLONE_FILES|CLONE_FS`; sharing flags without `CLONE_THREAD` (`CLONE_VM`/`CLONE_FILES`/
+  `CLONE_SIGHAND`/etc. alone) return `-ENOSYS` and are recorded. `clone3`, `vfork`,
+  `CLONE_VFORK`, `CLONE_PARENT`, `CLONE_PIDFD`, tracing and namespace flags return `-ENOSYS`.
+  Threads share the process fd table and cwd/umask (per-thread separate tables are not
+  modeled); `CLONE_SYSVSEM`/`CLONE_DETACHED` are accepted no-ops. `CLONE_CHILD_CLEARTID`
+  accepts any address and silently ignores an invalid write at exit. `execve` from a
+  non-leader rekeys it to the TGID; wait4 accepts `__WNOTHREAD` as a no-op and does not
+  distinguish clone exit signals (use of `__WALL`/`__WCLONE` semantics is simplified).
+  Positive PID arguments to `kill`, `setpgid`, `getpgid`, `getsid`, `prlimit64` and
+  `sched_getaffinity` also accept a live non-leader TID and resolve it to its thread group (a
+  simplification compared with Linux's process-ID lookup).
+- **Synchronization/events:** `futex` supports WAIT/WAKE, WAIT_BITSET/WAKE_BITSET, REQUEUE
+  and CMP_REQUEUE with per-address-space keys (private/shared flag accepted; shared futexes
+  across processes are moot because `MAP_SHARED` is absent); `FUTEX_CLOCK_REALTIME` is
+  accepted only with WAIT_BITSET, and plain WAIT with it returns `-ENOSYS`/is recorded. PI
+  futexes, WAKE_OP, FUTEX_FD and robust-list owner-death cleanup are absent (`ENOSYS` for
+  futex ops; `set_robust_list` only checks `len == 24` and ignores the head pointer).
+  `FUTEX_REQUEUE` follows the kernel's woken+requeued return value and validates that
+  `uaddr2` is readable/writable. `eventfd2` has no KAIO overflow state (writes never
+  overflow); nonblocking status is stored on the shared eventfd object (dup/fork share it);
+  fstat is a synthetic anon inode; `readv`/`writev` do not combine multiple iovecs for the
+  8-byte eventfd transfer. `ppoll` can watch pipes, stdio, files/dirs, eventfd and epoll
+  descriptors; `epoll_ctl` accepts pipes, stdio and eventfd targets (regular files and
+  directories return `EPERM`; nested epoll returns `ENOSYS`/is recorded), and ADD/MOD
+  validate the event struct before target-type checks while DEL/MOD of unregistered targets
+  return `ENOENT`. Interests are keyed by fd number per epoll instance and hold a reference
+  until DEL/close (close/reopen-same-fd edge semantics are simplified). Only
+  `EPOLLIN`/`EPOLLOUT`/`EPOLLERR`/`EPOLLHUP`/`EPOLLRDHUP` are produced (`EPOLLPRI`/`RDNORM`/
+  `RDBAND`/`WRNORM`/`WRBAND`/`MSG` accepted); `EPOLLEXCLUSIVE` is validated but a no-op for
+  single-wake semantics; `EPOLLWAKEUP` is ignored; edge/oneshot state is tracked locally and
+  ready interests rotate deterministically. Edge-triggered readiness is sampled by scans
+  (comparing current bits to `last_ready`), so a transition that both appears and clears
+  between scans can be missed; `ppoll` on an epoll descriptor and scheduler wakeups use the
+  same stale-edge refresh as `epoll_wait`. `pselect6`/`select` are not implemented.
+  Blocked pipe/eventfd/epoll waits pin the referenced object (counted in its reader/writer
+  or refcount) so closing the last descriptor keeps it alive until the waiter wakes.
+  Blocked syscalls are retried by descriptor number: if another thread closes or reuses the
+  descriptor while blocked, the retry returns `EBADF` or acts on the new descriptor rather
+  than completing on the original open file description (Linux holds a file reference).
+- **Clocks/blocking:** `nanosleep`/`clock_nanosleep` still advance virtual time atomically
+  when called instead of blocking a task (M2a deviation), so they do not yield to sibling
+  threads and are not interruptible by signals. `ppoll`/`epoll`/`futex` deadlines use the
+  same virtual clock; when every task blocks, time jumps to the nearest deadline. A woken
+  `ppoll`/`epoll_pwait` is retried by re-reading its guest pollfd array/timespec and
+  recomputing any relative deadline, so another task advancing the clock before that retry
+  can shift the deadline and watch-array changes are observed on retry. Signal directedness:
+  process-directed pending signals live on the process and are delivered to a deterministic
+  unblocked thread; thread-directed pending live per thread. Default-ignored signals
+  (including default `SIGCHLD`) are discarded on generation rather than left pending.
+- **Inherited M2a limits:** stop signals are no-ops; `SA_RESTART` is not honored;
+  `siginfo_t` carries only `si_signo` and `si_code=SI_USER`; `SA_NOCLDSTOP`/`SA_NOCLDWAIT`
+  and `SS_AUTODISARM` are no-ops; handler return relies on `sa_restorer`; open-file offsets
+  are copied rather than shared across fork/dup; shebang is single-level; device nodes,
+  `/proc`, permission metadata, shared/write-back mmap, networking and OCI images are
+  absent; `/dev/null` in `--rootfs` is a regular MemFs file. Snapshot version 5 is
+  intentionally incompatible with M2a (v4) and earlier blobs.
 
 - W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private and
   read-only/private file mappings by eagerly copying initial bytes; `MAP_SHARED` is rejected,
   mapping past EOF zero-fills instead of raising `SIGBUS`, and hints are ignored unless
   `MAP_FIXED` (deterministic arena).
-- Processes: one task per process (`pid == tid`); `clone` supports only process-fork shape
-  (low-byte exit signal, `stack == 0`); `CLONE_VM`/thread/vfork flags return `-ENOSYS` and are
-  recorded. Root of the sandbox is pid 1 with ppid 0; uid/gid 1000; pids are allocated
-  deterministically in ascending order. `setpgid`/`setsid`/`getpgid`/`getsid` provide the
-  basic process-group/session bookkeeping shells need, without tty/job-control permission
-  models. Stop signals (`SIGSTOP`, `SIGTSTP`, `SIGTTIN`, `SIGTTOU`) are documented no-ops in
-  M2a (no stopped state); `wait4` accepts `WUNTRACED`/`__WALL`/`__WNOTHREAD` but reports only
-  exited/signaled status.
+- Root of the sandbox is pid 1 with ppid 0; guest uid/gid is 1000; TIDs/PIDs are allocated
+  deterministically in ascending order (capped at `i32::MAX` for `pid_t` ABI writes).
+  `setpgid`/`setsid`/`getpgid`/`getsid` provide basic process-group/session bookkeeping
+  without tty/job-control permission models; stop signals are documented no-ops and `wait4`
+  accepts `WUNTRACED`/`WCONTINUED`/`__WALL`/`__WNOTHREAD` without reporting stopped states.
+  `wait4` also matches clone children with exit signal 0/non-SIGCHLD without requiring
+  `__WALL`.
 - Descriptors: `dup`/`dup3`/`fcntl(F_DUPFD)`/`fork` copy a regular file descriptor's current
   offset instead of sharing one open-file-description offset (M1 deviation extended to
-  fork); pipes are shared correctly via kernel pipe ids/refcounts. New fds allocate from the
-  lowest free number including 0/1/2. `F_SETPIPE_SZ`/`F_GETPIPE_SZ` and other fcntl commands
-  outside the documented subset return `EINVAL`. `sendfile` involving pipes is rejected.
-- Signals: pending signals are a per-process bitmask (standard signals coalesce; no queued
-  realtime signal payloads). `siginfo_t` carries `si_signo` and `si_code = SI_USER (0)`;
-  sender pid/uid and fault `si_addr` are not populated. `SA_RESTART` is not honored: blocked
-  syscalls always return `-EINTR` after a caught signal. `SA_NOCLDSTOP`/`SA_NOCLDWAIT` are
-  accepted but no-op (children remain zombies), and `SS_AUTODISARM` is stored but not acted
-  on. Handler return relies on the `sa_restorer` supplied in `k_sigaction` (AArch64
-  `SA_RESTORER` convention). Synchronous fault signals are forced fatal if their handler is
-  masked or ignored. `ProcessStatus` has no stopped state. `sigsuspend`/`ppoll` temporary
-  masks are restored before handler frames/returns.
-- `ppoll` is the only poll/select readiness syscall; `epoll`/`eventfd`/`poll` and timers are
-  M2b/M3. Timeouts use the deterministic virtual clock, not host wall time; `nanosleep` and
-  `clock_nanosleep` advance virtual time atomically when called rather than blocking a task,
-  so they are not interruptible by signals (`EINTR` is never returned by sleep in M2a).
-- `execve` handles one `#!` level only (scripts whose interpreter is another script return
-  `ENOEXEC`), resolves the interpreter from the guest root, and does not check executable
-  mode bits (modes are synthesized). ELF loading accepts `ET_EXEC`, PIE/`ET_DYN`, and
-  `PT_INTERP` within the page budget. `rt_sigaction`/`rt_sigprocmask`/`sigaltstack` cover
-  the documented AArch64 subset; `rt_sigtimedwait`, `pidfd_*`, `clone3`, and `vfork` are not
-  implemented.
+  fork); pipes/eventfds/epolls are shared correctly via kernel object ids/refcounts. New fds
+  allocate from the lowest free number including 0/1/2. `F_SETPIPE_SZ`/`F_GETPIPE_SZ` and
+  other fcntl commands outside the documented subset return `EINVAL`. `sendfile` involving
+  pipes/eventfds/epolls is rejected.
+- Signals: standard signals coalesce (no queued realtime payloads); process-directed signals
+  live in the process-wide shared pending set and thread-directed signals live per thread.
+  `siginfo_t` carries `si_signo` and `si_code = SI_USER (0)`; sender pid/uid and fault
+  `si_addr` are not populated. `SA_RESTART` is not honored; blocked syscalls return `-EINTR`
+  after a caught signal. `SA_NOCLDSTOP`/`SA_NOCLDWAIT` and `SS_AUTODISARM` are no-ops;
+  handler return relies on `sa_restorer`; synchronous fault signals are forced fatal if their
+  handler is masked or ignored; `ProcessStatus` has no stopped state; temporary
+  `sigsuspend`/`ppoll`/`epoll` masks are restored before handler frames/returns.
+- `ppoll`, `epoll_pwait`/`epoll_pwait2` and `eventfd2` are implemented; `pselect6`/`select`
+  and timers (`timerfd`, POSIX timers) are absent. `ppoll` continues to accept regular files
+  and directories, while `epoll_ctl` rejects them with `EPERM`. Timeouts use the
+  deterministic virtual clock, not host wall time; `nanosleep`/`clock_nanosleep` advance
+  virtual time atomically rather than blocking/yielding.
+- `execve` handles one `#!` level only, resolves interpreters from the guest root, and does
+  not check executable mode bits. ELF loading accepts `ET_EXEC`, PIE/`ET_DYN`, and
+  `PT_INTERP` within the page budget. `rt_sigtimedwait`, `pidfd_*`, `clone3`, `vfork` and
+  `rt_sigqueueinfo` are not implemented.
 - Credential setters (`setuid`/`setgid` family, `setgroups`) are no-ops; `getgroups` reports
   no supplementary groups; `prlimit64`/`setrlimit` validate but limits stay at configured
   synthetic values; `umask` is stored but modes are synthesized. Device nodes are not modeled:
   `/dev/null` in a `--rootfs` tree is an ordinary empty regular file whose writes accumulate
   in the private MemFs and disappear with the sandbox; `/proc` is absent.
-- Open of a directory with read-only access returns a directory descriptor (Linux-like;
-  changed from M0's `EISDIR`); `O_WRONLY`/`O_RDWR`/`O_TRUNC` on a directory still return
-  `EISDIR`. `getdents64` uses deterministic path-hash inode numbers and synthetic `d_type`.
+- Opening a directory read-only returns a directory descriptor; `O_WRONLY`/`O_RDWR`/
+  `O_TRUNC` on a directory returns `EISDIR`. `getdents64` uses deterministic path-hash inode
+  numbers and synthetic `d_type`; all file modes/ownership/timestamps are synthesized.
 - `sendfile` is a bounded in-process copy (up to 1 MiB per call), not zero-copy.
 - Scalar FP uses host IEEE-754 arithmetic in round-to-nearest-even; `FPCR` rounding modes and
   `FPSR` exception flags are stored but not modeled, and fused multiply-add is evaluated as a
   multiply followed by an add. NaN payload propagation follows the host.
-- `getrandom` is a deterministic SplitMix64 stream capped at 64 KiB per call;
-  `set_tid_address` returns 1 without dereferencing; `ioctl` returns `ENOTTY`; snapshot
-  checksum is FNV-1a (not cryptographic); exit status is truncated to 8 bits as observed by a
-  Linux parent.
+- `getrandom` is a deterministic SplitMix64 stream capped at 64 KiB per call; `ioctl` returns
+  `ENOTTY`; snapshot checksum is FNV-1a (not cryptographic); exit status is truncated to 8
+  bits as observed by a Linux parent.
 - The ELF loader loads the main image and its `PT_INTERP` interpreter only; the guest dynamic
   linker resolves and maps `DT_NEEDED` libraries itself (through the normal `openat`/`mmap`
-  syscalls and the private rootfs). Snapshot version 4 is intentionally incompatible with
-  M0/M1 snapshots (restore rejects old versions).
+  syscalls and the private rootfs). Snapshot version 5 is intentionally incompatible with
+  M2a (v4), M1 (v3), and M0 (v1) snapshots (restore rejects old versions).
 
-## M2b and later (not implemented)
+## M2b2 and later (not implemented)
 
-Guest threads (`CLONE_VM`/`CLONE_THREAD`) and `futex`, `epoll`/`eventfd`, named persistent
-sandboxes, CLI `create/exec/fork/snap/ls/rm` verbs, SDK control-plane parity, and the MCP
-server are planned as M2b. They are not advertised or partially exposed. Sockets/networking,
-shared/write-back mappings, permission metadata, OCI images, `/proc`/devices, x86-64, and
-KVM/HVF remain M3/M4 work.
+Named persistent sandboxes, CLI `create/exec/fork/snap/ls/rm` verbs, SDK control-plane
+parity, and the MCP server remain M2b2 and are not advertised or partially exposed.
+Sockets/networking, shared/write-back mappings, permission metadata, OCI images,
+`/proc`/devices, x86-64, and KVM/HVF remain M3/M4 work.
 
 ## Development
 
@@ -515,8 +600,9 @@ it needs no such prefix.
 
 Rebuilding guest fixtures (requires zig 0.17; output is committed). `m1.c` is compiled with FP,
 NEON, and `-mcpu=generic+lse` without `-mgeneral-regs-only`; the other fixtures (including
-`m2a.c`, `deadlock.c`, `pid1_exit.c`, `shebang.c`, `argv_dump.c`) stay
-general-registers-only:
+`m2a.c`, `m2b1.c`, `thread_exec.c`, `retry_signal.c`, `mmap_budget.c`, `close_blocked.c`,
+`deadlock.c`, `futex_deadlock.c`, `epoll_deadlock.c`, `eventfd_deadlock.c`, `pid1_exit.c`,
+`shebang.c`, `argv_dump.c`) stay general-registers-only:
 
 ```sh
 sh guest/build.sh
@@ -532,11 +618,16 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — Daytona vs microsandbox DX analysis and what Dinoe adopts now vs later.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
-  testing, roadmap, the M1 implementation addendum and the §10 M2a addendum.
+  testing, roadmap, the M1 implementation addendum, the §10 M2a addendum and the §11 M2b1
+  addendum.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)
   — the M2a process/pipe/signal/`execve` implementation plan and verification record.
+- [`docs/research/2026-12-23-m2b1-abi-facts.md`](docs/research/2026-12-23-m2b1-abi-facts.md)
+  — AArch64 UAPI facts for clone threads, futex, eventfd and epoll verified from headers and man-pages.
+- [`docs/superpowers/plans/2026-12-23-dinoe-m2b1-threads-events.md`](docs/superpowers/plans/2026-12-23-dinoe-m2b1-threads-events.md)
+  — the M2b1 threads/futex/eventfd/epoll implementation plan and verification record.
 
 ## License
 

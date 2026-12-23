@@ -10,6 +10,13 @@ fn syscall_numbers_match_linux_asm_generic() {
     let cases = [
         (Sysno::Openat, 56),
         (Sysno::Pipe2, 59),
+        (Sysno::Eventfd2, 19),
+        (Sysno::EpollCreate1, 20),
+        (Sysno::EpollCtl, 21),
+        (Sysno::EpollPwait, 22),
+        (Sysno::EpollPwait2, 441),
+        (Sysno::Futex, 98),
+        (Sysno::Ppoll, 73),
         (Sysno::Kill, 129),
         (Sysno::Tkill, 130),
         (Sysno::Tgkill, 131),
@@ -53,10 +60,13 @@ fn syscall_numbers_match_linux_asm_generic() {
         assert_eq!(Sysno::from_u64(expected), Some(sysno), "{expected}");
     }
     assert_eq!(Sysno::from_u64(0), None);
-    assert_eq!(Sysno::from_u64(98), None, "futex is M2b");
+    assert_eq!(Sysno::from_u64(435), None, "clone3 remains M2b2+");
     assert_eq!(Sysno::Openat.name(), "openat");
     assert_eq!(Sysno::Clone.name(), "clone");
     assert_eq!(Sysno::Wait4.name(), "wait4");
+    assert_eq!(Sysno::Eventfd2.name(), "eventfd2");
+    assert_eq!(Sysno::EpollPwait2.name(), "epoll_pwait2");
+    assert_eq!(Sysno::Futex.name(), "futex");
 }
 
 #[test]
@@ -82,6 +92,9 @@ fn errno_values_and_negative_encoding_match_linux() {
     assert_eq!(Errno::NameTooLong as i32, 36);
     assert_eq!(Errno::NoSys as i32, 38);
     assert_eq!(Errno::NotEmpty as i32, 39);
+    assert_eq!(Errno::TimedOut as i32, 110);
+    assert_eq!(Errno::TimedOut.name(), "ETIMEDOUT");
+    assert_eq!(Errno::from_return_value(-110), Some(Errno::TimedOut));
     assert_eq!(Errno::Fault.return_value(), -14);
     assert_eq!(Errno::NoSys.return_value(), -38);
     assert_eq!(Errno::from_return_value(-2), Some(Errno::NoEnt));

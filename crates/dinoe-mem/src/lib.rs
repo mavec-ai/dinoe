@@ -276,6 +276,15 @@ impl GuestMemory {
         Ok(())
     }
 
+    /// Validate that `addr..addr + len` is writable without modifying memory.
+    pub fn check_write(&self, addr: u64, len: usize) -> Result<(), MemError> {
+        if len == 0 {
+            return Ok(());
+        }
+        let end = addr.checked_add(len as u64).ok_or(MemError::InvalidRange)?;
+        self.check_range(addr, end, Prot::WRITE)
+    }
+
     /// Write `data` at `addr`. All touched pages are validated before any byte
     /// is modified, so a fault cannot leave a partial write behind.
     pub fn write(&mut self, addr: u64, data: &[u8]) -> Result<(), MemError> {

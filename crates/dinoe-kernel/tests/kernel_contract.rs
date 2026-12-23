@@ -649,10 +649,10 @@ fn mmap_mprotect_munmap_and_wx_enforcement() {
 #[test]
 fn unknown_syscalls_return_enosys_and_are_recorded_once() {
     let mut h = setup();
-    assert_eq!(neg(Errno::NoSys), h.sys_raw(98, [0; 6])); // futex is M2b
-    assert_eq!(neg(Errno::NoSys), h.sys_raw(98, [0; 6]));
+    assert_eq!(neg(Errno::NoSys), h.sys_raw(435, [0; 6])); // clone3 is not implemented
+    assert_eq!(neg(Errno::NoSys), h.sys_raw(435, [0; 6]));
     assert_eq!(neg(Errno::NoSys), h.sys_raw(9999, [0; 6]));
-    assert_eq!(h.k.unsupported_syscalls(), vec![98, 9999]);
+    assert_eq!(h.k.unsupported_syscalls(), vec![435, 9999]);
 }
 
 #[test]

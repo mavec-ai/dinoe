@@ -68,11 +68,23 @@ impl H {
     }
 }
 
+fn expect_fork(outcome: SyscallOutcome, child_tid: u64) {
+    let SyscallOutcome::Clone(clone) = outcome else {
+        panic!("expected clone outcome, got {outcome:?}");
+    };
+    assert_eq!(clone.child_tid, child_tid);
+    assert_eq!(clone.tgid, child_tid);
+    assert!(!clone.shared_vm);
+    assert!(clone.child_stack.is_none());
+    assert!(clone.child_tls.is_none());
+    assert!(clone.child_set_tid.is_none());
+}
+
 #[test]
 fn clone_fork_state_limits_and_inheritance() {
     let mut h = setup();
     let child = h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]);
-    assert_eq!(child, SyscallOutcome::Fork { child_pid: 2 });
+    expect_fork(child, 2);
     assert_eq!(h.ret(), 2);
     assert_eq!(h.cpu.pc(), CODE + 4);
     let child_proc = h.k.process(2).unwrap();
@@ -84,16 +96,27 @@ fn clone_fork_state_limits_and_inheritance() {
 
     // Exact duplicate second child gets pid 3.
     let outcome = h.call(1, Sysno::Clone, [0, 0, 0, 0, 0, 0]);
-    assert_eq!(outcome, SyscallOutcome::Fork { child_pid: 3 });
+    expect_fork(outcome, 3);
     assert_eq!(h.k.process(3).unwrap().exit_signal, 0);
 
     // Thread/vfork flags are explicitly unsupported.
     let outcome = h.call(1, Sysno::Clone, [0x100 | 17, 0, 0, 0, 0, 0]);
     assert_eq!(outcome, SyscallOutcome::Completed);
     assert_eq!(h.ret(), neg(Errno::NoSys));
+    // A 16-byte-aligned custom child stack is accepted for a new process.
     let outcome = h.call(1, Sysno::Clone, [17, DATA + 0x2000, 0, 0, 0, 0]);
-    assert_eq!(outcome, SyscallOutcome::Completed);
-    assert_eq!(h.ret(), neg(Errno::NoSys));
+    let SyscallOutcome::Clone(clone) = outcome else {
+        panic!("expected clone outcome");
+    };
+    assert_eq!(clone.child_tid, 4);
+    assert_eq!(clone.child_stack, Some(DATA + 0x2000));
+    assert!(!clone.shared_vm);
+    // Misaligned stack is EINVAL on AArch64.
+    assert_eq!(
+        h.call(1, Sysno::Clone, [17, DATA + 0x2008, 0, 0, 0, 0]),
+        SyscallOutcome::Completed
+    );
+    assert_eq!(h.ret(), neg(Errno::Inval));
     assert_eq!(h.k.unsupported_syscalls(), vec![220]);
 
     // Process limit is enforced (zombies still count until reaped).
@@ -127,7 +150,7 @@ fn wait4_blocks_wakes_reaps_and_encodes_status() {
     assert_eq!(h.ret(), neg(Errno::Child));
 
     let outcome = h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]);
-    assert_eq!(outcome, SyscallOutcome::Fork { child_pid: 2 });
+    expect_fork(outcome, 2);
 
     // WNOHANG with only a live child returns 0 and does not block.
     assert_eq!(
@@ -142,20 +165,23 @@ fn wait4_blocks_wakes_reaps_and_encodes_status() {
     assert_eq!(h.cpu.pc(), CODE);
     assert_eq!(h.cpu.reg(0), 2);
     assert_eq!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::Wait4 {
             target: 2,
             options: 0
         })
     );
-    assert!(h.k.take_syscall_retry(1));
+    // A still-blocked thread is not ready to retry.
+    assert!(!h.k.take_syscall_retry(1));
+    assert!(h.k.thread(1).unwrap().retry_syscall);
 
     // Child exits 7. Because the child was active when it exited, it is the
     // kernel's active zombie until the parent switches in for wait4.
     let outcome = h.call(2, Sysno::Exit, [7, 0, 0, 0, 0, 0]);
     assert_eq!(outcome, SyscallOutcome::Exited);
     h.k.poll_wakeups();
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    assert!(h.k.take_syscall_retry(1));
     assert_eq!(
         h.k.process(2).unwrap().status,
         ProcessStatus::Zombie {
@@ -188,7 +214,7 @@ fn wait4_blocks_wakes_reaps_and_encodes_status() {
 
     // Signaled child status is its signal number in the low bits.
     let outcome = h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]);
-    assert_eq!(outcome, SyscallOutcome::Fork { child_pid: 3 });
+    expect_fork(outcome, 3);
     assert!(h.k.terminate_process(3, 15));
     assert_eq!(
         h.call(1, Sysno::Wait4, [3, SCRATCH, 0, 0, 0, 0]),
@@ -220,10 +246,11 @@ fn pipes_block_eof_epipe_nonblocking_and_refcounts() {
         SyscallOutcome::Blocked
     );
     assert_eq!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::PipeRead { pipe: 1 })
     );
-    assert!(h.k.take_syscall_retry(1));
+    assert!(!h.k.take_syscall_retry(1));
+    assert!(h.k.thread(1).unwrap().retry_syscall);
 
     // Write wakes the blocked reader after poll_wakeups.
     let msg = h.cstr("abc");
@@ -233,7 +260,7 @@ fn pipes_block_eof_epipe_nonblocking_and_refcounts() {
     );
     assert_eq!(h.ret(), 3);
     h.k.poll_wakeups();
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
     // Retry read succeeds and returns the buffered bytes.
     assert_eq!(
         h.call(1, Sysno::Read, [rfd as u64, SCRATCH + 0x200, 16, 0, 0, 0]),
@@ -271,7 +298,7 @@ fn pipes_block_eof_epipe_nonblocking_and_refcounts() {
     );
     assert_eq!(h.ret(), neg(Errno::Pipe));
     assert!(h.k.has_deliverable_signal(1));
-    assert_ne!(h.k.process(1).unwrap().signal.pending & (1 << (13 - 1)), 0);
+    assert_ne!(h.k.thread(1).unwrap().signal.pending & (1 << (13 - 1)), 0);
 
     // Nonblocking reads return EAGAIN rather than blocking.
     assert_eq!(
@@ -317,10 +344,7 @@ fn pipes_block_eof_epipe_nonblocking_and_refcounts() {
     let fds = h.mem.read(SCRATCH, 8).unwrap();
     let rfd = u32::from_le_bytes(fds[0..4].try_into().unwrap());
     let wfd = u32::from_le_bytes(fds[4..8].try_into().unwrap());
-    assert_eq!(
-        h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 2 }
-    );
+    expect_fork(h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 2);
     assert_eq!(
         h.call(1, Sysno::Close, [wfd as u64, 0, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -334,7 +358,7 @@ fn pipes_block_eof_epipe_nonblocking_and_refcounts() {
         SyscallOutcome::Exited
     );
     h.k.poll_wakeups();
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
     assert_eq!(
         h.call(1, Sysno::Read, [rfd as u64, SCRATCH + 0x200, 4, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -393,7 +417,7 @@ fn execve_parses_arguments_and_validates_errors() {
         h.k.process(1).unwrap().fds.get(&rfd),
         Some(FdEntry::PipeRead { .. })
     ));
-    h.k.on_exec_success(1, HEAP + 0x2000).unwrap();
+    h.k.on_exec_success(1, HEAP + 0x2000, &mut h.mem).unwrap();
     assert!(!h.k.process(1).unwrap().fds.contains_key(&rfd));
     assert!(!h.k.process(1).unwrap().fds.contains_key(&wfd));
     assert_eq!(h.k.process(1).unwrap().heap_start, HEAP + 0x2000);
@@ -478,7 +502,7 @@ fn signal_actions_masks_frames_delivery_and_sigreturn() {
     assert_eq!(h.cpu.reg(2), frame + 128);
     assert_eq!(h.cpu.reg(30), restorer);
     assert!(frame < saved_sp);
-    assert!(h.k.process(1).unwrap().signal.blocked & (1 << 9) != 0);
+    assert!(h.k.thread(1).unwrap().signal.blocked & (1 << 9) != 0);
 
     // Frame contains saved GPR/SP/PC and a valid fpsimd_context.
     let uc = frame + 128;
@@ -497,7 +521,7 @@ fn signal_actions_masks_frames_delivery_and_sigreturn() {
     assert_eq!(h.cpu.pc(), saved_pc);
     assert_eq!(h.cpu.sp(), saved_sp);
     assert_eq!(h.cpu.reg(0), 0);
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 0);
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 0);
 
     // kill/tgkill errors and child SIGTERM status.
     assert_eq!(
@@ -516,10 +540,7 @@ fn signal_actions_masks_frames_delivery_and_sigreturn() {
     );
     assert_eq!(h.ret(), neg(Errno::Inval));
 
-    assert_eq!(
-        h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 2 }
-    );
+    expect_fork(h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 2);
     assert_eq!(
         h.call(1, Sysno::Kill, [2, 15, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -649,15 +670,16 @@ fn ppoll_readiness_blocking_timeout_and_errors() {
         SyscallOutcome::Blocked
     );
     assert!(matches!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::Poll { .. })
     ));
-    assert!(h.k.take_syscall_retry(1));
+    assert!(!h.k.take_syscall_retry(1));
     assert!(h.k.advance_next_deadline());
     h.k.poll_wakeups();
-    let proc = h.k.process(1).unwrap();
+    let proc = h.k.thread(1).unwrap();
     assert!(proc.blocked.is_none());
-    assert!(proc.poll_timed_out);
+    assert!(proc.retry_timed_out);
+    assert!(h.k.take_syscall_retry(1));
     // Retry returns 0 with cleared revents.
     let outcome = h.call(1, Sysno::Ppoll, [pfd2, 1, ts2, 0, 8, 0]);
     assert_eq!(outcome, SyscallOutcome::Completed);
@@ -700,10 +722,12 @@ fn rt_sigsuspend_blocks_then_interrupts_for_handler_and_restores_state() {
     );
     assert_eq!(h.cpu.pc(), CODE);
     assert_eq!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::SignalSuspend { old_mask: 0 })
     );
-    assert!(h.k.take_syscall_retry(1));
+    // Still blocked: a pending signal must interrupt rather than retry.
+    assert!(!h.k.take_syscall_retry(1));
+    assert!(h.k.thread(1).unwrap().retry_syscall);
     h.k.raise_signal(1, 10).unwrap();
     assert!(h.k.has_deliverable_signal(1));
     let delivery = h.k.deliver_pending_signal(1, &mut h.cpu, &mut h.mem);
@@ -721,8 +745,8 @@ fn rt_sigsuspend_blocks_then_interrupts_for_handler_and_restores_state() {
     assert_eq!(outcome, SyscallOutcome::Sigreturn);
     assert_eq!(h.cpu.pc(), CODE + 4);
     assert_eq!(h.ret(), neg(Errno::Intr));
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 0);
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 0);
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
     assert_eq!(
         h.call(1, Sysno::RtSigsuspend, [mask0, 7, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -788,7 +812,7 @@ fn pipe_blocking_writer_wakes_only_when_requested_space_is_available() {
         SyscallOutcome::Blocked
     );
     assert_eq!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::PipeWrite {
             pipe: 1,
             needed: 4096
@@ -796,7 +820,7 @@ fn pipe_blocking_writer_wakes_only_when_requested_space_is_available() {
     );
     h.k.poll_wakeups();
     assert_eq!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::PipeWrite {
             pipe: 1,
             needed: 4096
@@ -811,7 +835,7 @@ fn pipe_blocking_writer_wakes_only_when_requested_space_is_available() {
     );
     assert_eq!(h.ret(), 4095);
     h.k.poll_wakeups();
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
     assert_eq!(
         h.call(
             1,
@@ -833,7 +857,7 @@ fn pipe_blocking_writer_wakes_only_when_requested_space_is_available() {
         SyscallOutcome::Blocked
     );
     assert_eq!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::PipeWrite {
             pipe: 1,
             needed: 4096
@@ -844,7 +868,7 @@ fn pipe_blocking_writer_wakes_only_when_requested_space_is_available() {
         SyscallOutcome::Completed
     );
     h.k.poll_wakeups();
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
 }
 
 #[test]
@@ -883,7 +907,7 @@ fn ppoll_temporary_signal_mask_blocks_restores_and_interrupts() {
         SyscallOutcome::Completed
     );
     assert_eq!(h.ret(), 1);
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 0);
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 0);
 
     // A blocking ppoll applies the temporary mask, and timeout restores it.
     let mut h = setup();
@@ -919,25 +943,26 @@ fn ppoll_temporary_signal_mask_blocks_restores_and_interrupts() {
         h.call(1, Sysno::Ppoll, [pfd, 1, ts, zero_mask, 8, 0]),
         SyscallOutcome::Blocked
     );
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 0);
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 0);
     assert!(matches!(
-        h.k.process(1).unwrap().blocked,
+        h.k.thread(1).unwrap().blocked,
         Some(BlockReason::Poll {
             old_mask: Some(m),
             ..
         }) if m == (1u64 << 9)
     ));
-    assert!(h.k.take_syscall_retry(1));
+    assert!(!h.k.take_syscall_retry(1));
     assert!(h.k.advance_next_deadline());
     h.k.poll_wakeups();
-    let proc = h.k.process(1).unwrap();
+    let proc = h.k.thread(1).unwrap();
     assert!(proc.blocked.is_none());
-    assert!(proc.poll_timed_out);
+    assert!(proc.retry_timed_out);
     assert_eq!(
         proc.signal.blocked,
         1u64 << 9,
         "old mask restored on timeout"
     );
+    assert!(h.k.take_syscall_retry(1));
 
     // A pending signal made deliverable by the temporary mask returns EINTR
     // immediately and does not disturb the caller's mask or pending bit.
@@ -965,9 +990,9 @@ fn ppoll_temporary_signal_mask_blocks_restores_and_interrupts() {
         SyscallOutcome::Completed
     );
     assert_eq!(h.ret(), neg(Errno::Intr));
-    let proc = h.k.process(1).unwrap();
+    let proc = h.k.thread(1).unwrap();
     assert_eq!(proc.signal.blocked, 1u64 << 9);
-    assert_ne!(proc.signal.pending & (1u64 << 9), 0);
+    assert_ne!(h.k.process(1).unwrap().shared_pending & (1u64 << 9), 0);
 
     // Deliver that pending signal while a ppoll wait is blocked with a
     // temporary mask: the handler frame records the caller's original mask.
@@ -998,7 +1023,7 @@ fn ppoll_temporary_signal_mask_blocks_restores_and_interrupts() {
         h.call(1, Sysno::Ppoll, [pfd, 1, 0, zero_mask, 8, 0]),
         SyscallOutcome::Blocked
     );
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 0);
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 0);
     h.k.raise_signal(1, 10).unwrap();
     let delivery = h.k.deliver_pending_signal(1, &mut h.cpu, &mut h.mem);
     assert_eq!(delivery, SignalDelivery::Handled);
@@ -1026,10 +1051,7 @@ fn default_ignored_sigchld_does_not_interrupt_blocked_syscalls() {
     let wfd = u32::from_le_bytes(fds[4..8].try_into().unwrap());
     // Parent keeps its write end open so no EOF can wake the read; only the
     // child's SIGCHLD arrives when it exits.
-    assert_eq!(
-        h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 2 }
-    );
+    expect_fork(h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 2);
     assert_eq!(
         h.call(1, Sysno::Read, [u64::from(rfd), AUX + 0x100, 4, 0, 0, 0]),
         SyscallOutcome::Blocked
@@ -1039,8 +1061,8 @@ fn default_ignored_sigchld_does_not_interrupt_blocked_syscalls() {
         SyscallOutcome::Exited
     );
     h.k.poll_wakeups();
-    let proc = h.k.process(1).unwrap();
-    assert_eq!(proc.signal.pending & (1u64 << 16), 0);
+    let proc = h.k.thread(1).unwrap();
+    assert_eq!(h.k.process(1).unwrap().shared_pending & (1u64 << 16), 0);
     assert_eq!(
         proc.blocked,
         Some(BlockReason::PipeRead { pipe: 1 }),
@@ -1053,7 +1075,7 @@ fn default_ignored_sigchld_does_not_interrupt_blocked_syscalls() {
         SyscallOutcome::Completed
     );
     h.k.poll_wakeups();
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
     assert_eq!(
         h.call(1, Sysno::Read, [u64::from(rfd), AUX + 0x100, 4, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -1066,23 +1088,17 @@ fn exit_signals_reparenting_and_wait_selectors() {
     // pid 1 forks child 2; child 2 forks child 3 and exits; child 3 is
     // reparented to pid 1 and reaped by wait4(-1).
     let mut h = setup();
-    assert_eq!(
-        h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 2 }
-    );
-    assert_eq!(
-        h.call(2, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 3 }
-    );
+    expect_fork(h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 2);
+    expect_fork(h.call(2, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 3);
     assert_eq!(
         h.call(2, Sysno::Exit, [0, 0, 0, 0, 0, 0]),
         SyscallOutcome::Exited
     );
     assert_eq!(h.k.process(3).unwrap().ppid, 1);
-    assert_ne!(
-        h.k.process(1).unwrap().signal.pending & (1u64 << 16),
+    assert_eq!(
+        h.k.process(1).unwrap().shared_pending & (1u64 << 16),
         0,
-        "child exit queues SIGCHLD on the parent"
+        "default-ignored SIGCHLD is discarded"
     );
     // Zombie child 2 is reaped by specific pid.
     assert_eq!(
@@ -1100,7 +1116,7 @@ fn exit_signals_reparenting_and_wait_selectors() {
         SyscallOutcome::Exited
     );
     h.k.poll_wakeups();
-    assert!(h.k.process(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
     assert_eq!(
         h.call(1, Sysno::Wait4, [(-1i64) as u64, AUX + 8, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -1116,15 +1132,12 @@ fn exit_signals_reparenting_and_wait_selectors() {
 
     // exit_signal=0 does not queue SIGCHLD on parent exit, but still zombies.
     let mut h = setup();
-    assert_eq!(
-        h.call(1, Sysno::Clone, [0, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 2 }
-    );
+    expect_fork(h.call(1, Sysno::Clone, [0, 0, 0, 0, 0, 0]), 2);
     assert_eq!(
         h.call(2, Sysno::Exit, [3, 0, 0, 0, 0, 0]),
         SyscallOutcome::Exited
     );
-    assert_eq!(h.k.process(1).unwrap().signal.pending & (1u64 << 16), 0);
+    assert_eq!(h.k.thread(1).unwrap().signal.pending & (1u64 << 16), 0);
     assert_eq!(
         h.call(1, Sysno::Wait4, [2, AUX, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -1134,14 +1147,8 @@ fn exit_signals_reparenting_and_wait_selectors() {
 
     // wait4 selectors: 0 matches same process group, negative matches pgid.
     let mut h = setup();
-    assert_eq!(
-        h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 2 }
-    );
-    assert_eq!(
-        h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 3 }
-    );
+    expect_fork(h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 2);
+    expect_fork(h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 3);
     assert_eq!(
         h.call(1, Sysno::Setpgid, [3, 3, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -1201,7 +1208,7 @@ fn sigaltstack_onstack_delivery_restores_sp_and_validates_arguments() {
     let old_bytes = h.mem.read(old, 24).unwrap();
     assert_eq!(i32::from_le_bytes(old_bytes[8..12].try_into().unwrap()), 2);
     assert_eq!(u64::from_le_bytes(old_bytes[16..24].try_into().unwrap()), 0);
-    let proc = h.k.process(1).unwrap();
+    let proc = h.k.thread(1).unwrap();
     assert_eq!(proc.signal.altstack_sp, stack_base);
     assert_eq!(proc.signal.altstack_size, stack_size);
 
@@ -1250,7 +1257,7 @@ fn sigaltstack_onstack_delivery_restores_sp_and_validates_arguments() {
     );
     assert_eq!(h.cpu.pc(), saved_pc);
     assert_eq!(h.cpu.sp(), saved_sp);
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 0);
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 0);
 }
 
 #[test]
@@ -1303,7 +1310,7 @@ fn kill_tkill_tgkill_group_and_error_paths() {
         SyscallOutcome::Completed
     );
     assert_eq!(h.ret(), 0);
-    assert_ne!(h.k.process(1).unwrap().signal.pending & (1u64 << 9), 0);
+    assert_ne!(h.k.thread(1).unwrap().signal.pending & (1u64 << 9), 0);
     assert_eq!(
         h.call(1, Sysno::Tgkill, [1, 2, 10, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -1322,10 +1329,7 @@ fn kill_tkill_tgkill_group_and_error_paths() {
 
     // Group signal: child 2 joins its own group 2, kill(-2, SIGUSR1) queues
     // only on child 2; kill(0, SIGUSR2) reaches the caller's group (pid 1).
-    assert_eq!(
-        h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]),
-        SyscallOutcome::Fork { child_pid: 2 }
-    );
+    expect_fork(h.call(1, Sysno::Clone, [17, 0, 0, 0, 0, 0]), 2);
     assert_eq!(
         h.call(1, Sysno::Setpgid, [2, 2, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -1336,14 +1340,14 @@ fn kill_tkill_tgkill_group_and_error_paths() {
         SyscallOutcome::Completed
     );
     assert_eq!(h.ret(), 0);
-    assert_ne!(h.k.process(2).unwrap().signal.pending & (1u64 << 9), 0);
+    assert_ne!(h.k.process(2).unwrap().shared_pending & (1u64 << 9), 0);
     assert_eq!(
         h.call(1, Sysno::Kill, [0, 12, 0, 0, 0, 0]),
         SyscallOutcome::Completed
     );
     assert_eq!(h.ret(), 0);
-    assert_ne!(h.k.process(1).unwrap().signal.pending & (1u64 << 11), 0);
-    assert_eq!(h.k.process(2).unwrap().signal.pending & (1u64 << 11), 0);
+    assert_ne!(h.k.process(1).unwrap().shared_pending & (1u64 << 11), 0);
+    assert_eq!(h.k.process(2).unwrap().shared_pending & (1u64 << 11), 0);
     assert_eq!(
         h.call(1, Sysno::Kill, [999, 0, 0, 0, 0, 0]),
         SyscallOutcome::Completed
@@ -1524,7 +1528,7 @@ fn signal_mask_operations_override_flags_and_fpstate_round_trip() {
     assert_eq!(h.ret(), 0);
     assert_eq!(h.mem.read_u64(old_ptr).unwrap(), 0);
     assert_eq!(
-        h.k.process(1).unwrap().signal.blocked,
+        h.k.thread(1).unwrap().signal.blocked,
         (1u64 << 9) | (1u64 << 11),
         "SIGKILL and SIGSTOP bits are never blockable"
     );
@@ -1535,7 +1539,7 @@ fn signal_mask_operations_override_flags_and_fpstate_round_trip() {
         SyscallOutcome::Completed
     );
     assert_eq!(h.mem.read_u64(old_ptr).unwrap(), (1u64 << 9) | (1u64 << 11));
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 1u64 << 11);
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 1u64 << 11);
     let all = u64::MAX.to_le_bytes();
     h.put_bytes(bits_ptr, &all);
     assert_eq!(
@@ -1543,7 +1547,7 @@ fn signal_mask_operations_override_flags_and_fpstate_round_trip() {
         SyscallOutcome::Completed
     );
     assert_eq!(
-        h.k.process(1).unwrap().signal.blocked,
+        h.k.thread(1).unwrap().signal.blocked,
         !((1u64 << 8) | (1u64 << 18))
     );
 
@@ -1575,7 +1579,7 @@ fn signal_mask_operations_override_flags_and_fpstate_round_trip() {
         SignalDelivery::Handled
     );
     let frame = h.cpu.sp();
-    let proc = h.k.process(1).unwrap();
+    let proc = h.k.thread(1).unwrap();
     assert_eq!(
         proc.signal.blocked,
         1u64 << 11,
@@ -1621,7 +1625,7 @@ fn signal_mask_operations_override_flags_and_fpstate_round_trip() {
         [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]
     );
     assert_eq!(h.cpu.nzcv(), 0xa000_0000);
-    assert_eq!(h.k.process(1).unwrap().signal.blocked, 0);
+    assert_eq!(h.k.thread(1).unwrap().signal.blocked, 0);
 
     // SA_RESETHAND resets the disposition to default after one delivery.
     let mut h = setup();
@@ -1639,7 +1643,7 @@ fn signal_mask_operations_override_flags_and_fpstate_round_trip() {
         SignalDelivery::Handled
     );
     assert_eq!(
-        h.k.process(1).unwrap().signal.action(10),
+        h.k.process(1).unwrap().action(10),
         dinoe_kernel::SignalAction::default()
     );
     // The first delivery auto-blocked SIGUSR1; unblock it via the syscall.

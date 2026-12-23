@@ -1,4 +1,5 @@
-//! `ppoll(2)` readiness and blocking support for pipes and captured stdio.
+//! `ppoll(2)` readiness and blocking support for pipes, eventfds, captured
+//! stdio and files.
 
 use dinoe_abi::errno::Errno;
 use dinoe_mem::GuestMemory;
@@ -6,11 +7,11 @@ use dinoe_mem::GuestMemory;
 use crate::process::{BlockReason, PollWatch, UNBLOCKABLE_MASK};
 use crate::{FdEntry, Kernel, MAX_POLL_FDS, SyscallReply};
 
-const POLLIN: i16 = 0x001;
-const POLLOUT: i16 = 0x004;
-const POLLERR: i16 = 0x008;
-const POLLHUP: i16 = 0x010;
-const POLLNVAL: i16 = 0x020;
+pub(crate) const POLLIN: i16 = 0x001;
+pub(crate) const POLLOUT: i16 = 0x004;
+pub(crate) const POLLERR: i16 = 0x008;
+pub(crate) const POLLHUP: i16 = 0x010;
+pub(crate) const POLLNVAL: i16 = 0x020;
 const MAX_POLL_BYTES: usize = MAX_POLL_FDS * 8;
 const POLLFD_SIZE: usize = 8;
 
@@ -34,9 +35,9 @@ impl Kernel {
         }
 
         // A previously blocked ppoll whose virtual deadline elapsed returns 0
-        // with all revents cleared (even if an fd became ready at the boundary).
-        if self.active.poll_timed_out {
-            self.active.poll_timed_out = false;
+        // with all revents cleared.
+        if self.active_thread().retry_timed_out {
+            self.active_thread_mut().retry_timed_out = false;
             if nfds > 0 {
                 let mut buf = mem.read(fds_ptr, byte_len).map_err(|_| Errno::Fault)?;
                 for i in 0..nfds {
@@ -48,9 +49,6 @@ impl Kernel {
             return Ok(SyscallReply::Value(0));
         }
 
-        // Validate and read the temporary signal mask. If it makes a pending
-        // signal deliverable, ppoll fails with EINTR before examining fds;
-        // otherwise the mask is applied only for a blocking wait.
         let mut temporary_masks: Option<(u64, u64)> = None;
         if sigmask_ptr != 0 {
             if args[4] != 8 {
@@ -58,10 +56,17 @@ impl Kernel {
             }
             let raw = mem.read(sigmask_ptr, 8).map_err(|_| Errno::Fault)?;
             let new_mask = u64::from_le_bytes(raw.try_into().unwrap_or([0; 8])) & !UNBLOCKABLE_MASK;
-            let old_mask = self.active.signal.blocked;
-            self.active.signal.blocked = new_mask;
-            let deliverable = self.active.signal.deliverable_mask() != 0;
-            self.active.signal.blocked = old_mask;
+            let old_mask = self.active_thread().signal.blocked;
+            let deliverable = {
+                let tgid = self.active_tgid();
+                let Some(process) = self.processes.get(&tgid) else {
+                    return Err(Errno::Srch);
+                };
+                let thread = self.active_thread();
+                let mut copy = thread.signal.clone();
+                copy.blocked = new_mask;
+                copy.deliverable_mask_from(process.shared_pending, &process.actions) != 0
+            };
             if deliverable {
                 return Err(Errno::Intr);
             }
@@ -95,12 +100,12 @@ impl Kernel {
         };
         let mut watches = Vec::with_capacity(nfds);
         let mut ready = 0usize;
-        let active_pid = self.active.pid;
+        let active_tgid = self.active_tgid();
         for i in 0..nfds {
             let off = i * POLLFD_SIZE;
             let fd = i32::from_le_bytes(buf[off..off + 4].try_into().unwrap_or([0; 4]));
             let events = i16::from_le_bytes(buf[off + 4..off + 6].try_into().unwrap_or([0; 2]));
-            let revents = self.poll_revents_for(active_pid, fd, events);
+            let revents = self.poll_revents_for(active_tgid, fd, events);
             if revents != 0 {
                 ready += 1;
             }
@@ -114,31 +119,44 @@ impl Kernel {
             return Ok(SyscallReply::Value(ready as u64));
         }
         let old_mask = if let Some((old_mask, new_mask)) = temporary_masks {
-            self.active.signal.blocked = new_mask;
+            self.active_thread_mut().signal.blocked = new_mask;
             Some(old_mask)
         } else {
             None
         };
-        self.active.blocked = Some(BlockReason::Poll {
+        self.set_blocked_reason(BlockReason::Poll {
             watches,
             deadline,
             old_mask,
         });
-        self.active.poll_timed_out = false;
         Ok(SyscallReply::Blocked)
     }
 
-    /// Compute `revents` for one descriptor of process `pid`.
-    pub(crate) fn poll_revents_for(&self, pid: u64, fd: i32, events: i16) -> i16 {
+    /// Compute `revents` for one file descriptor in process `tgid`. Epoll
+    /// descriptors use the same mutable edge-state refresh as `epoll_wait` so
+    /// ppoll and scheduler wakeups observe new edge-triggered readiness.
+    pub(crate) fn poll_revents_for(&mut self, tgid: u64, fd: i32, events: i16) -> i16 {
         if fd < 0 {
             return 0;
         }
-        let Some(proc) = self.process(pid) else {
+        let Some(process) = self.processes.get(&tgid) else {
             return POLLNVAL;
         };
-        let Some(entry) = proc.fds.get(&(fd as u32)) else {
+        let Some(entry) = process.fds.get(&(fd as u32)).cloned() else {
             return POLLNVAL;
         };
+        if let FdEntry::Epoll { id } = entry {
+            if !self.epoll_has_ready(id) {
+                return 0;
+            }
+            return if events & POLLIN != 0 { POLLIN } else { 0 };
+        }
+        self.poll_revents_entry(&entry, events)
+    }
+
+    /// Compute poll-style revents for a descriptor entry without a process fd
+    /// table lookup (used by both `ppoll` and epoll interest evaluation).
+    pub(crate) fn poll_revents_entry(&self, entry: &FdEntry, events: i16) -> i16 {
         match entry {
             FdEntry::Stdin => {
                 if self.stdin_remaining().is_empty() {
@@ -203,39 +221,27 @@ impl Kernel {
                     }
                 }
             },
+            FdEntry::EventFd { id } => match self.eventfds.get(id) {
+                None => POLLERR,
+                Some(eventfd) => {
+                    let mut out = 0;
+                    if events & POLLIN != 0 && eventfd.counter > 0 {
+                        out |= POLLIN;
+                    }
+                    if events & POLLOUT != 0 && eventfd.poll_writable() {
+                        out |= POLLOUT;
+                    }
+                    out
+                }
+            },
+            FdEntry::Epoll { .. } => 0,
         }
     }
 
-    /// True when any watched descriptor of `pid` has readiness events.
-    pub(crate) fn poll_ready_for(&self, pid: u64, watches: &[PollWatch]) -> bool {
+    /// True when any watched descriptor of `tgid` has readiness events.
+    pub(crate) fn poll_ready_for(&mut self, tgid: u64, watches: &[PollWatch]) -> bool {
         watches
             .iter()
-            .any(|watch| self.poll_revents_for(pid, watch.fd, watch.events) != 0)
-    }
-
-    /// Advance the virtual monotonic clock to the earliest pending `ppoll`
-    /// deadline when every task is blocked. Returns true if a deadline existed.
-    pub fn advance_next_deadline(&mut self) -> bool {
-        let pids = self.pids();
-        let mut next: Option<u64> = None;
-        for pid in pids {
-            let Some(proc) = self.process(pid) else {
-                continue;
-            };
-            if let Some(BlockReason::Poll {
-                deadline: Some(d), ..
-            }) = proc.blocked.as_ref()
-            {
-                if *d > self.clock_ns && next.is_none_or(|n| *d < n) {
-                    next = Some(*d);
-                }
-            }
-        }
-        if let Some(deadline) = next {
-            self.clock_ns = deadline;
-            true
-        } else {
-            false
-        }
+            .any(|watch| self.poll_revents_for(tgid, watch.fd, watch.events) != 0)
     }
 }

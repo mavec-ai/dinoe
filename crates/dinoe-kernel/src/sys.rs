@@ -56,9 +56,16 @@ impl Kernel {
             Sysno::Clone => self.sys_clone(args, mem, total_pages),
             Sysno::Execve => self.sys_execve(args, mem),
             Sysno::Wait4 => self.sys_wait4(args, mem),
-            Sysno::Exit | Sysno::ExitGroup => self.sys_exit(args),
+            Sysno::Exit => self.sys_exit(args, mem, false),
+            Sysno::ExitGroup => self.sys_exit(args, mem, true),
             Sysno::Pipe2 => self.sys_pipe2(args, mem),
             Sysno::Ppoll => self.sys_ppoll(args, mem),
+            Sysno::Eventfd2 => self.sys_eventfd2(args),
+            Sysno::EpollCreate1 => self.sys_epoll_create1(args),
+            Sysno::EpollCtl => self.sys_epoll_ctl(args, mem),
+            Sysno::EpollPwait => self.sys_epoll_pwait(args, mem, false),
+            Sysno::EpollPwait2 => self.sys_epoll_pwait(args, mem, true),
+            Sysno::Futex => self.sys_futex(args, mem),
             Sysno::Read => self.sys_read(args, mem),
             Sysno::Write => self.sys_write(args, mem),
             Sysno::Readv => self.sys_readv(args, mem),
@@ -76,7 +83,7 @@ impl Kernel {
             Sysno::Setsid => self.sys_setsid().map(SyscallReply::Value),
             Sysno::Getsid => self.sys_getsid(args).map(SyscallReply::Value),
             _ => self
-                .dispatch_simple(sysno, args, mem)
+                .dispatch_simple(sysno, args, mem, total_pages)
                 .map(SyscallReply::Value),
         }
     }
@@ -86,6 +93,7 @@ impl Kernel {
         sysno: Sysno,
         args: [u64; 6],
         mem: &mut GuestMemory,
+        total_pages: usize,
     ) -> Result<u64, Errno> {
         match sysno {
             Sysno::Getcwd => self.sys_getcwd(args, mem),
@@ -117,7 +125,11 @@ impl Kernel {
             Sysno::Newfstatat => self.sys_newfstatat(args, mem),
             Sysno::Fstat => self.sys_fstat(args, mem),
             Sysno::Utimensat => self.sys_utimensat(args, mem),
-            Sysno::SetTidAddress => Ok(self.active.pid),
+            Sysno::SetTidAddress => {
+                let tid = self.active_tid;
+                self.active_thread_mut().clear_child_tid = args[0];
+                Ok(tid)
+            }
             Sysno::SetRobustList => self.sys_set_robust_list(args),
             Sysno::Nanosleep => self.sys_nanosleep(args, mem),
             Sysno::ClockGettime => self.sys_clock_gettime(args, mem),
@@ -137,19 +149,20 @@ impl Kernel {
             Sysno::Getrlimit => self.sys_getrlimit(args, mem),
             Sysno::Setrlimit => self.sys_setrlimit(args, mem),
             Sysno::Umask => {
-                let old = u64::from(self.active.umask);
-                self.active.umask = (args[0] as u32) & 0o777;
+                let old = u64::from(self.active_process().umask);
+                self.active_process_mut().umask = (args[0] as u32) & 0o777;
                 Ok(old)
             }
             Sysno::Prctl => Ok(0),
             Sysno::Gettimeofday => self.sys_gettimeofday(args, mem),
-            Sysno::Getpid | Sysno::Gettid => Ok(self.active.pid),
-            Sysno::Getppid => Ok(self.active.ppid),
+            Sysno::Getpid => Ok(self.active_tgid()),
+            Sysno::Gettid => Ok(self.active_tid),
+            Sysno::Getppid => Ok(self.active_process().ppid),
             Sysno::Getuid | Sysno::Geteuid => Ok(GUEST_UID),
             Sysno::Getgid | Sysno::Getegid => Ok(GUEST_GID),
-            Sysno::Brk => self.sys_brk(args, mem),
+            Sysno::Brk => self.sys_brk(args, mem, total_pages),
             Sysno::Munmap => self.sys_munmap(args, mem),
-            Sysno::Mmap => self.sys_mmap(args, mem),
+            Sysno::Mmap => self.sys_mmap(args, mem, total_pages),
             Sysno::Mprotect => self.sys_mprotect(args, mem),
             Sysno::Mlock | Sysno::Mlockall | Sysno::Madvise | Sysno::Membarrier => Ok(0),
             Sysno::Prlimit64 => self.sys_prlimit64(args, mem),
@@ -157,6 +170,12 @@ impl Kernel {
             // Process/signal/pipe syscalls are routed by `dispatch`; this arm
             // is unreachable for them.
             Sysno::Clone
+            | Sysno::Eventfd2
+            | Sysno::EpollCreate1
+            | Sysno::EpollCtl
+            | Sysno::EpollPwait
+            | Sysno::EpollPwait2
+            | Sysno::Futex
             | Sysno::Execve
             | Sysno::Wait4
             | Sysno::Exit
@@ -204,11 +223,11 @@ impl Kernel {
         if i64::from(dirfd) == AT_FDCWD {
             return self
                 .fs
-                .resolve_path(&self.active.cwd, raw, follow_final)
+                .resolve_path(&self.active_process().cwd, raw, follow_final)
                 .map_err(fs_errno);
         }
         let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
-        match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+        match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Dir(dir) => self
                 .fs
                 .resolve_path(&dir.path, raw, follow_final)
@@ -218,19 +237,26 @@ impl Kernel {
             | FdEntry::Stdout
             | FdEntry::Stderr
             | FdEntry::PipeRead { .. }
-            | FdEntry::PipeWrite { .. } => Err(Errno::NotDir),
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::EventFd { .. }
+            | FdEntry::Epoll { .. } => Err(Errno::NotDir),
         }
     }
 
-    fn alloc_fd_from(&self, start: u32) -> Result<u32, Errno> {
+    pub(crate) fn alloc_fd_from(&self, start: u32) -> Result<u32, Errno> {
         if start as usize >= MAX_OPEN_FDS {
             return Err(Errno::Inval);
         }
-        if self.active.fds.len() >= MAX_OPEN_FDS {
+        let fds = &self
+            .processes
+            .get(&self.active_tgid())
+            .ok_or(Errno::Srch)?
+            .fds;
+        if fds.len() >= MAX_OPEN_FDS {
             return Err(Errno::MFile);
         }
         let mut fd = start;
-        while self.active.fds.contains_key(&fd) {
+        while fds.contains_key(&fd) {
             fd = fd.checked_add(1).ok_or(Errno::MFile)?;
             if fd as usize >= MAX_OPEN_FDS {
                 return Err(Errno::MFile);
@@ -244,7 +270,7 @@ impl Kernel {
     // -----------------------------------------------------------------
 
     fn sys_getcwd(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
-        let bytes = self.active.cwd.as_bytes();
+        let bytes = self.active_process().cwd.as_bytes();
         let need = bytes.len() + 1;
         if args[1] < need as u64 {
             return Err(Errno::Range);
@@ -257,11 +283,17 @@ impl Kernel {
 
     fn sys_dup(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let oldfd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        let entry = self.active.fds.get(&oldfd).ok_or(Errno::BadF)?.clone();
+        let entry = self
+            .active_process()
+            .fds
+            .get(&oldfd)
+            .ok_or(Errno::BadF)?
+            .clone();
         let newfd = self.alloc_fd_from(0)?;
         let entry = self.clone_fd_entry(&entry);
-        self.active.fds.insert(newfd, entry);
-        self.active.cloexec.remove(&newfd);
+        let process = self.active_process_mut();
+        process.fds.insert(newfd, entry);
+        process.cloexec.remove(&newfd);
         Ok(u64::from(newfd))
     }
 
@@ -278,16 +310,22 @@ impl Kernel {
         if newfd as usize >= MAX_OPEN_FDS {
             return Err(Errno::BadF);
         }
-        let entry = self.active.fds.get(&oldfd).ok_or(Errno::BadF)?.clone();
-        if self.active.fds.contains_key(&newfd) {
+        let entry = self
+            .active_process()
+            .fds
+            .get(&oldfd)
+            .ok_or(Errno::BadF)?
+            .clone();
+        if self.active_process().fds.contains_key(&newfd) {
             self.remove_active_fd(newfd);
         }
         let entry = self.clone_fd_entry(&entry);
-        self.active.fds.insert(newfd, entry);
+        let process = self.active_process_mut();
+        process.fds.insert(newfd, entry);
         if flags & O_CLOEXEC != 0 {
-            self.active.cloexec.insert(newfd);
+            process.cloexec.insert(newfd);
         } else {
-            self.active.cloexec.remove(&newfd);
+            process.cloexec.remove(&newfd);
         }
         Ok(u64::from(newfd))
     }
@@ -299,35 +337,43 @@ impl Kernel {
             0 | 1030 => {
                 // F_DUPFD / F_DUPFD_CLOEXEC
                 let min = u32::try_from(args[2]).map_err(|_| Errno::Inval)?;
-                let entry = self.active.fds.get(&fd).ok_or(Errno::BadF)?.clone();
+                let entry = self
+                    .active_process()
+                    .fds
+                    .get(&fd)
+                    .ok_or(Errno::BadF)?
+                    .clone();
                 let newfd = self.alloc_fd_from(min)?;
                 let entry = self.clone_fd_entry(&entry);
-                self.active.fds.insert(newfd, entry);
+                let process = self.active_process_mut();
+                process.fds.insert(newfd, entry);
                 if cmd == 1030 {
-                    self.active.cloexec.insert(newfd);
+                    process.cloexec.insert(newfd);
                 } else {
-                    self.active.cloexec.remove(&newfd);
+                    process.cloexec.remove(&newfd);
                 }
                 Ok(u64::from(newfd))
             }
             1 => {
                 // F_GETFD
-                self.active.fds.get(&fd).ok_or(Errno::BadF)?;
-                Ok(u64::from(self.active.cloexec.contains(&fd)))
+                let process = self.active_process();
+                process.fds.get(&fd).ok_or(Errno::BadF)?;
+                Ok(u64::from(process.cloexec.contains(&fd)))
             }
             2 => {
                 // F_SETFD (FD_CLOEXEC = 1)
-                self.active.fds.get(&fd).ok_or(Errno::BadF)?;
+                let process = self.active_process_mut();
+                process.fds.get(&fd).ok_or(Errno::BadF)?;
                 if args[2] & 1 != 0 {
-                    self.active.cloexec.insert(fd);
+                    process.cloexec.insert(fd);
                 } else {
-                    self.active.cloexec.remove(&fd);
+                    process.cloexec.remove(&fd);
                 }
                 Ok(0)
             }
             3 => {
                 // F_GETFL
-                let entry = self.active.fds.get(&fd).ok_or(Errno::BadF)?;
+                let entry = self.active_process().fds.get(&fd).ok_or(Errno::BadF)?;
                 let flags = match entry {
                     FdEntry::File(file) => {
                         let access = match file.access {
@@ -344,17 +390,42 @@ impl Kernel {
                     FdEntry::PipeWrite { nonblock, .. } => {
                         u64::from(O_WRONLY | if *nonblock { O_NONBLOCK } else { 0 })
                     }
+                    FdEntry::EventFd { id } => {
+                        let nonblock = self
+                            .eventfds
+                            .get(id)
+                            .is_some_and(|eventfd| eventfd.nonblock);
+                        u64::from(O_RDWR | if nonblock { O_NONBLOCK } else { 0 })
+                    }
+                    FdEntry::Epoll { .. } => u64::from(O_RDWR),
                     FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => u64::from(O_RDWR),
                 };
                 Ok(flags)
             }
             4 => {
-                // F_SETFL: O_NONBLOCK applies to pipes; ignored for files.
+                // F_SETFL: O_NONBLOCK applies to pipes and eventfds; ignored for files/epoll.
                 let nonblock = args[2] as u32 & O_NONBLOCK != 0;
-                let entry = self.active.fds.get_mut(&fd).ok_or(Errno::BadF)?;
+                let entry = self
+                    .active_process()
+                    .fds
+                    .get(&fd)
+                    .ok_or(Errno::BadF)?
+                    .clone();
                 match entry {
-                    FdEntry::PipeRead { nonblock: nb, .. }
-                    | FdEntry::PipeWrite { nonblock: nb, .. } => *nb = nonblock,
+                    FdEntry::PipeRead { .. } | FdEntry::PipeWrite { .. } => {
+                        if let Some(
+                            FdEntry::PipeRead { nonblock: nb, .. }
+                            | FdEntry::PipeWrite { nonblock: nb, .. },
+                        ) = self.active_process_mut().fds.get_mut(&fd)
+                        {
+                            *nb = nonblock;
+                        }
+                    }
+                    FdEntry::EventFd { id } => {
+                        if let Some(eventfd) = self.eventfds.get_mut(&id) {
+                            eventfd.nonblock = nonblock;
+                        }
+                    }
                     _ => {}
                 }
                 Ok(0)
@@ -365,7 +436,7 @@ impl Kernel {
 
     fn sys_ioctl(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        if !self.active.fds.contains_key(&fd) {
+        if !self.active_process().fds.contains_key(&fd) {
             return Err(Errno::BadF);
         }
         // No terminal/device ioctls are modelled: ENOTTY makes isatty() false,
@@ -379,7 +450,7 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<u64, Errno> {
         let pid = args[0] as u32 as i32;
-        if pid != 0 && self.process(pid as u64).is_none() {
+        if pid != 0 && self.process_id_for(pid as u64).is_none() {
             return Err(Errno::Srch);
         }
         let len = usize::try_from(args[1]).map_err(|_| Errno::Inval)?;
@@ -444,11 +515,12 @@ impl Kernel {
                     return Err(Errno::IsDir);
                 }
                 let fd = self.alloc_fd_from(0)?;
-                self.active
+                let process = self.active_process_mut();
+                process
                     .fds
                     .insert(fd, FdEntry::Dir(OpenDir { path, pos: 0 }));
                 if flags & O_CLOEXEC != 0 {
-                    self.active.cloexec.insert(fd);
+                    process.cloexec.insert(fd);
                 }
                 Ok(u64::from(fd))
             }
@@ -470,7 +542,7 @@ impl Kernel {
                 }
                 let fd = self.open_file(path, access, flags & O_APPEND != 0)?;
                 if flags & O_CLOEXEC != 0 {
-                    self.active.cloexec.insert(fd as u32);
+                    self.active_process_mut().cloexec.insert(fd as u32);
                 }
                 Ok(fd)
             }
@@ -492,7 +564,7 @@ impl Kernel {
                 self.fs.create_file(&path).map_err(fs_errno)?;
                 let fd = self.open_file(path, access, flags & O_APPEND != 0)?;
                 if flags & O_CLOEXEC != 0 {
-                    self.active.cloexec.insert(fd as u32);
+                    self.active_process_mut().cloexec.insert(fd as u32);
                 }
                 Ok(fd)
             }
@@ -506,7 +578,7 @@ impl Kernel {
         } else {
             0
         };
-        self.active.fds.insert(
+        self.active_process_mut().fds.insert(
             fd,
             FdEntry::File(OpenFile {
                 path,
@@ -577,7 +649,7 @@ impl Kernel {
         if length < 0 {
             return Err(Errno::Inval);
         }
-        let path = match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+        let path = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::File(file) => {
                 if !file.access.can_write() {
                     return Err(Errno::Inval);
@@ -589,7 +661,9 @@ impl Kernel {
             | FdEntry::Stdout
             | FdEntry::Stderr
             | FdEntry::PipeRead { .. }
-            | FdEntry::PipeWrite { .. } => return Err(Errno::Inval),
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::EventFd { .. }
+            | FdEntry::Epoll { .. } => return Err(Errno::Inval),
         };
         self.fs
             .set_len(
@@ -641,7 +715,7 @@ impl Kernel {
                 kind: FileKind::Dir,
                 ..
             }) => {
-                self.active.cwd = path;
+                self.active_process_mut().cwd = path;
                 Ok(0)
             }
             Some(_) => Err(Errno::NotDir),
@@ -651,20 +725,22 @@ impl Kernel {
 
     fn sys_fchdir(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        let path = match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+        let path = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Dir(dir) => dir.path.clone(),
-            FdEntry::File(_) | FdEntry::PipeRead { .. } | FdEntry::PipeWrite { .. } => {
-                return Err(Errno::NotDir);
-            }
+            FdEntry::File(_)
+            | FdEntry::PipeRead { .. }
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::EventFd { .. }
+            | FdEntry::Epoll { .. } => return Err(Errno::NotDir),
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::BadF),
         };
-        self.active.cwd = path;
+        self.active_process_mut().cwd = path;
         Ok(0)
     }
 
     fn sys_fchmod(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        if !self.active.fds.contains_key(&fd) {
+        if !self.active_process().fds.contains_key(&fd) {
             return Err(Errno::BadF);
         }
         // Permission bits are synthesised (files 0644, dirs 0755) and not
@@ -704,7 +780,7 @@ impl Kernel {
 
     fn sys_fchown(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        if !self.active.fds.contains_key(&fd) {
+        if !self.active_process().fds.contains_key(&fd) {
             return Err(Errno::BadF);
         }
         Ok(0)
@@ -715,7 +791,7 @@ impl Kernel {
         match self.do_read(fd, args[1], args[2], mem)? {
             IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
             IoOutcome::Blocked(reason) => {
-                self.active.blocked = Some(reason);
+                self.set_blocked_reason(reason);
                 Ok(SyscallReply::Blocked)
             }
         }
@@ -726,7 +802,7 @@ impl Kernel {
         match self.do_write(fd, args[1], args[2], mem)? {
             IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
             IoOutcome::Blocked(reason) => {
-                self.active.blocked = Some(reason);
+                self.set_blocked_reason(reason);
                 Ok(SyscallReply::Blocked)
             }
         }
@@ -743,8 +819,9 @@ impl Kernel {
             Stdin,
             File { path: String, offset: u64 },
             PipeRead { id: u64, nonblock: bool },
+            EventFd { id: u64 },
         }
-        let plan = match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+        let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => Plan::Stdin,
             FdEntry::File(file) => {
                 if !file.access.can_read() {
@@ -759,10 +836,12 @@ impl Kernel {
                 id: *id,
                 nonblock: *nonblock,
             },
+            FdEntry::EventFd { id } => Plan::EventFd { id: *id },
             FdEntry::Dir(_) => return Err(Errno::IsDir),
-            FdEntry::Stdout | FdEntry::Stderr | FdEntry::PipeWrite { .. } => {
-                return Err(Errno::BadF);
-            }
+            FdEntry::Stdout
+            | FdEntry::Stderr
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::Epoll { .. } => return Err(Errno::BadF),
         };
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
         match plan {
@@ -783,7 +862,7 @@ impl Kernel {
                     .ok_or(Errno::NoEnt)?
                     .to_vec();
                 mem.write(buf, &data).map_err(|_| Errno::Fault)?;
-                if let Some(FdEntry::File(file)) = self.active.fds.get_mut(&fd) {
+                if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&fd) {
                     file.offset = offset + data.len() as u64;
                 }
                 Ok(IoOutcome::Done(data.len() as u64))
@@ -812,6 +891,33 @@ impl Kernel {
                 }
                 Ok(IoOutcome::Done(take as u64))
             }
+            Plan::EventFd { id } => {
+                if count < 8 {
+                    return Err(Errno::Inval);
+                }
+                let Some(eventfd) = self.eventfds.get(&id) else {
+                    return Err(Errno::BadF);
+                };
+                let (counter, semaphore, nonblock) =
+                    (eventfd.counter, eventfd.semaphore, eventfd.nonblock);
+                if counter == 0 {
+                    if nonblock {
+                        return Err(Errno::Again);
+                    }
+                    return Ok(IoOutcome::Blocked(BlockReason::EventFdRead { eventfd: id }));
+                }
+                let returned = if semaphore { 1u64 } else { counter };
+                mem.write(buf, &returned.to_le_bytes())
+                    .map_err(|_| Errno::Fault)?;
+                if let Some(eventfd) = self.eventfds.get_mut(&id) {
+                    if semaphore {
+                        eventfd.counter -= 1;
+                    } else {
+                        eventfd.counter = 0;
+                    }
+                }
+                Ok(IoOutcome::Done(8))
+            }
         }
     }
 
@@ -823,7 +929,7 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<IoOutcome, Errno> {
         enum Plan {
-            Stream(bool), // true = stdout, false = stderr
+            Stream(bool),
             File {
                 path: String,
                 offset: u64,
@@ -833,8 +939,11 @@ impl Kernel {
                 id: u64,
                 nonblock: bool,
             },
+            EventFd {
+                id: u64,
+            },
         }
-        let plan = match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+        let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => return Err(Errno::BadF),
             FdEntry::Stdout => Plan::Stream(true),
             FdEntry::Stderr => Plan::Stream(false),
@@ -852,7 +961,10 @@ impl Kernel {
                 id: *id,
                 nonblock: *nonblock,
             },
-            FdEntry::Dir(_) | FdEntry::PipeRead { .. } => return Err(Errno::BadF),
+            FdEntry::EventFd { id } => Plan::EventFd { id: *id },
+            FdEntry::Dir(_) | FdEntry::PipeRead { .. } | FdEntry::Epoll { .. } => {
+                return Err(Errno::BadF);
+            }
         };
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
         match plan {
@@ -895,7 +1007,7 @@ impl Kernel {
                         self.limits.max_fs_bytes,
                     )
                     .map_err(fs_errno)?;
-                if let Some(FdEntry::File(file)) = self.active.fds.get_mut(&fd) {
+                if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&fd) {
                     file.offset = write_offset + written as u64;
                 }
                 Ok(IoOutcome::Done(written as u64))
@@ -905,11 +1017,11 @@ impl Kernel {
                     return Ok(IoOutcome::Done(0));
                 }
                 let Some(pipe) = self.pipes.get(&id) else {
-                    self.active.signal.queue(SIGPIPE);
+                    self.active_thread_mut().signal.queue(SIGPIPE);
                     return Err(Errno::Pipe);
                 };
                 if pipe.readers == 0 {
-                    self.active.signal.queue(SIGPIPE);
+                    self.active_thread_mut().signal.queue(SIGPIPE);
                     return Err(Errno::Pipe);
                 }
                 let free = pipe.free();
@@ -931,11 +1043,37 @@ impl Kernel {
                 }
                 Ok(IoOutcome::Done(take as u64))
             }
+            Plan::EventFd { id } => {
+                if count < 8 {
+                    return Err(Errno::Inval);
+                }
+                let value = mem.read_u64(buf).map_err(|_| Errno::Fault)?;
+                if value == u64::MAX {
+                    return Err(Errno::Inval);
+                }
+                let Some(eventfd) = self.eventfds.get(&id) else {
+                    return Err(Errno::BadF);
+                };
+                let (nonblock, can_write) = (eventfd.nonblock, eventfd.can_write(value));
+                if !can_write {
+                    if nonblock {
+                        return Err(Errno::Again);
+                    }
+                    return Ok(IoOutcome::Blocked(BlockReason::EventFdWrite {
+                        eventfd: id,
+                        value,
+                    }));
+                }
+                if let Some(eventfd) = self.eventfds.get_mut(&id) {
+                    eventfd.counter = eventfd.counter.saturating_add(value);
+                }
+                Ok(IoOutcome::Done(8))
+            }
         }
     }
 
     fn validate_fd(&self, fd: u32, for_write: bool) -> Result<(), Errno> {
-        match self.active.fds.get(&fd) {
+        match self.active_process().fds.get(&fd) {
             None => Err(Errno::BadF),
             Some(FdEntry::File(file)) => {
                 if (for_write && !file.access.can_write())
@@ -957,6 +1095,8 @@ impl Kernel {
             Some(FdEntry::PipeWrite { .. }) if !for_write => Err(Errno::BadF),
             Some(FdEntry::Stdin) if for_write => Err(Errno::BadF),
             Some(FdEntry::Stdout | FdEntry::Stderr) if !for_write => Err(Errno::BadF),
+            Some(FdEntry::Epoll { .. }) => Err(Errno::BadF),
+            Some(FdEntry::EventFd { .. }) => Ok(()),
             Some(_) => Ok(()),
         }
     }
@@ -983,7 +1123,7 @@ impl Kernel {
                     if total > 0 {
                         return Ok(SyscallReply::Value(total));
                     }
-                    self.active.blocked = Some(reason);
+                    self.set_blocked_reason(reason);
                     return Ok(SyscallReply::Blocked);
                 }
                 Err(err) => {
@@ -1019,7 +1159,7 @@ impl Kernel {
                     if total > 0 {
                         return Ok(SyscallReply::Value(total));
                     }
-                    self.active.blocked = Some(reason);
+                    self.set_blocked_reason(reason);
                     return Ok(SyscallReply::Blocked);
                 }
                 Err(err) => {
@@ -1037,7 +1177,7 @@ impl Kernel {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         let offset = args[1] as i64;
         let whence = args[2];
-        if let Some(FdEntry::Dir(dir)) = self.active.fds.get(&fd) {
+        if let Some(FdEntry::Dir(dir)) = self.active_process().fds.get(&fd) {
             let base: i128 = match whence {
                 0 => 0,
                 1 => i128::from(dir.pos),
@@ -1048,18 +1188,20 @@ impl Kernel {
                 return Err(Errno::Inval);
             }
             let pos = u64::try_from(target).map_err(|_| Errno::Overflow)?;
-            if let Some(FdEntry::Dir(dir)) = self.active.fds.get_mut(&fd) {
+            if let Some(FdEntry::Dir(dir)) = self.active_process_mut().fds.get_mut(&fd) {
                 dir.pos = pos;
             }
             return Ok(pos);
         }
-        let (path, current_offset) = match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+        let (path, current_offset) = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::File(file) => (file.path.clone(), file.offset),
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
             | FdEntry::PipeRead { .. }
-            | FdEntry::PipeWrite { .. } => return Err(Errno::SPipe),
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::EventFd { .. }
+            | FdEntry::Epoll { .. } => return Err(Errno::SPipe),
             FdEntry::Dir(_) => unreachable!(),
         };
         let base: i128 = match whence {
@@ -1073,7 +1215,7 @@ impl Kernel {
             return Err(Errno::Inval);
         }
         let target = u64::try_from(target).map_err(|_| Errno::Overflow)?;
-        if let Some(FdEntry::File(file)) = self.active.fds.get_mut(&fd) {
+        if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&fd) {
             file.offset = target;
         }
         Ok(target)
@@ -1081,14 +1223,16 @@ impl Kernel {
 
     fn sys_getdents64(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        let (path, mut pos) = match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+        let (path, mut pos) = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Dir(dir) => (dir.path.clone(), dir.pos),
             FdEntry::File(_)
             | FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
             | FdEntry::PipeRead { .. }
-            | FdEntry::PipeWrite { .. } => {
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::EventFd { .. }
+            | FdEntry::Epoll { .. } => {
                 return Err(Errno::NotDir);
             }
         };
@@ -1134,7 +1278,7 @@ impl Kernel {
             pos += 1;
         }
         mem.write(args[1], &out).map_err(|_| Errno::Fault)?;
-        if let Some(FdEntry::Dir(dir)) = self.active.fds.get_mut(&fd) {
+        if let Some(FdEntry::Dir(dir)) = self.active_process_mut().fds.get_mut(&fd) {
             dir.pos = pos;
         }
         Ok(out.len() as u64)
@@ -1149,20 +1293,23 @@ impl Kernel {
             return Ok(0);
         }
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
-        let (in_path, mut in_offset) = match self.active.fds.get(&in_fd).ok_or(Errno::BadF)? {
-            FdEntry::File(file) => {
-                if !file.access.can_read() {
-                    return Err(Errno::BadF);
+        let (in_path, mut in_offset) =
+            match self.active_process().fds.get(&in_fd).ok_or(Errno::BadF)? {
+                FdEntry::File(file) => {
+                    if !file.access.can_read() {
+                        return Err(Errno::BadF);
+                    }
+                    (file.path.clone(), file.offset)
                 }
-                (file.path.clone(), file.offset)
-            }
-            FdEntry::Dir(_) => return Err(Errno::IsDir),
-            FdEntry::Stdin
-            | FdEntry::Stdout
-            | FdEntry::Stderr
-            | FdEntry::PipeRead { .. }
-            | FdEntry::PipeWrite { .. } => return Err(Errno::Inval),
-        };
+                FdEntry::Dir(_) => return Err(Errno::IsDir),
+                FdEntry::Stdin
+                | FdEntry::Stdout
+                | FdEntry::Stderr
+                | FdEntry::PipeRead { .. }
+                | FdEntry::PipeWrite { .. }
+                | FdEntry::EventFd { .. }
+                | FdEntry::Epoll { .. } => return Err(Errno::Inval),
+            };
         if offset_ptr != 0 {
             in_offset = mem.read_u64(offset_ptr).map_err(|_| Errno::Fault)?;
         }
@@ -1183,7 +1330,7 @@ impl Kernel {
                 append: bool,
             },
         }
-        let out = match self.active.fds.get(&out_fd).ok_or(Errno::BadF)? {
+        let out = match self.active_process().fds.get(&out_fd).ok_or(Errno::BadF)? {
             FdEntry::Stdout => Out::Stdout,
             FdEntry::Stderr => Out::Stderr,
             FdEntry::File(file) => {
@@ -1199,7 +1346,9 @@ impl Kernel {
             FdEntry::Dir(_)
             | FdEntry::Stdin
             | FdEntry::PipeRead { .. }
-            | FdEntry::PipeWrite { .. } => return Err(Errno::BadF),
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::EventFd { .. }
+            | FdEntry::Epoll { .. } => return Err(Errno::BadF),
         };
         let written = match out {
             Out::Stdout => self.write_stream(&data, true)?,
@@ -1224,7 +1373,7 @@ impl Kernel {
                         self.limits.max_fs_bytes,
                     )
                     .map_err(fs_errno)?;
-                if let Some(FdEntry::File(file)) = self.active.fds.get_mut(&out_fd) {
+                if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&out_fd) {
                     file.offset = write_offset + n as u64;
                 }
                 n
@@ -1234,7 +1383,7 @@ impl Kernel {
         if offset_ptr != 0 {
             mem.write_u64(offset_ptr, new_in_offset)
                 .map_err(|_| Errno::Fault)?;
-        } else if let Some(FdEntry::File(file)) = self.active.fds.get_mut(&in_fd) {
+        } else if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&in_fd) {
             file.offset = new_in_offset;
         }
         Ok(written as u64)
@@ -1360,7 +1509,7 @@ impl Kernel {
     }
 
     fn fstat_fd(&self, fd: u32, buf: u64, mem: &mut GuestMemory) -> Result<u64, Errno> {
-        let entry = self.active.fds.get(&fd).ok_or(Errno::BadF)?;
+        let entry = self.active_process().fds.get(&fd).ok_or(Errno::BadF)?;
         let path = match entry {
             FdEntry::File(file) => file.path.as_str(),
             FdEntry::Dir(dir) => dir.path.as_str(),
@@ -1396,6 +1545,23 @@ impl Kernel {
                 mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
                 return Ok(0);
             }
+            FdEntry::EventFd { id } | FdEntry::Epoll { id } => {
+                let now = self.clock_value(CLOCK_REALTIME)?;
+                let mut stat = encode_stat(
+                    &format!("/anon_inode/{id}"),
+                    &NodeInfo {
+                        kind: FileKind::File,
+                        size: 0,
+                    },
+                    now,
+                );
+                // Synthetic anon-inode metadata (regular mode 0600, size 0).
+                stat[16..20].copy_from_slice(&(S_IFREG | 0o600).to_le_bytes());
+                stat[20..24].copy_from_slice(&1u32.to_le_bytes());
+                stat[8..16].copy_from_slice(&(0x200u64 + *id).to_le_bytes());
+                mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
+                return Ok(0);
+            }
         };
         let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
         let stat = encode_stat(path, &info, self.clock_value(CLOCK_REALTIME)?);
@@ -1412,7 +1578,7 @@ impl Kernel {
         if args[1] == 0 {
             // futimens-style call: operate on dirfd.
             let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-            if !self.active.fds.contains_key(&fd) {
+            if !self.active_process().fds.contains_key(&fd) {
                 return Err(Errno::BadF);
             }
             return Ok(0);
@@ -1434,10 +1600,15 @@ impl Kernel {
     // Memory
     // -----------------------------------------------------------------
 
-    fn sys_brk(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+    fn sys_brk(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+        total_pages: usize,
+    ) -> Result<u64, Errno> {
         let requested = args[0];
-        let old = self.active.heap_end;
-        if requested == 0 || requested < self.active.heap_start || requested == old {
+        let old = self.active_process().heap_end;
+        if requested == 0 || requested < self.active_process().heap_start || requested == old {
             return Ok(old);
         }
         if requested > old {
@@ -1447,44 +1618,49 @@ impl Kernel {
             let Some(new_mapped_end) = align_up_page(requested) else {
                 return Ok(old);
             };
-            if new_mapped_end > self.active.heap_mapped_end {
-                let pages = (new_mapped_end - self.active.heap_mapped_end) / PAGE_SIZE_U64;
+            if new_mapped_end > self.active_process().heap_mapped_end {
+                let pages =
+                    (new_mapped_end - self.active_process().heap_mapped_end) / PAGE_SIZE_U64;
                 let Ok(pages) = usize::try_from(pages) else {
                     return Ok(old);
                 };
                 if pages > self.limits.max_guest_pages
-                    || mem.page_count().saturating_add(pages) > self.limits.max_guest_pages
+                    || total_pages.saturating_add(pages) > self.limits.max_guest_pages
                 {
                     return Ok(old);
                 }
-                let Ok(len) = usize::try_from(new_mapped_end - self.active.heap_mapped_end) else {
+                let old_mapped = self.active_process().heap_mapped_end;
+                let Ok(len) = usize::try_from(new_mapped_end - old_mapped) else {
                     return Ok(old);
                 };
-                if mem
-                    .map(self.active.heap_mapped_end, len, Prot::READ_WRITE)
-                    .is_err()
-                {
+                if mem.map(old_mapped, len, Prot::READ_WRITE).is_err() {
                     return Ok(old);
                 }
-                self.active.heap_mapped_end = new_mapped_end;
+                self.active_process_mut().heap_mapped_end = new_mapped_end;
             }
-            self.active.heap_end = requested;
+            self.active_process_mut().heap_end = requested;
             return Ok(requested);
         }
         let Some(new_mapped_end) = align_up_page(requested) else {
             return Ok(old);
         };
-        if new_mapped_end < self.active.heap_mapped_end {
-            if let Ok(len) = usize::try_from(self.active.heap_mapped_end - new_mapped_end) {
+        let old_mapped = self.active_process().heap_mapped_end;
+        if new_mapped_end < old_mapped {
+            if let Ok(len) = usize::try_from(old_mapped - new_mapped_end) {
                 let _ = mem.unmap(new_mapped_end, len);
             }
-            self.active.heap_mapped_end = new_mapped_end;
+            self.active_process_mut().heap_mapped_end = new_mapped_end;
         }
-        self.active.heap_end = requested;
+        self.active_process_mut().heap_end = requested;
         Ok(requested)
     }
 
-    fn sys_mmap(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+    fn sys_mmap(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+        total_pages: usize,
+    ) -> Result<u64, Errno> {
         let hint = args[0];
         let length = args[1];
         let prot_bits = args[2];
@@ -1513,14 +1689,16 @@ impl Kernel {
             if !offset.is_multiple_of(PAGE_SIZE_U64) {
                 return Err(Errno::Inval);
             }
-            let (path, can_read) = match self.active.fds.get(&fd).ok_or(Errno::BadF)? {
+            let (path, can_read) = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
                 FdEntry::File(file) => (file.path.clone(), file.access.can_read()),
                 FdEntry::Dir(_)
                 | FdEntry::Stdin
                 | FdEntry::Stdout
                 | FdEntry::Stderr
                 | FdEntry::PipeRead { .. }
-                | FdEntry::PipeWrite { .. } => {
+                | FdEntry::PipeWrite { .. }
+                | FdEntry::EventFd { .. }
+                | FdEntry::Epoll { .. } => {
                     return Err(Errno::BadF);
                 }
             };
@@ -1534,7 +1712,7 @@ impl Kernel {
             return Err(Errno::NoMem);
         }
         let pages = usize::try_from(pages_u64).map_err(|_| Errno::NoMem)?;
-        if mem.page_count().saturating_add(pages) > self.limits.max_guest_pages {
+        if total_pages.saturating_add(pages) > self.limits.max_guest_pages {
             return Err(Errno::NoMem);
         }
         let bytes_u64 = pages_u64.checked_mul(PAGE_SIZE_U64).ok_or(Errno::NoMem)?;
@@ -1781,7 +1959,7 @@ impl Kernel {
 
     fn sys_prlimit64(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let pid = args[0] as u32 as i32;
-        if pid != 0 && self.process(pid as u64).is_none() {
+        if pid != 0 && self.process_id_for(pid as u64).is_none() {
             return Err(Errno::Srch);
         }
         let (cur, max) = self.rlimit_for(args[1])?;

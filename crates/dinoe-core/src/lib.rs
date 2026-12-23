@@ -24,13 +24,17 @@ use dinoe_elf::{
     ElfError, StackSpec, load_elf_bounded, load_elf_dyn_bounded, setup_stack,
 };
 pub use dinoe_kernel::Limits;
+use dinoe_kernel::epoll::{
+    EPOLL_EVENT_BITS, EPOLLEXCLUSIVE, EPOLLEXCLUSIVE_ALLOWED, EPOLLONESHOT, MAX_EPOLL_INTERESTS,
+};
+use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{NSIG, UNBLOCKABLE_MASK};
-use dinoe_kernel::process::{SIGBUS, SIGILL, SIGSEGV, SIGTRAP};
+use dinoe_kernel::process::{SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP};
 use dinoe_kernel::vfs::{FileKind, FsError, MemFs};
 use dinoe_kernel::{
-    BlockReason, ExecRequest, ExitStatus, FdEntry, Kernel, MAX_OPEN_FDS, MAX_POLL_FDS,
-    ProcessStatus, SCHED_QUANTUM, SignalDelivery, SyscallOutcome,
+    BlockReason, CloneOutcome, ExecRequest, ExitStatus, FdEntry, Kernel, MAX_OPEN_FDS,
+    MAX_POLL_FDS, ProcessStatus, SCHED_QUANTUM, SignalDelivery, SyscallOutcome,
 };
 use dinoe_mem::{GuestMemory, MemError};
 use serde::{Deserialize, Serialize};
@@ -56,7 +60,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 4;
+const SNAPSHOT_VERSION: u16 = 5;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -163,11 +167,11 @@ pub struct RunResult {
     pub unsupported_syscalls: Vec<u64>,
 }
 
-/// One runnable guest task. M2a has one task per process; the separate
-/// address-space id keeps the model ready for shared address spaces (threads).
+/// One runnable guest thread/task. Threads in a process share one address
+/// space id (`asid`); fork creates a new address space.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Task {
-    pid: u64,
+    tid: u64,
     asid: u64,
     cpu: CpuState,
 }
@@ -175,7 +179,7 @@ struct Task {
 /// Persistent round-robin scheduler state.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SchedulerState {
-    current_pid: u64,
+    current_tid: u64,
     quantum_used: u32,
 }
 
@@ -387,6 +391,11 @@ impl SandboxBuilder {
                 "max_processes must be at least 1".to_string(),
             ));
         }
+        if self.limits.max_threads == 0 {
+            return Err(Error::LimitExceeded(
+                "max_threads must be at least 1".to_string(),
+            ));
+        }
 
         let mut random = [0u8; 16];
         seed_random(&mut random, self.seed);
@@ -411,7 +420,7 @@ impl SandboxBuilder {
         tasks.insert(
             GUEST_PID,
             Task {
-                pid: GUEST_PID,
+                tid: GUEST_PID,
                 asid: 1,
                 cpu: image.cpu,
             },
@@ -425,7 +434,7 @@ impl SandboxBuilder {
                 address_spaces,
                 next_asid: 2,
                 scheduler: SchedulerState {
-                    current_pid: GUEST_PID,
+                    current_tid: GUEST_PID,
                     quantum_used: 0,
                 },
                 kernel,
@@ -674,13 +683,17 @@ fn total_mapped_pages(address_spaces: &BTreeMap<u64, GuestMemory>) -> usize {
     address_spaces.values().map(GuestMemory::page_count).sum()
 }
 
-fn is_runnable(kernel: &Kernel, tasks: &BTreeMap<u64, Task>, pid: u64) -> bool {
-    if !tasks.contains_key(&pid) {
+fn is_runnable(kernel: &Kernel, tasks: &BTreeMap<u64, Task>, tid: u64) -> bool {
+    if !tasks.contains_key(&tid) {
         return false;
     }
-    kernel.process(pid).is_some_and(|proc| {
-        !proc.is_zombie() && (proc.blocked.is_none() || kernel.has_deliverable_signal(pid))
-    })
+    let Some(thread) = kernel.thread(tid) else {
+        return false;
+    };
+    let Some(process) = kernel.process(thread.tgid) else {
+        return false;
+    };
+    !process.is_zombie() && (thread.blocked.is_none() || kernel.has_deliverable_signal(tid))
 }
 
 /// A resumable, forkable, snapshotable Dinoe sandbox.
@@ -705,52 +718,28 @@ impl Sandbox {
     /// Run for at most `max_steps` retired guest instructions.
     ///
     /// Blocking syscalls are retried when their wakeup condition holds without
-    /// consuming another instruction. A fault that terminates pid 1, a pid-1
-    /// exit, or a deterministic deadlock sets the terminal status; other
-    /// processes' exits are left as zombies for `wait4`.
+    /// consuming another instruction. A fault that terminates pid 1's process,
+    /// a pid-1 process exit, or a deterministic deadlock sets the terminal
+    /// status; other processes' exits remain zombies for `wait4`.
     pub fn run_steps(&mut self, max_steps: u64) -> RunResult {
         let mut executed = 0u64;
         while self.state.stop.is_none() && executed < max_steps {
             if !self.select_task() {
                 break;
             }
-            let pid = self.state.scheduler.current_pid;
-            if !self.state.tasks.contains_key(&pid) {
-                self.state.scheduler.current_pid = 0;
+            let tid = self.state.scheduler.current_tid;
+            if !self.state.tasks.contains_key(&tid) {
+                self.state.scheduler.current_tid = 0;
                 continue;
             }
 
-            // Deliver at most one deliverable signal to the current task
-            // before it executes a user instruction.
-            if self.state.kernel.has_deliverable_signal(pid) {
-                let delivery = {
-                    let MachineState {
-                        tasks,
-                        address_spaces,
-                        kernel,
-                        ..
-                    } = &mut self.state;
-                    let Some(task) = tasks.get_mut(&pid) else {
-                        continue;
-                    };
-                    let Some(mem) = address_spaces.get_mut(&task.asid) else {
-                        continue;
-                    };
-                    kernel.deliver_pending_signal(pid, &mut task.cpu, mem)
-                };
-                if delivery == SignalDelivery::Terminated {
-                    self.drop_task(pid);
-                }
-                if let Some(code) = self.state.kernel.exit_code() {
-                    self.state.stop = Some(RunStatus::Exited(code));
-                    break;
-                }
-                continue;
-            }
-
-            // A previously blocked syscall wakes up and is retried directly
-            // (PC is still at the `svc`); this does not retire a new instruction.
-            if self.state.kernel.take_syscall_retry(pid) {
+            // A previously blocked syscall that has been woken is completed
+            // before delivering a pending signal (PC is still at the `svc`);
+            // this avoids entering a handler with an unfinished retry. This
+            // does not retire a new instruction. A still-blocked thread is not
+            // eligible here, so a pending signal interrupts it via the path
+            // below with -EINTR and an advanced PC.
+            if self.state.kernel.take_syscall_retry(tid) {
                 let total_pages = total_mapped_pages(&self.state.address_spaces);
                 let outcome = {
                     let MachineState {
@@ -759,16 +748,44 @@ impl Sandbox {
                         kernel,
                         ..
                     } = &mut self.state;
-                    let Some(task) = tasks.get_mut(&pid) else {
+                    let Some(task) = tasks.get_mut(&tid) else {
                         continue;
                     };
                     let Some(mem) = address_spaces.get_mut(&task.asid) else {
                         continue;
                     };
-                    kernel.service_syscall(pid, &mut task.cpu, mem, total_pages)
+                    kernel.service_syscall(tid, &mut task.cpu, mem, total_pages)
                 };
-                self.handle_syscall_outcome(pid, outcome);
+                self.handle_syscall_outcome(tid, outcome);
                 if self.state.stop.is_some() {
+                    break;
+                }
+                continue;
+            }
+
+            // Deliver at most one deliverable signal to the current task
+            // before it executes a user instruction.
+            if self.state.kernel.has_deliverable_signal(tid) {
+                let delivery = {
+                    let MachineState {
+                        tasks,
+                        address_spaces,
+                        kernel,
+                        ..
+                    } = &mut self.state;
+                    let Some(task) = tasks.get_mut(&tid) else {
+                        continue;
+                    };
+                    let Some(mem) = address_spaces.get_mut(&task.asid) else {
+                        continue;
+                    };
+                    kernel.deliver_pending_signal(tid, &mut task.cpu, mem)
+                };
+                if delivery == SignalDelivery::Terminated {
+                    self.retire_missing_tasks();
+                }
+                if let Some(code) = self.state.kernel.exit_code() {
+                    self.state.stop = Some(RunStatus::Exited(code));
                     break;
                 }
                 continue;
@@ -781,7 +798,7 @@ impl Sandbox {
                     address_spaces,
                     ..
                 } = &mut self.state;
-                let Some(task) = tasks.get_mut(&pid) else {
+                let Some(task) = tasks.get_mut(&tid) else {
                     continue;
                 };
                 let Some(mem) = address_spaces.get_mut(&task.asid) else {
@@ -803,15 +820,15 @@ impl Sandbox {
                                 kernel,
                                 ..
                             } = &mut self.state;
-                            let Some(task) = tasks.get_mut(&pid) else {
+                            let Some(task) = tasks.get_mut(&tid) else {
                                 continue;
                             };
                             let Some(mem) = address_spaces.get_mut(&task.asid) else {
                                 continue;
                             };
-                            kernel.service_syscall(pid, &mut task.cpu, mem, total_pages)
+                            kernel.service_syscall(tid, &mut task.cpu, mem, total_pages)
                         };
-                        self.handle_syscall_outcome(pid, outcome);
+                        self.handle_syscall_outcome(tid, outcome);
                     }
                     if let Some(code) = self.state.kernel.exit_code() {
                         self.state.stop = Some(RunStatus::Exited(code));
@@ -819,7 +836,7 @@ impl Sandbox {
                     }
                 }
                 Err(err) => {
-                    self.handle_cpu_fault(pid, pc_before, err);
+                    self.handle_cpu_fault(tid, pc_before, err);
                     if self.state.stop.is_some() {
                         break;
                     }
@@ -837,8 +854,8 @@ impl Sandbox {
     }
 
     fn select_task(&mut self) -> bool {
-        let pids: Vec<u64> = self.state.tasks.keys().copied().collect();
-        if pids.is_empty() {
+        let tids: Vec<u64> = self.state.tasks.keys().copied().collect();
+        if tids.is_empty() {
             self.state.stop = Some(
                 self.state
                     .kernel
@@ -847,7 +864,7 @@ impl Sandbox {
             );
             return false;
         }
-        let current = self.state.scheduler.current_pid;
+        let current = self.state.scheduler.current_tid;
         loop {
             self.state.kernel.poll_wakeups();
             if current != 0
@@ -856,22 +873,22 @@ impl Sandbox {
             {
                 return true;
             }
-            let next = pids
+            let next = tids
                 .iter()
                 .copied()
-                .find(|pid| {
-                    *pid > current && is_runnable(&self.state.kernel, &self.state.tasks, *pid)
+                .find(|tid| {
+                    *tid > current && is_runnable(&self.state.kernel, &self.state.tasks, *tid)
                 })
                 .or_else(|| {
-                    pids.iter()
+                    tids.iter()
                         .copied()
-                        .find(|pid| is_runnable(&self.state.kernel, &self.state.tasks, *pid))
+                        .find(|tid| is_runnable(&self.state.kernel, &self.state.tasks, *tid))
                 });
-            if let Some(pid) = next {
-                if pid != current || self.state.scheduler.quantum_used >= SCHED_QUANTUM {
+            if let Some(tid) = next {
+                if tid != current || self.state.scheduler.quantum_used >= SCHED_QUANTUM {
                     self.state.scheduler.quantum_used = 0;
                 }
-                self.state.scheduler.current_pid = pid;
+                self.state.scheduler.current_tid = tid;
                 return true;
             }
             if self.state.kernel.advance_next_deadline() {
@@ -887,56 +904,45 @@ impl Sandbox {
         }
     }
 
-    fn drop_task(&mut self, pid: u64) {
-        let Some(task) = self.state.tasks.remove(&pid) else {
+    fn drop_task(&mut self, tid: u64) {
+        let Some(task) = self.state.tasks.remove(&tid) else {
             return;
         };
         let asid = task.asid;
-        if !self.state.tasks.values().any(|t| t.asid == asid) {
+        if !self.state.tasks.values().any(|task| task.asid == asid) {
             self.state.address_spaces.remove(&asid);
         }
-        if self.state.scheduler.current_pid == pid {
-            self.state.scheduler.current_pid = 0;
+        if self.state.scheduler.current_tid == tid {
+            self.state.scheduler.current_tid = 0;
             self.state.scheduler.quantum_used = 0;
         }
     }
 
-    fn handle_syscall_outcome(&mut self, pid: u64, outcome: SyscallOutcome) {
+    /// Drop core tasks whose kernel threads no longer exist (thread exit,
+    /// exit_group/fatal group termination, or execve sibling teardown).
+    fn retire_missing_tasks(&mut self) {
+        let missing: Vec<u64> = self
+            .state
+            .tasks
+            .keys()
+            .copied()
+            .filter(|tid| self.state.kernel.thread(*tid).is_none())
+            .collect();
+        for tid in missing {
+            self.drop_task(tid);
+        }
+    }
+
+    fn handle_syscall_outcome(&mut self, tid: u64, outcome: SyscallOutcome) {
         match outcome {
             SyscallOutcome::Completed | SyscallOutcome::Blocked | SyscallOutcome::Sigreturn => {}
-            SyscallOutcome::Fork { child_pid } => {
-                let new_asid = self.state.next_asid;
-                self.state.next_asid = self.state.next_asid.wrapping_add(1);
-                let (mut child_cpu, child_memory) = {
-                    let MachineState {
-                        tasks,
-                        address_spaces,
-                        ..
-                    } = &self.state;
-                    let Some(parent) = tasks.get(&pid) else {
-                        return;
-                    };
-                    let Some(mem) = address_spaces.get(&parent.asid) else {
-                        return;
-                    };
-                    (parent.cpu.clone(), mem.clone())
-                };
-                child_cpu.set_reg(0, 0);
-                self.state.address_spaces.insert(new_asid, child_memory);
-                self.state.tasks.insert(
-                    child_pid,
-                    Task {
-                        pid: child_pid,
-                        asid: new_asid,
-                        cpu: child_cpu,
-                    },
-                );
-            }
+            SyscallOutcome::Clone(outcome) => self.materialize_clone(tid, outcome),
             SyscallOutcome::Execve(req) => {
-                self.handle_execve(pid, req);
+                self.handle_execve(tid, req);
+                self.retire_missing_tasks();
             }
             SyscallOutcome::Exited => {
-                self.drop_task(pid);
+                self.retire_missing_tasks();
                 if let Some(code) = self.state.kernel.exit_code() {
                     self.state.stop = Some(RunStatus::Exited(code));
                 }
@@ -944,14 +950,86 @@ impl Sandbox {
         }
     }
 
-    fn fail_execve(&mut self, pid: u64, errno: Errno) {
+    fn materialize_clone(&mut self, parent_tid: u64, outcome: CloneOutcome) {
+        let Some(parent) = self.state.tasks.get(&parent_tid) else {
+            self.state.kernel.abort_clone_child(&outcome);
+            return;
+        };
+        let parent_asid = parent.asid;
+        let mut child_cpu = parent.cpu.clone();
+        child_cpu.set_reg(0, 0);
+        if let Some(stack) = outcome.child_stack {
+            child_cpu.set_sp(stack);
+        }
+        if let Some(tls) = outcome.child_tls {
+            child_cpu.set_tls(tls);
+        }
+        if outcome.shared_vm {
+            let write_ok = match outcome.child_set_tid {
+                Some(addr) => self
+                    .state
+                    .address_spaces
+                    .get_mut(&parent_asid)
+                    .is_some_and(|mem| mem.write_u32(addr, outcome.child_tid as u32).is_ok()),
+                None => true,
+            };
+            if !write_ok {
+                self.state.kernel.abort_clone_child(&outcome);
+                return;
+            }
+            self.state.tasks.insert(
+                outcome.child_tid,
+                Task {
+                    tid: outcome.child_tid,
+                    asid: parent_asid,
+                    cpu: child_cpu,
+                },
+            );
+            return;
+        }
+        let Some(parent_mem) = self.state.address_spaces.get(&parent_asid) else {
+            self.state.kernel.abort_clone_child(&outcome);
+            return;
+        };
+        let mut child_mem = parent_mem.clone();
+        if let Some(addr) = outcome.child_set_tid {
+            if child_mem.write_u32(addr, outcome.child_tid as u32).is_err() {
+                self.state.kernel.abort_clone_child(&outcome);
+                return;
+            }
+        }
+        let start_asid = self.state.next_asid;
+        let mut new_asid = start_asid;
+        loop {
+            if new_asid != 0 && !self.state.address_spaces.contains_key(&new_asid) {
+                break;
+            }
+            new_asid = new_asid.wrapping_add(1);
+            if new_asid == start_asid {
+                self.state.kernel.abort_clone_child(&outcome);
+                return;
+            }
+        }
+        self.state.next_asid = new_asid.wrapping_add(1);
+        self.state.address_spaces.insert(new_asid, child_mem);
+        self.state.tasks.insert(
+            outcome.child_tid,
+            Task {
+                tid: outcome.child_tid,
+                asid: new_asid,
+                cpu: child_cpu,
+            },
+        );
+    }
+
+    fn fail_execve(&mut self, tid: u64, errno: Errno) {
         let MachineState { tasks, kernel, .. } = &mut self.state;
-        if let Some(task) = tasks.get_mut(&pid) {
-            kernel.execve_failed(pid, &mut task.cpu, errno);
+        if let Some(task) = tasks.get_mut(&tid) {
+            kernel.execve_failed(tid, &mut task.cpu, errno);
         }
     }
 
-    fn handle_execve(&mut self, pid: u64, req: ExecRequest) {
+    fn handle_execve(&mut self, tid: u64, req: ExecRequest) {
         let max_pages = self.state.kernel.limits().max_guest_pages;
         let prepared = {
             let fs = self.state.kernel.fs();
@@ -960,23 +1038,21 @@ impl Sandbox {
         let (program, argv) = match prepared {
             Ok(prepared) => prepared,
             Err(errno) => {
-                self.fail_execve(pid, errno);
+                self.fail_execve(tid, errno);
                 return;
             }
         };
-        // Page budget: the replacement image must fit alongside all other
-        // address spaces, and is enforced before mapping to bound body memory.
+        let Some(old_asid) = self.state.tasks.get(&tid).map(|task| task.asid) else {
+            return;
+        };
         let old_pages = self
             .state
-            .tasks
-            .get(&pid)
-            .and_then(|task| self.state.address_spaces.get(&task.asid))
+            .address_spaces
+            .get(&old_asid)
             .map_or(0, GuestMemory::page_count);
         let total_pages = total_mapped_pages(&self.state.address_spaces);
         let other_pages = total_pages.saturating_sub(old_pages);
         let page_budget = max_pages.saturating_sub(other_pages);
-        // Random bytes are only consumed if the new image commits; roll back
-        // on any later failure so a failed execve is fully transactional.
         let rng_before = self.state.kernel.random_state();
         let random = self.state.kernel.next_random_16();
         let load_result = {
@@ -987,32 +1063,54 @@ impl Sandbox {
             Ok(loaded) => loaded,
             Err(failure) => {
                 self.state.kernel.restore_random_state(rng_before);
-                self.fail_execve(pid, failure.exec_errno);
+                self.fail_execve(tid, failure.exec_errno);
                 return;
             }
         };
         if other_pages.saturating_add(loaded.memory.page_count()) > max_pages {
             self.state.kernel.restore_random_state(rng_before);
-            self.fail_execve(pid, Errno::NoMem);
+            self.fail_execve(tid, Errno::NoMem);
             return;
         }
-        if self
-            .state
-            .kernel
-            .on_exec_success(pid, loaded.brk_floor)
-            .is_err()
-        {
-            self.state.kernel.restore_random_state(rng_before);
-            self.fail_execve(pid, Errno::Srch);
-            return;
-        }
-        if let Some(task) = self.state.tasks.get_mut(&pid) {
-            task.cpu = loaded.cpu;
-            self.state.address_spaces.insert(task.asid, loaded.memory);
+        let commit = {
+            let MachineState {
+                address_spaces,
+                kernel,
+                ..
+            } = &mut self.state;
+            match address_spaces.get_mut(&old_asid) {
+                Some(mem) => kernel.on_exec_success(tid, loaded.brk_floor, mem),
+                None => Err(Errno::Srch),
+            }
+        };
+        let new_tid = match commit {
+            Ok(new_tid) => new_tid,
+            Err(errno) => {
+                self.state.kernel.restore_random_state(rng_before);
+                self.fail_execve(tid, errno);
+                return;
+            }
+        };
+        let loaded_cpu = loaded.cpu;
+        let loaded_mem = loaded.memory;
+        if new_tid != tid {
+            let Some(mut task) = self.state.tasks.remove(&tid) else {
+                return;
+            };
+            task.tid = new_tid;
+            task.cpu = loaded_cpu;
+            self.state.address_spaces.insert(task.asid, loaded_mem);
+            self.state.tasks.insert(new_tid, task);
+            if self.state.scheduler.current_tid == tid {
+                self.state.scheduler.current_tid = new_tid;
+            }
+        } else if let Some(task) = self.state.tasks.get_mut(&tid) {
+            task.cpu = loaded_cpu;
+            self.state.address_spaces.insert(old_asid, loaded_mem);
         }
     }
 
-    fn handle_cpu_fault(&mut self, pid: u64, pc_before: u64, err: CpuError) {
+    fn handle_cpu_fault(&mut self, tid: u64, pc_before: u64, err: CpuError) {
         let sig = match err {
             CpuError::IllegalInstruction { .. } => SIGILL,
             CpuError::UnalignedPc(_) => SIGBUS,
@@ -1020,13 +1118,17 @@ impl Sandbox {
             CpuError::Memory { .. } => SIGSEGV,
             CpuError::Breakpoint(_) => SIGTRAP,
         };
-        let is_init = pid == GUEST_PID;
-        let has_handler = self.state.kernel.has_signal_handler(pid, sig);
-        if is_init && !has_handler {
+        let is_init_group = self
+            .state
+            .kernel
+            .thread(tid)
+            .is_some_and(|thread| thread.tgid == GUEST_PID);
+        let has_handler = self.state.kernel.has_signal_handler(tid, sig);
+        if is_init_group && !has_handler {
             self.state.stop = Some(RunStatus::Fault(fault_from_cpu(&err, pc_before)));
             return;
         }
-        if let Some(task) = self.state.tasks.get_mut(&pid) {
+        if let Some(task) = self.state.tasks.get_mut(&tid) {
             task.cpu.set_pc(pc_before);
         }
         let handled = {
@@ -1036,16 +1138,16 @@ impl Sandbox {
                 kernel,
                 ..
             } = &mut self.state;
-            let Some(task) = tasks.get_mut(&pid) else {
+            let Some(task) = tasks.get_mut(&tid) else {
                 return;
             };
             let Some(mem) = address_spaces.get_mut(&task.asid) else {
                 return;
             };
-            kernel.deliver_fault_signal(pid, sig, &mut task.cpu, mem)
+            kernel.deliver_fault_signal(tid, sig, &mut task.cpu, mem)
         };
         if !handled {
-            self.drop_task(pid);
+            self.retire_missing_tasks();
             if let Some(code) = self.state.kernel.exit_code() {
                 self.state.stop = Some(RunStatus::Exited(code));
             }
@@ -1204,30 +1306,54 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             "next address space id is not ahead of live ids".to_string(),
         ));
     }
+
     let mut live_tasks: BTreeSet<u64> = BTreeSet::new();
-    for (&pid, task) in &state.tasks {
-        if pid == 0 || task.pid != pid {
-            return Err(Error::Snapshot(format!("corrupt task pid {pid}")));
+    let mut group_asids: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut asid_groups: BTreeMap<u64, u64> = BTreeMap::new();
+    for (&tid, task) in &state.tasks {
+        if tid == 0 || task.tid != tid {
+            return Err(Error::Snapshot(format!("corrupt task tid {tid}")));
         }
         if !state.address_spaces.contains_key(&task.asid) {
             return Err(Error::Snapshot(format!(
-                "task {pid} references missing address space {}",
+                "task {tid} references missing address space {}",
                 task.asid
             )));
         }
-        match state.kernel.process(pid) {
-            Some(proc) if !proc.is_zombie() => {}
+        let Some(thread) = state.kernel.thread(tid) else {
+            return Err(Error::Snapshot(format!(
+                "task {tid} has no live kernel thread"
+            )));
+        };
+        match state.kernel.process(thread.tgid) {
+            Some(process) if !process.is_zombie() => {}
             _ => {
                 return Err(Error::Snapshot(format!(
-                    "task {pid} has no live kernel process"
+                    "task {tid} has no live kernel process"
                 )));
             }
         }
-        live_tasks.insert(pid);
+        if let Some(previous) = group_asids.insert(thread.tgid, task.asid) {
+            if previous != task.asid {
+                return Err(Error::Snapshot(format!(
+                    "process {} threads reference different address spaces",
+                    thread.tgid
+                )));
+            }
+        }
+        if let Some(previous) = asid_groups.insert(task.asid, thread.tgid) {
+            if previous != thread.tgid {
+                return Err(Error::Snapshot(format!(
+                    "address space {} is shared by processes {previous} and {}",
+                    task.asid, thread.tgid
+                )));
+            }
+        }
+        live_tasks.insert(tid);
     }
-    if state.scheduler.current_pid != 0 && !state.tasks.contains_key(&state.scheduler.current_pid) {
+    if state.scheduler.current_tid != 0 && !state.tasks.contains_key(&state.scheduler.current_tid) {
         return Err(Error::Snapshot(
-            "scheduler current pid is not a live task".to_string(),
+            "scheduler current tid is not a live task".to_string(),
         ));
     }
 
@@ -1238,15 +1364,273 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             limits.max_processes
         )));
     }
+    if state.kernel.thread_count() > limits.max_threads {
+        return Err(Error::Snapshot(format!(
+            "thread count {} exceeds max_threads {}",
+            state.kernel.thread_count(),
+            limits.max_threads
+        )));
+    }
     let pids = state.kernel.pids();
     if pids.len() != state.kernel.process_count() {
         return Err(Error::Snapshot(
             "kernel process table contains duplicate or missing pids".to_string(),
         ));
     }
+    let tids = state.kernel.tids();
+    if tids.len() != state.kernel.thread_count() {
+        return Err(Error::Snapshot(
+            "kernel thread table contains duplicate or missing tids".to_string(),
+        ));
+    }
+    let active_tid = state.kernel.active_tid();
+    if active_tid != 0 && state.kernel.thread(active_tid).is_none() {
+        return Err(Error::Snapshot(
+            "kernel active tid is not a live thread".to_string(),
+        ));
+    }
+    for tid in &tids {
+        if !live_tasks.contains(tid) {
+            return Err(Error::Snapshot(format!(
+                "live kernel thread {tid} has no core task"
+            )));
+        }
+    }
+
+    let pipes = state.kernel.pipes();
+    let eventfds = state.kernel.eventfds();
+    let epolls = state.kernel.epolls();
+    if pipes.len() > limits.max_pipes {
+        return Err(Error::Snapshot(format!(
+            "pipe count {} exceeds max_pipes {}",
+            pipes.len(),
+            limits.max_pipes
+        )));
+    }
+    if eventfds.len() > limits.max_eventfds {
+        return Err(Error::Snapshot(format!(
+            "eventfd count {} exceeds max_eventfds {}",
+            eventfds.len(),
+            limits.max_eventfds
+        )));
+    }
+    if epolls.len() > limits.max_epolls {
+        return Err(Error::Snapshot(format!(
+            "epoll count {} exceeds max_epolls {}",
+            epolls.len(),
+            limits.max_epolls
+        )));
+    }
+    for (&id, pipe) in pipes {
+        if pipe.buffer.len() > PIPE_BUFFER_BYTES {
+            return Err(Error::Snapshot("pipe buffer exceeds limit".to_string()));
+        }
+        if pipe.readers == 0 && pipe.writers == 0 {
+            return Err(Error::Snapshot(format!(
+                "pipe {id} has no open descriptors"
+            )));
+        }
+    }
+    for (&id, eventfd) in eventfds {
+        if eventfd.counter > EVENTFD_MAX_COUNTER {
+            return Err(Error::Snapshot(format!(
+                "eventfd {id} counter exceeds maximum"
+            )));
+        }
+        if eventfd.refs == 0 {
+            return Err(Error::Snapshot(format!(
+                "eventfd {id} has no live references"
+            )));
+        }
+    }
+    for (&id, epoll) in epolls {
+        if epoll.refs == 0 {
+            return Err(Error::Snapshot(format!(
+                "epoll {id} has no live references"
+            )));
+        }
+        if epoll.interests.len() > MAX_EPOLL_INTERESTS {
+            return Err(Error::Snapshot(format!(
+                "epoll {id} holds too many interests"
+            )));
+        }
+        if epoll
+            .last_fd
+            .is_some_and(|fd| !epoll.interests.contains_key(&fd))
+        {
+            return Err(Error::Snapshot(format!(
+                "epoll {id} round-robin cursor references a missing interest"
+            )));
+        }
+        for (fd, interest) in &epoll.interests {
+            if *fd as usize >= MAX_OPEN_FDS {
+                return Err(Error::Snapshot(format!(
+                    "epoll {id} interest {fd} is out of descriptor range"
+                )));
+            }
+            if interest.events & !dinoe_kernel::epoll::EPOLL_VALID_MASK != 0 {
+                return Err(Error::Snapshot(format!(
+                    "epoll {id} interest {fd} has invalid event mask"
+                )));
+            }
+            if (interest.events & EPOLLEXCLUSIVE != 0) != interest.exclusive {
+                return Err(Error::Snapshot(format!(
+                    "epoll {id} interest {fd} has inconsistent exclusive flag"
+                )));
+            }
+            if interest.exclusive && interest.events & !EPOLLEXCLUSIVE_ALLOWED != 0 {
+                return Err(Error::Snapshot(format!(
+                    "epoll {id} interest {fd} has invalid EPOLLEXCLUSIVE flags"
+                )));
+            }
+            if !interest.armed && interest.events & EPOLLONESHOT == 0 {
+                return Err(Error::Snapshot(format!(
+                    "epoll {id} interest {fd} is disarmed without EPOLLONESHOT"
+                )));
+            }
+            if interest.last_ready & !EPOLL_EVENT_BITS != 0 {
+                return Err(Error::Snapshot(format!(
+                    "epoll {id} interest {fd} has invalid readiness state"
+                )));
+            }
+        }
+    }
+
     let mut read_refs: BTreeMap<u64, u32> = BTreeMap::new();
     let mut write_refs: BTreeMap<u64, u32> = BTreeMap::new();
-    let pipes = state.kernel.pipes();
+    let mut eventfd_refs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut epoll_refs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut thread_refs_by_tgid: BTreeMap<u64, usize> = BTreeMap::new();
+    for &tid in &tids {
+        let Some(thread) = state.kernel.thread(tid) else {
+            return Err(Error::Snapshot(format!("missing kernel thread {tid}")));
+        };
+        if thread.tid != tid {
+            return Err(Error::Snapshot(format!("corrupt thread tid {tid}")));
+        }
+        if state
+            .kernel
+            .process(thread.tgid)
+            .is_none_or(|p| p.is_zombie())
+        {
+            return Err(Error::Snapshot(format!(
+                "thread {tid} references missing or zombie process {}",
+                thread.tgid
+            )));
+        }
+        *thread_refs_by_tgid.entry(thread.tgid).or_insert(0) += 1;
+        if thread.blocked.is_some() && !thread.retry_syscall {
+            return Err(Error::Snapshot(format!(
+                "thread {tid} is blocked without a pending syscall retry"
+            )));
+        }
+        if thread.retry_timed_out && thread.futex_woken {
+            return Err(Error::Snapshot(format!(
+                "thread {tid} has conflicting syscall retry flags"
+            )));
+        }
+        if (thread.retry_timed_out || thread.futex_woken)
+            && (thread.blocked.is_some() || !thread.retry_syscall)
+        {
+            return Err(Error::Snapshot(format!(
+                "thread {tid} has stale syscall retry flags"
+            )));
+        }
+        if thread.signal.blocked & UNBLOCKABLE_MASK != 0 {
+            return Err(Error::Snapshot(format!(
+                "thread {tid} blocks an unblockable signal"
+            )));
+        }
+        if let Some(blocked) = &thread.blocked {
+            match blocked {
+                BlockReason::Wait4 { .. } | BlockReason::SignalSuspend { .. } => {
+                    if let BlockReason::SignalSuspend { old_mask } = blocked {
+                        if old_mask & UNBLOCKABLE_MASK != 0 {
+                            return Err(Error::Snapshot(format!(
+                                "thread {tid} has unblockable signals in a suspend mask"
+                            )));
+                        }
+                    }
+                }
+                BlockReason::PipeRead { pipe } => {
+                    if !pipes.contains_key(pipe) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing pipe {pipe}"
+                        )));
+                    }
+                    *read_refs.entry(*pipe).or_insert(0) += 1;
+                }
+                BlockReason::PipeWrite { pipe, needed } => {
+                    if !pipes.contains_key(pipe) || *needed == 0 || *needed > PIPE_BUFFER_BYTES {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has invalid pipe write wait"
+                        )));
+                    }
+                    *write_refs.entry(*pipe).or_insert(0) += 1;
+                }
+                BlockReason::EventFdRead { eventfd }
+                | BlockReason::EventFdWrite { eventfd, .. } => {
+                    if !eventfds.contains_key(eventfd) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing eventfd {eventfd}"
+                        )));
+                    }
+                    *eventfd_refs.entry(*eventfd).or_insert(0) += 1;
+                    if let BlockReason::EventFdWrite { value, .. } = blocked {
+                        if *value == u64::MAX {
+                            return Err(Error::Snapshot(format!(
+                                "thread {tid} has invalid eventfd write value"
+                            )));
+                        }
+                    }
+                }
+                BlockReason::Poll {
+                    watches, old_mask, ..
+                } => {
+                    if watches.len() > MAX_POLL_FDS {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has too many ppoll descriptors"
+                        )));
+                    }
+                    for watch in watches {
+                        if watch.fd >= 0 && watch.fd as usize >= MAX_OPEN_FDS {
+                            return Err(Error::Snapshot(format!(
+                                "thread {tid} ppoll watch descriptor out of range"
+                            )));
+                        }
+                    }
+                    if old_mask.is_some_and(|mask| mask & UNBLOCKABLE_MASK != 0) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has unblockable signals in a ppoll mask"
+                        )));
+                    }
+                }
+                BlockReason::EpollWait {
+                    epoll, old_mask, ..
+                } => {
+                    if !epolls.contains_key(epoll) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing epoll {epoll}"
+                        )));
+                    }
+                    *epoll_refs.entry(*epoll).or_insert(0) += 1;
+                    if old_mask.is_some_and(|mask| mask & UNBLOCKABLE_MASK != 0) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has unblockable signals in an epoll mask"
+                        )));
+                    }
+                }
+                BlockReason::FutexWait { key, bitset, .. } => {
+                    if key.tgid != thread.tgid || !key.addr.is_multiple_of(4) || *bitset == 0 {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has invalid futex wait state"
+                        )));
+                    }
+                }
+            }
+        }
+    }
+
     for &pid in &pids {
         let Some(proc) = state.kernel.process(pid) else {
             return Err(Error::Snapshot(format!("missing kernel process {pid}")));
@@ -1259,7 +1643,13 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 "process {pid} has invalid exit signal"
             )));
         }
-        if proc.ppid != 0 && (proc.ppid == proc.pid || state.kernel.process(proc.ppid).is_none()) {
+        if proc.ppid != 0
+            && (proc.ppid == proc.pid
+                || state
+                    .kernel
+                    .process(proc.ppid)
+                    .is_none_or(|parent| parent.is_zombie()))
+        {
             return Err(Error::Snapshot(format!(
                 "process {pid} has missing parent {}",
                 proc.ppid
@@ -1288,6 +1678,22 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     }
                     *write_refs.entry(*id).or_insert(0) += 1;
                 }
+                FdEntry::EventFd { id } => {
+                    if !eventfds.contains_key(id) {
+                        return Err(Error::Snapshot(format!(
+                            "process {pid} descriptor {fd} references missing eventfd {id}"
+                        )));
+                    }
+                    *eventfd_refs.entry(*id).or_insert(0) += 1;
+                }
+                FdEntry::Epoll { id } => {
+                    if !epolls.contains_key(id) {
+                        return Err(Error::Snapshot(format!(
+                            "process {pid} descriptor {fd} references missing epoll {id}"
+                        )));
+                    }
+                    *epoll_refs.entry(*id).or_insert(0) += 1;
+                }
                 FdEntry::Stdin
                 | FdEntry::Stdout
                 | FdEntry::Stderr
@@ -1302,67 +1708,43 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 )));
             }
         }
-        if let Some(blocked) = &proc.blocked {
-            match blocked {
-                BlockReason::Poll {
-                    watches, old_mask, ..
-                } => {
-                    if watches.len() > MAX_POLL_FDS {
-                        return Err(Error::Snapshot(format!(
-                            "process {pid} has too many ppoll descriptors"
-                        )));
-                    }
-                    for watch in watches {
-                        if watch.fd >= 0
-                            && (watch.fd as usize >= MAX_OPEN_FDS
-                                || !proc.fds.contains_key(&(watch.fd as u32)))
-                        {
-                            return Err(Error::Snapshot(format!(
-                                "process {pid} poll watches invalid descriptor {}",
-                                watch.fd
-                            )));
-                        }
-                    }
-                    if old_mask.is_some_and(|mask| mask & UNBLOCKABLE_MASK != 0) {
-                        return Err(Error::Snapshot(format!(
-                            "process {pid} has unblockable signals in a ppoll mask"
-                        )));
-                    }
-                }
-                BlockReason::PipeRead { pipe } | BlockReason::PipeWrite { pipe, .. } => {
-                    if !pipes.contains_key(pipe) {
-                        return Err(Error::Snapshot(format!(
-                            "process {pid} blocks on missing pipe {pipe}"
-                        )));
-                    }
-                }
-                BlockReason::SignalSuspend { old_mask } => {
-                    if old_mask & UNBLOCKABLE_MASK != 0 {
-                        return Err(Error::Snapshot(format!(
-                            "process {pid} has unblockable signals in a suspend mask"
-                        )));
-                    }
-                }
-                BlockReason::Wait4 { .. } => {}
+        for (&signal, action) in &proc.actions {
+            if signal == 0 || signal > NSIG {
+                return Err(Error::Snapshot(format!(
+                    "process {pid} has invalid signal disposition key {signal}"
+                )));
+            }
+            if (signal == SIGKILL || signal == SIGSTOP)
+                && action != &dinoe_kernel::SignalAction::default()
+            {
+                return Err(Error::Snapshot(format!(
+                    "process {pid} has a disposition for an uncatchable signal"
+                )));
             }
         }
         match proc.status {
             ProcessStatus::Running => {
-                if !live_tasks.contains(&pid) {
+                if thread_refs_by_tgid.get(&pid).copied().unwrap_or(0) == 0 {
                     return Err(Error::Snapshot(format!(
-                        "live process {pid} has no runnable task"
+                        "live process {pid} has no runnable thread"
+                    )));
+                }
+                let leader_alive = state.kernel.thread(pid).is_some();
+                if proc.leader_exit_status.is_some() == leader_alive {
+                    return Err(Error::Snapshot(format!(
+                        "live process {pid} has inconsistent leader exit state"
                     )));
                 }
             }
             ProcessStatus::Zombie { status } => {
-                if live_tasks.contains(&pid) {
+                if thread_refs_by_tgid.get(&pid).copied().unwrap_or(0) != 0 {
                     return Err(Error::Snapshot(format!(
-                        "zombie process {pid} still has a task"
+                        "zombie process {pid} still has a thread"
                     )));
                 }
-                if proc.blocked.is_some() || proc.retry_syscall {
+                if proc.shared_pending != 0 || proc.leader_exit_status.is_some() {
                     return Err(Error::Snapshot(format!(
-                        "zombie process {pid} still has blocked syscall state"
+                        "zombie process {pid} still has live signal state"
                     )));
                 }
                 if !proc.fds.is_empty() || !proc.cloexec.is_empty() {
@@ -1389,30 +1771,69 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             }
         }
     }
-    if pipes.len() > limits.max_pipes {
-        return Err(Error::Snapshot(format!(
-            "pipe count {} exceeds max_pipes {}",
-            pipes.len(),
-            limits.max_pipes
-        )));
+
+    // Epoll interests hold references to target pipes/eventfds; include them
+    // in the reference totals and validate targets.
+    for (&epoll_id, epoll) in epolls {
+        for (fd, interest) in &epoll.interests {
+            match &interest.target {
+                FdEntry::PipeRead { id, .. } => {
+                    if !pipes.contains_key(id) {
+                        return Err(Error::Snapshot(format!(
+                            "epoll {epoll_id} interest {fd} references missing pipe {id}"
+                        )));
+                    }
+                    *read_refs.entry(*id).or_insert(0) += 1;
+                }
+                FdEntry::PipeWrite { id, .. } => {
+                    if !pipes.contains_key(id) {
+                        return Err(Error::Snapshot(format!(
+                            "epoll {epoll_id} interest {fd} references missing pipe {id}"
+                        )));
+                    }
+                    *write_refs.entry(*id).or_insert(0) += 1;
+                }
+                FdEntry::EventFd { id } => {
+                    if !eventfds.contains_key(id) {
+                        return Err(Error::Snapshot(format!(
+                            "epoll {epoll_id} interest {fd} references missing eventfd {id}"
+                        )));
+                    }
+                    *eventfd_refs.entry(*id).or_insert(0) += 1;
+                }
+                FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {}
+                FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::Epoll { .. } => {
+                    return Err(Error::Snapshot(format!(
+                        "epoll {epoll_id} interest {fd} has unsupported target"
+                    )));
+                }
+            }
+        }
     }
+
     for (&id, pipe) in pipes {
-        if pipe.buffer.len() > PIPE_BUFFER_BYTES {
-            return Err(Error::Snapshot("pipe buffer exceeds limit".to_string()));
-        }
-        if pipe.readers == 0 && pipe.writers == 0 {
-            return Err(Error::Snapshot(format!(
-                "pipe {id} has no open descriptors"
-            )));
-        }
         if read_refs.get(&id).copied().unwrap_or(0) != pipe.readers {
             return Err(Error::Snapshot(format!(
-                "pipe {id} reader count does not match descriptors"
+                "pipe {id} reader count does not match descriptors/waits"
             )));
         }
         if write_refs.get(&id).copied().unwrap_or(0) != pipe.writers {
             return Err(Error::Snapshot(format!(
-                "pipe {id} writer count does not match descriptors"
+                "pipe {id} writer count does not match descriptors/waits"
+            )));
+        }
+    }
+    for (&id, eventfd) in eventfds {
+        if eventfd_refs.get(&id).copied().unwrap_or(0) != eventfd.refs {
+            return Err(Error::Snapshot(format!(
+                "eventfd {id} reference count does not match descriptors/interests/waits"
+            )));
+        }
+    }
+    for (&id, epoll) in epolls {
+        if epoll_refs.get(&id).copied().unwrap_or(0) != epoll.refs {
+            return Err(Error::Snapshot(format!(
+                "epoll {id} reference count does not match descriptors/waits"
             )));
         }
     }
@@ -1530,6 +1951,9 @@ mod validation_tests {
     use super::*;
 
     const M2A: &[u8] = include_bytes!("../../../guest/fixtures/m2a.elf");
+    const M2B1: &[u8] = include_bytes!("../../../guest/fixtures/m2b1.elf");
+    const MMAP_BUDGET: &[u8] = include_bytes!("../../../guest/fixtures/mmap_budget.elf");
+    const CLOSE_BLOCKED: &[u8] = include_bytes!("../../../guest/fixtures/close_blocked.elf");
     const DEADLOCK: &[u8] = include_bytes!("../../../guest/fixtures/deadlock.elf");
 
     fn multi_task_state() -> MachineState {
@@ -1542,6 +1966,246 @@ mod validation_tests {
         assert_eq!(result.status, RunStatus::StepLimit);
         assert_eq!(sb.state.tasks.len(), 2, "step 20 has parent and child");
         sb.state
+    }
+
+    #[test]
+    fn validation_accepts_threads_and_event_objects_and_rejects_broken_thread_state() {
+        let mut sb = Sandbox::builder()
+            .program(M2B1)
+            .program_name("/bin/m2b1")
+            .build()
+            .unwrap();
+        let mut guard = 0;
+        while sb.state.tasks.len() < 2 && guard < 200 {
+            let result = sb.run_steps(1);
+            assert_eq!(result.status, RunStatus::StepLimit);
+            guard += 1;
+        }
+        assert!(sb.state.tasks.len() >= 2, "fixture creates a second thread");
+        assert!(validate_machine(&sb.state).is_ok());
+
+        let mut missing_thread_task = sb.state.clone();
+        let victim = *missing_thread_task
+            .tasks
+            .keys()
+            .find(|tid| **tid != 1)
+            .unwrap();
+        missing_thread_task.tasks.remove(&victim);
+        assert!(validate_machine(&missing_thread_task).is_err());
+
+        let mut killed_group = sb.state.clone();
+        killed_group.kernel.terminate_process(1, 15);
+        assert!(validate_machine(&killed_group).is_err());
+
+        let mut sb2 = Sandbox::builder()
+            .program(M2B1)
+            .program_name("/bin/m2b1")
+            .build()
+            .unwrap();
+        let mut guard = 0;
+        while sb2.state.kernel.epolls().is_empty() && guard < 2_000 {
+            let result = sb2.run_steps(1);
+            assert_eq!(result.status, RunStatus::StepLimit);
+            guard += 1;
+        }
+        assert!(!sb2.state.kernel.epolls().is_empty());
+        assert!(validate_machine(&sb2.state).is_ok());
+    }
+
+    #[test]
+    fn validation_requires_one_address_space_per_thread_group() {
+        let mut sb = Sandbox::builder()
+            .program(M2B1)
+            .program_name("/bin/m2b1")
+            .build()
+            .unwrap();
+        let mut guard = 0;
+        while sb.state.tasks.len() < 2 && guard < 200 {
+            let result = sb.run_steps(1);
+            assert_eq!(result.status, RunStatus::StepLimit);
+            guard += 1;
+        }
+        assert!(validate_machine(&sb.state).is_ok());
+
+        // Two threads in the same process may not reference different asids.
+        let mut split = sb.state.clone();
+        let tid = *split.tasks.keys().find(|tid| **tid != 1).unwrap();
+        let old_asid = split.tasks.get(&tid).unwrap().asid;
+        let new_asid = split.next_asid;
+        let memory = split.address_spaces.get(&old_asid).unwrap().clone();
+        split.address_spaces.insert(new_asid, memory);
+        split.next_asid += 1;
+        split.tasks.get_mut(&tid).unwrap().asid = new_asid;
+        assert!(validate_machine(&split).is_err());
+
+        // Separate processes may not share one address space either.
+        let mut shared = multi_task_state();
+        assert!(validate_machine(&shared).is_ok());
+        let parent_asid = shared.tasks.get(&1).unwrap().asid;
+        let child_asid = shared.tasks.get(&2).unwrap().asid;
+        assert_ne!(parent_asid, child_asid);
+        shared.tasks.get_mut(&2).unwrap().asid = parent_asid;
+        shared.address_spaces.remove(&child_asid);
+        assert!(validate_machine(&shared).is_err());
+    }
+
+    #[test]
+    fn fork_page_budget_is_global_and_survives_snapshot_roundtrip() {
+        let probe = Sandbox::builder()
+            .program(MMAP_BUDGET)
+            .program_name("/bin/mmap_budget")
+            .build()
+            .unwrap();
+        let initial_pages = total_mapped_pages(&probe.state.address_spaces);
+        let limits = Limits {
+            max_guest_pages: initial_pages * 2 + 96,
+            ..Limits::default()
+        };
+        let make = || {
+            Sandbox::builder()
+                .program(MMAP_BUDGET)
+                .program_name("/bin/mmap_budget")
+                .limits(limits.clone())
+                .max_steps(200_000)
+                .build()
+                .unwrap()
+        };
+        let mut full = make();
+        let result = full.run();
+        assert_eq!(
+            result.status,
+            RunStatus::Exited(0),
+            "limit={} initial={} total={} steps={} stdout: {}\nstderr: {}",
+            limits.max_guest_pages,
+            initial_pages,
+            total_mapped_pages(&full.state.address_spaces),
+            result.steps,
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(result.stdout, b"budget=1\n");
+        assert!(result.stderr.is_empty());
+        assert!(result.unsupported_syscalls.is_empty());
+        let total_steps = result.steps;
+        assert!(total_steps > 20);
+
+        for checkpoint in [1, total_steps / 4, total_steps / 2, total_steps * 3 / 4] {
+            let mut base = make();
+            let partial = base.run_steps(checkpoint);
+            assert_eq!(partial.status, RunStatus::StepLimit);
+            assert_eq!(partial.steps, checkpoint);
+            assert!(validate_machine(&base.state).is_ok());
+            let blob = base.snapshot().unwrap();
+            let restored = Sandbox::restore(&blob).unwrap();
+            assert_eq!(restored.snapshot().unwrap(), blob);
+            let mut left = base.fork();
+            let mut right = restored.fork();
+            let mut original = base;
+            for (label, sandbox) in [
+                ("left", &mut left),
+                ("right", &mut right),
+                ("original", &mut original),
+            ] {
+                let result = sandbox.run();
+                assert_eq!(
+                    result.status,
+                    RunStatus::Exited(0),
+                    "{label} checkpoint {checkpoint}: stdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(result.stdout, b"budget=1\n");
+                assert!(result.stderr.is_empty());
+                assert!(result.unsupported_syscalls.is_empty());
+            }
+        }
+    }
+
+    #[test]
+    fn close_while_blocked_states_validate_snapshot_and_finish() {
+        let mut sb = Sandbox::builder()
+            .program(CLOSE_BLOCKED)
+            .program_name("/bin/close_blocked")
+            .max_steps(100_000)
+            .build()
+            .unwrap();
+        let mut captured = [false; 3];
+        let mut steps = 0u64;
+        while sb.status().is_none() {
+            let result = sb.run_steps(1);
+            steps += result.steps;
+            assert!(steps < 10_000, "close_blocked fixture did not finish");
+            if sb.state.tasks.len() != 2 {
+                continue;
+            }
+            let fd3_missing = sb
+                .state
+                .kernel
+                .process(1)
+                .is_some_and(|process| !process.fds.contains_key(&3));
+            if !fd3_missing {
+                continue;
+            }
+            let mut blocked_reason = None;
+            let mut blocked_count = 0;
+            for tid in sb.state.kernel.tids() {
+                if let Some(thread) = sb.state.kernel.thread(tid) {
+                    if let Some(reason) = &thread.blocked {
+                        blocked_reason = Some(reason.clone());
+                        blocked_count += 1;
+                    }
+                }
+            }
+            if blocked_count != 1 {
+                continue;
+            }
+            let idx = match blocked_reason {
+                Some(BlockReason::EventFdRead { .. }) => 0,
+                Some(BlockReason::EpollWait { .. }) => 1,
+                Some(BlockReason::PipeRead { .. }) => 2,
+                _ => continue,
+            };
+            if captured[idx] {
+                continue;
+            }
+            assert!(
+                validate_machine(&sb.state).is_ok(),
+                "close-while-blocked state {idx} must validate"
+            );
+            let blob = sb.snapshot().unwrap();
+            let restored = Sandbox::restore(&blob).unwrap();
+            assert_eq!(
+                restored.snapshot().unwrap(),
+                blob,
+                "close-while-blocked state {idx} must round-trip canonically"
+            );
+            let mut branch = restored.fork();
+            let result = branch.run();
+            assert_eq!(
+                result.status,
+                RunStatus::Exited(0),
+                "capture {idx}: stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                result.stdout,
+                b"close_eventfd=1\nclose_epoll=1\nclose_pipe=1\n"
+            );
+            assert!(result.stderr.is_empty());
+            assert!(result.unsupported_syscalls.is_empty());
+            captured[idx] = true;
+        }
+        assert_eq!(captured, [true, true, true], "all three close states seen");
+        let result = sb.run();
+        assert_eq!(result.status, RunStatus::Exited(0));
+        assert_eq!(
+            result.stdout,
+            b"close_eventfd=1\nclose_epoll=1\nclose_pipe=1\n"
+        );
+        assert!(result.stderr.is_empty());
+        assert!(result.unsupported_syscalls.is_empty());
+        assert_eq!(steps, 577);
     }
 
     #[test]
@@ -1572,11 +2236,11 @@ mod validation_tests {
         assert!(validate_machine(&extra_as).is_err());
 
         let mut bad_current = base.clone();
-        bad_current.scheduler.current_pid = 999;
+        bad_current.scheduler.current_tid = 999;
         assert!(validate_machine(&bad_current).is_err());
 
         let mut bad_pid = base.clone();
-        bad_pid.tasks.get_mut(&2).unwrap().pid = 3;
+        bad_pid.tasks.get_mut(&2).unwrap().tid = 3;
         assert!(validate_machine(&bad_pid).is_err());
 
         let mut bad_quantum = base.clone();

@@ -94,6 +94,47 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(stuck.fault).toBeUndefined();
   });
 
+  test("M2b1 fixture: threads, futex, signals, eventfd, and epoll over WASM", async () => {
+    const m2b1 = await guest("m2b1");
+    const sandbox = await Sandbox.builder().program(m2b1).create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe(
+        "clone=1\ntls=1\nshared=1\nclear_tid=1\nfutex=1\nsignal=1\neventfd=1\nepoll=1\n",
+      );
+      expect(result.stderr.length).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(result.fault).toBeUndefined();
+    } finally {
+      sandbox.close();
+    }
+
+    const exitCode = await guest("exit_code");
+    const threadExec = await guest("thread_exec");
+    const execSandbox = await Sandbox.builder()
+      .program(threadExec)
+      .file("/bin/exec_child", exitCode)
+      .create();
+    try {
+      const result = await execSandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(66);
+      expect(decoder.decode(result.stdout)).toBe("bye\n");
+      expect(decoder.decode(result.stderr)).toBe("err\n");
+      expect(result.unsupportedSyscalls).toEqual([]);
+    } finally {
+      execSandbox.close();
+    }
+
+    const futexDeadlock = await guest("futex_deadlock");
+    const stuck = await Sandbox.run({ program: futexDeadlock });
+    expect(stuck.status).toBe("deadlock");
+    expect(stuck.exitCode).toBeNull();
+    expect(stuck.unsupportedSyscalls).toEqual([]);
+  });
+
   test("args, env, stdin, files, clock, mmap, and unsupported syscalls cross the ABI", async () => {
     const abi = await guest("abi");
     const sandbox = await Sandbox.builder()

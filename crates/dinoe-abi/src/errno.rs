@@ -73,6 +73,8 @@ pub enum Errno {
     Overflow = 75,
     /// Operation not supported.
     NotSup = 95,
+    /// Connection timed out / futex timeout expired.
+    TimedOut = 110,
 }
 
 impl Errno {
@@ -123,6 +125,7 @@ impl Errno {
             40 => Self::Loop,
             75 => Self::Overflow,
             95 => Self::NotSup,
+            110 => Self::TimedOut,
             _ => return None,
         };
         Some(errno)
@@ -165,6 +168,7 @@ impl Errno {
             Self::Loop => "ELOOP",
             Self::Overflow => "EOVERFLOW",
             Self::NotSup => "EOPNOTSUPP",
+            Self::TimedOut => "ETIMEDOUT",
         }
     }
 }

@@ -2,17 +2,23 @@
 //!
 //! The kernel owns every resource a guest can reach: guest-memory-facing
 //! syscall arguments are validated against [`dinoe_mem::GuestMemory`], files
-//! live in an in-memory [`vfs::MemFs`], per-process descriptor tables live in
-//! [`process::Process`] state, pipes live in a bounded pipe table, and
-//! time/entropy are part of the kernel state. It never performs a host syscall
-//! on behalf of the guest. The only inputs from the host are the preloaded
-//! files, stdin bytes, and configuration supplied by the embedder.
+//! live in an in-memory [`vfs::MemFs`], per-process descriptor tables and
+//! shared process state live in [`process::Process`], per-thread scheduling
+//! and signal state in [`process::Thread`], pipes in a bounded pipe table,
+//! eventfds/epoll instances in bounded anon-object tables, and time/entropy
+//! are part of the kernel state. It never performs a host syscall on behalf of
+//! the guest. The only inputs from the host are the preloaded files, stdin
+//! bytes, and configuration supplied by the embedder.
 
 #![forbid(unsafe_code)]
 
+pub mod epoll;
+pub mod eventfd;
 pub mod pipe;
 pub mod process;
 pub mod sys;
+mod sys_event;
+mod sys_futex;
 mod sys_poll;
 mod sys_process;
 mod sys_signal;
@@ -26,12 +32,16 @@ use dinoe_cpu::CpuState;
 use dinoe_mem::GuestMemory;
 use serde::{Deserialize, Serialize};
 
+use crate::epoll::EpollInstance;
+use crate::eventfd::EventFd;
 use crate::pipe::Pipe;
-use crate::process::{NSIG, SIG_IGN};
+use crate::process::{
+    FutexKey, NSIG, Process, SIG_IGN, Thread, clear_ignored_bits, default_ignored, ignored_mask,
+};
 use crate::vfs::MemFs;
 pub use process::{
-    BlockReason, ExecRequest, ExitStatus, Process, ProcessStatus, SignalAction, SignalDelivery,
-    SignalState, SyscallOutcome,
+    BlockReason, CloneOutcome, ExecRequest, ExitStatus, ProcessStatus, SignalAction,
+    SignalDelivery, SignalState, SyscallOutcome,
 };
 
 /// Base of the deterministic anonymous-mmap arena.
@@ -79,6 +89,12 @@ pub struct Limits {
     pub max_processes: usize,
     /// Maximum number of live pipes.
     pub max_pipes: usize,
+    /// Maximum number of live threads/tasks across the machine.
+    pub max_threads: usize,
+    /// Maximum number of live eventfd objects.
+    pub max_eventfds: usize,
+    /// Maximum number of live epoll instances.
+    pub max_epolls: usize,
 }
 
 impl Default for Limits {
@@ -91,6 +107,9 @@ impl Default for Limits {
             max_files: 4096,
             max_processes: 64,
             max_pipes: 64,
+            max_threads: 256,
+            max_eventfds: 64,
+            max_epolls: 64,
         }
     }
 }
@@ -168,6 +187,16 @@ pub enum FdEntry {
         /// `O_NONBLOCK` state for this descriptor.
         nonblock: bool,
     },
+    /// Eventfd descriptor.
+    EventFd {
+        /// Eventfd object id in the kernel eventfd table.
+        id: u64,
+    },
+    /// Epoll instance descriptor.
+    Epoll {
+        /// Epoll instance id in the kernel epoll table.
+        id: u64,
+    },
 }
 
 /// Internal syscall reply used by the dispatch layer.
@@ -176,31 +205,33 @@ pub(crate) enum SyscallReply {
     Value(u64),
     /// Syscall blocked; PC retained, return register untouched.
     Blocked,
-    /// Fork child created; parent returns child pid.
-    Fork(u64),
+    /// Clone child created; core materializes CPU/memory/task.
+    Clone(CloneOutcome),
     /// `execve` request for core image loader.
     Execve(ExecRequest),
     /// `rt_sigreturn` restored CPU state directly.
     Sigreturn,
-    /// Process exited; core drops its task.
+    /// Thread exited; core reconciles dropped tasks.
     Exited,
 }
 
 /// Complete, serializable state of a Dinoe user-space kernel.
-///
-/// Cloning this value clones the entire sandbox: address spaces are owned
-/// separately by the core, while files, processes, pipes, stdout/stderr,
-/// virtual clock, and RNG live here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kernel {
     pub(crate) fs: MemFs,
-    /// Kernel-side state of the currently scheduled task.
-    pub(crate) active: Process,
-    /// All other processes (runnable, blocked, or zombie), keyed by pid.
-    pub(crate) suspended: BTreeMap<u64, Process>,
+    /// All live processes and zombies, keyed by TGID.
+    pub(crate) processes: BTreeMap<u64, Process>,
+    /// All live scheduler threads, keyed by TID.
+    pub(crate) threads: BTreeMap<u64, Thread>,
+    /// Thread currently being serviced by a syscall (0 between removals).
+    pub(crate) active_tid: u64,
+    pub(crate) next_tid: u64,
     pub(crate) pipes: BTreeMap<u64, Pipe>,
-    pub(crate) next_pid: u64,
     pub(crate) next_pipe_id: u64,
+    pub(crate) eventfds: BTreeMap<u64, EventFd>,
+    pub(crate) next_eventfd_id: u64,
+    pub(crate) epolls: BTreeMap<u64, EpollInstance>,
+    pub(crate) next_epoll_id: u64,
     pub(crate) stdin: Vec<u8>,
     pub(crate) stdin_offset: u64,
     pub(crate) stdout: Vec<u8>,
@@ -213,17 +244,26 @@ pub struct Kernel {
 }
 
 impl Kernel {
-    /// Create a fresh single-process kernel (pid 1) whose program break starts
-    /// at `heap_start` (page aligned).
+    /// Create a fresh single-thread kernel (pid=1, tid=1) whose program break
+    /// starts at `heap_start` (page aligned).
     #[must_use]
     pub fn new(fs: MemFs, stdin: Vec<u8>, heap_start: u64, limits: Limits, seed: u64) -> Self {
+        let mut processes = BTreeMap::new();
+        processes.insert(1, Process::new(1, 0, heap_start));
+        let mut threads = BTreeMap::new();
+        threads.insert(1, Thread::new(1, 1));
         Self {
             fs,
-            active: Process::new(1, 0, heap_start),
-            suspended: BTreeMap::new(),
+            processes,
+            threads,
+            active_tid: 1,
+            next_tid: 1,
             pipes: BTreeMap::new(),
-            next_pid: 1,
             next_pipe_id: 1,
+            eventfds: BTreeMap::new(),
+            next_eventfd_id: 1,
+            epolls: BTreeMap::new(),
+            next_epoll_id: 1,
             stdin,
             stdin_offset: 0,
             stdout: Vec::new(),
@@ -236,7 +276,7 @@ impl Kernel {
         }
     }
 
-    /// The initial process's exit status, once pid 1 has exited.
+    /// The initial process's exit status, once its thread group has exited.
     #[must_use]
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
@@ -254,7 +294,8 @@ impl Kernel {
         &self.stderr
     }
 
-    /// Syscall numbers the guest attempted that are outside the implemented surface,
+    /// Syscall numbers the guest attempted that are outside the implemented surface
+    /// (including known numbers that returned `-ENOSYS` for unsupported shapes),
     /// in ascending order and without duplicates.
     #[must_use]
     pub fn unsupported_syscalls(&self) -> Vec<u64> {
@@ -279,51 +320,121 @@ impl Kernel {
         &self.pipes
     }
 
-    /// Read-only view of a process, if it exists (live or zombie).
+    /// Read-only view of the live eventfd table (used by snapshot validation).
     #[must_use]
-    pub fn process(&self, pid: u64) -> Option<&Process> {
-        if self.active.pid == pid {
-            Some(&self.active)
-        } else {
-            self.suspended.get(&pid)
-        }
+    pub fn eventfds(&self) -> &BTreeMap<u64, EventFd> {
+        &self.eventfds
     }
 
-    pub(crate) fn process_mut(&mut self, pid: u64) -> Option<&mut Process> {
-        if self.active.pid == pid {
-            Some(&mut self.active)
-        } else {
-            self.suspended.get_mut(&pid)
-        }
+    /// Read-only view of the live epoll table (used by snapshot validation).
+    #[must_use]
+    pub fn epolls(&self) -> &BTreeMap<u64, EpollInstance> {
+        &self.epolls
     }
 
-    /// Total process count including active and zombies.
+    /// Read-only view of a process/thread group, if it exists (live or zombie).
+    #[must_use]
+    pub fn process(&self, tgid: u64) -> Option<&Process> {
+        self.processes.get(&tgid)
+    }
+
+    pub(crate) fn process_mut(&mut self, tgid: u64) -> Option<&mut Process> {
+        self.processes.get_mut(&tgid)
+    }
+
+    /// Read-only view of a live kernel thread, if it exists.
+    #[must_use]
+    pub fn thread(&self, tid: u64) -> Option<&Thread> {
+        self.threads.get(&tid)
+    }
+
+    pub(crate) fn thread_mut(&mut self, tid: u64) -> Option<&mut Thread> {
+        self.threads.get_mut(&tid)
+    }
+
+    /// Total process count including zombies.
     #[must_use]
     pub fn process_count(&self) -> usize {
-        self.suspended.len() + 1
+        self.processes.len()
     }
 
-    /// Make `pid` the active process, swapping the previous active process into
-    /// the suspended table. Returns `ESRCH` if `pid` does not exist.
-    pub fn switch_process(&mut self, pid: u64) -> Result<(), Errno> {
-        if self.active.pid == pid {
-            return Ok(());
-        }
-        let Some(next) = self.suspended.remove(&pid) else {
+    /// Total live thread count.
+    #[must_use]
+    pub fn thread_count(&self) -> usize {
+        self.threads.len()
+    }
+
+    /// Process ids (TGIDs) in deterministic ascending order.
+    #[must_use]
+    pub fn pids(&self) -> Vec<u64> {
+        self.processes.keys().copied().collect()
+    }
+
+    /// Live thread ids (TIDs) in deterministic ascending order.
+    #[must_use]
+    pub fn tids(&self) -> Vec<u64> {
+        self.threads.keys().copied().collect()
+    }
+
+    /// The thread id currently being serviced.
+    #[must_use]
+    pub fn active_tid(&self) -> u64 {
+        self.active_tid
+    }
+
+    /// The TGID of the thread currently being serviced.
+    #[must_use]
+    pub fn active_tgid(&self) -> u64 {
+        self.threads
+            .get(&self.active_tid)
+            .map_or(0, |thread| thread.tgid)
+    }
+
+    pub(crate) fn active_thread(&self) -> &Thread {
+        self.threads
+            .get(&self.active_tid)
+            .expect("kernel active thread must exist")
+    }
+
+    pub(crate) fn active_thread_mut(&mut self) -> &mut Thread {
+        self.threads
+            .get_mut(&self.active_tid)
+            .expect("kernel active thread must exist")
+    }
+
+    pub(crate) fn active_process(&self) -> &Process {
+        let tgid = self.active_thread().tgid;
+        self.processes
+            .get(&tgid)
+            .expect("kernel active process must exist")
+    }
+
+    pub(crate) fn active_process_mut(&mut self) -> &mut Process {
+        let tgid = self.active_thread().tgid;
+        self.processes
+            .get_mut(&tgid)
+            .expect("kernel active process must exist")
+    }
+
+    /// Make `tid` the active kernel thread. Returns `ESRCH` if missing or its
+    /// process is not live.
+    pub fn switch_thread(&mut self, tid: u64) -> Result<(), Errno> {
+        let Some(thread) = self.threads.get(&tid) else {
             return Err(Errno::Srch);
         };
-        let old = std::mem::replace(&mut self.active, next);
-        self.suspended.insert(old.pid, old);
+        let Some(process) = self.processes.get(&thread.tgid) else {
+            return Err(Errno::Srch);
+        };
+        if process.is_zombie() {
+            return Err(Errno::Srch);
+        }
+        self.active_tid = tid;
         Ok(())
     }
 
-    /// All pids in deterministic ascending order (active + suspended).
-    pub fn pids(&self) -> Vec<u64> {
-        let mut pids: Vec<u64> = self.suspended.keys().copied().collect();
-        pids.push(self.active.pid);
-        pids.sort_unstable();
-        pids.dedup();
-        pids
+    /// Legacy alias retained for callers that used the single-task name.
+    pub fn switch_process(&mut self, tid: u64) -> Result<(), Errno> {
+        self.switch_thread(tid)
     }
 
     /// Remaining unconsumed stdin bytes.
@@ -363,8 +474,8 @@ impl Kernel {
         out
     }
 
-    /// Release a descriptor reference previously held by a process (closes
-    /// pipe ends and removes empty pipes).
+    /// Release a descriptor reference previously held by a process or epoll
+    /// interest (closes pipe/eventfd/epoll references and removes empty objects).
     pub(crate) fn release_fd_entry(&mut self, entry: &FdEntry) {
         match entry {
             FdEntry::PipeRead { id, .. } => {
@@ -387,6 +498,35 @@ impl Kernel {
                     self.pipes.remove(id);
                 }
             }
+            FdEntry::EventFd { id } => {
+                let mut remove = false;
+                if let Some(eventfd) = self.eventfds.get_mut(id) {
+                    eventfd.refs = eventfd.refs.saturating_sub(1);
+                    remove = eventfd.refs == 0;
+                }
+                if remove {
+                    self.eventfds.remove(id);
+                }
+            }
+            FdEntry::Epoll { id } => {
+                let mut removed = None;
+                if let Some(epoll) = self.epolls.get_mut(id) {
+                    epoll.refs = epoll.refs.saturating_sub(1);
+                    if epoll.refs == 0 {
+                        removed = self.epolls.remove(id);
+                    }
+                }
+                if let Some(instance) = removed {
+                    let targets: Vec<FdEntry> = instance
+                        .interests
+                        .values()
+                        .map(|interest| interest.target.clone())
+                        .collect();
+                    for target in &targets {
+                        self.release_fd_entry(target);
+                    }
+                }
+            }
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -395,7 +535,89 @@ impl Kernel {
         }
     }
 
-    /// Duplicate a descriptor entry, incrementing pipe reference counts.
+    /// Pin the object a blocked syscall is waiting on so closure of the last
+    /// descriptor by another thread cannot remove it out from under the waiter
+    /// (or make a reachable snapshot unrestorable).
+    fn acquire_block_ref(&mut self, reason: &BlockReason) {
+        match reason {
+            BlockReason::PipeRead { pipe } => {
+                if let Some(pipe) = self.pipes.get_mut(pipe) {
+                    pipe.readers = pipe.readers.saturating_add(1);
+                }
+            }
+            BlockReason::PipeWrite { pipe, .. } => {
+                if let Some(pipe) = self.pipes.get_mut(pipe) {
+                    pipe.writers = pipe.writers.saturating_add(1);
+                }
+            }
+            BlockReason::EventFdRead { eventfd } | BlockReason::EventFdWrite { eventfd, .. } => {
+                if let Some(eventfd) = self.eventfds.get_mut(eventfd) {
+                    eventfd.refs = eventfd.refs.saturating_add(1);
+                }
+            }
+            BlockReason::EpollWait { epoll, .. } => {
+                if let Some(epoll) = self.epolls.get_mut(epoll) {
+                    epoll.refs = epoll.refs.saturating_add(1);
+                }
+            }
+            BlockReason::Wait4 { .. }
+            | BlockReason::Poll { .. }
+            | BlockReason::FutexWait { .. }
+            | BlockReason::SignalSuspend { .. } => {}
+        }
+    }
+
+    /// Release the object reference held by a blocked-wait reason.
+    fn release_block_ref(&mut self, reason: &BlockReason) {
+        match reason {
+            BlockReason::PipeRead { pipe } => {
+                self.release_fd_entry(&FdEntry::PipeRead {
+                    id: *pipe,
+                    nonblock: false,
+                });
+            }
+            BlockReason::PipeWrite { pipe, .. } => {
+                self.release_fd_entry(&FdEntry::PipeWrite {
+                    id: *pipe,
+                    nonblock: false,
+                });
+            }
+            BlockReason::EventFdRead { eventfd } | BlockReason::EventFdWrite { eventfd, .. } => {
+                self.release_fd_entry(&FdEntry::EventFd { id: *eventfd });
+            }
+            BlockReason::EpollWait { epoll, .. } => {
+                self.release_fd_entry(&FdEntry::Epoll { id: *epoll });
+            }
+            BlockReason::Wait4 { .. }
+            | BlockReason::Poll { .. }
+            | BlockReason::FutexWait { .. }
+            | BlockReason::SignalSuspend { .. } => {}
+        }
+    }
+
+    /// Pin any kernel object referenced by `reason` and store it as the active
+    /// thread's blocked-wait state, clearing stale retry markers.
+    pub(crate) fn set_blocked_reason(&mut self, reason: BlockReason) {
+        self.acquire_block_ref(&reason);
+        let thread = self.active_thread_mut();
+        thread.blocked = Some(reason);
+        thread.retry_timed_out = false;
+        thread.futex_woken = false;
+    }
+
+    /// Remove a thread's blocked-wait state and release any object pin it held.
+    pub(crate) fn clear_blocked_reason(&mut self, tid: u64) -> Option<BlockReason> {
+        let reason = self
+            .threads
+            .get_mut(&tid)
+            .and_then(|thread| thread.blocked.take());
+        if let Some(reason) = &reason {
+            self.release_block_ref(reason);
+        }
+        reason
+    }
+
+    /// Duplicate a descriptor entry, incrementing object reference counts.
     pub(crate) fn clone_fd_entry(&mut self, entry: &FdEntry) -> FdEntry {
         match entry {
             FdEntry::PipeRead { id, nonblock } => {
@@ -416,86 +638,151 @@ impl Kernel {
                     nonblock: *nonblock,
                 }
             }
+            FdEntry::EventFd { id } => {
+                if let Some(eventfd) = self.eventfds.get_mut(id) {
+                    eventfd.refs = eventfd.refs.saturating_add(1);
+                }
+                FdEntry::EventFd { id: *id }
+            }
+            FdEntry::Epoll { id } => {
+                if let Some(epoll) = self.epolls.get_mut(id) {
+                    epoll.refs = epoll.refs.saturating_add(1);
+                }
+                FdEntry::Epoll { id: *id }
+            }
             other => other.clone(),
         }
     }
 
-    /// Remove `fd` from the active process, release pipe references, and
-    /// return the removed entry.
+    /// Remove `fd` from the active process, release references, and return the
+    /// removed entry.
     pub(crate) fn remove_active_fd(&mut self, fd: u32) -> Option<FdEntry> {
-        self.active.cloexec.remove(&fd);
-        let removed = self.active.fds.remove(&fd)?;
+        let removed = {
+            let proc = self.active_process_mut();
+            proc.cloexec.remove(&fd);
+            proc.fds.remove(&fd)?
+        };
         self.release_fd_entry(&removed);
         Some(removed)
     }
 
-    /// Refresh blocked-syscall wakeups and clear default-ignored pending
-    /// signals. A blocked process with a deliverable signal is left blocked so
-    /// signal delivery can interrupt the syscall with `EINTR`.
+    /// Refresh blocked-syscall wakeups and clear ignored pending signals.
+    /// A blocked thread with a deliverable signal is left blocked so signal
+    /// delivery can interrupt the syscall with `EINTR`.
     pub fn poll_wakeups(&mut self) {
-        let pids = self.pids();
-        for pid in pids {
-            let (is_zombie, blocked) = match self.process_mut(pid) {
-                Some(proc) => {
-                    proc.signal.clear_ignored_pending();
-                    (proc.is_zombie(), proc.blocked.clone())
-                }
-                None => continue,
-            };
-            if is_zombie {
-                continue;
+        for process in self.processes.values_mut() {
+            if process.shared_pending != 0 {
+                process.shared_pending =
+                    clear_ignored_bits(process.shared_pending, &process.actions);
             }
-            let Some(blocked) = blocked else {
+        }
+        let tids = self.tids();
+        let mut released = Vec::new();
+        for tid in tids {
+            let Some(tgid) = self.threads.get(&tid).map(|thread| thread.tgid) else {
                 continue;
             };
-            if self
-                .process(pid)
-                .is_some_and(|proc| proc.signal.deliverable_mask() != 0)
-            {
+            let cleared = {
+                let Some(thread) = self.threads.get(&tid) else {
+                    continue;
+                };
+                let Some(process) = self.processes.get(&tgid) else {
+                    continue;
+                };
+                thread.signal.pending & !ignored_mask(thread.signal.pending, &process.actions)
+            };
+            if let Some(thread) = self.threads.get_mut(&tid) {
+                thread.signal.pending = cleared;
+            }
+            let Some(blocked) = self.threads.get(&tid).and_then(|t| t.blocked.clone()) else {
+                continue;
+            };
+            if self.has_deliverable_signal(tid) {
                 continue;
             }
             let mut timed_out = false;
             let wake = match &blocked {
-                BlockReason::Wait4 { target, .. } => self.has_matching_zombie(pid, *target),
+                BlockReason::Wait4 { target, .. } => self.has_matching_zombie(tgid, *target),
                 BlockReason::PipeRead { pipe } => self.pipe_read_ready(*pipe),
                 BlockReason::PipeWrite { pipe, needed } => self.pipe_write_ready(*pipe, *needed),
+                BlockReason::EventFdRead { eventfd } => self
+                    .eventfds
+                    .get(eventfd)
+                    .is_some_and(|eventfd| eventfd.counter > 0),
+                BlockReason::EventFdWrite { eventfd, value } => self
+                    .eventfds
+                    .get(eventfd)
+                    .is_some_and(|eventfd| eventfd.can_write(*value)),
                 BlockReason::Poll {
                     watches, deadline, ..
                 } => {
-                    if deadline.is_some_and(|d| self.clock_ns >= d) {
-                        timed_out = true;
-                        false
+                    if self.poll_ready_for(tgid, watches) {
+                        true
                     } else {
-                        self.poll_ready_for(pid, watches)
+                        if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
+                            timed_out = true;
+                        }
+                        false
                     }
+                }
+                BlockReason::EpollWait {
+                    epoll, deadline, ..
+                } => {
+                    if self.epoll_has_ready(*epoll) {
+                        true
+                    } else {
+                        if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
+                            timed_out = true;
+                        }
+                        false
+                    }
+                }
+                BlockReason::FutexWait { deadline, .. } => {
+                    if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
+                        timed_out = true;
+                    }
+                    false
                 }
                 BlockReason::SignalSuspend { .. } => false,
             };
+            let restore_mask = match &blocked {
+                BlockReason::Poll {
+                    old_mask: Some(mask),
+                    ..
+                }
+                | BlockReason::EpollWait {
+                    old_mask: Some(mask),
+                    ..
+                } => Some(*mask),
+                _ => None,
+            };
             if wake || timed_out {
-                let restore_mask = match &blocked {
-                    BlockReason::Poll {
-                        old_mask: Some(old),
-                        ..
-                    } => Some(*old),
-                    _ => None,
-                };
-                if let Some(proc) = self.process_mut(pid) {
-                    proc.blocked = None;
+                let reason = if let Some(thread) = self.threads.get_mut(&tid) {
+                    let reason = thread.blocked.take();
                     if let Some(mask) = restore_mask {
-                        proc.signal.blocked = mask;
+                        thread.signal.blocked = mask;
                     }
                     if timed_out {
-                        proc.poll_timed_out = true;
+                        thread.retry_timed_out = true;
                     }
+                    reason
+                } else {
+                    None
+                };
+                if let Some(reason) = reason {
+                    released.push(reason);
                 }
             }
         }
+        for reason in &released {
+            self.release_block_ref(reason);
+        }
     }
 
-    /// True if a matching zombie child exists for a `wait4` selector.
+    /// True if a matching zombie child process exists for a `wait4` selector.
     pub(crate) fn has_matching_zombie(&self, parent: u64, target: i64) -> bool {
-        let parent_pgid = self.process(parent).map_or(parent, |p| p.pgid);
-        let mut check = |child: &Process| -> bool {
+        let parent_pgid = self.processes.get(&parent).map_or(parent, |p| p.pgid);
+        self.processes.values().any(|child| {
             if child.ppid != parent || !child.is_zombie() {
                 return false;
             }
@@ -505,11 +792,7 @@ impl Kernel {
                 t if t > 0 => child.pid == t as u64,
                 t => child.pgid == t.unsigned_abs(),
             }
-        };
-        if check(&self.active) {
-            return true;
-        }
-        self.suspended.values().any(&mut check)
+        })
     }
 
     fn pipe_read_ready(&self, pipe_id: u64) -> bool {
@@ -519,158 +802,424 @@ impl Kernel {
         }
     }
 
-    fn pipe_write_ready(&self, pipe_id: u64, needed: usize) -> bool {
+    pub(crate) fn pipe_write_ready(&self, pipe_id: u64, needed: usize) -> bool {
         match self.pipes.get(&pipe_id) {
             None => true,
             Some(pipe) => pipe.readers == 0 || pipe.free() >= needed,
         }
     }
 
-    /// True when process `pid` has a deliverable pending signal.
+    /// True when thread `tid` has a deliverable pending signal.
     #[must_use]
-    pub fn has_deliverable_signal(&self, pid: u64) -> bool {
-        self.process(pid)
-            .map(|proc| !proc.is_zombie() && proc.signal.deliverable_mask() != 0)
-            .unwrap_or(false)
-    }
-
-    /// Consume the "retry blocked syscall" flag for `pid`.
-    pub fn take_syscall_retry(&mut self, pid: u64) -> bool {
-        let Some(proc) = self.process_mut(pid) else {
+    pub fn has_deliverable_signal(&self, tid: u64) -> bool {
+        let Some(thread) = self.threads.get(&tid) else {
             return false;
         };
-        let retry = proc.retry_syscall;
-        proc.retry_syscall = false;
+        let Some(process) = self.processes.get(&thread.tgid) else {
+            return false;
+        };
+        if process.is_zombie() {
+            return false;
+        }
+        thread
+            .signal
+            .deliverable_mask_from(process.shared_pending, &process.actions)
+            != 0
+    }
+
+    /// Consume the "retry blocked syscall" flag for `tid` when the thread has
+    /// been woken (its blocked-wait state is clear). A still-blocked thread is
+    /// not ready to retry; a deliverable signal must interrupt it instead.
+    pub fn take_syscall_retry(&mut self, tid: u64) -> bool {
+        let Some(thread) = self.threads.get_mut(&tid) else {
+            return false;
+        };
+        if thread.blocked.is_some() {
+            return false;
+        }
+        let retry = thread.retry_syscall;
+        thread.retry_syscall = false;
         retry
     }
 
-    /// Queue a signal on an existing process. Returns `ESRCH` when missing.
-    pub fn raise_signal(&mut self, pid: u64, sig: u8) -> Result<(), Errno> {
-        let proc = self.process_mut(pid).ok_or(Errno::Srch)?;
-        if proc.is_zombie() {
-            return Err(Errno::Srch);
-        }
-        if sig == 0 {
-            return Ok(());
-        }
+    /// Queue a process-directed signal on an existing process. Returns `ESRCH`
+    /// when the process does not exist and `EINVAL` for signal > NSIG.
+    pub fn raise_signal(&mut self, tgid: u64, sig: u8) -> Result<(), Errno> {
         if sig > NSIG {
             return Err(Errno::Inval);
         }
-        proc.signal.queue(sig);
+        let Some(process) = self.processes.get_mut(&tgid) else {
+            return Err(Errno::Srch);
+        };
+        if sig == 0 || process.is_zombie() {
+            return Ok(());
+        }
+        let action = process.action(sig);
+        let ignored = action.handler == SIG_IGN
+            || (action.handler == crate::process::SIG_DFL && default_ignored(sig));
+        if !ignored || sig == crate::process::SIGKILL {
+            process.shared_pending |= 1u64 << (sig - 1);
+        }
         Ok(())
     }
 
-    /// Finalize process exit: mark zombie, release fds, reparent children,
-    /// notify the parent and record pid 1's exit code.
-    pub(crate) fn finalize_process_exit(&mut self, pid: u64, status: ExitStatus) -> bool {
-        if self.process(pid).is_none_or(|p| p.is_zombie()) {
+    /// Queue a thread-directed signal on a live thread.
+    pub fn raise_thread_signal(&mut self, tid: u64, sig: u8) -> Result<(), Errno> {
+        if sig > NSIG {
+            return Err(Errno::Inval);
+        }
+        let tgid = {
+            let Some(thread) = self.threads.get(&tid) else {
+                return Err(Errno::Srch);
+            };
+            if sig == 0 {
+                return Ok(());
+            }
+            thread.tgid
+        };
+        let action = self
+            .processes
+            .get(&tgid)
+            .map(|process| process.action(sig))
+            .unwrap_or_default();
+        let ignored = action.handler == SIG_IGN
+            || (action.handler == crate::process::SIG_DFL && default_ignored(sig));
+        if !ignored || sig == crate::process::SIGKILL {
+            if let Some(thread) = self.threads.get_mut(&tid) {
+                thread.signal.queue(sig);
+            }
+        }
+        Ok(())
+    }
+
+    /// Write the 32-bit zero word and futex-wake `clear_child_tid` if writable.
+    fn clear_child_tid_word(
+        &mut self,
+        tgid: u64,
+        addr: u64,
+        mem: Option<&mut GuestMemory>,
+    ) -> bool {
+        if addr == 0 {
             return false;
         }
+        let Some(mem) = mem else {
+            return false;
+        };
+        if mem.write_u32(addr, 0).is_ok() {
+            self.wake_futex_key(FutexKey { tgid, addr }, 1, u32::MAX);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Exit one thread (`SYS_exit`). Removes only `tid`; if it was the last
+    /// thread of its process, marks the process zombie and notifies the parent.
+    /// Returns true when the process became a zombie.
+    pub(crate) fn finalize_thread_exit(
+        &mut self,
+        tid: u64,
+        status: ExitStatus,
+        mem: &mut GuestMemory,
+    ) -> bool {
+        let Some((tgid, clear)) = self
+            .threads
+            .get(&tid)
+            .map(|thread| (thread.tgid, thread.clear_child_tid))
+        else {
+            return false;
+        };
+        self.clear_child_tid_word(tgid, clear, Some(mem));
+        if let Some(thread) = self.threads.remove(&tid) {
+            if let Some(reason) = thread.blocked {
+                self.release_block_ref(&reason);
+            }
+        }
+        if self.active_tid == tid {
+            self.active_tid = 0;
+        }
+        if tid == tgid {
+            if let Some(process) = self.processes.get_mut(&tgid) {
+                process.leader_exit_status = Some(status);
+            }
+        }
+        let remaining = self.threads.values().any(|thread| thread.tgid == tgid);
+        if remaining {
+            return false;
+        }
+        let final_status = self
+            .processes
+            .get(&tgid)
+            .and_then(|process| process.leader_exit_status)
+            .unwrap_or(status);
+        self.finalize_process_zombie(tgid, final_status);
+        true
+    }
+
+    /// Terminate every thread in `tgid` and mark the process zombie.
+    pub(crate) fn finalize_group_exit(
+        &mut self,
+        tgid: u64,
+        status: ExitStatus,
+        mut mem: Option<&mut GuestMemory>,
+    ) -> bool {
+        if self
+            .processes
+            .get(&tgid)
+            .is_none_or(|process| process.is_zombie())
+        {
+            return false;
+        }
+        let victims: Vec<(u64, u64)> = self
+            .threads
+            .values()
+            .filter(|thread| thread.tgid == tgid)
+            .map(|thread| (thread.tid, thread.clear_child_tid))
+            .collect();
+        let mut released = Vec::new();
+        for (tid, _) in &victims {
+            if let Some(thread) = self.threads.remove(tid) {
+                if let Some(reason) = thread.blocked {
+                    released.push(reason);
+                }
+            }
+            if self.active_tid == *tid {
+                self.active_tid = 0;
+            }
+        }
+        for reason in &released {
+            self.release_block_ref(reason);
+        }
+        for (_, clear) in victims {
+            if clear != 0 {
+                if let Some(mem) = mem.as_deref_mut() {
+                    if mem.write_u32(clear, 0).is_ok() {
+                        self.wake_futex_key(FutexKey { tgid, addr: clear }, 1, u32::MAX);
+                    }
+                }
+            }
+        }
+        self.finalize_process_zombie(tgid, status);
+        true
+    }
+
+    fn finalize_process_zombie(&mut self, tgid: u64, status: ExitStatus) {
         let (exit_signal, parent, entries) = {
-            let Some(proc) = self.process_mut(pid) else {
-                return false;
+            let Some(process) = self.processes.get_mut(&tgid) else {
+                return;
             };
-            proc.status = ProcessStatus::Zombie { status };
-            proc.blocked = None;
-            proc.retry_syscall = false;
-            proc.signal.pending = 0;
-            let entries: Vec<FdEntry> = proc.fds.values().cloned().collect();
-            proc.fds.clear();
-            proc.cloexec.clear();
-            (proc.exit_signal, proc.ppid, entries)
+            process.status = ProcessStatus::Zombie { status };
+            process.shared_pending = 0;
+            process.leader_exit_status = None;
+            let entries: Vec<FdEntry> = process.fds.values().cloned().collect();
+            process.fds.clear();
+            process.cloexec.clear();
+            (process.exit_signal, process.ppid, entries)
         };
         for entry in &entries {
             self.release_fd_entry(entry);
         }
-        // Reparent orphaned children to init.
-        let new_parent = if pid == 1 { 0 } else { 1 };
-        for p in self.suspended.values_mut() {
-            if p.ppid == pid && p.pid != pid {
-                p.ppid = new_parent;
+        let new_parent = if tgid == 1 { 0 } else { 1 };
+        for process in self.processes.values_mut() {
+            if process.pid != tgid && process.ppid == tgid {
+                process.ppid = new_parent;
             }
         }
-        if self.active.ppid == pid && self.active.pid != pid {
-            self.active.ppid = new_parent;
-        }
-        if pid == 1 {
-            self.exit_code = Some(status.shell_code());
-        } else if exit_signal != 0 {
-            if let Some(parent_proc) = self.process_mut(parent) {
-                if !parent_proc.is_zombie() {
-                    parent_proc.signal.queue(exit_signal);
+        if tgid != 1 && exit_signal != 0 && exit_signal <= NSIG {
+            if let Some(parent_process) = self.processes.get_mut(&parent) {
+                if !parent_process.is_zombie() {
+                    let action = parent_process.action(exit_signal);
+                    let ignored = action.handler == SIG_IGN
+                        || (action.handler == crate::process::SIG_DFL
+                            && default_ignored(exit_signal));
+                    if !ignored || exit_signal == crate::process::SIGKILL {
+                        parent_process.shared_pending |= 1u64 << (exit_signal - 1);
+                    }
                 }
             }
         }
-        true
+        if tgid == 1 {
+            self.exit_code = Some(status.shell_code());
+        }
     }
 
-    /// Terminate a process by an uncaught/default-fatal signal.
-    pub fn terminate_process(&mut self, pid: u64, sig: u8) -> bool {
-        self.finalize_process_exit(pid, ExitStatus::Signaled(sig))
+    /// Terminate a process group by an uncaught/default-fatal signal.
+    pub fn terminate_process(&mut self, tgid: u64, sig: u8) -> bool {
+        self.finalize_group_exit(tgid, ExitStatus::Signaled(sig), None)
     }
 
-    /// Complete a successful `execve` on the active process.
-    pub fn on_exec_success(&mut self, pid: u64, heap_start: u64) -> Result<(), Errno> {
-        if self.active.pid != pid {
+    /// Terminate a process group and clear its threads' `clear_child_tid`
+    /// words in the shared address space.
+    pub fn terminate_process_with_mem(
+        &mut self,
+        tgid: u64,
+        sig: u8,
+        mem: &mut GuestMemory,
+    ) -> bool {
+        self.finalize_group_exit(tgid, ExitStatus::Signaled(sig), Some(mem))
+    }
+
+    /// Complete a successful `execve` on thread `tid`. Kills all sibling
+    /// threads, closes CLOEXEC fds, resets signal dispositions/altstack, and
+    /// makes the caller the thread-group leader (`tid == tgid`). Returns the
+    /// caller's effective TID after the commit.
+    pub fn on_exec_success(
+        &mut self,
+        tid: u64,
+        heap_start: u64,
+        mem: &mut GuestMemory,
+    ) -> Result<u64, Errno> {
+        let Some(thread) = self.threads.get(&tid) else {
+            return Err(Errno::Srch);
+        };
+        let tgid = thread.tgid;
+        if self
+            .processes
+            .get(&tgid)
+            .is_none_or(|process| process.is_zombie())
+        {
             return Err(Errno::Srch);
         }
-        let mut closed = Vec::new();
-        for fd in std::mem::take(&mut self.active.cloexec) {
-            if let Some(entry) = self.active.fds.remove(&fd) {
-                closed.push(entry);
+        let siblings: Vec<(u64, u64)> = self
+            .threads
+            .values()
+            .filter(|thread| thread.tgid == tgid && thread.tid != tid)
+            .map(|thread| (thread.tid, thread.clear_child_tid))
+            .collect();
+        let mut released = Vec::new();
+        for (sibling_tid, clear) in siblings {
+            if clear != 0 && mem.write_u32(clear, 0).is_ok() {
+                self.wake_futex_key(FutexKey { tgid, addr: clear }, 1, u32::MAX);
+            }
+            if let Some(thread) = self.threads.remove(&sibling_tid) {
+                if let Some(reason) = thread.blocked {
+                    released.push(reason);
+                }
             }
         }
-        self.active
-            .signal
-            .actions
-            .retain(|_, act| act.handler == SIG_IGN);
-        self.active.signal.altstack_sp = 0;
-        self.active.signal.altstack_flags = 2;
-        self.active.signal.altstack_size = 0;
-        self.active.signal.clear_ignored_pending();
-        self.active.heap_start = heap_start;
-        self.active.heap_end = heap_start;
-        self.active.heap_mapped_end = heap_start;
-        self.active.blocked = None;
-        self.active.retry_syscall = false;
-        self.active.poll_timed_out = false;
+        for reason in &released {
+            self.release_block_ref(reason);
+        }
+        let close: Vec<u32> = {
+            let Some(process) = self.processes.get_mut(&tgid) else {
+                return Err(Errno::Srch);
+            };
+            std::mem::take(&mut process.cloexec).into_iter().collect()
+        };
+        let mut closed = Vec::new();
+        for fd in close {
+            if let Some(process) = self.processes.get_mut(&tgid) {
+                if let Some(entry) = process.fds.remove(&fd) {
+                    closed.push(entry);
+                }
+            }
+        }
         for entry in &closed {
             self.release_fd_entry(entry);
         }
-        Ok(())
+        {
+            let Some(process) = self.processes.get_mut(&tgid) else {
+                return Err(Errno::Srch);
+            };
+            process
+                .actions
+                .retain(|_, action| action.handler == SIG_IGN);
+            process.shared_pending = clear_ignored_bits(process.shared_pending, &process.actions);
+            process.heap_start = heap_start;
+            process.heap_end = heap_start;
+            process.heap_mapped_end = heap_start;
+            process.leader_exit_status = None;
+        }
+        let new_tid = if tid != tgid {
+            let mut moved = self.threads.remove(&tid).ok_or(Errno::Srch)?;
+            moved.tid = tgid;
+            self.threads.insert(tgid, moved);
+            tgid
+        } else {
+            tid
+        };
+        self.active_tid = new_tid;
+        let pending = self
+            .threads
+            .get(&new_tid)
+            .map(|thread| thread.signal.pending)
+            .unwrap_or(0);
+        let clear_pending = {
+            let Some(process) = self.processes.get(&tgid) else {
+                return Err(Errno::Srch);
+            };
+            ignored_mask(pending, &process.actions)
+        };
+        if let Some(thread) = self.threads.get_mut(&new_tid) {
+            thread.signal.pending &= !clear_pending;
+            thread.signal.altstack_sp = 0;
+            thread.signal.altstack_flags = 2;
+            thread.signal.altstack_size = 0;
+            thread.retry_syscall = false;
+            thread.retry_timed_out = false;
+            thread.futex_woken = false;
+            thread.clear_child_tid = 0;
+        }
+        self.clear_blocked_reason(new_tid);
+        Ok(new_tid)
+    }
+
+    /// Undo a freshly cloned child when core cannot materialize its task
+    /// (for example an unexpected guest-memory write failure). The clone
+    /// entry points pre-validate pointers, so this is a defensive cleanup.
+    pub fn abort_clone_child(&mut self, outcome: &CloneOutcome) {
+        if let Some(thread) = self.threads.remove(&outcome.child_tid) {
+            if let Some(reason) = thread.blocked {
+                self.release_block_ref(&reason);
+            }
+        }
+        if !outcome.shared_vm && outcome.tgid == outcome.child_tid {
+            let entries: Vec<FdEntry> = self
+                .processes
+                .remove(&outcome.tgid)
+                .map(|process| process.fds.values().cloned().collect())
+                .unwrap_or_default();
+            for entry in &entries {
+                self.release_fd_entry(entry);
+            }
+        }
     }
 
     /// Report a failed `execve`: return `-errno` and advance past `svc`.
-    pub fn execve_failed(&mut self, pid: u64, cpu: &mut CpuState, errno: Errno) {
-        let _ = pid;
+    pub fn execve_failed(&mut self, _tid: u64, cpu: &mut CpuState, errno: Errno) {
         cpu.set_syscall_return(errno.return_value());
         cpu.advance_pc_after_syscall();
     }
 
-    /// Service the syscall currently held in `cpu` for process `pid`.
+    /// Service the syscall currently held in `cpu` for thread `tid`.
     /// `total_address_space_pages` is the sum of mapped pages across all live
-    /// tasks (used to enforce the global page budget on `fork`).
+    /// address spaces (used to enforce the global page budget on fork, `brk`
+    /// and `mmap`).
     pub fn service_syscall(
         &mut self,
-        pid: u64,
+        tid: u64,
         cpu: &mut CpuState,
         mem: &mut GuestMemory,
         total_address_space_pages: usize,
     ) -> SyscallOutcome {
-        if self.switch_process(pid).is_err() {
+        if self.switch_thread(tid).is_err() {
             let _ = self.finish_reply(cpu, Err(Errno::Srch));
             return SyscallOutcome::Completed;
         }
-        self.active.retry_syscall = false;
+        let previous_block = {
+            let thread = self.active_thread_mut();
+            thread.retry_syscall = false;
+            thread.blocked.take()
+        };
+        if let Some(reason) = previous_block {
+            self.release_block_ref(&reason);
+        }
         let number = cpu.syscall_number();
         let args = cpu.syscall_args();
         let Some(sysno) = Sysno::from_u64(number) else {
             self.unsupported.insert(number);
             return self.finish_reply(cpu, Err(Errno::NoSys));
         };
-        // A retried syscall may have been woken by poll_wakeups; clear the
-        // marker and let the handler re-set it if still blocked.
-        self.active.blocked = None;
         let reply = self.dispatch(sysno, args, cpu, mem, total_address_space_pages);
         match reply {
             Err(errno) => {
@@ -681,13 +1230,15 @@ impl Kernel {
             }
             Ok(SyscallReply::Value(value)) => self.finish_reply(cpu, Ok(value)),
             Ok(SyscallReply::Blocked) => {
-                self.active.retry_syscall = true;
+                if let Some(thread) = self.threads.get_mut(&tid) {
+                    thread.retry_syscall = true;
+                }
                 SyscallOutcome::Blocked
             }
-            Ok(SyscallReply::Fork(child_pid)) => {
-                cpu.set_syscall_return(child_pid as i64);
+            Ok(SyscallReply::Clone(outcome)) => {
+                cpu.set_syscall_return(outcome.child_tid as i64);
                 cpu.advance_pc_after_syscall();
-                SyscallOutcome::Fork { child_pid }
+                SyscallOutcome::Clone(outcome)
             }
             Ok(SyscallReply::Execve(req)) => SyscallOutcome::Execve(req),
             Ok(SyscallReply::Sigreturn) => SyscallOutcome::Sigreturn,
@@ -709,12 +1260,55 @@ impl Kernel {
         SyscallOutcome::Completed
     }
 
-    /// Legacy single-process syscall entry retained for kernel contract tests.
-    /// Services the active process (pid 1 by default) and advances PC.
+    /// Legacy single-task syscall entry retained for kernel contract tests.
     pub fn handle_syscall(&mut self, cpu: &mut CpuState, mem: &mut GuestMemory) {
-        let pid = self.active.pid;
+        let tid = if self.threads.contains_key(&self.active_tid) {
+            self.active_tid
+        } else {
+            1
+        };
         let pages = mem.page_count();
-        let _ = self.service_syscall(pid, cpu, mem, pages);
+        let _ = self.service_syscall(tid, cpu, mem, pages);
+    }
+
+    /// Allocate a fresh deterministic TID, skipping 0 and live ids.
+    pub(crate) fn alloc_tid(&mut self) -> u64 {
+        let limit = i32::MAX as u64;
+        loop {
+            self.next_tid = self.next_tid.wrapping_add(1);
+            if self.next_tid == 0 || self.next_tid > limit {
+                self.next_tid = 1;
+            }
+            if !self.threads.contains_key(&self.next_tid) {
+                return self.next_tid;
+            }
+        }
+    }
+
+    /// Advance the virtual monotonic clock to the earliest pending
+    /// `ppoll`/`epoll`/`futex` deadline when every task is blocked. Returns
+    /// true if a deadline existed.
+    pub fn advance_next_deadline(&mut self) -> bool {
+        let mut next: Option<u64> = None;
+        for thread in self.threads.values() {
+            let deadline = match thread.blocked.as_ref() {
+                Some(BlockReason::Poll { deadline, .. })
+                | Some(BlockReason::EpollWait { deadline, .. })
+                | Some(BlockReason::FutexWait { deadline, .. }) => *deadline,
+                _ => None,
+            };
+            if let Some(deadline) = deadline {
+                if deadline > self.clock_ns && next.is_none_or(|current| deadline < current) {
+                    next = Some(deadline);
+                }
+            }
+        }
+        if let Some(deadline) = next {
+            self.clock_ns = deadline;
+            true
+        } else {
+            false
+        }
     }
 }
 

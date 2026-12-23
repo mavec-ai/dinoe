@@ -44,6 +44,17 @@ impl CpuState {
         }
     }
 
+    /// Thread-local storage pointer (`TPIDR_EL0`).
+    #[must_use]
+    pub fn tls(&self) -> u64 {
+        self.tpidr_el0
+    }
+
+    /// Overwrite the thread-local storage pointer (`TPIDR_EL0`).
+    pub fn set_tls(&mut self, value: u64) {
+        self.tpidr_el0 = value;
+    }
+
     /// Program counter of the next instruction to execute.
     #[must_use]
     pub fn pc(&self) -> u64 {

@@ -482,6 +482,15 @@ fn builder_validation_and_limits() {
             .build(),
         Err(Error::LimitExceeded(_))
     ));
+
+    let no_threads = Limits {
+        max_threads: 0,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Sandbox::builder().program(HELLO).limits(no_threads).build(),
+        Err(Error::LimitExceeded(_))
+    ));
 }
 
 #[test]

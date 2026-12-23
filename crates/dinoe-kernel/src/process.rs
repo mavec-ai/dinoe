@@ -1,9 +1,11 @@
-//! Per-process kernel state for Dinoe's multi-process M2a kernel.
+//! Process and thread kernel state for Dinoe's multi-task kernel.
 //!
-//! Every guest process has one pid/tid (threads are M2b), a descriptor table,
-//! cwd/umask, heap bounds, signal state, lifecycle status and optional blocked
-//! syscall reason. All types are plain serializable data so snapshots remain
-//! deterministic.
+//! A [`Process`] is a Linux thread group (TGID) owning descriptors, cwd/umask,
+//! heap bounds, process-wide signal actions/shared-pending set and exit status.
+//! Each chunk of execution is a [`Thread`] (TID) with its own signal mask,
+//! private pending set, altstack, TLS/CPU state (in core), blocked syscall and
+//! clear-child-tid address. All types are plain serializable data so snapshots
+//! remain deterministic.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -142,12 +144,10 @@ impl SignalAction {
     }
 }
 
-/// Per-process signal dispositions, pending/blocked masks and altstack.
+/// Per-thread signal mask, private pending set and alternate signal stack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignalState {
-    /// Non-default actions keyed by signal number (1..=64).
-    pub actions: BTreeMap<u8, SignalAction>,
-    /// Pending signal bits (`bit(sig - 1)`).
+    /// Thread-directed pending signal bits (`bit(sig - 1)`).
     pub pending: u64,
     /// Blocked signal bits (`bit(sig - 1)`).
     pub blocked: u64,
@@ -162,7 +162,6 @@ pub struct SignalState {
 impl Default for SignalState {
     fn default() -> Self {
         Self {
-            actions: BTreeMap::new(),
             pending: 0,
             blocked: 0,
             altstack_sp: 0,
@@ -174,58 +173,7 @@ impl Default for SignalState {
 }
 
 impl SignalState {
-    /// Look up the disposition for `sig`, defaulting to `SIG_DFL`.
-    #[must_use]
-    pub fn action(&self, sig: u8) -> SignalAction {
-        self.actions.get(&sig).copied().unwrap_or_default()
-    }
-
-    /// Set or replace the disposition for `sig`.
-    pub fn set_action(&mut self, sig: u8, action: SignalAction) {
-        if action == SignalAction::default() {
-            self.actions.remove(&sig);
-        } else {
-            self.actions.insert(sig, action);
-        }
-    }
-
-    /// Pending signal bits that are deliverable (handler, fatal, or SIGKILL).
-    #[must_use]
-    pub fn deliverable_mask(&self) -> u64 {
-        let unblocked = self.pending & !self.blocked;
-        if unblocked == 0 {
-            return 0;
-        }
-        let mut out = unblocked & (1u64 << (SIGKILL - 1));
-        for sig in 1..=NSIG {
-            let bit = 1u64 << (sig - 1);
-            if unblocked & bit == 0 || sig == SIGKILL {
-                continue;
-            }
-            let act = self.action(sig);
-            if act.handler > SIG_IGN || (act.handler == SIG_DFL && !default_ignored(sig)) {
-                out |= bit;
-            }
-        }
-        out
-    }
-
-    /// Clear pending bits whose disposition is ignore (default or explicit).
-    pub fn clear_ignored_pending(&mut self) {
-        let pending = self.pending;
-        for sig in 1..=NSIG {
-            let bit = 1u64 << (sig - 1);
-            if pending & bit == 0 || sig == SIGKILL {
-                continue;
-            }
-            let act = self.action(sig);
-            if act.handler == SIG_IGN || (act.handler == SIG_DFL && default_ignored(sig)) {
-                self.pending &= !bit;
-            }
-        }
-    }
-
-    /// Queue a pending signal (returns false for invalid numbers).
+    /// Queue a thread-directed pending signal (false for invalid numbers).
     pub fn queue(&mut self, sig: u8) -> bool {
         if sig == 0 || sig > NSIG {
             return false;
@@ -233,6 +181,66 @@ impl SignalState {
         self.pending |= 1u64 << (sig - 1);
         true
     }
+
+    /// Combined deliverable signal bits for this thread, given process-wide
+    /// actions and shared pending bits. The caller must mask out blocked bits.
+    #[must_use]
+    pub fn deliverable_mask_from(
+        &self,
+        shared_pending: u64,
+        actions: &BTreeMap<u8, SignalAction>,
+    ) -> u64 {
+        let unblocked = (self.pending | shared_pending) & !self.blocked;
+        deliverable_bits(unblocked, actions)
+    }
+
+    /// Clear private pending bits whose current disposition ignores them.
+    pub fn clear_ignored_pending(&mut self, actions: &BTreeMap<u8, SignalAction>) {
+        self.pending &= !ignored_mask(self.pending, actions);
+    }
+}
+
+/// Compute which pending bits are deliverable under `actions`.
+#[must_use]
+pub fn deliverable_bits(unblocked: u64, actions: &BTreeMap<u8, SignalAction>) -> u64 {
+    if unblocked == 0 {
+        return 0;
+    }
+    let mut out = unblocked & (1u64 << (SIGKILL - 1));
+    for sig in 1..=NSIG {
+        let bit = 1u64 << (sig - 1);
+        if unblocked & bit == 0 || sig == SIGKILL {
+            continue;
+        }
+        let act = actions.get(&sig).copied().unwrap_or_default();
+        if act.handler > SIG_IGN || (act.handler == SIG_DFL && !default_ignored(sig)) {
+            out |= bit;
+        }
+    }
+    out
+}
+
+/// Compute pending bits whose disposition is ignore (explicit or default).
+#[must_use]
+pub fn ignored_mask(pending: u64, actions: &BTreeMap<u8, SignalAction>) -> u64 {
+    let mut out = 0u64;
+    for sig in 1..=NSIG {
+        let bit = 1u64 << (sig - 1);
+        if pending & bit == 0 || sig == SIGKILL {
+            continue;
+        }
+        let act = actions.get(&sig).copied().unwrap_or_default();
+        if act.handler == SIG_IGN || (act.handler == SIG_DFL && default_ignored(sig)) {
+            out |= bit;
+        }
+    }
+    out
+}
+
+/// Clear ignored bits from a shared pending mask under `actions`.
+#[must_use]
+pub fn clear_ignored_bits(pending: u64, actions: &BTreeMap<u8, SignalAction>) -> u64 {
+    pending & !ignored_mask(pending, actions)
 }
 
 /// True when Linux's default action for `sig` is to ignore it.
@@ -304,12 +312,12 @@ impl ExitStatus {
     }
 }
 
-/// Lifecycle state of a kernel process.
+/// Lifecycle state of a kernel process (thread group).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ProcessStatus {
-    /// Runnable or blocked; the core scheduler owns a task for it.
+    /// At least one live thread exists and the core scheduler owns its tasks.
     Running,
-    /// Exited/terminated and waiting for a parent's `wait4`.
+    /// All threads exited/terminated; waiting for a parent's `wait4`.
     Zombie {
         /// Encoded exit status.
         status: ExitStatus,
@@ -325,11 +333,20 @@ pub struct PollWatch {
     pub events: i16,
 }
 
-/// Why a process's syscall is blocked. The CPU PC stays on the `svc`
+/// Identity of a futex wait queue: one process address space plus word address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct FutexKey {
+    /// Thread-group id owning the address space.
+    pub tgid: u64,
+    /// 4-byte-aligned guest address of the futex word.
+    pub addr: u64,
+}
+
+/// Why a thread's syscall is blocked. The CPU PC stays on the `svc`
 /// instruction and kernel registers are untouched until the condition clears.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockReason {
-    /// `wait4(target, ...)` waiting for a matching child to exit.
+    /// `wait4(target, ...)` waiting for a matching child process to exit.
     Wait4 {
         /// Requested pid selector (`-pgid`, `-1`, `0`, or pid).
         target: i64,
@@ -349,6 +366,18 @@ pub enum BlockReason {
         /// (`min(count, PIPE_BUF)` for atomic writes, otherwise `1`).
         needed: usize,
     },
+    /// `read`/`readv` on an eventfd whose counter is zero.
+    EventFdRead {
+        /// Eventfd object id.
+        eventfd: u64,
+    },
+    /// `write`/`writev` on an eventfd whose counter would overflow.
+    EventFdWrite {
+        /// Eventfd object id.
+        eventfd: u64,
+        /// The 64-bit value being added.
+        value: u64,
+    },
     /// `ppoll` waiting for fd readiness or a virtual-clock deadline.
     Poll {
         /// Watched descriptors and events.
@@ -358,6 +387,24 @@ pub enum BlockReason {
         /// Signal mask to restore when the wait ends, when `ppoll` supplied a
         /// temporary mask.
         old_mask: Option<u64>,
+    },
+    /// `epoll_pwait`/`epoll_pwait2` waiting for ready interests or a deadline.
+    EpollWait {
+        /// Epoll instance id.
+        epoll: u64,
+        /// Absolute virtual monotonic deadline in nanoseconds, if any.
+        deadline: Option<u64>,
+        /// Signal mask to restore when the wait ends, if supplied.
+        old_mask: Option<u64>,
+    },
+    /// `futex` WAIT/WAIT_BITSET waiting on a futex word.
+    FutexWait {
+        /// Futex wait-queue key.
+        key: FutexKey,
+        /// Wait bitset (all ones for plain WAIT).
+        bitset: u32,
+        /// Absolute virtual monotonic deadline in nanoseconds, if any.
+        deadline: Option<u64>,
     },
     /// `rt_sigsuspend` waiting for a deliverable signal with a temporary mask.
     SignalSuspend {
@@ -377,6 +424,24 @@ pub struct ExecRequest {
     pub envp: Vec<Vec<u8>>,
 }
 
+/// Details needed by core to materialize a cloned task/address space.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneOutcome {
+    /// New task's thread id.
+    pub child_tid: u64,
+    /// New task's thread-group id (`child_tid` for a new process, caller's
+    /// group id for a thread).
+    pub tgid: u64,
+    /// True when the child shares the caller's address space (`CLONE_VM`).
+    pub shared_vm: bool,
+    /// Child's initial stack pointer when the guest supplied `stack != 0`.
+    pub child_stack: Option<u64>,
+    /// Child's TLS value when `CLONE_SETTLS` was requested.
+    pub child_tls: Option<u64>,
+    /// Address in child memory where `CLONE_CHILD_SETTID` must store the TID.
+    pub child_set_tid: Option<u64>,
+}
+
 /// Outcome of servicing one syscall for a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SyscallOutcome {
@@ -384,17 +449,14 @@ pub enum SyscallOutcome {
     Completed,
     /// Syscall blocked: PC retained and X0 untouched; retry after wakeup.
     Blocked,
-    /// Parent forked a child process; core must clone the parent's CPU/memory.
-    Fork {
-        /// New child pid.
-        child_pid: u64,
-    },
+    /// A child task/process was cloned; core must materialize CPU/memory/task.
+    Clone(CloneOutcome),
     /// `execve` parsed arguments; core must transactionally load the image.
     Execve(ExecRequest),
     /// `rt_sigreturn` restored CPU state from the signal frame; core must not
     /// overwrite X0 or advance PC.
     Sigreturn,
-    /// Process exited/terminated; core drops the task and address space.
+    /// Task/process exited; core drops missing threads and frees address spaces.
     Exited,
 }
 
@@ -405,24 +467,24 @@ pub enum SignalDelivery {
     None,
     /// A handler frame was installed (or signal was ignored and cleared).
     Handled,
-    /// The process was terminated by an uncaught/default-fatal signal.
+    /// The thread group was terminated by an uncaught/default-fatal signal.
     Terminated,
 }
 
-/// Per-process kernel state.
+/// A kernel process (Linux thread group).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Process {
-    /// Process and thread id (M2a has one task per process).
+    /// Process id / thread-group id (TGID).
     pub pid: u64,
-    /// Parent pid (0 for init).
+    /// Parent process id (TGID; 0 for init).
     pub ppid: u64,
     /// Process group id.
     pub pgid: u64,
     /// Session id.
     pub sid: u64,
-    /// Signal sent to the parent when this process exits (clone low byte).
+    /// Signal sent to the parent when the whole group exits.
     pub exit_signal: u8,
-    /// Open file descriptors.
+    /// Open file descriptors (shared by all threads in the group).
     pub fds: BTreeMap<u32, FdEntry>,
     /// Descriptors with `FD_CLOEXEC` set.
     pub cloexec: BTreeSet<u32>,
@@ -436,22 +498,19 @@ pub struct Process {
     pub heap_end: u64,
     /// Highest heap page mapped.
     pub heap_mapped_end: u64,
-    /// Signal dispositions, masks, altstack and pending set.
-    pub signal: SignalState,
+    /// Process-wide signal dispositions.
+    pub actions: BTreeMap<u8, SignalAction>,
+    /// Process-directed pending signal bits.
+    pub shared_pending: u64,
     /// Running or zombie.
     pub status: ProcessStatus,
-    /// Blocked syscall reason, when waiting.
-    pub blocked: Option<BlockReason>,
-    /// True when a previously blocked syscall must be retried directly without
-    /// re-executing the `svc` instruction (and without counting a step).
-    pub retry_syscall: bool,
-    /// Set when a blocked `ppoll` deadline elapsed so the retried handler
-    /// returns 0 (timeout) instead of computing a fresh deadline.
-    pub poll_timed_out: bool,
+    /// Exit status recorded when the group leader thread exits before other
+    /// threads; used as the group's wait status when the last thread dies.
+    pub leader_exit_status: Option<ExitStatus>,
 }
 
 impl Process {
-    /// Create the initial process (pid 1 by default) with stdio descriptors.
+    /// Create a fresh process (pid 1 by default) with stdio descriptors.
     #[must_use]
     pub fn new(pid: u64, ppid: u64, heap_start: u64) -> Self {
         let mut fds = BTreeMap::new();
@@ -471,11 +530,10 @@ impl Process {
             heap_start,
             heap_end: heap_start,
             heap_mapped_end: heap_start,
-            signal: SignalState::default(),
+            actions: BTreeMap::new(),
+            shared_pending: 0,
             status: ProcessStatus::Running,
-            blocked: None,
-            retry_syscall: false,
-            poll_timed_out: false,
+            leader_exit_status: None,
         }
     }
 
@@ -484,12 +542,71 @@ impl Process {
     pub fn is_zombie(&self) -> bool {
         matches!(self.status, ProcessStatus::Zombie { .. })
     }
+
+    /// Look up the disposition for `sig`, defaulting to `SIG_DFL`.
+    #[must_use]
+    pub fn action(&self, sig: u8) -> SignalAction {
+        self.actions.get(&sig).copied().unwrap_or_default()
+    }
+
+    /// Set or replace the disposition for `sig`.
+    pub fn set_action(&mut self, sig: u8, action: SignalAction) {
+        if action == SignalAction::default() {
+            self.actions.remove(&sig);
+        } else {
+            self.actions.insert(sig, action);
+        }
+    }
+}
+
+/// A kernel-scheduled thread (task).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Thread {
+    /// Kernel thread id (TID).
+    pub tid: u64,
+    /// Owning process id / thread-group id (TGID).
+    pub tgid: u64,
+    /// Per-thread signal mask, private pending signals and altstack.
+    pub signal: SignalState,
+    /// Blocked syscall reason, when waiting.
+    pub blocked: Option<BlockReason>,
+    /// True when a previously blocked syscall must be retried directly without
+    /// re-executing the `svc` instruction (and without counting a step).
+    pub retry_syscall: bool,
+    /// Set when a blocked syscall's virtual deadline expired so the retried
+    /// handler returns its timeout result instead of recomputing a deadline.
+    pub retry_timed_out: bool,
+    /// Set when a futex waiter was explicitly woken so the retried handler
+    /// returns 0 without rechecking the futex word.
+    pub futex_woken: bool,
+    /// Address cleared (and futex-woken) when this thread exits
+    /// (`CLONE_CHILD_CLEARTID` or `set_tid_address`); 0 means none.
+    pub clear_child_tid: u64,
+}
+
+impl Thread {
+    /// Create a thread with default signal state and no blocked syscall.
+    #[must_use]
+    pub fn new(tid: u64, tgid: u64) -> Self {
+        Self {
+            tid,
+            tgid,
+            signal: SignalState::default(),
+            blocked: None,
+            retry_syscall: false,
+            retry_timed_out: false,
+            futex_woken: false,
+            clear_child_tid: 0,
+        }
+    }
 }
 
 /// `WNOHANG` option for `wait4`.
 pub const WNOHANG: u64 = 1;
 /// `WUNTRACED` option (accepted; stop-state reporting is not implemented).
 pub const WUNTRACED: u64 = 2;
+/// `WCONTINUED` option (accepted; no stopped/continued state in M2b1).
+pub const WCONTINUED: u64 = 8;
 /// `__WALL` option accepted for compatibility.
 pub const WALL: u64 = 0x4000_0000;
 /// `__WNOTHREAD` option accepted for compatibility.

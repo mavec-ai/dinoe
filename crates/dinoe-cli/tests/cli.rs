@@ -320,3 +320,52 @@ fn multi_process_fixture_runs_over_rootfs_and_deadlock_maps_to_125() {
     assert_eq!(out.status.code(), Some(125));
     assert!(stderr(&out).contains("deadlocked"), "{}", stderr(&out));
 }
+
+#[test]
+fn m2b1_fixture_runs_threads_futex_eventfd_and_epoll_via_cli() {
+    let m2b1 = fixture("m2b1.elf");
+    let out = dinoe(&[
+        "run",
+        m2b1.to_str().unwrap(),
+        "--json",
+        "--max-steps",
+        "1000000",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "exited");
+    assert_eq!(report["exitCode"], 0);
+    assert_eq!(report["unsupportedSyscalls"], serde_json::json!([]));
+    assert_eq!(report["fault"], Value::Null);
+    let stdout = BASE64.decode(report["stdout"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&stdout),
+        "clone=1\ntls=1\nshared=1\nclear_tid=1\nfutex=1\nsignal=1\neventfd=1\nepoll=1\n"
+    );
+
+    // Non-leader execve fixture with --file preloading /bin/exec_child.
+    let thread_exec = fixture("thread_exec.elf");
+    let exit_code = fixture("exit_code.elf");
+    let mapping = format!("/bin/exec_child={}", exit_code.display());
+    let out = dinoe(&[
+        "run",
+        thread_exec.to_str().unwrap(),
+        "--file",
+        &mapping,
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(66), "stderr: {}", stderr(&out));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "exited");
+    assert_eq!(report["exitCode"], 66);
+    assert_eq!(report["unsupportedSyscalls"], serde_json::json!([]));
+    assert_eq!(
+        BASE64.decode(report["stdout"].as_str().unwrap()).unwrap(),
+        b"bye\n"
+    );
+    assert_eq!(
+        BASE64.decode(report["stderr"].as_str().unwrap()).unwrap(),
+        b"err\n"
+    );
+}
