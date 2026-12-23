@@ -615,6 +615,19 @@ impl MemFs {
         self.root.values().map(sum).sum()
     }
 
+    /// Size in bytes of the largest regular file in the tree.
+    #[must_use]
+    pub fn max_file_size(&self) -> u64 {
+        fn max(node: &Node) -> u64 {
+            match node {
+                Node::File(data) => data.len() as u64,
+                Node::Dir(children) => children.values().map(max).max().unwrap_or(0),
+                Node::Symlink(_) => 0,
+            }
+        }
+        self.root.values().map(max).max().unwrap_or(0)
+    }
+
     /// Change the length of a regular file (``ftruncate``), zero-filling any
     /// extension and enforcing the per-file and total filesystem limits.
     pub fn set_len(

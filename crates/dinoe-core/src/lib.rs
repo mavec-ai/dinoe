@@ -13,6 +13,10 @@
 
 #![forbid(unsafe_code)]
 
+mod fsimage;
+
+pub use fsimage::{FilesystemImage, MAX_ENCODED_FILESYSTEM_BYTES};
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -104,6 +108,9 @@ pub enum Error {
     /// A preloaded file could not be added to the filesystem.
     #[error("preloaded file error: {0}")]
     Filesystem(String),
+    /// A filesystem image blob is malformed, truncated, or from another version.
+    #[error("invalid filesystem image: {0}")]
+    FilesystemImage(String),
     /// A snapshot blob is malformed, truncated, or from another version.
     #[error("invalid snapshot: {0}")]
     Snapshot(String),
@@ -216,6 +223,7 @@ pub struct SandboxBuilder {
     files: Vec<(String, Vec<u8>)>,
     dirs: Vec<String>,
     symlinks: Vec<(String, String)>,
+    filesystem_image: Option<FilesystemImage>,
     seed: u64,
     limits: Limits,
     step_limit: u64,
@@ -232,6 +240,7 @@ impl Default for SandboxBuilder {
             files: Vec::new(),
             dirs: Vec::new(),
             symlinks: Vec::new(),
+            filesystem_image: None,
             seed: DEFAULT_SEED,
             limits: Limits::default(),
             step_limit: DEFAULT_STEP_LIMIT,
@@ -304,6 +313,15 @@ impl SandboxBuilder {
         self
     }
 
+    /// Preload a guest filesystem image (for example from
+    /// [`Sandbox::filesystem_image`] or the control plane). Individual
+    /// `file`/`dir`/`symlink` preloads are applied on top of the image.
+    #[must_use]
+    pub fn filesystem_image(mut self, image: FilesystemImage) -> Self {
+        self.filesystem_image = Some(image);
+        self
+    }
+
     /// Override the deterministic guest RNG seed.
     #[must_use]
     pub fn seed(mut self, seed: u64) -> Self {
@@ -363,7 +381,10 @@ impl SandboxBuilder {
             env_bytes.push(entry);
         }
 
-        let mut fs = MemFs::new();
+        let mut fs = match self.filesystem_image {
+            Some(image) => image.into_memfs(),
+            None => MemFs::new(),
+        };
         for (path, data) in &self.files {
             fs.add_file(path, data)
                 .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
@@ -384,6 +405,11 @@ impl SandboxBuilder {
         if fs.entry_count() > self.limits.max_files {
             return Err(Error::LimitExceeded(
                 "preloaded files exceed max_files".to_string(),
+            ));
+        }
+        if fs.max_file_size() > self.limits.max_file_bytes {
+            return Err(Error::LimitExceeded(
+                "preloaded files exceed max_file_bytes".to_string(),
             ));
         }
         if self.limits.max_processes == 0 {
@@ -1199,6 +1225,12 @@ impl Sandbox {
     #[must_use]
     pub fn fork(&self) -> Sandbox {
         self.clone()
+    }
+
+    /// Export the guest filesystem as a reusable image.
+    #[must_use]
+    pub fn filesystem_image(&self) -> FilesystemImage {
+        FilesystemImage::from_memfs(self.state.kernel.fs().clone())
     }
 
     /// Serialize the machine into a versioned, checksummed snapshot blob.
