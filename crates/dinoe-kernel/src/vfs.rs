@@ -484,8 +484,7 @@ impl MemFs {
             return Err(FsError::IsDir);
         }
         let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
-        let now = Timestamp::INITIAL;
-        let parent = self.ensure_parent_dirs(parents, now)?;
+        let parent = self.ensure_parent_dirs(parents)?;
         let existing = self.dir_child(parent, leaf)?;
         if let Some(existing_id) = existing {
             let Some(inode) = self.inodes.get(&existing_id) else {
@@ -494,10 +493,10 @@ impl MemFs {
             if matches!(inode.node, Node::Dir(_)) {
                 return Err(FsError::IsDir);
             }
-            self.detach_entry(parent, leaf, existing_id, false, now)?;
+            self.detach_entry_structural(parent, leaf, existing_id, false)?;
         }
         let new_id = self.insert_inode(meta, Node::File(data.to_vec()), 1)?;
-        self.insert_dir_entry(parent, leaf.to_string(), new_id, now)?;
+        self.insert_dir_entry_structural(parent, leaf.to_string(), new_id)?;
         Ok(())
     }
 
@@ -509,9 +508,8 @@ impl MemFs {
         if parts.is_empty() {
             return Ok(());
         }
-        let now = Timestamp::INITIAL;
         let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
-        let parent = self.ensure_parent_dirs(parents, now)?;
+        let parent = self.ensure_parent_dirs(parents)?;
         match self.dir_child(parent, leaf)? {
             Some(id) => match self.inodes.get(&id).map(|inode| &inode.node) {
                 Some(Node::Dir(_)) => Ok(()),
@@ -521,7 +519,7 @@ impl MemFs {
             None => {
                 let id =
                     self.insert_inode(NodeMeta::dir_default(), Node::Dir(BTreeMap::new()), 2)?;
-                self.insert_dir_entry(parent, leaf.to_string(), id, now)
+                self.insert_dir_entry_structural(parent, leaf.to_string(), id)
             }
         }
     }
@@ -531,14 +529,13 @@ impl MemFs {
         validate_meta(&meta)?;
         let normalized = Self::normalize("/", path);
         let parts = split_absolute(&normalized).ok_or(FsError::InvalidPath)?;
-        let now = Timestamp::INITIAL;
         if parts.is_empty() {
             let root = self.inodes.get_mut(&self.root).ok_or(FsError::NotFound)?;
             root.meta = meta;
             return Ok(());
         }
         let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
-        let parent = self.ensure_parent_dirs(parents, now)?;
+        let parent = self.ensure_parent_dirs(parents)?;
         match self.dir_child(parent, leaf)? {
             Some(id) => {
                 let Some(inode) = self.inodes.get_mut(&id) else {
@@ -552,7 +549,7 @@ impl MemFs {
             }
             None => {
                 let id = self.insert_inode(meta, Node::Dir(BTreeMap::new()), 2)?;
-                self.insert_dir_entry(parent, leaf.to_string(), id, now)
+                self.insert_dir_entry_structural(parent, leaf.to_string(), id)
             }
         }
     }
@@ -579,14 +576,13 @@ impl MemFs {
         if parts.is_empty() {
             return Err(FsError::IsDir);
         }
-        let now = Timestamp::INITIAL;
         let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
-        let parent = self.ensure_parent_dirs(parents, now)?;
+        let parent = self.ensure_parent_dirs(parents)?;
         if self.dir_child(parent, leaf)?.is_some() {
             return Err(FsError::Exists);
         }
         let id = self.insert_inode(meta, Node::Symlink(target.to_string()), 1)?;
-        self.insert_dir_entry(parent, leaf.to_string(), id, now)?;
+        self.insert_dir_entry_structural(parent, leaf.to_string(), id)?;
         Ok(())
     }
 
@@ -594,7 +590,6 @@ impl MemFs {
     /// Missing parent directories are created with default metadata. The
     /// target inode's metadata and timestamps are preserved.
     pub fn add_hard_link(&mut self, existing: &str, new_path: &str) -> Result<(), FsError> {
-        let now = Timestamp::INITIAL;
         let source_path = self.resolve_path("/", existing, false)?;
         let source_id = self
             .resolve_ino_direct(&source_path)
@@ -610,7 +605,7 @@ impl MemFs {
             return Err(FsError::Exists);
         }
         let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
-        let parent = self.ensure_parent_dirs(parents, now)?;
+        let parent = self.ensure_parent_dirs(parents)?;
         if self.dir_child(parent, leaf)?.is_some() {
             return Err(FsError::Exists);
         }
@@ -618,7 +613,157 @@ impl MemFs {
             return Err(FsError::NotFound);
         };
         source.links = links;
-        self.insert_dir_entry(parent, leaf.to_string(), source_id, now)
+        self.insert_dir_entry_structural(parent, leaf.to_string(), source_id)
+    }
+
+    /// Structural recursive removal used by image builders: remove the entry
+    /// at `path` (including a whole subtree) without updating parent
+    /// timestamps. Returns `false` if the path does not exist; a missing
+    /// parent is treated as missing, while a non-directory/symlink parent is
+    /// rejected (`NotDir`) rather than followed.
+    pub fn remove_path_structural(&mut self, path: &str) -> Result<bool, FsError> {
+        let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
+        if parts.is_empty() {
+            return Err(FsError::IsDir);
+        }
+        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
+        let mut dir_id = self.root;
+        for part in parents {
+            let inode = self.inodes.get(&dir_id).ok_or(FsError::NotFound)?;
+            let Node::Dir(children) = &inode.node else {
+                return Err(FsError::NotDir);
+            };
+            let Some(&child_id) = children.get(*part) else {
+                return Ok(false);
+            };
+            let child = self.inodes.get(&child_id).ok_or(FsError::NotFound)?;
+            if !matches!(child.node, Node::Dir(_)) {
+                return Err(FsError::NotDir);
+            }
+            dir_id = child_id;
+        }
+        let Some(target) = self.dir_child(dir_id, leaf)? else {
+            return Ok(false);
+        };
+        let is_dir = matches!(
+            self.inodes.get(&target).map(|inode| &inode.node),
+            Some(Node::Dir(_))
+        );
+        let removed = self.remove_dir_entry_raw(dir_id, leaf)?;
+        if removed != target {
+            return Err(FsError::NotFound);
+        }
+        if is_dir {
+            self.adjust_dir_links(dir_id, false)?;
+            self.remove_dir_subtree(target)?;
+        } else {
+            self.drop_link(target, None)?;
+        }
+        Ok(true)
+    }
+
+    /// Structural opaque-whiteout helper: remove every child of the existing
+    /// directory at `path` without touching its metadata. Returns the number
+    /// of removed direct children. A missing path or missing ancestor is a
+    /// no-op; an existing non-directory component (including a symlink) is
+    /// rejected with [`FsError::NotDir`] rather than followed.
+    pub fn clear_dir_structural(&mut self, path: &str) -> Result<usize, FsError> {
+        let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
+        let mut dir_id = self.root;
+        for part in &parts {
+            let inode = self.inodes.get(&dir_id).ok_or(FsError::NotFound)?;
+            let Node::Dir(children) = &inode.node else {
+                return Err(FsError::NotDir);
+            };
+            let Some(&child_id) = children.get(*part) else {
+                return Ok(0);
+            };
+            let child = self.inodes.get(&child_id).ok_or(FsError::NotFound)?;
+            if !matches!(child.node, Node::Dir(_)) {
+                return Err(FsError::NotDir);
+            }
+            dir_id = child_id;
+        }
+        let children: Vec<(String, InodeId)> = {
+            let inode = self.inodes.get(&dir_id).ok_or(FsError::NotFound)?;
+            let Node::Dir(children) = &inode.node else {
+                return Err(FsError::NotDir);
+            };
+            children
+                .iter()
+                .map(|(name, id)| (name.clone(), *id))
+                .collect()
+        };
+        let mut removed = 0usize;
+        for (name, child_id) in children {
+            let _ = self.remove_dir_entry_raw(dir_id, &name)?;
+            let is_dir = matches!(
+                self.inodes.get(&child_id).map(|inode| &inode.node),
+                Some(Node::Dir(_))
+            );
+            if is_dir {
+                self.adjust_dir_links(dir_id, false)?;
+                self.remove_dir_subtree(child_id)?;
+            } else {
+                self.drop_link(child_id, None)?;
+            }
+            removed = removed.saturating_add(1);
+        }
+        Ok(removed)
+    }
+
+    /// Structural hard-link builder used by image layer application: create
+    /// or replace the destination entry (recursively if it is a directory)
+    /// with a hard link to the existing non-directory at `existing`, applying
+    /// `meta` to the shared inode. Missing destination parents are created
+    /// with default directory metadata; existing parent metadata is preserved.
+    pub fn add_hard_link_with_meta(
+        &mut self,
+        existing: &str,
+        new_path: &str,
+        meta: NodeMeta,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
+        let initial_id = self.resolve_ino_direct(existing).ok_or(FsError::NotFound)?;
+        let initial = self.inodes.get(&initial_id).ok_or(FsError::NotFound)?;
+        if matches!(initial.node, Node::Dir(_)) {
+            return Err(FsError::Perm);
+        }
+        let parts = split_absolute(new_path).ok_or(FsError::InvalidPath)?;
+        if parts.is_empty() {
+            return Err(FsError::Exists);
+        }
+        let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
+        let parent = self.ensure_parent_dirs(parents)?;
+        if existing == new_path {
+            let inode = self.inodes.get_mut(&initial_id).ok_or(FsError::NotFound)?;
+            inode.meta = meta;
+            return Ok(());
+        }
+        if let Some(existing_dest) = self.dir_child(parent, leaf)? {
+            let is_dir = matches!(
+                self.inodes.get(&existing_dest).map(|i| &i.node),
+                Some(Node::Dir(_))
+            );
+            let _ = self.remove_dir_entry_raw(parent, leaf)?;
+            if is_dir {
+                self.adjust_dir_links(parent, false)?;
+                self.remove_dir_subtree(existing_dest)?;
+            } else {
+                self.drop_link(existing_dest, None)?;
+            }
+        }
+        let source_id = self.resolve_ino_direct(existing).ok_or(FsError::NotFound)?;
+        let source = self.inodes.get(&source_id).ok_or(FsError::NotFound)?;
+        if matches!(source.node, Node::Dir(_)) {
+            return Err(FsError::Perm);
+        }
+        let links = source.links.checked_add(1).ok_or(FsError::NoSpace)?;
+        let source = self.inodes.get_mut(&source_id).ok_or(FsError::NotFound)?;
+        source.links = links;
+        source.meta = meta;
+        self.insert_dir_entry_structural(parent, leaf.to_string(), source_id)?;
+        Ok(())
     }
 
     /// Look up the kind of entry at a canonical absolute path, following a
@@ -1450,7 +1595,7 @@ impl MemFs {
         Ok(id)
     }
 
-    fn ensure_parent_dirs(&mut self, parents: &[&str], now: Timestamp) -> Result<InodeId, FsError> {
+    fn ensure_parent_dirs(&mut self, parents: &[&str]) -> Result<InodeId, FsError> {
         let mut id = self.root;
         for part in parents {
             let Some(inode) = self.inodes.get(&id) else {
@@ -1470,7 +1615,7 @@ impl MemFs {
             } else {
                 let child_id =
                     self.insert_inode(NodeMeta::dir_default(), Node::Dir(BTreeMap::new()), 2)?;
-                self.insert_dir_entry(id, (*part).to_string(), child_id, now)?;
+                self.insert_dir_entry_structural(id, (*part).to_string(), child_id)?;
                 id = child_id;
             }
         }
@@ -1504,6 +1649,17 @@ impl MemFs {
         child: InodeId,
         now: Timestamp,
     ) -> Result<(), FsError> {
+        self.insert_dir_entry_structural(parent, name, child)?;
+        self.touch_dir(parent, now);
+        Ok(())
+    }
+
+    fn insert_dir_entry_structural(
+        &mut self,
+        parent: InodeId,
+        name: String,
+        child: InodeId,
+    ) -> Result<(), FsError> {
         let child_is_dir = self
             .inodes
             .get(&child)
@@ -1513,7 +1669,6 @@ impl MemFs {
         if child_is_dir {
             self.adjust_dir_links(parent, true)?;
         }
-        self.touch_dir(parent, now);
         Ok(())
     }
 
@@ -1546,13 +1701,12 @@ impl MemFs {
         children.remove(name).ok_or(FsError::NotFound)
     }
 
-    fn detach_entry(
+    fn detach_entry_structural(
         &mut self,
         parent: InodeId,
         name: &str,
         child: InodeId,
         is_dir: bool,
-        now: Timestamp,
     ) -> Result<(), FsError> {
         let _ = self.remove_dir_entry_raw(parent, name)?;
         if is_dir {
@@ -1561,7 +1715,32 @@ impl MemFs {
         } else {
             self.drop_link(child, None)?;
         }
-        self.touch_dir(parent, now);
+        Ok(())
+    }
+
+    fn remove_dir_subtree(&mut self, dir_id: InodeId) -> Result<(), FsError> {
+        let children: Vec<(String, InodeId)> = {
+            let inode = self.inodes.get(&dir_id).ok_or(FsError::NotFound)?;
+            let Node::Dir(children) = &inode.node else {
+                return Err(FsError::NotDir);
+            };
+            children
+                .iter()
+                .map(|(name, id)| (name.clone(), *id))
+                .collect()
+        };
+        for (_, child) in children {
+            let is_dir = matches!(
+                self.inodes.get(&child).map(|inode| &inode.node),
+                Some(Node::Dir(_))
+            );
+            if is_dir {
+                self.remove_dir_subtree(child)?;
+            } else {
+                self.drop_link(child, None)?;
+            }
+        }
+        self.remove_inode(dir_id);
         Ok(())
     }
 

@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
   copyFile,
@@ -13,6 +14,7 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
+import { gzipSync } from "node:zlib";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -60,6 +62,156 @@ async function makeRootfs(temp: string): Promise<string> {
 
 function outText(result: { stdout: Uint8Array }): string {
   return decoder.decode(result.stdout);
+}
+
+const tarEncoder = new TextEncoder();
+
+interface TarEntrySpec {
+  path: string;
+  data?: string | Uint8Array;
+  type?: string;
+  mode?: number;
+  uid?: number;
+  gid?: number;
+  mtime?: number;
+  linkname?: string;
+}
+
+function makeTar(entries: TarEntrySpec[]): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  const put = (header: Uint8Array, offset: number, text: string) => {
+    header.set(tarEncoder.encode(text), offset);
+  };
+  for (const entry of entries) {
+    const data =
+      typeof entry.data === "string"
+        ? tarEncoder.encode(entry.data)
+        : (entry.data ?? new Uint8Array(0));
+    const header = new Uint8Array(512);
+    put(header, 0, entry.path);
+    put(header, 100, `${(entry.mode ?? 0o644).toString(8).padStart(7, "0")}\0`);
+    put(header, 108, `${(entry.uid ?? 0).toString(8).padStart(7, "0")}\0`);
+    put(header, 116, `${(entry.gid ?? 0).toString(8).padStart(7, "0")}\0`);
+    put(header, 124, `${data.length.toString(8).padStart(11, "0")}\0`);
+    put(header, 136, `${(entry.mtime ?? 1).toString(8).padStart(11, "0")}\0`);
+    header.fill(32, 148, 156);
+    header[156] = (entry.type ?? "0").charCodeAt(0);
+    if (entry.linkname !== undefined) put(header, 157, entry.linkname);
+    put(header, 257, "ustar\0");
+    put(header, 263, "00");
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    put(header, 148, `${sum.toString(8).padStart(6, "0")}\0 `);
+    chunks.push(header);
+    if (data.length > 0) {
+      chunks.push(data);
+      const pad = (512 - (data.length % 512)) % 512;
+      if (pad > 0) chunks.push(new Uint8Array(pad));
+    }
+  }
+  chunks.push(new Uint8Array(1024));
+  let total = 0;
+  for (const chunk of chunks) total += chunk.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function sha256Hex(bytes: Uint8Array): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+interface LayoutOptionsForTest {
+  architecture?: string;
+  layerMediaType?: string;
+}
+
+async function putOciBlob(
+  layout: string,
+  bytes: Uint8Array,
+): Promise<{ digest: string; size: number }> {
+  const hex = sha256Hex(bytes);
+  await mkdir(join(layout, "blobs/sha256"), { recursive: true });
+  await writeFile(join(layout, "blobs/sha256", hex), bytes);
+  return { digest: `sha256:${hex}`, size: bytes.length };
+}
+
+function ociDesc(mediaType: string, digest: string, size: number): Record<string, unknown> {
+  return { mediaType, digest, size };
+}
+
+async function makeOciLayout(
+  layout: string,
+  echoBytes: Uint8Array,
+  options: LayoutOptionsForTest = {},
+): Promise<{ nestedDigest: string }> {
+  await mkdir(join(layout, "blobs/sha256"), { recursive: true });
+  await writeFile(join(layout, "oci-layout"), '{"imageLayoutVersion":"1.0.0"}');
+  const baseTar = makeTar([
+    { path: "./", type: "5", mode: 0o755, mtime: 10 },
+    { path: "bin/", type: "5", mode: 0o755, mtime: 11 },
+    { path: "bin/echo", data: echoBytes, mode: 0o755, mtime: 12 },
+    { path: "etc/", type: "5", mode: 0o755, mtime: 13 },
+    { path: "etc/base", data: "base\n", mode: 0o640, uid: 10, gid: 20, mtime: 123 },
+    { path: "etc/old", data: "old\n", mode: 0o600, mtime: 124 },
+    { path: "hard1", data: "hard\n", mode: 0o644, mtime: 125 },
+  ]);
+  const topTar = makeTar([
+    { path: "etc/.wh.old", data: "" },
+    { path: "etc/", type: "5", mode: 0o750, uid: 3, gid: 4, mtime: 789 },
+    { path: "etc/top", data: "top\n", mode: 0o600, uid: 7, gid: 8, mtime: 456 },
+    { path: "hard2", type: "1", linkname: "hard1", mode: 0o600, mtime: 457 },
+  ]);
+  const baseBlob = gzipSync(baseTar);
+  const layerMedia = options.layerMediaType ?? "application/vnd.oci.image.layer.v1.tar";
+  const config = {
+    architecture: options.architecture ?? "arm64",
+    os: "linux",
+    rootfs: {
+      type: "layers",
+      diff_ids: [`sha256:${sha256Hex(baseTar)}`, `sha256:${sha256Hex(topTar)}`],
+    },
+    config: { Cmd: ["/bin/echo"], Env: ["PATH=/bin"] },
+    unknownField: true,
+  };
+  const configBlob = await putOciBlob(layout, tarEncoder.encode(JSON.stringify(config)));
+  const baseOci = await putOciBlob(layout, baseBlob);
+  const topOci = await putOciBlob(layout, topTar);
+  const manifest = {
+    schemaVersion: 2,
+    mediaType: "application/vnd.oci.image.manifest.v1+json",
+    config: ociDesc("application/vnd.oci.image.config.v1+json", configBlob.digest, configBlob.size),
+    layers: [
+      ociDesc("application/vnd.oci.image.layer.v1.tar+gzip", baseOci.digest, baseOci.size),
+      ociDesc(layerMedia, topOci.digest, topOci.size),
+    ],
+  };
+  const manifestBlob = await putOciBlob(layout, tarEncoder.encode(JSON.stringify(manifest)));
+  const arm64 = {
+    ...ociDesc("application/vnd.oci.image.manifest.v1+json", manifestBlob.digest, manifestBlob.size),
+    platform: { os: "linux", architecture: "arm64", variant: "v8" },
+  };
+  const wrong = {
+    ...ociDesc("application/vnd.oci.image.manifest.v1+json", manifestBlob.digest, manifestBlob.size),
+    platform: { os: "linux", architecture: "amd64" },
+  };
+  const nestedBlob = await putOciBlob(
+    layout,
+    tarEncoder.encode(JSON.stringify({ schemaVersion: 2, manifests: [wrong, arm64] })),
+  );
+  const nestedDesc = {
+    ...ociDesc("application/vnd.oci.image.index.v1+json", nestedBlob.digest, nestedBlob.size),
+    annotations: { "org.opencontainers.image.ref.name": "demo" },
+  };
+  await writeFile(
+    join(layout, "index.json"),
+    JSON.stringify({ schemaVersion: 2, manifests: [nestedDesc] }),
+  );
+  return { nestedDigest: nestedBlob.digest };
 }
 
 describe("LocalSandboxStore control plane", () => {
@@ -306,6 +458,161 @@ describe("LocalSandboxStore control plane", () => {
       await rm(join(temp, "store", "sandboxes", "Bad Name"), { recursive: true });
       await writeFile(join(dir, "snapshots", "unexpected.txt"), "x");
       await expect(store.snapshots("dev")).rejects.toThrow("corrupt store");
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("OCI local layout import matches CLI byte-for-byte and validates errors", async () => {
+    const cli = findCli();
+    expect(cli).toBeDefined();
+    const run = (storeDir: string, args: string[]) => {
+      const result = spawnSync(cli as string, ["--store", storeDir, ...args], {
+        encoding: "utf8",
+      });
+      if (result.error) throw result.error;
+      return result;
+    };
+    const temp = await tempDir("oci");
+    try {
+      const layout = join(temp, "layout");
+      const echo = await guest("echo");
+      const { nestedDigest } = await makeOciLayout(layout, echo);
+      const extraFile = join(temp, "extra.txt");
+      await writeFile(extraFile, "extra");
+
+      const sdkStoreDir = join(temp, "sdk-store");
+      const cliStoreDir = join(temp, "cli-store");
+      const sdk = new LocalSandboxStore(sdkStoreDir);
+
+      const info = await sdk.create("oci", {
+        ociLayout: layout,
+        ociRef: "demo",
+        files: { "/etc/extra": "extra", "/etc/base": "override" },
+        dirs: ["/var/empty"],
+        symlinks: { "/etc/extra-link": "base" },
+        seed: "7",
+      });
+      expect(info).toEqual({ name: "oci", seed: "7", snapshots: [] });
+
+      const res = run(cliStoreDir, [
+        "create",
+        "oci",
+        "--oci",
+        layout,
+        "--oci-ref",
+        "demo",
+        "--file",
+        `/etc/extra=${extraFile}`,
+        "--file",
+        `/etc/base=${join(temp, "override.txt")}`,
+        "--dir",
+        "/var/empty",
+        "--symlink",
+        "/etc/extra-link=base",
+        "--seed",
+        "7",
+        "--json",
+      ]);
+      // override.txt does not exist yet: first run must fail cleanly.
+      expect(res.status).toBe(1);
+      expect(res.stderr).toContain("cannot read --file");
+      await writeFile(join(temp, "override.txt"), "override");
+      const res2 = run(cliStoreDir, [
+        "create",
+        "oci",
+        "--oci",
+        layout,
+        "--oci-ref",
+        "demo",
+        "--file",
+        `/etc/extra=${extraFile}`,
+        "--file",
+        `/etc/base=${join(temp, "override.txt")}`,
+        "--dir",
+        "/var/empty",
+        "--symlink",
+        "/etc/extra-link=base",
+        "--seed",
+        "7",
+        "--json",
+      ]);
+      expect(res2.status).toBe(0);
+      expect(JSON.parse(res2.stdout)).toEqual({ name: "oci", seed: "7", snapshots: [] });
+
+      const sdkImage = await readFile(join(sdkStoreDir, "sandboxes/oci/fs.dinoefs"));
+      const cliImage = await readFile(join(cliStoreDir, "sandboxes/oci/fs.dinoefs"));
+      expect(Buffer.compare(sdkImage, cliImage)).toBe(0);
+      const sdkMeta = await readFile(join(sdkStoreDir, "sandboxes/oci/meta.json"));
+      const cliMeta = await readFile(join(cliStoreDir, "sandboxes/oci/meta.json"));
+      expect(Buffer.compare(sdkMeta, cliMeta)).toBe(0);
+
+      const echoResult = await sdk.exec("oci", "/bin/echo", { stdin: "hi\n" });
+      expect(echoResult.status).toBe("exited");
+      expect(outText(echoResult)).toBe("echo:hi\n");
+
+      // Digest selection and optional ref absence both work through the SDK.
+      await sdk.create("bydigest", { ociLayout: layout, ociRef: nestedDigest });
+      const byDigest = await sdk.exec("bydigest", "/bin/echo", { stdin: "d\n" });
+      expect(outText(byDigest)).toBe("echo:d\n");
+      await sdk.create("noref", { ociLayout: layout });
+      const noRef = await sdk.exec("noref", "/bin/echo", { stdin: "n\n" });
+      expect(outText(noRef)).toBe("echo:n\n");
+
+      // Option conflicts and ref requirement.
+      await expect(
+        sdk.create("conflict", { rootfs: temp, ociLayout: layout }),
+      ).rejects.toThrow("mutually exclusive");
+      await expect(sdk.create("orphan", { ociRef: "demo" })).rejects.toThrow("ociRef requires");
+      await expect(
+        sdk.create("missingref", { ociLayout: layout, ociRef: "nope" }),
+      ).rejects.toThrow("not found");
+      await expect(sdk.create("badpath", { ociLayout: join(temp, "missing") })).rejects.toThrow(
+        "invalid OCI layout",
+      );
+      const linkedLayout = join(temp, "layout-link");
+      await symlink(layout, linkedLayout);
+      await expect(
+        sdk.create("linkedlayout", { ociLayout: `${linkedLayout}/` }),
+      ).rejects.toThrow("not a directory");
+
+      // Config architecture mismatch is rejected.
+      const wrongArchLayout = join(temp, "wrong-arch");
+      await makeOciLayout(wrongArchLayout, echo, { architecture: "amd64" });
+      await expect(
+        sdk.create("wrongarch", { ociLayout: wrongArchLayout }),
+      ).rejects.toThrow("architecture");
+      expect((await sdk.ls()).map((entry) => entry.name).sort()).toEqual([
+        "bydigest",
+        "noref",
+        "oci",
+      ]);
+
+      // Unknown layer media type is rejected.
+      const badLayerLayout = join(temp, "bad-layer");
+      await makeOciLayout(badLayerLayout, echo, {
+        layerMediaType: "application/vnd.example.layer",
+      });
+      await expect(
+        sdk.create("badlayer", { ociLayout: badLayerLayout }),
+      ).rejects.toThrow("unsupported OCI media type");
+
+      // Corrupted blob digest is rejected and leaves no sandbox behind.
+      const corruptLayout = join(temp, "corrupt-layout");
+      await makeOciLayout(corruptLayout, echo);
+      const blobDir = join(corruptLayout, "blobs/sha256");
+      for (const name of await readdir(blobDir)) {
+        const bytes = new Uint8Array(await readFile(join(blobDir, name)));
+        if (bytes.length > 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+          bytes[0] = 0x1e;
+          await writeFile(join(blobDir, name), bytes);
+          break;
+        }
+      }
+      await expect(
+        sdk.create("corrupt", { ociLayout: corruptLayout }),
+      ).rejects.toThrow("digest mismatch");
+      expect((await sdk.ls()).some((entry) => entry.name === "corrupt")).toBe(false);
     } finally {
       await rm(temp, { recursive: true, force: true });
     }

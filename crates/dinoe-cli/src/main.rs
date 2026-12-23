@@ -12,10 +12,11 @@ use std::process::ExitCode;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand};
-use dinoe_control::{ExecOptions, SandboxStore, build_image, collect_rootfs};
+use dinoe_control::{ExecOptions, SandboxStore, apply_image_extras, build_image, collect_rootfs};
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, Limits, RunResult, RunStatus, Sandbox,
 };
+use dinoe_oci::{LayoutOptions, import_layout};
 use serde::Serialize;
 
 /// Exit code used when the guest exhausts its instruction budget.
@@ -107,6 +108,12 @@ struct CreateArgs {
     /// Preload a host directory tree as the initial guest filesystem
     #[arg(long = "rootfs", value_name = "DIR")]
     rootfs: Option<PathBuf>,
+    /// Preload a local OCI image layout directory (linux/arm64) as the initial guest filesystem
+    #[arg(long = "oci", value_name = "DIR", conflicts_with = "rootfs")]
+    oci: Option<PathBuf>,
+    /// Select an OCI layout reference name or descriptor digest (requires --oci)
+    #[arg(long = "oci-ref", value_name = "REF", requires = "oci")]
+    oci_ref: Option<String>,
     /// Preload a host file at a guest path, e.g. --file /bin/echo=./echo.elf (repeatable)
     #[arg(long = "file", value_name = "GUEST=HOST")]
     files: Vec<String>,
@@ -355,8 +362,18 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
         }
         symlinks.push((path.to_string(), target.to_string()));
     }
-    let image = build_image(tree.as_ref(), &files, &args.dirs, &symlinks, &limits)
-        .map_err(|err| err.to_string())?;
+    let image = if let Some(oci) = &args.oci {
+        let options = LayoutOptions {
+            reference: args.oci_ref.clone(),
+        };
+        let mut image = import_layout(oci, &options, &limits).map_err(|err| err.to_string())?;
+        apply_image_extras(&mut image, &files, &args.dirs, &symlinks, &limits)
+            .map_err(|err| err.to_string())?;
+        image
+    } else {
+        build_image(tree.as_ref(), &files, &args.dirs, &symlinks, &limits)
+            .map_err(|err| err.to_string())?
+    };
     let store = open_store(cli_store)?;
     let info = store
         .create(&args.name, image, args.seed)

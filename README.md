@@ -7,28 +7,27 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M3a (0.6.0) — inode metadata and hard links.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3a makes the
-> in-memory filesystem inode-based with stored mode/uid/gid/atime/mtime/ctime metadata and
-> hard links: `stat`/`getdents64` expose real inode numbers and link counts,
-> `chmod`/`chown`/`utimensat`/`linkat` mutate and persist metadata, `openat`/`mkdirat` apply
-> mode and `umask`, filesystem images use `DINOEFS\0` v2 (v1 still readable), and snapshots
-> are version 6. This builds on the M2b2 daemonless control plane: CLI
-> `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp`, a matching TypeScript
-> `LocalSandboxStore`, and a dual-era MCP stdio server (legacy `initialize` + modern
-> `2026-07-28` per-request metadata). Named sandboxes persist a validated guest filesystem
-> image; each `exec` boots a fresh deterministic machine from that image, persists resulting
-> guest writes (even after guest faults/step-limit/deadlock), and `snap`/`fork` provide
-> immutable filesystem checkpoints. The engine ships 100 AArch64 asm-generic syscalls,
-> process/thread/futex/eventfd/epoll semantics, file-backed private `mmap`, scalar FP, an
-> AdvSIMD (NEON) subset, and atomics.
+> **Status: M3b (0.7.0) — local OCI image layout import.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3b adds bounded,
+> local OCI image layout import (no registry/network access): strict `oci-layout`/`index.json`
+> validation, nested-index and `linux/arm64` platform selection, descriptor size/SHA-256 and
+> layer DiffID verification, raw tar / gzip / zstd layers, OCI whiteouts/opaque whiteouts,
+> inode metadata, symlinks and hard links, exposed through CLI `create --oci [--oci-ref]`,
+> WASM ABI v3 `FilesystemImage.applyOciLayer(...)` and TypeScript
+> `LocalSandboxStore.create({ ociLayout, ociRef? })` with byte-identical CLI/SDK images. It
+> builds on M3a's inode-table filesystem (`DINOEFS\0` v2 with v1 decode, snapshot v6) and
+> the M2b2 daemonless control plane: CLI `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp`, a
+> matching TypeScript `LocalSandboxStore`, and a dual-era MCP stdio server (legacy
+> `initialize` + modern `2026-07-28` per-request metadata). The engine ships 100 AArch64
+> asm-generic syscalls, process/thread/futex/eventfd/epoll semantics, file-backed private
+> `mmap`, scalar FP, an AdvSIMD (NEON) subset, and atomics.
 >
-> **Not yet implemented (M3b+/M4):** live machine snapshots as CLI artifacts,
-> sockets/networking, shared/write-back mappings, OCI images, timers, `/proc` and real device
-> nodes, DAC permission/credential/setuid enforcement (metadata is stored and reported but
-> not enforced), x86-64, KVM/HVF, and hosted/remote backends. Dinoe is not yet a drop-in
-> replacement for gVisor, nixvm, microsandbox, or unkernel; it is a clean-room Apache-2.0
-> engine built to get there.
+> **Not yet implemented (M3c+/M4):** registry/network pull and sockets/networking, live
+> machine snapshots as CLI artifacts, shared/write-back mappings, deterministic timers,
+> `/proc` and real device nodes, DAC permission/credential/setuid enforcement (metadata is
+> stored and reported but not enforced), xattrs/ACLs, x86-64, KVM/HVF, and hosted/remote
+> backends. Dinoe is not yet a drop-in replacement for gVisor, nixvm, microsandbox, or
+> unkernel; it is a clean-room Apache-2.0 engine built to get there.
 
 ## Quick start
 
@@ -62,6 +61,15 @@ your AArch64 musl rootfs (at minimum the program, `lib/ld-musl-aarch64.so.1`, an
 private in-memory filesystem before execution; no host path remains reachable from the guest.
 When the program path is inside the rootfs, its guest path becomes `argv[0]` (so a symlink
 like `bin/ls -> busybox` selects the `${basename(argv[0])}` applet correctly).
+
+```sh
+# Import a local OCI image layout (linux/arm64) into the named-sandbox store
+./target/release/dinoe --store ./store create alpine --oci ./alpine-layout
+# Optional: select a top-level org.opencontainers.image.ref.name annotation or digest
+./target/release/dinoe --store ./store create alpine --oci ./alpine-layout --oci-ref 3.22
+./target/release/dinoe --store ./store exec alpine -- /bin/busybox echo hello-from-alpine
+```
+
 
 ```sh
 # Named persistent sandboxes (daemonless local directory store)
@@ -199,7 +207,8 @@ bun test
   checksummed (`DINOEFS\0`, version 2; version 1 still decodes with default metadata) image of
   guest inodes/dirs/symlinks with metadata and hard-link groups, bounded by the default limits
   (`max_file_bytes`, `max_fs_bytes`, `max_files`, path/target length).
-  `create` builds from bounded host rootfs/files/dirs/symlinks; `exec` resolves a guest ELF
+  `create` builds from a local OCI image layout (`--oci [--oci-ref]`), bounded host
+  rootfs/files/dirs/symlinks, or inline extras; `exec` resolves a guest ELF
   path inside the image (symlinks followed, argv[0] = lexical guest path), runs a fresh
   deterministic machine, and atomically persists guest filesystem writes for every terminal
   `RunStatus`; `snap`/`fork` checkpoint and clone filesystem images; `ls`/`rm` manage named
@@ -216,32 +225,35 @@ bun test
   `--store` and `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp` control verbs. `exec` forwards
   streams and guest exit codes like `run`; mutations are silent in human mode and structured
   with `--json`.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~649 KiB (664,539 bytes) no-import
-  `wasm32-unknown-unknown` module (ABI v2); typed `Sandbox.builder()` with `program`/
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~938 KiB (960,060 bytes) no-import
+  `wasm32-unknown-unknown` module (ABI v3); typed `Sandbox.builder()` with `program`/
   `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`symlink`/`filesystemImage`/`seed`/
   `maxSteps`/`maxOutputBytes`, `Sandbox.run()`, `fork()`, `replaceStdin()`,
   `filesystemImage()`, `close()`; browser-safe `FilesystemImage` create/load/add/read/encode/
-  validate; guest exits, faults, step limits and deadlocks are typed data and configuration
-  errors throw `DinoeError`. `@mavec/dinoe/control` adds `LocalSandboxStore` (Bun/Node host
-  adapter) with `create`/`exec`/`snap`/`fork`/`snapshots`/`ls`/`rm` over the same store
-  layout/format as the Rust CLI and MCP server.
+  validate/`applyOciLayer`; guest exits, faults, step limits and deadlocks are typed data and
+  configuration errors throw `DinoeError`. `@mavec/dinoe/control` adds `LocalSandboxStore`
+  (Bun/Node host adapter) with `create` (`rootfs` or `ociLayout`/`ociRef`)/`exec`/`snap`/
+  `fork`/`snapshots`/`ls`/`rm` over the same store layout/format as the Rust CLI and MCP
+  server.
 
 ### Verified locally
 
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **192 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
-  interpreter, 57 kernel (26 syscall/VFS/inode-metadata + 18 process/signal/pipe + 13
-  thread/futex/event/epoll), 47 core (18 M0/M1 integration + 7 filesystem-image + 6 process
-  integration + 6 thread/event integration + 10 unit), 17 CLI (11 run integration + 5
-  control/MCP integration + 1 unit), 7 control-plane store tests, and 10 MCP (7 contract +
-  3 unit).
-- `bun run typecheck` clean; `bun test` — **23 tests pass** against the real WASM module:
-  17 engine SDK tests (including ABI v2 `FilesystemImage`, builder image/env/programName/
-  seed/limits and export, 64-bit seed crossing into guest `getrandom`, browser-safe entry,
-  and metadata/hardlink persistence across v2 export) and 6 `LocalSandboxStore` control-plane
-  tests (including a committed CLI↔SDK shared-store interop test with the metadata fixture).
+- `cargo test --workspace` — **210 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
+  interpreter, 57 kernel (25 syscall/VFS/inode-metadata + 18 process/signal/pipe + 13
+  thread/futex/event/epoll + 1 unit), 49 core (18 M0/M1 integration + 7 filesystem-image +
+  6 process integration + 6 thread/event integration + 2 structural-image + 10 unit), 19 CLI
+  (11 run integration + 5 control/MCP integration + 2 OCI integration + 1 unit), 7
+  control-plane store tests, 10 MCP (7 contract + 3 unit), and 14 `dinoe-oci` (10 layer + 4
+  layout).
+- `bun run typecheck` clean; `bun test` — **25 tests pass** against the real WASM module:
+  18 engine SDK tests (including ABI v3 `FilesystemImage`/`applyOciLayer` raw+gzip+zstd
+  layers, builder image/env/programName/seed/limits and export, 64-bit seed crossing into
+  guest `getrandom`, browser-safe entry, and metadata/hardlink persistence across v2 export)
+  and 7 `LocalSandboxStore` control-plane tests (including CLI↔SDK shared-store interop, the
+  metadata fixture, and OCI layout import parity with byte-identical `fs.dinoefs`).
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`).
 - **Control-plane verification:** CLI and `LocalSandboxStore` share the exact same store
   layout/manifest bytes; a committed Bun test runs cross-language CLI↔SDK create/exec/snap/
@@ -266,7 +278,11 @@ bun test
   process/pipeline/trap paths with zero unsupported syscalls. For M3a, Alpine 3.22.8
   minirootfs dynamic PIE BusyBox was re-run through `--rootfs` for shell pipelines plus
   `mkdir`/`ln`/`chmod`/`ls -li`/`stat`; linked names reported the same inode, link count 2 and
-  mode 600 as expected. Guest binaries are not stored in this repository; committed
+  mode 600 as expected. For M3b, `docker save alpine:3.22` (Docker 29 OCI layout) was imported
+  with default limits via `dinoe create --oci`, then `/bin/busybox echo` and
+  `/bin/busybox ls -l /bin/sh` ran from the stored sandbox and reported the imported symlink
+  target/metadata; `python:3.11-slim`'s 103 MiB decompressed base layer is rejected by the
+  documented 64 MiB layer bound. Guest binaries are not stored in this repository; committed
   `m2b1.elf`, `thread_exec.elf`, `retry_signal.elf`, `mmap_budget.elf`, `close_blocked.elf`,
   `persist.elf`, `meta.elf`, `futex_deadlock.elf`, `epoll_deadlock.elf`,
   `eventfd_deadlock.elf`, `m2a.elf`, `deadlock.elf`, `pid1_exit.elf`, `shebang.elf` and
@@ -330,7 +346,7 @@ in human mode and emit structured JSON with `--json`.
 
 | Command | Behavior |
 |---|---|
-| `dinoe create NAME [--rootfs DIR] [--file GUEST=HOST]... [--dir GUEST]... [--symlink GUEST=TARGET]... [--seed U64] [--json]` | Build and atomically persist a named sandbox filesystem image. Host files must be regular and within default limits. |
+| `dinoe create NAME [--oci DIR [--oci-ref REF] \| --rootfs DIR] [--file GUEST=HOST]... [--dir GUEST]... [--symlink GUEST=TARGET]... [--seed U64] [--json]` | Build and atomically persist a named sandbox filesystem image from a local OCI layout (`linux/arm64`, filesystem layers only) or a host rootfs directory, plus extra preloads. `--oci` conflicts with `--rootfs`; `--oci-ref` selects a top-level OCI ref annotation or digest and requires `--oci`. Host files must be regular and within default limits. |
 | `dinoe exec NAME [--stdin TEXT \| --stdin-file PATH] [--env KEY=VALUE]... [--seed U64] [--max-steps N] [--max-output-bytes BYTES] [--json] PROGRAM [ARGS]...` | Resolve `PROGRAM` (guest path) in the sandbox filesystem, run a fresh guest pid 1 with that image, forward output/exit code like `run`, and persist resulting guest filesystem writes. `--seed` overrides the manifest seed for this call only. |
 | `dinoe snap NAME SNAPSHOT` / `dinoe snap NAME --list [--json]` | Create an immutable filesystem snapshot (fails if it exists) or list snapshots. `--json` emits `{name, seed, snapshots}`. |
 | `dinoe fork NAME NEW_NAME [--snapshot SNAPSHOT] [--json]` | Create a new sandbox from the current filesystem image or a snapshot; snapshots are not copied. Destination must not exist. |
@@ -391,8 +407,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
   `symlink`, `filesystem_image`, `seed`, `limits`, `max_steps`, `build`.
 - `Sandbox`: `builder`, `run`, `run_steps`, `status`, `exit_code`, `stdout`, `stderr`,
   `unsupported_syscalls`, `replace_stdin`, `fork`, `filesystem_image`, `snapshot`, `restore`.
-- `FilesystemImage`: bounded files/dirs/symlinks image; `add_file`/`add_dir`/`add_symlink`/
-  `read_file`/`validate`/`encode`/`decode`; used by `dinoe-control` and WASM ABI v2.
+- `FilesystemImage`: bounded files/dirs/symlinks image with metadata/hardlinks;
+  `add_file`/`add_dir`/`add_symlink` (+`_with_meta`), `add_hard_link`/
+  `add_hard_link_with_meta`, `read_file`, `metadata`/`symlink_metadata`, `entry_kind`,
+  `remove_path`/`clear_dir`/`set_metadata`, `validate`/`encode`/`decode`; used by
+  `dinoe-control`, `dinoe-oci` and WASM ABI v3. `dinoe-oci::import_layout` /
+  `apply_oci_layer` (`apply_layer` alias) implement bounded local OCI layout import and
+  layer application.
 - `RunResult { status, steps, stdout, stderr, unsupported_syscalls }`;
   `RunStatus::{Exited(i32), StepLimit, Fault(Fault), Deadlock}`;
   `Fault { kind, pc, address, signal }`.
@@ -440,26 +461,28 @@ const result = await Sandbox.run({ program: echo, stdin: "hi\n" });
 - `Sandbox` with `run()`, `fork()`, `replaceStdin(input)`, `filesystemImage()`, `close()`;
   static `Sandbox.run(opts)` accepts the same builder options.
 - `FilesystemImage.create()`/`fromBytes(bytes)` with `addFile`/`addDir`/`addSymlink`/
-  `readFile(path)`, `validate()`, `toBytes()`, `close()`.
+  `applyOciLayer(mediaType, blob, diffId)`, `readFile(path)`, `validate()`, `toBytes()`,
+  `close()`.
 - `RunResult { status, exitCode, steps, stdout: Uint8Array, stderr: Uint8Array,
   unsupportedSyscalls, fault? }`; `DinoeError` for configuration/FFI errors;
   `DEFAULT_LIMITS`/`DEFAULT_SEED` exported for control-plane parity.
 - Control-plane parity (`@mavec/dinoe/control`, Bun/Node host module):
-  `new LocalSandboxStore(dir)` with `create(name, options)`, `exec(name, program, options?)`,
+  `new LocalSandboxStore(dir)` with `create(name, options)` (host `rootfs` or local
+  `ociLayout`/`ociRef` plus inline extras), `exec(name, program, options?)`,
   `snap(name, snapshot)`, `fork(source, into, options?)`, `snapshots(name)`, `ls()`,
   `rm(name)` over the same directory layout/manifest as the Rust CLI/MCP store.
 - Runtime deps: none for the engine entry. The wasm engine is embedded at build time
   (`sdk/typescript/scripts/build.ts`); generated `sdk/typescript/src/wasm.generated.ts` and
   `dinoe_wasm.wasm` are gitignored. The main `@mavec/dinoe` entry uses only `WebAssembly`,
-  `atob`, `TextEncoder`/`TextDecoder`; `@mavec/dinoe/control` uses `node:fs/promises` and
-  `node:path`.
+  `atob`, `TextEncoder`/`TextDecoder`; `@mavec/dinoe/control` uses `node:fs/promises`,
+  `node:path`, `node:crypto` (SHA-256) and `node:zlib` only in tests.
 
 See [`sdk/typescript/README.md`](sdk/typescript/README.md).
 
 ## Architecture
 
 ```
-Host (trusted): CLI · Rust API · TS SDK · MCP stdio ── WASM C ABI v2 (dinoe-wasm)
+Host (trusted): CLI · Rust API · TS SDK · MCP stdio ── WASM C ABI v3 (dinoe-wasm)
         │ builder bytes, filesystem images, rootfs files/dirs/symlinks, limits, stdin
         │ host-side control plane: dinoe-control / dinoe-mcp / @mavec/dinoe/control
         │ (daemonless directory store; guest never sees host paths)
@@ -486,10 +509,11 @@ dinoe-abi: Linux asm-generic constants pinned by tests
 | `crates/dinoe-cpu` | AArch64 CPU state + interpreter (integer/atomics/FP/NEON subset) |
 | `crates/dinoe-kernel` | User-space kernel, MemFs, syscalls, limits |
 | `crates/dinoe-core` | `Sandbox`, run loop, fork, snapshot/restore, `FilesystemImage` |
+| `crates/dinoe-oci` | Bounded local OCI layout reader, layer decompression/tar/whiteout engine |
 | `crates/dinoe-control` | Daemonless named-sandbox store, bounded rootfs collection, control operations |
 | `crates/dinoe-mcp` | Dual-era MCP stdio server over the control plane |
 | `crates/dinoe-cli` | `dinoe` binary (`run` + control verbs + `mcp`) |
-| `crates/dinoe-wasm` | Versioned C ABI (v2) compiled to `wasm32-unknown-unknown` |
+| `crates/dinoe-wasm` | Versioned C ABI (v3) compiled to `wasm32-unknown-unknown` |
 | `sdk/typescript` | `@mavec/dinoe` engine SDK + `@mavec/dinoe/control` store adapter |
 | `guest/` | Our Apache-2.0 AArch64 C test programs + committed ELF fixtures + `build.sh` |
 
@@ -522,7 +546,7 @@ control store, and TS control module; the engine itself never performs a host sy
 - The checksum detects corruption only; **snapshots are trusted host artifacts**, not
   authenticated messages. Do not feed untrusted snapshot blobs to `restore()`.
 
-## Security model (M3a)
+## Security model (M3b)
 
 - **Threat model:** the host/embedder and snapshots are trusted; the guest program and its
   syscalls are not. Guests never name host paths, sockets, host processes, env vars, or host
@@ -564,8 +588,11 @@ control store, and TS control module; the engine itself never performs a host sy
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
 artifacts (M4), sockets/networking, shared or write-back file mappings, DAC permission /
 credential / setuid-gid enforcement, `statx`, `mknodat`, `/proc` and real device/FIFO/socket
-nodes, xattrs/ACLs, deterministic timers, `O_PATH`/`O_TMPFILE`, OCI images, x86-64, KVM/HVF,
+nodes, xattrs/ACLs, deterministic timers, `O_PATH`/`O_TMPFILE`, registry/network OCI pull, x86-64, KVM/HVF,
 wall-clock cancellation, a browser demo page, daemon/remote backends, and hosted services.
+M3b OCI import is **local-layout filesystem import only**: no registry/network pull, no OCI
+runtime config application, no xattrs/ACLs, no device nodes, and metadata remains
+stored/reported rather than enforced.
 glibc dynamic binaries are untested and not claimed; dynamic userland support is verified for
 AArch64 musl (`ld-musl`, PIE and non-PIE) only.
 
@@ -702,7 +729,8 @@ Intentional M2b1 / M2a deviations and limits:
   `siginfo_t` carries only `si_signo` and `si_code=SI_USER`; `SA_NOCLDSTOP`/`SA_NOCLDWAIT`
   and `SS_AUTODISARM` are no-ops; handler return relies on `sa_restorer`; open-file offsets
   are copied rather than shared across fork/dup; shebang is single-level; device nodes,
-  `/proc`, shared/write-back mmap, networking and OCI images are absent; `/dev/null` in
+  `/proc`, shared/write-back mmap, networking and OCI registry pull are absent (local OCI layout
+  import is M3b); `/dev/null` in
   `--rootfs` is a regular MemFs file. Snapshot version 6 is intentionally incompatible with
   M2b2 (v5) and earlier blobs.
 
@@ -762,11 +790,54 @@ Intentional M2b1 / M2a deviations and limits:
   syscalls and the private rootfs). Snapshot version 6 is intentionally incompatible with
   M2b2 (v5), M2a (v4), M1 (v3), and M0 (v1) snapshots (restore rejects old versions).
 
+Intentional M3b OCI-import deviations and limits:
+
+- **Local layout only, filesystem only:** M3b reads a local OCI image layout directory
+  (`oci-layout`, `index.json`, `blobs/sha256/...`); it never contacts a registry or fetches
+  missing blobs. Only the filesystem layers are imported; OCI `Entrypoint`/`Cmd`/`Env`/
+  `WorkingDir`/`User`/`Volumes`/labels/history are not persisted or applied, and `exec`
+  still needs an explicit guest program/args/env. Guest uid/gid remains 1000 and metadata is
+  not enforced (see M3a deviations).
+- **Selection/verification:** only `sha256` digests are supported; `oci-layout` must be
+  `1.0.0`, index/manifest `schemaVersion` 2, config `architecture` `arm64` and `os` `linux`,
+  `rootfs.type` `layers`, and ordered `diff_ids` matching layer count and uncompressed tar
+  SHA-256. Nested indexes are traversed in array order within depth/descriptor/JSON-byte
+  bounds; unknown media-type descriptors are skipped while scanning; the first matching
+  `linux`/`arm64` (variant absent or `v8`) manifest wins. `--oci-ref`/`ociRef` matches
+  top-level descriptor `org.opencontainers.image.ref.name` annotations or descriptor digests.
+  Descriptor sizes and blob SHA-256 are always verified; symlinked/non-regular layout files or
+  blob directories are rejected. All six standard/nondistributable tar, `+gzip` and `+zstd`
+  layer media types are supported; unknown layer/config media types reject clearly.
+- **Layer semantics/limits:** tar archives must be 512-byte aligned with zero
+  end-of-archive blocks; non-zero trailing bytes, truncated/malformed archives, duplicate
+  normalized paths, absolute/`..`/NUL/non-UTF-8 paths, invalid whiteout markers and
+  device/block/FIFO/socket/continuous/GNU-sparse/unknown entry types are rejected. PAX
+  `path`/`linkpath`/`size`/`uid`/`gid` and GNU long names/links are handled; PAX `mtime` is
+  floored to integer seconds; xattrs are ignored; global PAX headers and PAX `GNU.sparse.*`
+  are rejected. Whiteouts are validated empty regular files, never materialized, applied
+  before same-layer additions, and only affect lower layers; `.wh.`, `.`/`..` marker targets
+  and invalid/nested markers are rejected; opaque whiteouts clear existing directory children
+  (including root). Whiteouts on missing lower paths or lower regular-file ancestors are
+  no-ops (so a layer may replace a lower file with a directory plus child whiteouts);
+  symlinked parent traversal is rejected, never followed. Directories replace directory
+  metadata while keeping children; all other existing paths are recursively replaced.
+  Symlinks store verbatim UTF-8 targets; hardlinks share the target inode and apply entry
+  metadata to it; missing parents get deterministic default directory metadata.
+  Bounds: 4 MiB JSON documents, 64 MiB compressed layer blob, 64 MiB decompressed tar,
+  65,536 tar entries, 8 nested index levels, 4,096 index descriptors, 64 MiB cumulative JSON
+  metadata and a 32 MiB zstd window (multi-frame standard zstd supported; skippable zstd
+  frames rejected). Per-layer final images are validated against the standard sandbox limits.
+- **Baseline/version:** import starts from Dinoe's standard empty image (root plus `/tmp`);
+  a layer root/opaque or `.wh.tmp` whiteout can remove `/tmp`, otherwise `/tmp` remains by
+  default, and root metadata uses Dinoe defaults unless a root directory entry sets it.
+  Workspace/SDK version `0.7.0`; WASM ABI 3; snapshot v6, `DINOEFS` v2 and manifest format 1
+  unchanged; store layout stays unchanged.
+
 ## M3 and later (not implemented)
 
-Remaining M3 slices: OCI local image import/flatten into overlay MemFs, deterministic
-timers, `/proc` and device nodes, DAC permission/credential/setuid enforcement, shared/
-write-back mappings, and network policy + sockets. M4: x86-64, KVM/HVF, CLI live-snapshot
+Remaining M3 slices: deterministic timers, `/proc` and device nodes, DAC
+permission/credential/setuid enforcement, registry/network OCI pull and policy + sockets,
+shared/write-back mappings. M4: x86-64, KVM/HVF, CLI live-snapshot
 artifacts `.dinoesnap`, daemon/remote backends, browser demo, and differential/fuzz
 hardening.
 
@@ -807,7 +878,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — Daytona vs microsandbox DX analysis and what Dinoe adopts now vs later.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
-  testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2 and §13 M3a.
+  testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2, §13 M3a and §14 M3b.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)
@@ -824,6 +895,10 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — M3 slice comparison and verified OCI/Linux ABI facts for inode metadata and hard links.
 - [`docs/superpowers/plans/2026-12-24-dinoe-m3a-filesystem-metadata-hardlinks.md`](docs/superpowers/plans/2026-12-24-dinoe-m3a-filesystem-metadata-hardlinks.md)
   — the M3a inode-metadata/hardlink implementation plan and verification record.
+- [`docs/research/2026-12-24-m3b-oci-local-import.md`](docs/research/2026-12-24-m3b-oci-local-import.md)
+  — M3 slice comparison and verified OCI image-layout/tar/layer facts for local import.
+- [`docs/superpowers/plans/2026-12-24-dinoe-m3b-oci-local-import.md`](docs/superpowers/plans/2026-12-24-dinoe-m3b-oci-local-import.md)
+  — the M3b OCI local import implementation plan and verification record.
 
 ## License
 

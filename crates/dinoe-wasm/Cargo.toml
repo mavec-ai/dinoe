@@ -10,6 +10,7 @@ description = "WebAssembly C-ABI surface for the Dinoe sandbox engine."
 
 [dependencies]
 dinoe-core = { workspace = true }
+dinoe-oci = { workspace = true }
 
 [lib]
 crate-type = ["cdylib"]

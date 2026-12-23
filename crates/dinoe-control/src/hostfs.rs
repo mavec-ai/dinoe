@@ -213,6 +213,32 @@ fn walk_rootfs(
     Ok(())
 }
 
+/// Apply explicit extra preloads to an existing image in `dirs`, `files`,
+/// `symlinks` order and validate the result against `limits`.
+///
+/// # Errors
+///
+/// Returns a core/host validation or limit error.
+pub fn apply_image_extras(
+    image: &mut FilesystemImage,
+    extra_files: &[(String, Vec<u8>)],
+    extra_dirs: &[String],
+    extra_symlinks: &[(String, String)],
+    limits: &Limits,
+) -> Result<(), ControlError> {
+    for dir in extra_dirs {
+        image.add_dir(dir).map_err(map_core)?;
+    }
+    for (path, data) in extra_files {
+        image.add_file(path, data).map_err(map_core)?;
+    }
+    for (path, target) in extra_symlinks {
+        image.add_symlink(path, target).map_err(map_core)?;
+    }
+    image.validate(limits).map_err(map_core)?;
+    Ok(())
+}
+
 /// Build a validated [`FilesystemImage`] from an optional host rootfs tree
 /// plus explicit extra preloads. Rootfs entries are applied first; extras are
 /// applied in `dirs`, `files`, `symlinks` order (extra files can replace
@@ -246,16 +272,7 @@ pub fn build_image(
                 .map_err(|err| host_to_control(path, err))?;
         }
     }
-    for dir in extra_dirs {
-        image.add_dir(dir).map_err(map_core)?;
-    }
-    for (path, data) in extra_files {
-        image.add_file(path, data).map_err(map_core)?;
-    }
-    for (path, target) in extra_symlinks {
-        image.add_symlink(path, target).map_err(map_core)?;
-    }
-    image.validate(limits).map_err(map_core)?;
+    apply_image_extras(&mut image, extra_files, extra_dirs, extra_symlinks, limits)?;
     Ok(image)
 }
 

@@ -35,8 +35,8 @@ use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{NSIG, UNBLOCKABLE_MASK};
 use dinoe_kernel::process::{SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP};
-use dinoe_kernel::vfs::{FileKind, FsError, MemFs};
-pub use dinoe_kernel::vfs::{NodeMeta, Timestamp};
+pub use dinoe_kernel::vfs::{FileKind, NodeMeta, Timestamp};
+use dinoe_kernel::vfs::{FsError, MemFs};
 use dinoe_kernel::{
     BlockReason, CloneOutcome, ExecRequest, ExitStatus, FdEntry, Kernel, MAX_OPEN_FDS,
     MAX_POLL_FDS, ProcessStatus, SCHED_QUANTUM, SignalDelivery, SyscallOutcome,

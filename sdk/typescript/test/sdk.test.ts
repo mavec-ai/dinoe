@@ -1,13 +1,76 @@
 import { describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
 import { DinoeError, FilesystemImage, Sandbox } from "../src/index";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const fixtures = resolve(here, "../../../guest/fixtures");
+const repoRoot = resolve(here, "../../..");
+const fixtures = resolve(repoRoot, "guest/fixtures");
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
+
+interface TarTestEntry {
+  path: string;
+  data?: string | Uint8Array;
+  type?: string;
+  mode?: number;
+  uid?: number;
+  gid?: number;
+  mtime?: number;
+  linkname?: string;
+}
+
+function makeTar(entries: TarTestEntry[]): Uint8Array {
+  const chunks: Uint8Array[] = [];
+  const put = (header: Uint8Array, offset: number, text: string) => {
+    header.set(encoder.encode(text), offset);
+  };
+  for (const entry of entries) {
+    const data =
+      typeof entry.data === "string"
+        ? encoder.encode(entry.data)
+        : (entry.data ?? new Uint8Array(0));
+    const header = new Uint8Array(512);
+    put(header, 0, entry.path);
+    put(header, 100, `${(entry.mode ?? 0o644).toString(8).padStart(7, "0")}\0`);
+    put(header, 108, `${(entry.uid ?? 0).toString(8).padStart(7, "0")}\0`);
+    put(header, 116, `${(entry.gid ?? 0).toString(8).padStart(7, "0")}\0`);
+    put(header, 124, `${data.length.toString(8).padStart(11, "0")}\0`);
+    put(header, 136, `${(entry.mtime ?? 1).toString(8).padStart(11, "0")}\0`);
+    header.fill(32, 148, 156);
+    header[156] = (entry.type ?? "0").charCodeAt(0);
+    if (entry.linkname !== undefined) put(header, 157, entry.linkname);
+    put(header, 257, "ustar\0");
+    put(header, 263, "00");
+    let sum = 0;
+    for (const byte of header) sum += byte;
+    put(header, 148, `${sum.toString(8).padStart(6, "0")}\0 `);
+    chunks.push(header);
+    if (data.length > 0) {
+      chunks.push(data);
+      const pad = (512 - (data.length % 512)) % 512;
+      if (pad > 0) chunks.push(new Uint8Array(pad));
+    }
+  }
+  chunks.push(new Uint8Array(1024));
+  let total = 0;
+  for (const chunk of chunks) total += chunk.length;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
+
+function sha256Digest(bytes: Uint8Array): string {
+  return `sha256:${createHash("sha256").update(bytes).digest("hex")}`;
+}
 
 async function guest(name: string): Promise<Uint8Array> {
   return new Uint8Array(await readFile(resolve(fixtures, `${name}.elf`)));
@@ -177,7 +240,7 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     }
   });
 
-  test("FilesystemImage, builder image/env/programName/seed/limits and export cross ABI v2", async () => {
+  test("FilesystemImage, builder image/env/programName/seed/limits and export cross ABI v3", async () => {
     const image = await FilesystemImage.create();
     image.addFile("/etc/motd", "image-motd\n");
     image.addFile("/etc/override", "old");
@@ -251,6 +314,79 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(() => Sandbox.builder().programName("")).toThrow("programName");
     expect(() => Sandbox.builder().env("", "x")).toThrow("environment");
     expect(() => Sandbox.builder().env("A=B", "x")).toThrow("environment");
+  });
+
+  test("FilesystemImage.applyOciLayer applies tar/gzip/zstd layers atomically", async () => {
+    const tarMedia = "application/vnd.oci.image.layer.v1.tar";
+    const gzipMedia = "application/vnd.oci.image.layer.v1.tar+gzip";
+    const zstdMedia = "application/vnd.oci.image.layer.v1.tar+zstd";
+    const baseTar = makeTar([
+      { path: "etc/", type: "5", mode: 0o755 },
+      { path: "etc/a.txt", data: "imported\n", mode: 0o640, uid: 12, gid: 34, mtime: 123 },
+      { path: "etc/remove", data: "old\n" },
+      {
+        path: "etc/link",
+        type: "2",
+        mode: 0o777,
+        linkname: "a.txt",
+        mtime: 124,
+      },
+    ]);
+    const image = await FilesystemImage.create();
+    try {
+      image.applyOciLayer(gzipMedia, gzipSync(baseTar), sha256Digest(baseTar));
+      expect(decoder.decode(image.readFile("/etc/a.txt")!)).toBe("imported\n");
+      expect(decoder.decode(image.readFile("/etc/link")!)).toBe("imported\n");
+      expect(decoder.decode(image.readFile("/etc/remove")!)).toBe("old\n");
+
+      const topTar = makeTar([
+        { path: "etc/.wh.remove", data: "" },
+        { path: "etc/", type: "5", mode: 0o700 },
+        { path: "etc/top.txt", data: "top\n" },
+      ]);
+      image.applyOciLayer(tarMedia, topTar, sha256Digest(topTar));
+      expect(image.readFile("/etc/remove")).toBeUndefined();
+      expect(decoder.decode(image.readFile("/etc/top.txt")!)).toBe("top\n");
+      expect(decoder.decode(image.readFile("/etc/a.txt")!)).toBe("imported\n");
+
+      const before = image.toBytes();
+      expect(() =>
+        image.applyOciLayer(tarMedia, topTar, `sha256:${"0".repeat(64)}`),
+      ).toThrow("diff_id");
+      expect(() => image.applyOciLayer("application/octet-stream", topTar, sha256Digest(topTar))).toThrow(
+        "media type",
+      );
+      const fifoTar = makeTar([{ path: "fifo", type: "6", mode: 0o600 }]);
+      expect(() => image.applyOciLayer(tarMedia, fifoTar, sha256Digest(fifoTar))).toThrow(
+        "unsupported tar entry type",
+      );
+      expect(image.toBytes()).toEqual(before);
+
+      const fixtureDir = resolve(repoRoot, "crates/dinoe-oci/tests/fixtures");
+      const zstdTar = new Uint8Array(await readFile(resolve(fixtureDir, "zstd_layer.tar")));
+      const single = new Uint8Array(
+        await readFile(resolve(fixtureDir, "zstd_layer.tar.zstd")),
+      );
+      const multi = new Uint8Array(
+        await readFile(resolve(fixtureDir, "zstd_multi.tar.zstd")),
+      );
+      const zstdImage = await FilesystemImage.create();
+      try {
+        zstdImage.applyOciLayer(zstdMedia, single, sha256Digest(zstdTar));
+        expect(decoder.decode(zstdImage.readFile("/zstd.txt")!)).toBe("zstd-layer\n");
+        const zstdImage2 = await FilesystemImage.create();
+        try {
+          zstdImage2.applyOciLayer(zstdMedia, multi, sha256Digest(zstdTar));
+          expect(decoder.decode(zstdImage2.readFile("/zstd.txt")!)).toBe("zstd-layer\n");
+        } finally {
+          zstdImage2.close();
+        }
+      } finally {
+        zstdImage.close();
+      }
+    } finally {
+      image.close();
+    }
   });
 
   test("fork() branches run independently with their own stdin", async () => {

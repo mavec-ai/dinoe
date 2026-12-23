@@ -433,8 +433,8 @@ fn v2_metadata_hardlinks_roundtrip_and_v1_compat() {
         .add_symlink_with_meta("/etc/l", "a", sym_meta)
         .unwrap();
     image.add_hard_link("/etc/l", "/etc/l2").unwrap();
-    // Set directory metadata after adding children (mutations update parent
-    // mtime/ctime, matching filesystem behavior).
+    // Set directory metadata explicitly (builder mutations preserve existing
+    // parent metadata and nlink counts).
     image.add_dir_with_meta("/etc", dir_meta).unwrap();
     image.add_dir_with_meta("/", root_meta).unwrap();
 

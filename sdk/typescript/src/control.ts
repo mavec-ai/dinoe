@@ -5,6 +5,7 @@
 // embedded no-import WASM engine; this module only provides host persistence
 // and bounded rootfs reading.
 
+import { createHash } from "node:crypto";
 import {
   type FileHandle,
   link,
@@ -18,7 +19,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
 
 import {
   DEFAULT_LIMITS,
@@ -56,6 +57,13 @@ export interface SandboxInfo {
 export interface CreateOptions {
   /** Host directory tree to preload as the initial guest filesystem. */
   rootfs?: string;
+  /**
+   * Local OCI image layout directory to import (linux/arm64, filesystem only).
+   * Mutually exclusive with {@link rootfs}.
+   */
+  ociLayout?: string;
+  /** OCI top-level reference annotation or manifest digest (requires ociLayout). */
+  ociRef?: string;
   /** Inline guest files (`string` is UTF-8 encoded). */
   files?: Record<string, Uint8Array | ArrayBuffer | string>;
   /** Empty guest directories to create. */
@@ -507,7 +515,541 @@ async function collectRootfs(root: string): Promise<HostTree> {
   return tree;
 }
 
+const MAX_OCI_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
+const MAX_OCI_INDEX_DEPTH = 8;
+const MAX_OCI_DESCRIPTORS = 4096;
+const MAX_OCI_INDEX_TOTAL_BYTES = 64 * 1024 * 1024;
+const MEDIA_TYPE_INDEX = "application/vnd.oci.image.index.v1+json";
+const MEDIA_TYPE_MANIFEST = "application/vnd.oci.image.manifest.v1+json";
+const MEDIA_TYPE_CONFIG = "application/vnd.oci.image.config.v1+json";
+const REF_NAME_ANNOTATION = "org.opencontainers.image.ref.name";
+const TARGET_ARCHITECTURE = "arm64";
+const TARGET_OS = "linux";
+const LAYER_MEDIA_TYPES = new Set([
+  "application/vnd.oci.image.layer.v1.tar",
+  "application/vnd.oci.image.layer.v1.tar+gzip",
+  "application/vnd.oci.image.layer.v1.tar+zstd",
+  "application/vnd.oci.image.layer.nondistributable.v1.tar",
+  "application/vnd.oci.image.layer.nondistributable.v1.tar+gzip",
+  "application/vnd.oci.image.layer.nondistributable.v1.tar+zstd",
+]);
+
+function ociLayoutError(message: string): DinoeControlError {
+  return new DinoeControlError(`invalid OCI layout: ${message}`);
+}
+function ociManifestError(message: string): DinoeControlError {
+  return new DinoeControlError(`invalid OCI manifest: ${message}`);
+}
+function ociConfigError(message: string): DinoeControlError {
+  return new DinoeControlError(`invalid OCI config: ${message}`);
+}
+function ociLimitError(message: string): DinoeControlError {
+  return new DinoeControlError(`OCI limit exceeded: ${message}`);
+}
+function ociUnsupportedMediaType(mediaType: string): DinoeControlError {
+  return new DinoeControlError(`unsupported OCI media type: ${mediaType}`);
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+type OciFail = (message: string) => DinoeControlError;
+
+interface OciPlatform {
+  architecture: string;
+  os: string;
+  variant: string | undefined;
+}
+
+interface OciDescriptor {
+  mediaType: string;
+  digest: string;
+  size: number;
+  annotations: Map<string, string> | undefined;
+  platform: OciPlatform | undefined;
+}
+
+interface OciIndex {
+  schemaVersion: number;
+  mediaType: string | undefined;
+  manifests: OciDescriptor[];
+}
+
+interface OciManifest {
+  schemaVersion: number;
+  mediaType: string | undefined;
+  config: OciDescriptor;
+  layers: OciDescriptor[];
+}
+
+interface OciConfig {
+  architecture: string;
+  os: string;
+  rootfs: { type: string; diff_ids: string[] };
+}
+
+function parseSha256Digest(digest: string, fail: OciFail): string {
+  if (!digest.startsWith("sha256:")) {
+    throw fail(
+      `unsupported digest algorithm in ${JSON.stringify(digest)} (only sha256 is supported)`,
+    );
+  }
+  const hex = digest.slice("sha256:".length);
+  if (!/^[0-9a-f]{64}$/.test(hex)) {
+    throw fail(`invalid sha256 digest ${JSON.stringify(digest)}: expected 64 lowercase hex digits`);
+  }
+  return hex;
+}
+
+function expectJsonObject(value: unknown, what: string, fail: OciFail): Record<string, unknown> {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) {
+    throw fail(`${what} must be a JSON object`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function expectJsonString(
+  obj: Record<string, unknown>,
+  key: string,
+  what: string,
+  fail: OciFail,
+): string {
+  const value = obj[key];
+  if (typeof value !== "string") throw fail(`${what}.${key} must be a string`);
+  return value;
+}
+
+function optionalJsonString(
+  obj: Record<string, unknown>,
+  key: string,
+  what: string,
+  fail: OciFail,
+): string | undefined {
+  const value = obj[key];
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== "string") throw fail(`${what}.${key} must be a string`);
+  return value;
+}
+
+function parseJsonBytes(
+  bytes: Uint8Array,
+  what: string,
+  fail: OciFail,
+): unknown {
+  let text: string;
+  try {
+    text = decodeStrictUtf8(bytes, `${what} is not valid UTF-8`);
+  } catch {
+    throw fail(`malformed JSON in ${what}: invalid UTF-8`);
+  }
+  try {
+    return JSON.parse(text) as unknown;
+  } catch (error) {
+    throw fail(`malformed JSON in ${what}: ${errorText(error)}`);
+  }
+}
+
+function parseOciDescriptor(value: unknown, what: string, fail: OciFail): OciDescriptor {
+  const obj = expectJsonObject(value, what, fail);
+  const mediaType = expectJsonString(obj, "mediaType", what, fail);
+  const digest = expectJsonString(obj, "digest", what, fail);
+  parseSha256Digest(digest, fail);
+  const rawSize = obj.size;
+  if (
+    typeof rawSize !== "number" ||
+    !Number.isSafeInteger(rawSize) ||
+    rawSize < 0
+  ) {
+    throw fail(`${what}.size must be a non-negative integer`);
+  }
+  let annotations: Map<string, string> | undefined;
+  const rawAnnotations = obj.annotations;
+  if (rawAnnotations !== undefined && rawAnnotations !== null) {
+    const annObj = expectJsonObject(rawAnnotations, `${what}.annotations`, fail);
+    const map = new Map<string, string>();
+    for (const [key, rawValue] of Object.entries(annObj)) {
+      if (typeof rawValue !== "string") {
+        throw fail(`${what}.annotations[${JSON.stringify(key)}] must be a string`);
+      }
+      map.set(key, rawValue);
+    }
+    annotations = map;
+  }
+  let platform: OciPlatform | undefined;
+  const rawPlatform = obj.platform;
+  if (rawPlatform !== undefined && rawPlatform !== null) {
+    const platformObj = expectJsonObject(rawPlatform, `${what}.platform`, fail);
+    const architecture = expectJsonString(
+      platformObj,
+      "architecture",
+      `${what}.platform`,
+      fail,
+    );
+    const os = expectJsonString(platformObj, "os", `${what}.platform`, fail);
+    const variant = optionalJsonString(platformObj, "variant", `${what}.platform`, fail);
+    platform = { architecture, os, variant };
+  }
+  return { mediaType, digest, size: rawSize, annotations, platform };
+}
+
+function parseOptionalAnnotations(
+  obj: Record<string, unknown>,
+  what: string,
+  fail: OciFail,
+): void {
+  const raw = obj.annotations;
+  if (raw === undefined || raw === null) return;
+  const annObj = expectJsonObject(raw, `${what}.annotations`, fail);
+  for (const [key, value] of Object.entries(annObj)) {
+    if (typeof value !== "string") {
+      throw fail(`${what}.annotations[${JSON.stringify(key)}] must be a string`);
+    }
+  }
+}
+
+function parseOciIndex(bytes: Uint8Array, what: string, fail: OciFail): OciIndex {
+  const obj = expectJsonObject(parseJsonBytes(bytes, what, fail), what, fail);
+  parseOptionalAnnotations(obj, what, fail);
+  const schemaVersion = obj.schemaVersion;
+  if (typeof schemaVersion !== "number" || schemaVersion !== 2) {
+    throw fail(
+      `${what} has unsupported schemaVersion ${JSON.stringify(schemaVersion)}, expected 2`,
+    );
+  }
+  const mediaType = optionalJsonString(obj, "mediaType", what, fail);
+  if (mediaType !== undefined && mediaType !== MEDIA_TYPE_INDEX) {
+    throw fail(
+      `${what} has unexpected mediaType ${JSON.stringify(mediaType)}, expected ${JSON.stringify(MEDIA_TYPE_INDEX)}`,
+    );
+  }
+  const rawManifests = obj.manifests;
+  if (!Array.isArray(rawManifests)) throw fail(`${what}.manifests must be an array`);
+  const manifests = rawManifests.map((item, i) =>
+    parseOciDescriptor(item, `${what}.manifests[${i}]`, fail),
+  );
+  return { schemaVersion: 2, mediaType, manifests };
+}
+
+function parseOciManifest(bytes: Uint8Array): OciManifest {
+  const fail = ociManifestError;
+  const obj = expectJsonObject(parseJsonBytes(bytes, "image manifest", fail), "image manifest", fail);
+  parseOptionalAnnotations(obj, "image manifest", fail);
+  const schemaVersion = obj.schemaVersion;
+  if (typeof schemaVersion !== "number" || schemaVersion !== 2) {
+    throw ociManifestError(
+      `unsupported schemaVersion ${JSON.stringify(schemaVersion)}, expected 2`,
+    );
+  }
+  const mediaType = optionalJsonString(obj, "mediaType", "image manifest", fail);
+  if (mediaType !== undefined && mediaType !== MEDIA_TYPE_MANIFEST) {
+    throw ociManifestError(
+      `unexpected mediaType ${JSON.stringify(mediaType)}, expected ${JSON.stringify(MEDIA_TYPE_MANIFEST)}`,
+    );
+  }
+  if (obj.config === undefined) throw ociManifestError("image manifest.config is required");
+  const config = parseOciDescriptor(obj.config, "image manifest.config", fail);
+  if (config.mediaType !== MEDIA_TYPE_CONFIG) {
+    throw ociManifestError(
+      `config mediaType ${JSON.stringify(config.mediaType)} is not ${JSON.stringify(MEDIA_TYPE_CONFIG)}`,
+    );
+  }
+  const rawLayers = obj.layers;
+  if (!Array.isArray(rawLayers)) throw ociManifestError("image manifest.layers must be an array");
+  const layers = rawLayers.map((item, i) =>
+    parseOciDescriptor(item, `image manifest.layers[${i}]`, fail),
+  );
+  return { schemaVersion: 2, mediaType, config, layers };
+}
+
+function parseOciConfig(bytes: Uint8Array): OciConfig {
+  const fail = ociConfigError;
+  const obj = expectJsonObject(parseJsonBytes(bytes, "image config", fail), "image config", fail);
+  const architecture = expectJsonString(obj, "architecture", "image config", fail);
+  const os = expectJsonString(obj, "os", "image config", fail);
+  if (obj.rootfs === undefined) throw ociConfigError("image config.rootfs is required");
+  const rootfsObj = expectJsonObject(obj.rootfs, "image config.rootfs", fail);
+  const type = expectJsonString(rootfsObj, "type", "image config.rootfs", fail);
+  const rawDiffIds = rootfsObj.diff_ids;
+  if (!Array.isArray(rawDiffIds)) {
+    throw ociConfigError("image config.rootfs.diff_ids must be an array");
+  }
+  const diffIds: string[] = [];
+  for (let i = 0; i < rawDiffIds.length; i += 1) {
+    const value = rawDiffIds[i];
+    if (typeof value !== "string") {
+      throw ociConfigError(`image config.rootfs.diff_ids[${i}] must be a string`);
+    }
+    diffIds.push(value);
+  }
+  return { architecture, os, rootfs: { type, diff_ids: diffIds } };
+}
+
+function ociPlatformMatches(descriptor: OciDescriptor): boolean {
+  const platform = descriptor.platform;
+  if (platform === undefined) return true;
+  return (
+    platform.os === TARGET_OS &&
+    platform.architecture === TARGET_ARCHITECTURE &&
+    (platform.variant === undefined || platform.variant === "v8")
+  );
+}
+
+class OciLayoutReader {
+  readonly #root: string;
+  descriptors = 0;
+  metadataBytes = 0;
+
+  constructor(root: string) {
+    this.#root = root;
+  }
+
+  bumpDescriptor(): void {
+    this.descriptors += 1;
+    if (this.descriptors > MAX_OCI_DESCRIPTORS) {
+      throw ociLayoutError(
+        `too many index descriptors examined (limit ${MAX_OCI_DESCRIPTORS})`,
+      );
+    }
+  }
+
+  chargeMetadata(bytes: number): void {
+    this.metadataBytes += bytes;
+    if (this.metadataBytes > MAX_OCI_INDEX_TOTAL_BYTES) {
+      throw ociLimitError(`layout metadata reads exceed ${MAX_OCI_INDEX_TOTAL_BYTES} bytes`);
+    }
+  }
+
+  async requireRealDir(path: string, label: string): Promise<void> {
+    let st;
+    try {
+      st = await lstat(path);
+    } catch (error) {
+      if (errno(error) === "ENOENT") throw ociLayoutError(`missing ${label} ${path}`);
+      throw ociLayoutError(`cannot inspect ${label} ${path}: ${errorText(error)}`);
+    }
+    if (!st.isDirectory()) throw ociLayoutError(`${label} ${path} is not a real directory`);
+  }
+
+  async readRegular(path: string, max: number, what: string): Promise<Uint8Array> {
+    const read = await readBounded(path, max);
+    if (read.kind === "missing") throw ociLayoutError(`missing ${what} at ${path}`);
+    if (read.kind === "not-regular") {
+      throw ociLayoutError(`${what} ${path} is not a regular file`);
+    }
+    if (read.kind === "too-large") throw ociLimitError(`${what} exceeds ${max} bytes`);
+    return read.data;
+  }
+
+  async readBlob(descriptor: OciDescriptor, max: number, what: string): Promise<Uint8Array> {
+    const hex = parseSha256Digest(descriptor.digest, ociLayoutError);
+    if (descriptor.size > max) {
+      throw ociLimitError(
+        `${what} blob ${descriptor.digest} size ${descriptor.size} exceeds limit ${max} bytes`,
+      );
+    }
+    const blobs = join(this.#root, "blobs");
+    await this.requireRealDir(blobs, "blobs directory");
+    const algorithmDir = join(blobs, "sha256");
+    await this.requireRealDir(algorithmDir, "blobs/sha256 directory");
+    const path = join(algorithmDir, hex);
+    const bytes = await this.readRegular(path, max, `${what} blob ${descriptor.digest}`);
+    if (bytes.length !== descriptor.size) {
+      throw ociLayoutError(
+        `${what} blob ${descriptor.digest} size mismatch: descriptor ${descriptor.size}, actual ${bytes.length}`,
+      );
+    }
+    const actual = createHash("sha256").update(bytes).digest("hex");
+    if (actual !== hex) {
+      throw ociLayoutError(
+        `${what} blob ${descriptor.digest} digest mismatch: actual sha256:${actual}`,
+      );
+    }
+    return bytes;
+  }
+
+  async readMetadataBlob(descriptor: OciDescriptor, what: string): Promise<Uint8Array> {
+    const bytes = await this.readBlob(descriptor, MAX_OCI_JSON_BYTES, what);
+    this.chargeMetadata(bytes.length);
+    return bytes;
+  }
+}
+
+async function searchNestedOciIndex(
+  reader: OciLayoutReader,
+  descriptor: OciDescriptor,
+  depth: number,
+): Promise<OciDescriptor | undefined> {
+  if (depth > MAX_OCI_INDEX_DEPTH) {
+    throw ociLayoutError(`nested image index depth exceeds ${MAX_OCI_INDEX_DEPTH}`);
+  }
+  const bytes = await reader.readMetadataBlob(descriptor, "nested image index");
+  const index = parseOciIndex(bytes, "nested image index", ociLayoutError);
+  for (const child of index.manifests) {
+    reader.bumpDescriptor();
+    if (child.mediaType === MEDIA_TYPE_INDEX) {
+      const found = await searchNestedOciIndex(reader, child, depth + 1);
+      if (found !== undefined) return found;
+    } else if (child.mediaType === MEDIA_TYPE_MANIFEST) {
+      if (ociPlatformMatches(child)) return child;
+    }
+  }
+  return undefined;
+}
+
+async function selectOciManifest(
+  reader: OciLayoutReader,
+  index: OciIndex,
+  reference: string | undefined,
+): Promise<OciDescriptor> {
+  if (reference !== undefined) {
+    for (const descriptor of index.manifests) {
+      reader.bumpDescriptor();
+      const matches =
+        descriptor.annotations?.get(REF_NAME_ANNOTATION) === reference ||
+        descriptor.digest === reference;
+      if (!matches) continue;
+      if (descriptor.mediaType === MEDIA_TYPE_INDEX) {
+        const found = await searchNestedOciIndex(reader, descriptor, 1);
+        if (found === undefined) {
+          throw ociLayoutError(`referenced index ${JSON.stringify(reference)} has no linux/arm64 manifest`);
+        }
+        return found;
+      }
+      if (descriptor.mediaType === MEDIA_TYPE_MANIFEST) {
+        if (ociPlatformMatches(descriptor)) return descriptor;
+        throw ociLayoutError(
+          `referenced manifest ${JSON.stringify(reference)} is not compatible with linux/arm64`,
+        );
+      }
+      throw ociUnsupportedMediaType(descriptor.mediaType);
+    }
+    throw ociLayoutError(`reference ${JSON.stringify(reference)} not found in index.json`);
+  }
+  for (const descriptor of index.manifests) {
+    reader.bumpDescriptor();
+    if (descriptor.mediaType === MEDIA_TYPE_INDEX) {
+      const found = await searchNestedOciIndex(reader, descriptor, 1);
+      if (found !== undefined) return found;
+    } else if (descriptor.mediaType === MEDIA_TYPE_MANIFEST) {
+      if (ociPlatformMatches(descriptor)) return descriptor;
+    }
+  }
+  throw ociLayoutError("no manifest compatible with linux/arm64 found");
+}
+
+async function applyOciLayout(
+  layoutRoot: string,
+  reference: string | undefined,
+  image: FilesystemImage,
+): Promise<void> {
+  // Strip trailing separators before lstat: a trailing slash would follow a
+  // symlink-to-directory and bypass the real-directory check.
+  let normalizedRoot = layoutRoot;
+  while (
+    normalizedRoot.length > 1 &&
+    (normalizedRoot.endsWith(sep) || normalizedRoot.endsWith("/"))
+  ) {
+    normalizedRoot = normalizedRoot.slice(0, -1);
+  }
+  let rootStat;
+  try {
+    rootStat = await lstat(normalizedRoot);
+  } catch (error) {
+    throw ociLayoutError(`cannot inspect layout directory ${normalizedRoot}: ${errorText(error)}`);
+  }
+  if (!rootStat.isDirectory()) {
+    throw ociLayoutError(`layout path ${normalizedRoot} is not a directory`);
+  }
+  const reader = new OciLayoutReader(normalizedRoot);
+  const layoutBytes = await reader.readRegular(join(normalizedRoot, "oci-layout"), MAX_OCI_JSON_BYTES, "oci-layout");
+  const layoutObj = expectJsonObject(
+    parseJsonBytes(layoutBytes, "oci-layout", ociLayoutError),
+    "oci-layout",
+    ociLayoutError,
+  );
+  const layoutVersion = expectJsonString(layoutObj, "imageLayoutVersion", "oci-layout", ociLayoutError);
+  if (layoutVersion !== "1.0.0") {
+    throw ociLayoutError(
+      `unsupported imageLayoutVersion ${JSON.stringify(layoutVersion)}, expected "1.0.0"`,
+    );
+  }
+  const indexBytes = await reader.readRegular(join(normalizedRoot, "index.json"), MAX_OCI_JSON_BYTES, "index.json");
+  const index = parseOciIndex(indexBytes, "index.json", ociLayoutError);
+  reader.chargeMetadata(layoutBytes.length + indexBytes.length);
+  const selected = await selectOciManifest(reader, index, reference);
+
+  const manifestBytes = await reader.readMetadataBlob(selected, "image manifest");
+  const manifest = parseOciManifest(manifestBytes);
+  for (let i = 0; i < manifest.layers.length; i += 1) {
+    const layer = manifest.layers[i];
+    if (layer === undefined) throw ociManifestError(`missing layer descriptor ${i}`);
+    parseSha256Digest(layer.digest, (message) => ociManifestError(`invalid layer descriptor ${i}: ${message}`));
+    if (!LAYER_MEDIA_TYPES.has(layer.mediaType)) {
+      throw ociUnsupportedMediaType(layer.mediaType);
+    }
+  }
+  const configBytes = await reader.readMetadataBlob(manifest.config, "image config");
+  const config = parseOciConfig(configBytes);
+  if (config.architecture !== TARGET_ARCHITECTURE) {
+    throw ociConfigError(
+      `unsupported architecture ${JSON.stringify(config.architecture)}, expected ${JSON.stringify(TARGET_ARCHITECTURE)}`,
+    );
+  }
+  if (config.os !== TARGET_OS) {
+    throw ociConfigError(
+      `unsupported os ${JSON.stringify(config.os)}, expected ${JSON.stringify(TARGET_OS)}`,
+    );
+  }
+  if (config.rootfs.type !== "layers") {
+    throw ociConfigError(
+      `unsupported rootfs.type ${JSON.stringify(config.rootfs.type)}, expected "layers"`,
+    );
+  }
+  if (config.rootfs.diff_ids.length !== manifest.layers.length) {
+    throw ociConfigError(
+      `rootfs.diff_ids has ${config.rootfs.diff_ids.length} entries but manifest has ${manifest.layers.length} layers`,
+    );
+  }
+  for (let i = 0; i < config.rootfs.diff_ids.length; i += 1) {
+    const diffId = config.rootfs.diff_ids[i];
+    if (diffId === undefined) throw ociConfigError(`missing rootfs.diff_ids[${i}]`);
+    parseSha256Digest(diffId, (message) => ociConfigError(`invalid rootfs.diff_ids[${i}]: ${message}`));
+  }
+  for (let i = 0; i < manifest.layers.length; i += 1) {
+    const layer = manifest.layers[i];
+    const diffId = config.rootfs.diff_ids[i];
+    if (layer === undefined || diffId === undefined) {
+      throw ociConfigError(`missing layer ${i} descriptor or diff_id`);
+    }
+    const blob = await reader.readBlob(layer, MAX_OCI_BLOB_BYTES, `layer ${i}`);
+    try {
+      image.applyOciLayer(layer.mediaType, blob, diffId);
+    } catch (error) {
+      const message = errorText(error);
+      const prefix = "invalid OCI layer: ";
+      if (message.startsWith(prefix)) {
+        throw new DinoeControlError(`${prefix}layer ${i}: ${message.slice(prefix.length)}`);
+      }
+      throw error;
+    }
+  }
+}
+
 async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
+  if (options.rootfs !== undefined && options.ociLayout !== undefined) {
+    throw new DinoeControlError("options rootfs and ociLayout are mutually exclusive");
+  }
+  if (options.ociRef !== undefined && options.ociLayout === undefined) {
+    throw new DinoeControlError("ociRef requires ociLayout");
+  }
+  if (options.ociLayout !== undefined && typeof options.ociLayout !== "string") {
+    throw new DinoeControlError("ociLayout must be a string");
+  }
+  if (options.ociRef !== undefined && typeof options.ociRef !== "string") {
+    throw new DinoeControlError("ociRef must be a string");
+  }
   const tree = options.rootfs !== undefined ? await collectRootfs(options.rootfs) : undefined;
   const image = await FilesystemImage.create();
   try {
@@ -515,6 +1057,9 @@ async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
       for (const dir of tree.dirs) image.addDir(dir);
       for (const file of tree.files) image.addFile(file.path, file.data);
       for (const link of tree.symlinks) image.addSymlink(link.path, link.target);
+    }
+    if (options.ociLayout !== undefined) {
+      await applyOciLayout(options.ociLayout, options.ociRef, image);
     }
     for (const dir of options.dirs ?? []) image.addDir(dir);
     for (const [path, data] of Object.entries(options.files ?? {})) {

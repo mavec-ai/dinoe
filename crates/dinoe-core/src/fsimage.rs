@@ -187,6 +187,94 @@ impl FilesystemImage {
             .map_err(|err| fs_error(&new_path, err))
     }
 
+    /// Create or replace a hard link at `new_path` to the non-directory at
+    /// `existing`, applying `meta` to the shared inode and recursively
+    /// replacing an existing destination (including a directory). Missing
+    /// destination parents are created with default directory metadata;
+    /// existing parent metadata is preserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for invalid metadata/paths, a
+    /// missing/directory source, or a non-directory parent.
+    pub fn add_hard_link_with_meta(
+        &mut self,
+        existing: &str,
+        new_path: &str,
+        meta: NodeMeta,
+    ) -> Result<(), Error> {
+        let existing = normalize_guest_path(existing)?;
+        let new_path = normalize_guest_path(new_path)?;
+        if existing == "/" || new_path == "/" {
+            return Err(Error::Filesystem(
+                "cannot hard-link the root directory".to_string(),
+            ));
+        }
+        validate_api_meta(&new_path, &meta)?;
+        self.fs
+            .add_hard_link_with_meta(&existing, &new_path, meta)
+            .map_err(|err| fs_error(&new_path, err))
+    }
+
+    /// Look up the exact entry kind at `path` without following a final
+    /// symlink or traversing symlink parents. Returns `None` when missing or
+    /// when a parent component is not a directory.
+    #[must_use]
+    pub fn entry_kind(&self, path: &str) -> Option<FileKind> {
+        if path.is_empty() || path.contains('\0') || path.len() > PATH_MAX {
+            return None;
+        }
+        let normalized = MemFs::normalize("/", path);
+        if normalized.len() > PATH_MAX {
+            return None;
+        }
+        self.fs.kind_direct(&normalized)
+    }
+
+    /// Recursively remove the entry at `path` (including a directory subtree)
+    /// without updating parent metadata. Returns `false` when the path is
+    /// already absent. Symlink parents are rejected rather than followed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for an invalid path, `/`, or a
+    /// non-directory/symlink parent component.
+    pub fn remove_path(&mut self, path: &str) -> Result<bool, Error> {
+        let path = normalize_guest_path(path)?;
+        self.fs
+            .remove_path_structural(&path)
+            .map_err(|err| fs_error(&path, err))
+    }
+
+    /// Remove every child of the existing directory at `path` without
+    /// changing its metadata (opaque whiteout). Missing paths are a no-op.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for an invalid path or an existing
+    /// non-directory/symlink component.
+    pub fn clear_dir(&mut self, path: &str) -> Result<usize, Error> {
+        let path = normalize_guest_path(path)?;
+        self.fs
+            .clear_dir_structural(&path)
+            .map_err(|err| fs_error(&path, err))
+    }
+
+    /// Replace the metadata of an existing inode (following no symlinks and
+    /// preserving hard-link sharing) without touching parents or siblings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for an invalid metadata value or a
+    /// missing/non-directory path component.
+    pub fn set_metadata(&mut self, path: &str, meta: NodeMeta) -> Result<(), Error> {
+        let path = normalize_guest_path(path)?;
+        validate_api_meta(&path, &meta)?;
+        self.fs
+            .set_meta(&path, meta)
+            .map_err(|err| fs_error(&path, err))
+    }
+
     /// Read a regular file, expanding symlinks and resolving relative paths
     /// against the guest root. Returns `None` when missing or not a regular file.
     #[must_use]

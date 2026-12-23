@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2 and M3a implemented and verified (0.6.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the authoritative M3a addendum and remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a and M3b implemented and verified (0.7.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, and §14 the authoritative M3b addendum and remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -367,10 +367,16 @@ Ordered after M0, each as its own design + plan:
      mode/uid/gid/atime/mtime/ctime + `linkat`, `chmod`/`chown`/`utimensat`/`fchmodat2`,
      creation modes + `umask`, real inode numbers/link counts, `DINOEFS` v2 with v1 decode,
      snapshot v6. Verified with the metadata/hardlink guest fixture across CLI/store/MCP/SDK.
-   - **M3b — Capabilities & images (next):** OCI local image import/flatten into overlay
-     MemFs, DAC permission/credential/setuid enforcement, network policy + sockets (WASM
-     host-mediated; no raw host passthrough), shared/write-back mappings, timers, `/proc`
-     and device nodes; each remaining slice gets its own design/plan.
+   - **M3b — Local OCI image layout import (done; see §14):** bounded local OCI layout
+     selection/validation for `linux/arm64`, descriptor size/SHA-256 and layer DiffID
+     verification, tar/gzip/zstd layers, whiteouts, metadata/symlinks/hard links, CLI
+     `create --oci [--oci-ref]`, WASM ABI v3 `FilesystemImage.applyOciLayer` and
+     `LocalSandboxStore` OCI parity. Verified with synthetic layouts, CLI↔SDK byte-identical
+     images and an Alpine 3.22 `docker save` OCI layout smoke.
+   - **M3 — remaining capabilities (next):** DAC permission/credential/setuid enforcement,
+     registry/network pull and policy + sockets (WASM host-mediated; no raw host passthrough),
+     shared/write-back mappings, deterministic timers, `/proc` and device nodes; each
+     remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -1098,3 +1104,163 @@ hard links so that OCI layer import (M3b) can preserve layer attributes rather t
   including `ln`/`chmod`/`ls -li`/`stat` inode/link-count/mode output (plus earlier musl
   pthread/eventfd/epoll/BusyBox regression battery). CI runs fmt/clippy/tests/WASM/CLI/SDK
   gates on pushed `main`.
+
+## 14. M3b addendum — local OCI image layout import (implemented, 0.7.0)
+
+M3b is the local-image slice of the M3 "Capabilities & images" item in §8. Research,
+candidate-slice comparison, verified OCI/tar facts and final scope decisions are in
+`docs/research/2026-12-24-m3b-oci-local-import.md`; the implementation plan is
+`docs/superpowers/plans/2026-12-24-dinoe-m3b-oci-local-import.md`. M3b imports a local OCI
+image layout into a flattened `DINOEFS` v2 filesystem image; it performs no registry or
+network access and does not apply OCI runtime configuration.
+
+### 14.1 Delivered
+
+- **`dinoe-oci` crate (`#![forbid(unsafe_code)]`)** — shared clean-room layer engine plus
+  host layout reader:
+  - `model`: strict OCI JSON envelope models for `oci-layout`, image index, image manifest
+    and image config (`architecture`, `os`, `rootfs`, `diff_ids`), known optional
+    descriptor/index/manifest annotations and platform fields, digest grammar
+    (`sha256:<64 lowercase hex>` only), media-type constants, `linux`/`arm64` (variant absent
+    or `v8`) platform matching and SHA-256 helpers. Unknown JSON fields are tolerated as
+    required by OCI; malformed JSON, wrong field types and missing required fields reject
+    clearly.
+  - `layout` (enabled by the default `layout` feature; the workspace dependency defaults it
+    off, the CLI enables it, and WASM compiles only `model`/`layer`): bounded local
+    filesystem reader (`oci-layout` must be `1.0.0`, `index.json` schemaVersion 2),
+    regular-file/real-directory checks with symlinks/other entries rejected, bounded
+    `take(max+1)` reads, strict `blobs/sha256/<digest>` path reconstruction from validated
+    digests, exact descriptor size and blob SHA-256 verification, nested-image-index
+    traversal in array order with depth/descriptor/JSON-byte bounds, unknown media types
+    skipped while scanning (OCI `MUST NOT error`), `org.opencontainers.image.ref.name`
+    annotation or descriptor-digest selection (`--oci-ref`/`ociRef`), first compatible
+    manifest selection, config `architecture == "arm64"`, `os == "linux"`,
+    `rootfs.type == "layers"`, matching ordered DiffIDs, all six OCI tar/tar+gzip/tar+zstd
+    layer media types (including deprecated nondistributable variants), and base-to-top
+    atomic layer application.
+  - `layer`: bounded decompression (raw tar, multi-member gzip via pure-Rust `flate2`
+    backend, concatenated standard zstd frames via `ruzstd` with a 32 MiB maximum window and
+    skippable frames rejected), uncompressed SHA-256 DiffID check, strict 512-byte-aligned
+    tar structure with zero end-of-archive blocks and non-zero trailing bytes rejected,
+    bounded `tar` parsing (default features off) with GNU longname/longlink and PAX
+    `path`/`linkpath`/`size`/`uid`/`gid` support, PAX `mtime` parsed and floored to integer
+    seconds, PAX xattrs ignored, PAX `GNU.sparse.*` and global PAX headers rejected,
+    path/type/metadata/link/size validation, duplicate normalized paths rejected, and
+    explicit rejection of device/block/FIFO/socket/continuous/GNU-sparse/unknown entry types.
+    Layer application is atomic (`clone + apply + validate(limits) + swap`).
+- **OCI changeset semantics** — pass 1 validates all entries and collects whiteouts/additions;
+  pass 2 applies whiteouts before additions regardless of tar order. Explicit `.wh.<name>`
+  removes lower-layer paths recursively and idempotently; `.wh..wh..opq` clears existing
+  directory children (including root) while preserving directory metadata; markers never
+  materialize and are validated as empty regular files with valid headers/paths; `.wh.`
+  (empty target), `.`/`..` marker targets and invalid/nested marker names are rejected;
+  whiteouts never hide same-layer additions.
+  Missing lower paths or paths under a lower regular-file ancestor are no-ops (allowing a
+  layer to replace a lower file with a directory plus whiteouts); symlink ancestors are
+  rejected, never followed.
+  Directory-over-directory replaces attributes while keeping children; all other existing
+  paths are removed recursively then recreated. Regular files, verbatim symlinks and
+  non-directory hard links preserve mode/uid/gid and integer-second mtime (`atime = ctime =
+  mtime`); hard-link entry metadata applies to the shared inode; hard-link targets may be in
+  lower layers or earlier in the same layer and must be existing non-directories; missing
+  parents are created with deterministic default directory metadata; symlinked parent
+  traversal is rejected, never followed.
+- **Core structural image APIs (`dinoe-core`/`dinoe-kernel`)** — `FilesystemImage` gains
+  `entry_kind` (no-follow direct lookup), `remove_path` (recursive, idempotent, preserves
+  parent metadata), `clear_dir` (opaque whiteout helper, preserves directory metadata),
+  `set_metadata`, and `add_hard_link_with_meta` (recursive destination replacement, shared
+  inode metadata, structural parent creation). Builder add/remove mutations now preserve
+  existing parent/sibling directory metadata while still maintaining directory link counts;
+  guest syscall mutations keep their Linux mtime/ctime behavior. Existing `DINOEFS` v2
+  encoding/decoding, canonical ordering and limits are unchanged.
+- **CLI** — `dinoe create <name> --oci <DIR> [--oci-ref <REF>]`; `--oci` conflicts with
+  `--rootfs`; `--oci-ref` requires `--oci`; `--file`/`--dir`/`--symlink` extras apply after
+  imported layers in the usual order. Store layout/manifest format remain unchanged; MCP
+  remains host-path free and does not expose OCI layout tools.
+- **WASM ABI v3 and TypeScript parity** — new export
+  `dinoe_fsimage_apply_oci_layer(handle, media_type_ptr, media_type_len, blob_ptr, blob_len,
+  diff_id_ptr, diff_id_len) -> i32` using the shared `dinoe-oci` layer engine and default
+  limits, with errors in the existing image error slot. Browser-safe
+  `FilesystemImage.applyOciLayer(mediaType, blob, diffId)` wraps it. `CreateOptions` and
+  `LocalSandboxStore.create` gain `ociLayout`/`ociRef` (mutually exclusive with `rootfs`;
+  `ociRef` requires `ociLayout`) with a bounded Node `fs` layout reader mirroring Rust
+  validation/selection and applying layers through WASM. The main SDK entry stays free of
+  Node imports; the WASM module remains zero-import.
+- **Compatibility/versioning** — workspace and SDK version `0.7.0`; `DINOEFS` v2 (v1 still
+  decodes), snapshot v6 and manifest format 1 unchanged; WASM ABI bumps `2 -> 3` with all
+  existing symbols preserved.
+
+### 14.2 M3b deviations and explicit limits
+
+- **Local filesystem only:** no registry/distribution protocol, authentication, network
+  fetch, layer deduplication/cache or pushing; missing blobs are not fetched externally.
+- **Filesystem image only:** OCI runtime config fields (`Entrypoint`, `Cmd`, `Env`,
+  `WorkingDir`, `User`, `Volumes`, `StopSignal`, labels, history) are not persisted or
+  applied; `exec` still requires explicit guest program/args/env and guest credentials remain
+  uid/gid 1000. Runtime config JSON is tolerated/ignored except the required
+  architecture/os/rootfs/DiffID envelope.
+- **Resource bounds:** `MAX_OCI_JSON_BYTES = 4 MiB`, `MAX_OCI_BLOB_BYTES = 64 MiB`,
+  `MAX_OCI_LAYER_BYTES = 64 MiB` (decompressed tar), `MAX_OCI_TAR_ENTRIES = 65_536`,
+  `MAX_OCI_INDEX_DEPTH = 8`, `MAX_OCI_DESCRIPTORS = 4_096`,
+  `MAX_OCI_INDEX_TOTAL_BYTES = 64 MiB` cumulative JSON metadata and
+  `MAX_ZSTD_WINDOW_BYTES = 32 MiB`, plus per-layer `FilesystemImage::validate(limits)`. A
+  real image whose single decompressed layer exceeds 64 MiB (for example `python:3.11-slim`,
+  ~103 MiB base layer) is rejected by design; small images such as Alpine fit Dinoe's default
+  16 MiB filesystem limit.
+- **Tar/layer features not modeled:** xattrs/ACLs/SELinux/OS-specific PAX extensions are
+  ignored; PAX subsecond mtime is floored to seconds; tar header mtime must fit `i64`
+  non-negative seconds and mode must be within `07777`, uid/gid within `u32`; global PAX
+  headers, PAX/GNU sparse forms, device/block/FIFO/socket/continuous/unknown entry types and
+  non-UTF-8 paths/symlink targets are rejected; paths must be relative, NUL-free, `..`-free,
+  canonicalized lexically with `.`/empty segments dropped and within `PATH_MAX`; symlink
+  targets are verbatim UTF-8 (absolute/`..` allowed) within `PATH_MAX`; hard-link targets
+  are layer-relative paths to existing non-directories. Zstd skippable frames are rejected
+  clearly; only standard frames are decoded. Gzip trailing garbage is rejected by the
+  decoder. Empty/invalid tar structure (less than two zero blocks, non-512-byte alignment,
+  non-zero trailing bytes) is rejected.
+- **Baseline image deviation:** layers are applied on Dinoe's standard empty image (root
+  plus `/tmp` with default metadata, not a strictly empty directory). A layer root opaque
+  whiteout or `.wh.tmp` removes `/tmp`; otherwise `/tmp` remains; root directory default
+  metadata is Dinoe's unless a layer includes a root directory (`./`) entry.
+- **Selection deviations:** only `sha256` digests are supported (other algorithms rejected);
+  descriptor size/SHA-256 are verified before use; nested indexes are traversed in array
+  order and the first `linux`/`arm64` (variant absent/`v8`) manifest wins; unknown media-type
+  descriptors are skipped during scanning but unsupported layer/config media types reject at
+  use; a reference matches only top-level `index.json` annotations or descriptor digests;
+  annotations on nested indexes are not used for ref matching. Rust `serde_json` rejects
+  floating/exponent tokens for integer fields while JS `JSON.parse` collapses them to
+  numbers (integer-valued `2.0` can be accepted in TS), and TS rejects integer literals above
+  `2^53-1` as layout errors while Rust accepts `u64` and rejects them at blob-size bounds;
+  all oversized descriptors are still rejected before processing in both paths.
+- **DAC/credentials:** M3a metadata remains stored/reported/persisted, not enforced. OCI
+  import preserves file metadata for future DAC work; `User`/setuid semantics are not applied;
+  device nodes and `/proc` remain out of scope.
+- **Format/version:** snapshot v6, `DINOEFS` v2 and manifest format 1 unchanged; WASM ABI 3;
+  version `0.7.0`.
+
+### 14.3 Verification
+
+- Local gates at M3b: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+  -- -D warnings`; `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D
+  warnings`; `cargo test --workspace` (**210 tests**: 4 ABI, 10 memory, 12 ELF, 28 CPU,
+  57 kernel, 49 core including 2 structural-image tests, 19 CLI including 2 OCI tests,
+  7 control, 10 MCP, 14 `dinoe-oci` (10 layer + 4 layout)); WASM release build
+  (**960,060 bytes**, zero imports, ABI version 3); SDK embed, `bun run typecheck`,
+  `bun test` (**25 tests**: 18 engine SDK including `applyOciLayer` + 7 control-plane
+  including OCI CLI↔SDK byte-identical parity); release CLI smoke (`hello.elf`).
+- Committed `dinoe-oci` fixtures/tests cover raw/gzip/multi-member-gzip/zstd single-frame and
+  multi-frame fixtures, PAX mtime/xattrs/uid/gid/path, GNU long names/links, whiteouts/opaque
+  whiteouts/root opaque, metadata/directory replacement/symlinks/hard links/implicit parents,
+  diff_id/media/digest/size/path/traversal/type/sparse/limit/atomicity errors, nested
+  selection/refs/digests/platform/depth/descriptor bounds, layout/config validation, and
+  focused cases for `.`/`..` whiteout marker targets, oversized PAX paths, file-to-directory whiteouts,
+  zstd skippable/large-window frames, global PAX headers and trailing-slashed layout roots.
+- CLI and TS tests cover `--oci`/`--oci-ref`/extras/exec, usage conflicts, no partial store
+  state, nested index selection, digest ref selection and CLI↔SDK byte-identical
+  `fs.dinoefs`/`meta.json` for the same layout/extras.
+- Real-world smoke (not committed): local `docker save alpine:3.22` OCI layout imported with
+  default limits via `dinoe create --oci`; `/bin/busybox echo hello-from-alpine` and
+  `/bin/busybox ls -l /bin/sh` executed in the stored sandbox, reporting the imported symlink
+  target and metadata. `python:3.11-slim`'s 103 MiB base layer is rejected at the documented
+  64 MiB decompressed-layer bound. CI runs the same fmt/clippy/test/WASM/CLI/SDK gates on
+  pushed `main`.

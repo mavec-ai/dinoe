@@ -8,7 +8,8 @@
 import { WASM_BASE64 } from "./wasm.generated";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 2;
+const EXPECTED_ABI = 3;
+const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 
 /** Default engine RNG seed mirrored from `dinoe_core::DEFAULT_SEED`. */
 export const DEFAULT_SEED = 15_105_088_951_066_558_465n;
@@ -139,6 +140,15 @@ interface DinoeExports {
     pathLen: number,
     targetPtr: number,
     targetLen: number,
+  ): number;
+  dinoe_fsimage_apply_oci_layer(
+    handle: number,
+    mediaTypePtr: number,
+    mediaTypeLen: number,
+    blobPtr: number,
+    blobLen: number,
+    diffIdPtr: number,
+    diffIdLen: number,
   ): number;
   dinoe_fsimage_file_len(handle: number, pathPtr: number, pathLen: number): number;
   dinoe_fsimage_file_copy(
@@ -787,6 +797,39 @@ export class FilesystemImage {
     );
     if (code !== 0) {
       throw new DinoeError(this.#errorMessage(`filesystem addSymlink failed (code ${code})`));
+    }
+  }
+
+  /**
+   * Apply one OCI layer blob (tar, tar+gzip or tar+zstd) to this image.
+   * `diffId` is the uncompressed tar SHA-256 digest (`sha256:<64 hex>`).
+   * The layer is validated and applied atomically against default limits.
+   */
+  applyOciLayer(mediaType: string, blob: Uint8Array | ArrayBuffer, diffId: string): void {
+    const handle = this.#requireOpen();
+    const blobBytes = toBytes(blob);
+    if (blobBytes.length > MAX_OCI_BLOB_BYTES) {
+      throw new DinoeError(`layer blob exceeds ${MAX_OCI_BLOB_BYTES} bytes`);
+    }
+    const mediaTypeBytes = encoder.encode(mediaType);
+    const diffIdBytes = encoder.encode(diffId);
+    const code = this.#engine.withBytes(mediaTypeBytes, (mtPtr, mtLen) =>
+      this.#engine.withBytes(blobBytes, (blobPtr, blobLen) =>
+        this.#engine.withBytes(diffIdBytes, (diffPtr, diffLen) =>
+          this.#engine.exports.dinoe_fsimage_apply_oci_layer(
+            handle,
+            mtPtr,
+            mtLen,
+            blobPtr,
+            blobLen,
+            diffPtr,
+            diffLen,
+          ),
+        ),
+      ),
+    );
+    if (code !== 0) {
+      throw new DinoeError(this.#errorMessage(`filesystem applyOciLayer failed (code ${code})`));
     }
   }
 

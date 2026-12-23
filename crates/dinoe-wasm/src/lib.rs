@@ -30,7 +30,7 @@ use std::collections::BTreeMap;
 use dinoe_core::{FaultKind, FilesystemImage, Limits, RunStatus, Sandbox, SandboxBuilder};
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 2;
+pub const DINOE_WASM_ABI_VERSION: u32 = 3;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -166,7 +166,7 @@ pub unsafe extern "C" fn dinoe_free(ptr: *mut u8, len: u32) {
     drop(unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) });
 }
 
-/// ABI version of this module (currently 2).
+/// ABI version of this module (currently 3).
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_abi_version() -> u32 {
     DINOE_WASM_ABI_VERSION
@@ -1002,6 +1002,56 @@ pub unsafe extern "C" fn dinoe_fsimage_add_symlink(
     with_image_mut(handle, |image| {
         image
             .add_symlink(&path, &target)
+            .map_err(|err| err.to_string())
+    })
+}
+
+/// Apply one OCI filesystem layer blob to a filesystem-image handle.
+///
+/// `media_type` is one of the OCI tar/tar+gzip/tar+zstd layer media types and
+/// `diff_id` is the uncompressed tar SHA-256 digest (`sha256:<64 hex>`). The
+/// layer is validated and applied atomically against default sandbox limits.
+/// Layer/argument validation errors from the engine are stored in the handle's
+/// error slot; pointer, UTF-8, handle, phase and oversized-length checks return
+/// their negative codes before entering the handle phase without updating the slot.
+///
+/// # Safety
+///
+/// All pointer/length pairs must be readable regions of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_apply_oci_layer(
+    handle: u32,
+    media_type_ptr: *const u8,
+    media_type_len: u32,
+    blob_ptr: *const u8,
+    blob_len: u32,
+    diff_id_ptr: *const u8,
+    diff_id_len: u32,
+) -> i32 {
+    let media_type = match utf8_from_raw(media_type_ptr, media_type_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    let diff_id = match utf8_from_raw(diff_id_ptr, diff_id_len) {
+        Ok(value) => value,
+        Err(code) => return code,
+    };
+    if blob_len as usize > dinoe_oci::MAX_OCI_BLOB_BYTES {
+        return with_image_mut(handle, |_| {
+            Err(format!(
+                "layer blob exceeds {} bytes",
+                dinoe_oci::MAX_OCI_BLOB_BYTES
+            ))
+        });
+    }
+    // SAFETY: caller upholds the FFI pointer contract. Copy before mutating
+    // engine state because layer application may allocate and grow memory.
+    let blob = match unsafe { bytes_from_raw(blob_ptr, blob_len) } {
+        Ok(bytes) => bytes.to_vec(),
+        Err(code) => return code,
+    };
+    with_image_mut(handle, |image| {
+        dinoe_oci::apply_oci_layer(image, &media_type, &blob, &diff_id, &Limits::default())
             .map_err(|err| err.to_string())
     })
 }

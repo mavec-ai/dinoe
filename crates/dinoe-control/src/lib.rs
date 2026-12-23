@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use thiserror::Error;
 
-pub use hostfs::{HostTree, build_image, collect_rootfs};
+pub use hostfs::{HostTree, apply_image_extras, build_image, collect_rootfs};
 pub use store::SandboxStore;
 
 /// Maximum size of a sandbox manifest (`meta.json`).

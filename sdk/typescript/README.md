@@ -1,10 +1,10 @@
 # `@mavec/dinoe` — TypeScript SDK
 
-Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 2). The engine is
+Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 3). The engine is
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3a scope (SDK/engine 0.6.0, WASM ABI v2): AArch64 Linux ELF64 guests (static
+> M3b scope (SDK/engine 0.7.0, WASM ABI v3): AArch64 Linux ELF64 guests (static
 > `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a preloaded `PT_INTERP`, and `#!`
 > scripts), guest processes and threads via `clone`/`fork`/`execve`/`wait4`/`exit`/
 > `exit_group`, blocking pipes, `futex`, `eventfd2`, `epoll_create1`/`epoll_ctl`/
@@ -14,12 +14,14 @@ time; the same code path is tested in Bun against real AArch64 Linux ELF fixture
 > `mmap`, inode-based filesystem metadata and hard links (`stat`/`getdents64` real inode
 > numbers and link counts, `chmod`/`chown`/`utimensat`/`linkat`, `openat`/`mkdirat` mode and
 > `umask`; metadata is stored/reported/persisted, DAC enforcement is not included), plus
-> `FilesystemImage` export/preload (v2 format, v1 decode compatible) and a host-side
+> `FilesystemImage` export/preload/`applyOciLayer` (v2 format, v1 decode compatible, raw
+> tar/gzip/zstd OCI layers with whiteouts/metadata/hardlinks) and a host-side
 > `LocalSandboxStore` (`@mavec/dinoe/control`) for daemonless named sandboxes sharing the
-> CLI store format (create/exec/snap/fork/snapshots/ls/rm). The CLI also ships a dual-era MCP
-> stdio server (`dinoe mcp`). Networking/sockets, OCI images, DAC permission enforcement and
-> guest host-filesystem access are not implemented (see the repository README and design
-> doc §13).
+> CLI store format (create/exec/snap/fork/snapshots/ls/rm) with local OCI image layout
+> import (`ociLayout`/`ociRef`, mutually exclusive with `rootfs`). The CLI also ships a
+> dual-era MCP stdio server (`dinoe mcp`). Registry/network OCI pull, OCI runtime config
+> application, networking/sockets, DAC permission enforcement and guest host-filesystem
+> access are not implemented (see the repository README and design doc §14).
 
 ## Build and test
 
@@ -113,6 +115,15 @@ const loaded = await FilesystemImage.fromBytes(bytes);
 const motd = loaded.readFile("/etc/link"); // Uint8Array | undefined
 loaded.close();
 
+// Apply an OCI layer blob directly (browser-safe shared layer engine):
+const withLayer = await FilesystemImage.create();
+withLayer.applyOciLayer(
+  "application/vnd.oci.image.layer.v1.tar+gzip", // or tar/tar+zstd (incl. nondistributable)
+  gzipLayerBytes,
+  "sha256:<uncompressed-tar-diff_id>",
+);
+withLayer.close();
+
 const sandbox = await Sandbox.builder()
   .program(hello)
   .filesystemImage(bytes)
@@ -144,6 +155,15 @@ await store.fork("dev", "copy", { snapshot: "clean" });
 await store.snapshots("dev");          // ["clean"]
 await store.ls();                      // [{ name, seed: "7", snapshots: ["clean"] }]
 await store.rm("copy");
+
+// Or create from a local OCI image layout (linux/arm64; filesystem layers only):
+await store.create("oci", {
+  ociLayout: "./image-layout",         // local oci-layout/index.json/blobs layout
+  ociRef: "3.11-slim",                 // optional ref annotation or descriptor digest
+  files: { "/etc/motd": "hi\n" },     // extras apply after imported layers
+  dirs: ["/var/empty"],
+  symlinks: { "/etc/alias": "motd" },
+});
 ```
 
 `LocalSandboxStore` persists guest filesystem writes after every terminal guest outcome
@@ -170,18 +190,20 @@ repository design §12. Host filesystem access lives only in this control module
 The main `@mavec/dinoe` entry uses only `WebAssembly`, `atob`, `Uint8Array`, `TextEncoder`,
 and `TextDecoder` (no Node filesystem or process APIs). The generated engine is embedded as
 base64, so no bundler-specific wasm loader is required. `@mavec/dinoe/control` is a separate
-Bun/Node export using `node:fs/promises` and `node:path`; it never runs in a browser. The
-build script, tests, and examples use Bun.
+Bun/Node export using `node:fs/promises`, `node:path` and `node:crypto` (SHA-256); it never
+runs in a browser. The build script, tests, and examples use Bun.
 
 ## Engine ABI
 
-The SDK targets `DINOE_WASM_ABI_VERSION = 2`. The raw exports in `crates/dinoe-wasm` are
+The SDK targets `DINOE_WASM_ABI_VERSION = 3`. The raw exports in `crates/dinoe-wasm` are
 documented at the top of `crates/dinoe-wasm/src/lib.rs`; the TS wrapper is the supported
 interface. Handle lifecycle: `create()`/`FilesystemImage.create()` allocate handles;
 `close()` is idempotent; using a closed sandbox/image throws `DinoeError`. `replaceStdin`,
-`fork`, and `filesystemImage` after close also throw. ABI v2 adds filesystem-image handles,
+`fork`, and `filesystemImage` after close also throw. ABI v2 added filesystem-image handles,
 sandbox filesystem set/export, `programName`/`env`/`seed`/`maxOutputBytes` builder controls,
-and filesystem-image validation; all existing symbols remain.
+and filesystem-image validation; ABI v3 adds
+`dinoe_fsimage_apply_oci_layer` (used by `FilesystemImage.applyOciLayer`), with all existing
+symbols preserved and zero imports.
 
 ## Limits
 
@@ -193,6 +215,12 @@ buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), and 
 steps per `run()` call. `FilesystemImage` blobs are capped at 64 MiB and validated with the
 same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
 regular-file-only entries, a 256-level depth cap, and 4096-byte guest path/target lengths.
+OCI `applyOciLayer` bounds blobs at 64 MiB and decompressed tars at 64 MiB with a 32 MiB
+zstd window; layout import bounds JSON documents to 4 MiB, nested indexes to depth 8,
+index descriptors to 4,096, cumulative JSON metadata to 64 MiB, and validates each layer
+against the default filesystem limits. OCI import is local-layout/filesystem-only (no
+registry pull, runtime config, xattrs or DAC enforcement; `/tmp` baseline and other
+deviations are documented in repository README and design doc §14).
 SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
 model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB. `seed` accepts `bigint`, safe integer
 `number`, or decimal/`0x` string within u64. The MCP server CLI (`dinoe mcp`) supports
