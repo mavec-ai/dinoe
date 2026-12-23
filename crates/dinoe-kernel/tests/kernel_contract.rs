@@ -76,6 +76,32 @@ impl H {
         assert_eq!(self.cpu.pc(), CODE + 4, "syscall must advance PC by 4");
         self.cpu.reg(0) as i64
     }
+    /// Drive a syscall that may block on a virtual deadline until it completes.
+    fn sleep_sys(&mut self, nr: Sysno, args: [u64; 6]) -> i64 {
+        self.cpu.set_pc(CODE);
+        self.cpu.set_reg(8, nr.as_u64());
+        for (i, a) in args.iter().enumerate() {
+            self.cpu.set_reg(i, *a);
+        }
+        let pages = self.mem.page_count();
+        let outcome = self
+            .k
+            .service_syscall(1, &mut self.cpu, &mut self.mem, pages);
+        if outcome == dinoe_kernel::SyscallOutcome::Blocked {
+            while self.k.thread(1).unwrap().blocked.is_some() {
+                assert!(self.k.advance_next_deadline(), "sleep must have a deadline");
+                self.k.poll_wakeups();
+            }
+            let outcome = self
+                .k
+                .service_syscall(1, &mut self.cpu, &mut self.mem, pages);
+            assert_eq!(outcome, dinoe_kernel::SyscallOutcome::Completed);
+        } else {
+            assert_eq!(outcome, dinoe_kernel::SyscallOutcome::Completed);
+        }
+        assert_eq!(self.cpu.pc(), CODE + 4, "syscall must advance PC by 4");
+        self.cpu.reg(0) as i64
+    }
     fn cstr(&mut self, s: &str) -> u64 {
         // Rotate through 24 slots so tests that keep several path pointers
         // alive at once do not overwrite each other.
@@ -453,14 +479,15 @@ fn virtual_clock_nanosleep_and_resolution() {
         REALTIME_EPOCH_NS % 1_000_000_000
     );
 
-    // Sleep 2 s + 500 ms; remaining-time pointer gets zeroed.
+    // Sleep 2 s + 500 ms; Linux leaves the remaining-time pointer untouched on
+    // successful completion (it is only written when a signal interrupts).
     let req = SCRATCH + 0x200;
     let rem = SCRATCH + 0x220;
     h.mem.write_u64(req, 2).unwrap();
     h.mem.write_u64(req + 8, 500_000_000).unwrap();
     h.mem.write_u64(rem, 99).unwrap();
-    assert_eq!(h.sys(Sysno::Nanosleep, [req, rem, 0, 0, 0, 0]), 0);
-    assert_eq!(h.mem.read_u64(rem).unwrap(), 0);
+    assert_eq!(h.sleep_sys(Sysno::Nanosleep, [req, rem, 0, 0, 0, 0]), 0);
+    assert_eq!(h.mem.read_u64(rem).unwrap(), 99);
     assert_eq!(h.mem.read_u64(rem + 8).unwrap(), 0);
     assert_eq!(
         h.sys(Sysno::ClockGettime, [CLOCK_MONOTONIC, ts, 0, 0, 0, 0]),
@@ -479,30 +506,31 @@ fn virtual_clock_nanosleep_and_resolution() {
     h.mem.write_u64(req + 8, 1_000_000_000).unwrap();
     assert_eq!(
         neg(Errno::Inval),
-        h.sys(Sysno::Nanosleep, [req, 0, 0, 0, 0, 0])
+        h.sleep_sys(Sysno::Nanosleep, [req, 0, 0, 0, 0, 0])
     );
     h.mem.write_u64(req, (-1i64) as u64).unwrap();
     h.mem.write_u64(req + 8, 0).unwrap();
     assert_eq!(
         neg(Errno::Inval),
-        h.sys(Sysno::Nanosleep, [req, 0, 0, 0, 0, 0])
+        h.sleep_sys(Sysno::Nanosleep, [req, 0, 0, 0, 0, 0])
     );
-    // Bad rem pointer fails before advancing the clock.
+    // An invalid rem pointer is not validated or written on a successful sleep.
     h.mem.write_u64(req, 0).unwrap();
     h.mem.write_u64(req + 8, 10).unwrap();
     assert_eq!(
-        neg(Errno::Fault),
-        h.sys(Sysno::Nanosleep, [req, 0xdead_0000, 0, 0, 0, 0])
+        h.sleep_sys(Sysno::Nanosleep, [req, 0xdead_0000, 0, 0, 0, 0]),
+        0
     );
     assert_eq!(
         h.sys(Sysno::ClockGettime, [CLOCK_MONOTONIC, ts, 0, 0, 0, 0]),
         0
     );
     assert_eq!(
-        h.mem.read_u64(ts + 8).unwrap(),
-        500_000_000,
-        "clock unchanged after EFAULT"
+        h.mem.read_u64(ts).unwrap(),
+        2,
+        "clock advanced by the 10ns sleep"
     );
+    assert_eq!(h.mem.read_u64(ts + 8).unwrap(), 500_000_010);
     // clock_getres reports 1 ns; NULL res pointer is allowed.
     assert_eq!(
         h.sys(Sysno::ClockGetres, [CLOCK_MONOTONIC, ts, 0, 0, 0, 0]),
@@ -1261,7 +1289,10 @@ fn file_backed_mmap_sendfile_limits_and_groups() {
     req[0..8].copy_from_slice(&1i64.to_le_bytes());
     h.mem.write(SCRATCH + 0x100, &req).unwrap();
     let req_addr = SCRATCH + 0x100;
-    assert_eq!(h.sys(Sysno::ClockNanosleep, [1, 0, req_addr, 0, 0, 0]), 0);
+    assert_eq!(
+        h.sleep_sys(Sysno::ClockNanosleep, [1, 0, req_addr, 0, 0, 0]),
+        0
+    );
     // A second call with an absolute monotonic deadline in the past returns immediately.
     let mut abs_req = [0u8; 16];
     abs_req[0..8].copy_from_slice(&0i64.to_le_bytes());
@@ -1330,7 +1361,7 @@ fn sleep_seconds(h: &mut H, seconds: u64) {
     req[0..8].copy_from_slice(&(seconds as i64).to_le_bytes());
     h.mem.write(T_DATA, &req).unwrap();
     assert_eq!(
-        h.sys(Sysno::ClockNanosleep, [CLOCK_MONOTONIC, 0, T_DATA, 0, 0, 0],),
+        h.sleep_sys(Sysno::ClockNanosleep, [CLOCK_MONOTONIC, 0, T_DATA, 0, 0, 0],),
         0
     );
 }

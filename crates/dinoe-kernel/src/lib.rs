@@ -23,6 +23,8 @@ mod sys_futex;
 mod sys_poll;
 mod sys_process;
 mod sys_signal;
+mod sys_timer;
+pub mod timer;
 pub mod vfs;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -40,6 +42,7 @@ use crate::pipe::Pipe;
 use crate::process::{
     FutexKey, NSIG, Process, SIG_IGN, Thread, clear_ignored_bits, default_ignored, ignored_mask,
 };
+use crate::timer::TimerFd;
 use crate::vfs::MemFs;
 pub use process::{
     BlockReason, CloneOutcome, ExecRequest, ExitStatus, ProcessStatus, SignalAction,
@@ -97,6 +100,10 @@ pub struct Limits {
     pub max_eventfds: usize,
     /// Maximum number of live epoll instances.
     pub max_epolls: usize,
+    /// Maximum number of live timerfd objects.
+    pub max_timerfds: usize,
+    /// Maximum number of POSIX timers per process.
+    pub max_posix_timers: usize,
 }
 
 impl Default for Limits {
@@ -112,6 +119,8 @@ impl Default for Limits {
             max_threads: 256,
             max_eventfds: 64,
             max_epolls: 64,
+            max_timerfds: 64,
+            max_posix_timers: 64,
         }
     }
 }
@@ -199,6 +208,11 @@ pub enum FdEntry {
         /// Epoll instance id in the kernel epoll table.
         id: u64,
     },
+    /// Timerfd descriptor.
+    TimerFd {
+        /// Timerfd object id in the kernel timerfd table.
+        id: u64,
+    },
 }
 
 /// Internal syscall reply used by the dispatch layer.
@@ -234,6 +248,8 @@ pub struct Kernel {
     pub(crate) next_eventfd_id: u64,
     pub(crate) epolls: BTreeMap<u64, EpollInstance>,
     pub(crate) next_epoll_id: u64,
+    pub(crate) timerfds: BTreeMap<u64, TimerFd>,
+    pub(crate) next_timerfd_id: u64,
     pub(crate) stdin: Vec<u8>,
     pub(crate) stdin_offset: u64,
     pub(crate) stdout: Vec<u8>,
@@ -280,6 +296,8 @@ impl Kernel {
             next_eventfd_id: 1,
             epolls: BTreeMap::new(),
             next_epoll_id: 1,
+            timerfds: BTreeMap::new(),
+            next_timerfd_id: 1,
             stdin,
             stdin_offset: 0,
             stdout: Vec::new(),
@@ -296,6 +314,12 @@ impl Kernel {
     #[must_use]
     pub fn exit_code(&self) -> Option<i32> {
         self.exit_code
+    }
+
+    /// Current deterministic monotonic virtual clock in nanoseconds.
+    #[must_use]
+    pub fn clock_ns(&self) -> u64 {
+        self.clock_ns
     }
 
     /// Bytes written to standard output so far.
@@ -346,6 +370,12 @@ impl Kernel {
     #[must_use]
     pub fn epolls(&self) -> &BTreeMap<u64, EpollInstance> {
         &self.epolls
+    }
+
+    /// Read-only view of the live timerfd table (used by snapshot validation).
+    #[must_use]
+    pub fn timerfds(&self) -> &BTreeMap<u64, TimerFd> {
+        &self.timerfds
     }
 
     /// Read-only view of a process/thread group, if it exists (live or zombie).
@@ -572,6 +602,16 @@ impl Kernel {
                     }
                 }
             }
+            FdEntry::TimerFd { id } => {
+                let mut remove = false;
+                if let Some(timer) = self.timerfds.get_mut(id) {
+                    timer.refs = timer.refs.saturating_sub(1);
+                    remove = timer.refs == 0;
+                }
+                if remove {
+                    self.timerfds.remove(id);
+                }
+            }
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -600,6 +640,11 @@ impl Kernel {
                     eventfd.refs = eventfd.refs.saturating_add(1);
                 }
             }
+            BlockReason::TimerFdRead { timerfd } => {
+                if let Some(timer) = self.timerfds.get_mut(timerfd) {
+                    timer.refs = timer.refs.saturating_add(1);
+                }
+            }
             BlockReason::EpollWait { epoll, .. } => {
                 if let Some(epoll) = self.epolls.get_mut(epoll) {
                     epoll.refs = epoll.refs.saturating_add(1);
@@ -608,6 +653,7 @@ impl Kernel {
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
             | BlockReason::FutexWait { .. }
+            | BlockReason::Sleep { .. }
             | BlockReason::SignalSuspend { .. } => {}
         }
     }
@@ -630,12 +676,16 @@ impl Kernel {
             BlockReason::EventFdRead { eventfd } | BlockReason::EventFdWrite { eventfd, .. } => {
                 self.release_fd_entry(&FdEntry::EventFd { id: *eventfd });
             }
+            BlockReason::TimerFdRead { timerfd } => {
+                self.release_fd_entry(&FdEntry::TimerFd { id: *timerfd });
+            }
             BlockReason::EpollWait { epoll, .. } => {
                 self.release_fd_entry(&FdEntry::Epoll { id: *epoll });
             }
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
             | BlockReason::FutexWait { .. }
+            | BlockReason::Sleep { .. }
             | BlockReason::SignalSuspend { .. } => {}
         }
     }
@@ -695,6 +745,12 @@ impl Kernel {
                 }
                 FdEntry::Epoll { id: *id }
             }
+            FdEntry::TimerFd { id } => {
+                if let Some(timer) = self.timerfds.get_mut(id) {
+                    timer.refs = timer.refs.saturating_add(1);
+                }
+                FdEntry::TimerFd { id: *id }
+            }
             other => other.clone(),
         }
     }
@@ -719,6 +775,10 @@ impl Kernel {
             if process.shared_pending != 0 {
                 process.shared_pending =
                     clear_ignored_bits(process.shared_pending, &process.actions);
+                let pending = process.shared_pending;
+                process
+                    .shared_signal_info
+                    .retain(|signal, _| pending & (1u64 << (*signal - 1)) != 0);
             }
         }
         let tids = self.tids();
@@ -738,6 +798,11 @@ impl Kernel {
             };
             if let Some(thread) = self.threads.get_mut(&tid) {
                 thread.signal.pending = cleared;
+                let pending = thread.signal.pending;
+                thread
+                    .signal
+                    .pending_info
+                    .retain(|signal, _| pending & (1u64 << (*signal - 1)) != 0);
             }
             let Some(blocked) = self.threads.get(&tid).and_then(|t| t.blocked.clone()) else {
                 continue;
@@ -758,6 +823,18 @@ impl Kernel {
                     .eventfds
                     .get(eventfd)
                     .is_some_and(|eventfd| eventfd.can_write(*value)),
+                BlockReason::TimerFdRead { timerfd } => self
+                    .timerfds
+                    .get(timerfd)
+                    .is_none_or(|timer| timer.ticks > 0),
+                BlockReason::Sleep {
+                    clock, deadline, ..
+                } => {
+                    if self.sleep_deadline_reached(tgid, tid, *clock, *deadline) {
+                        timed_out = true;
+                    }
+                    false
+                }
                 BlockReason::Poll {
                     watches, deadline, ..
                 } => {
@@ -903,7 +980,11 @@ impl Kernel {
         let ignored = action.handler == SIG_IGN
             || (action.handler == crate::process::SIG_DFL && default_ignored(sig));
         if !ignored || sig == crate::process::SIGKILL {
-            process.shared_pending |= 1u64 << (sig - 1);
+            let bit = 1u64 << (sig - 1);
+            if process.shared_pending & bit == 0 {
+                process.shared_signal_info.remove(&sig);
+            }
+            process.shared_pending |= bit;
         }
         Ok(())
     }
@@ -931,6 +1012,10 @@ impl Kernel {
             || (action.handler == crate::process::SIG_DFL && default_ignored(sig));
         if !ignored || sig == crate::process::SIGKILL {
             if let Some(thread) = self.threads.get_mut(&tid) {
+                let bit = 1u64 << (sig - 1);
+                if thread.signal.pending & bit == 0 {
+                    thread.signal.pending_info.remove(&sig);
+                }
                 thread.signal.queue(sig);
             }
         }
@@ -976,6 +1061,7 @@ impl Kernel {
         }) else {
             return false;
         };
+        self.cleanup_thread_timers(tgid, tid);
         self.clear_child_tid_word(tgid, clear, Some(mem));
         if let Some(thread) = self.threads.remove(&tid) {
             if let Some(reason) = thread.blocked {
@@ -1074,12 +1160,14 @@ impl Kernel {
     }
 
     fn finalize_process_zombie(&mut self, tgid: u64, status: ExitStatus) {
+        self.cleanup_process_timers(tgid);
         let (exit_signal, parent, entries) = {
             let Some(process) = self.processes.get_mut(&tgid) else {
                 return;
             };
             process.status = ProcessStatus::Zombie { status };
             process.shared_pending = 0;
+            process.shared_signal_info.clear();
             process.leader_exit_status = None;
             let entries: Vec<FdEntry> = process.fds.values().cloned().collect();
             process.fds.clear();
@@ -1183,6 +1271,7 @@ impl Kernel {
         for reason in &released {
             self.release_block_ref(reason);
         }
+        self.remove_posix_timers_on_exec(tgid);
         let close: Vec<u32> = {
             let Some(process) = self.processes.get_mut(&tgid) else {
                 return Err(Errno::Srch);
@@ -1208,6 +1297,10 @@ impl Kernel {
                 .actions
                 .retain(|_, action| action.handler == SIG_IGN);
             process.shared_pending = clear_ignored_bits(process.shared_pending, &process.actions);
+            let pending = process.shared_pending;
+            process
+                .shared_signal_info
+                .retain(|signal, _| pending & (1u64 << (*signal - 1)) != 0);
             process.heap_start = heap_start;
             process.heap_end = heap_start;
             process.heap_mapped_end = heap_start;
@@ -1236,6 +1329,11 @@ impl Kernel {
         };
         if let Some(thread) = self.threads.get_mut(&new_tid) {
             thread.signal.pending &= !clear_pending;
+            let pending = thread.signal.pending;
+            thread
+                .signal
+                .pending_info
+                .retain(|signal, _| pending & (1u64 << (*signal - 1)) != 0);
             thread.signal.altstack_sp = 0;
             thread.signal.altstack_flags = 2;
             thread.signal.altstack_size = 0;
@@ -1382,6 +1480,9 @@ impl Kernel {
                 Some(BlockReason::Poll { deadline, .. })
                 | Some(BlockReason::EpollWait { deadline, .. })
                 | Some(BlockReason::FutexWait { deadline, .. }) => *deadline,
+                Some(BlockReason::Sleep {
+                    clock, deadline, ..
+                }) if clock.is_wall() => Some(*deadline),
                 _ => None,
             };
             if let Some(deadline) = deadline {
@@ -1390,8 +1491,14 @@ impl Kernel {
                 }
             }
         }
+        if let Some(timer_deadline) = self.next_timer_wakeup_deadline() {
+            if next.is_none_or(|current| timer_deadline < current) {
+                next = Some(timer_deadline);
+            }
+        }
         if let Some(deadline) = next {
             self.clock_ns = deadline;
+            self.expire_wall_timers();
             true
         } else {
             false

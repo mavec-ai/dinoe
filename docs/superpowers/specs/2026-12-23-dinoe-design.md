@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b and M3c implemented and verified (0.8.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, and §15 the authoritative M3c addendum, which supersedes the earlier metadata-only DAC limits and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c and M3d implemented and verified (0.9.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum and §16 the authoritative M3d addendum, which supersedes earlier sleep/timer/DAC limits and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -378,9 +378,13 @@ Ordered after M0, each as its own design + plan:
      setfs*id`, setuid/setgid exec with transactional credential commit, configurable
      identities across core/CLI/SDK/MCP/store manifest v2, host preload mode preservation,
      snapshot v7 and WASM ABI v4.
+   - **M3d — Deterministic timers (done; see §16):** blocking signal-interruptible
+     `nanosleep`/`clock_nanosleep`, deterministic CPU clocks, `timerfd_*`, POSIX timers with
+     `SI_TIMER` siginfo/overrun/rearm, `getitimer`/`setitimer`, scheduler/CPU expiry
+     integration, snapshot v8 and timer limits.
    - **M3 — remaining capabilities (next):** registry/network pull and policy + sockets
-     (WASM host-mediated; no raw host passthrough), shared/write-back mappings, deterministic
-     timers, `/proc` and device nodes; each remaining slice gets its own design/plan.
+     (WASM host-mediated; no raw host passthrough), shared/write-back mappings, `/proc` and
+     device nodes; each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -1457,3 +1461,155 @@ Linux probe facts and final scope decisions are in
   `/etc/shadow` failed with permission denied, `/tmp` write succeeded, exec `--uid 0 --gid 0`
   overrides worked, and manifests wrote canonical format 2 identity JSON. CI runs
   fmt/clippy/tests/WASM/CLI/SDK gates on pushed `main`.
+
+
+## 16. M3d addendum — deterministic timers (implemented, 0.9.0)
+
+M3d implements the roadmap's deterministic-timer slice on top of M3c without changing the
+manifest format, filesystem image format, or WASM ABI. Research, Linux v6.12 source review and
+real AArch64 Alpine probes are recorded in
+`docs/research/2026-12-24-m3d-deterministic-timers.md`; this addendum is authoritative where it
+extends earlier clock/sleep/timer statements.
+
+### 16.1 Delivered
+
+- **ABI (`dinoe-abi`)** — 112 implemented AArch64 asm-generic syscalls (102 + 10):
+  `timerfd_create(85)`, `timerfd_settime(86)`, `timerfd_gettime(87)`, `getitimer(102)`,
+  `setitimer(103)`, `timer_create(107)`, `timer_gettime(108)`, `timer_getoverrun(109)`,
+  `timer_settime(110)`, `timer_delete(111)`. Adds
+  `CLOCK_PROCESS_CPUTIME_ID=2`, `CLOCK_THREAD_CPUTIME_ID=3`, `TIMER_ABSTIME=1` and the
+  `timerfd` flag module (`TFD_TIMER_ABSTIME`, `TFD_TIMER_CANCEL_ON_SET`, `TFD_NONBLOCK`,
+  `TFD_CLOEXEC`). `Limits` adds `max_timerfds=64` and `max_posix_timers=64`.
+- **Kernel timer/clock model (`dinoe-kernel`)** — new `timer` module with serializable
+  `TimerFd`, `PosixTimer`/`PosixNotify`, `IntervalTimer`, `TimerClock` and pure expiry/overrun
+  arithmetic. `Kernel` gains a bounded timerfd table with reference counting (descriptors,
+  epoll interests, blocked `TimerFdRead` waits) and `expire_wall_timers`;
+  `Process` gains per-process POSIX timers, `next_posix_timer_id`, real/virtual/prof interval
+  timers, deterministic `cpu_time_ns` and shared pending `SignalInfo`; `Thread` and
+  `SignalState` gain `cpu_time_ns` and thread-directed pending `SignalInfo`. One retired guest
+  instruction advances process/thread CPU time by exactly 1 ns; wall time advances only
+  through scheduler/deadline jumps. Wall timers expire in deterministic timerfd-id/pid/timer-id
+  order; CPU timers expire during `account_guest_instruction`.
+- **Blocking sleeps and scheduler** — `nanosleep`/`clock_nanosleep` now block with
+  `BlockReason::Sleep { clock, deadline, remaining_ptr, write_remaining }`; caught signals
+  interrupt with `-EINTR` and write remaining time (invalid pointer on a required write yields
+  `-EFAULT`), successful/zero-duration sleeps leave `rem` untouched, and `TIMER_ABSTIME`/
+  NULL pointers ignore it. Unknown flag bits except `TIMER_ABSTIME` are ignored like the
+  Linux kernel. `advance_next_deadline` considers blocked poll/epoll/futex/sleep deadlines,
+  observed timerfd expiries (blocked read, `ppoll` watch, epoll interest), and wall
+  POSIX/interval timers that can queue a non-ignored signal; non-wake-capable timers do not
+  spin the scheduler. `clock_gettime`/`clock_getres` support clocks 0/1/2/3/7 with 1 ns
+  resolution. Core `run_steps` accounts one CPU nanosecond per retired instruction.
+- **`timerfd`** — supported clocks `REALTIME`/`MONOTONIC`/`BOOTTIME` (alarm clocks `EPERM`,
+  others `EINVAL`), strict `TFD_CLOEXEC|TFD_NONBLOCK` flags, Linux validation ordering
+  (`new` `EFAULT` → flags/timespec `EINVAL` → fd `EBADF`/`EINVAL`), `settime` old-pointer
+  write after reprogramming (`EFAULT` leaves new state applied), disarm retaining interval,
+  absolute-zero disarm, absolute-past immediate expiry, optimistic periodic tick accumulation
+  for missed expirations, 8-byte tick `read`/scattered `readv` (short length `EINVAL`, empty
+  nonblock `EAGAIN`, blocking `TimerFdRead`), `write`/`writev` `EINVAL`, noop `lseek` 0,
+  synthetic `S_IFREG|0600` `fstat`, shared `O_NONBLOCK` through `fcntl`/dup/fork, and
+  `POLLIN`/`EPOLLIN` readiness only while ticks are unread. `TFD_TIMER_CANCEL_ON_SET` is
+  accepted no-op (no clock setters); `TFD_IOC_SET_TICKS` remains `ENOTTY`.
+- **POSIX timers** — per-process IDs starting at 0, advancing modulo `INT_MAX`; not inherited
+  by fork (child counter starts at 0) and deleted by exec while the counter continues;
+  exact Linux error ordering/ID consumption including alarm-clock ID write followed by
+  `EPERM`; `sigevent` `SIGNAL`/`NONE`/`THREAD` (raw process signal)/`THREAD_ID` validation
+  with signo `1..=64` and same-process target tid; `timer_settime` validation order, ignored
+  unknown flag bits, disarm clearing interval, absolute-past immediate firing, bad-old-pointer
+  `EFAULT` after applying new setting; `timer_gettime` states for armed/pending/ignored/NONE;
+  per-timer pending signal metadata, missed-period overrun formula, rearm on dequeue and
+  `INT_MAX` clamp; `timer_delete` with pending signal left deliverable; target thread exit
+  stops its timers; CPU-clock timers bind to the creating thread; `signal_is_ignored` stops
+  queueing for ignored dispositions and `rt_sigaction` ignore flushes pending bits/timers.
+  Signal frames now populate `si_code=SI_TIMER (-2)`, `si_timerid`, `si_overrun` and
+  `si_value` for POSIX timer signals and `si_code=SI_KERNEL (128)` for interval timers.
+- **Interval timers** — `getitimer`/`setitimer` validation order and null-new disarm, old
+  pointer written after update, microsecond `itimerval` conversion, `ITIMER_REAL` periodic
+  pending/rearm with `SIGALRM`, `ITIMER_VIRTUAL`/`ITIMER_PROF` deterministic process-CPU
+  expiry with `SIGVTALRM`/`SIGPROF`, ignored-signal stop, and fork non-inheritance/exec
+  preservation. `alarm(2)` remains a libc `setitimer` wrapper (no asm-generic syscall).
+- **Persistence/format** — `DINOESNP` bumps to **version 8**, serializing timerfd objects/
+  refs, POSIX/interval timers, CPU counters, pending `SignalInfo` and blocked sleeps/timerfd
+  waits. Restore validates timer limits/clocks/target threads/pending-signal relationships/
+  reference counts, signal metadata, blocked states and existing invariants; v7 and earlier are
+  rejected. `DINOEFS` v2, manifest format 2, WASM ABI 4 (no new exports; TS `DEFAULT_LIMITS`
+  mirrors the two timer limits), store layout and CLI verbs are unchanged.
+- **Fixtures/tests/SDK** — committed freestanding `guest/programs/timer.c` +
+  `guest/fixtures/timer.elf` (default timerfd/POSIX/itimer/sleep/fork suite, `exec` mode,
+  `cpu` mode); kernel `timer_contract` (24 tests + timer/validation unit tests), core
+  `timer_contract` end-to-end/snapshot/fork/determinism tests plus blocked/pending-state and
+  dead-target rearm snapshot capture unit tests, and a WASM/TS SDK `timer.elf` default+exec
+  test.
+
+### 16.2 Deviations and limits
+
+- **Fundamental virtual-time model:** wall clocks/timers advance only when all tasks block
+  and the scheduler jumps to the earliest wake-capable deadline (or when arming an already-due
+  absolute deadline); wall timers do not fire during a guest busy-loop. CPU time is exactly
+  1 ns per retired guest instruction, with no user/system split, host sampling, tick
+  quantization or Linux CPU-timer `+1` tick arming offset; `ITIMER_VIRTUAL` and `ITIMER_PROF`
+  both use process CPU time.
+- **Clock IDs:** clocks 0/1/2/3/7 are supported by `clock_gettime`/`clock_getres`/
+  `clock_nanosleep` (1 ns resolution). `timer_create` returns `EOPNOTSUPP` for raw/coarse
+  clocks 4/5/6, `EPERM` for alarm clocks 8/9 (simplified root capabilities omit
+  `CAP_WAKE_ALARM`), and `EINVAL` for TAI 11/other IDs; `timerfd_create` supports 0/1/7,
+  returns `EPERM` for 8/9 and `EINVAL` otherwise. `CLOCK_TAI`, raw/coarse and alarm clock
+  behavior are not modeled.
+- **Numeric bounds/quirks:** timespec/timeval durations must fit `u64` nanoseconds (overflow
+  returns `EINVAL`; Linux clamps to `KTIME_MAX`); periodic arithmetic saturates at `u64`
+  limits. Disarmed `SIGEV_NONE` timers report strict zero remaining/interval (avoiding Linux's
+  stale hrtimer expiry quirk). `timer_settime`/`clock_nanosleep` ignore extra flag bits (like
+  the verified Linux kernel; man pages stricter); `timerfd` flags are strict.
+- **Signal model:** standard signals coalesce with no queued realtime payloads; `siginfo_t`
+  carries timer fields but not sender pid/uid or fault `si_addr`. At most one signal is
+  pending per timer; multiple timers with the same pending signal yield one handler delivery
+  while all matching timers finalize/rearm and record overrun. `SIGEV_THREAD` is raw
+  process-signal delivery (no libc helper thread creation); `SIGEV_THREAD_ID` requires a live
+  same-process target and its timers stop on target thread exit. A pending timer signal whose
+  disposition becomes `SIG_IGN` is flushed and periodic timers rearm past now; ignored timers
+  stop at expiry (interval retained for interval timers). `SA_RESTART` remains unhonored.
+- **Sleeps/timers:** `nanosleep`/`clock_nanosleep` block/yield/snapshot and follow Linux
+  remaining-pointer rules (`EINTR` writes remaining, invalid pointer then `EFAULT`, success and
+  `TIMER_ABSTIME` ignore it). Process-CPU sleep advances as siblings run; a thread sleeping on
+  its own thread CPU clock cannot self-advance. Non-wake-capable timers do not keep an
+  all-blocked scheduler alive, so such states become deterministic `Deadlock`. Blocked
+  `TimerFdRead` retries by descriptor number like other blocked syscalls. `TFD_TIMER_CANCEL_ON_SET`
+  never cancels (no clock setters); `TFD_IOC_SET_TICKS`, `signalfd`, `pselect6`/`select`
+  remain absent. Limits are 64 timerfds system-wide and 64 POSIX timers per process.
+- **Compatibility/versioning:** workspace/SDK version `0.9.0`; snapshot v8 rejects v7 and
+  earlier; WASM ABI 4 unchanged; `DINOEFS` v2 and manifest format 2 unchanged; 112 syscalls.
+
+### 16.3 Verification
+
+- Local gates: `cargo fmt --all --check`; native and wasm32 `cargo clippy ... -- -D warnings`
+  clean; `cargo test --workspace` **281 tests pass** (4 ABI, 10 memory, 12 ELF, 28 CPU,
+  107 kernel including 24 timer/deterministic-clock contract + 16 unit, 66 core including 7
+  timer end-to-end/snapshot/fork contract + 13 unit, 20 CLI, 8 control, 11 MCP, 14
+  `dinoe-oci`, 1 WASM ABI v4 unit); WASM release **1,111,902 bytes**, zero imports, ABI 4;
+  SDK embed, `bun run typecheck`, `bun test` **29 tests pass** (20 engine SDK including
+  `timer.elf` timerfd/posix/itimer/sleep/exec, 9 control); release CLI `0.9.0` `--version`,
+  112 syscalls.
+- Kernel timer coverage: timerfd create/clock/flags/limits, settime validation order/old
+  side effect/disarm interval/absolute past, periodic ticks/read/readv/nonblock/blocking,
+  fcntl/lseek/fstat/ioctl/write/dup/refcounts/poll/ppoll/epoll, timerfd blocking pins;
+  POSIX create IDs/order/alarm ID-write+sigevent matrix, settime/gettime/disarm/delete,
+  pending/ignored/NONE/oneshot states, overrun+siginfo+periodic rearm, delete-pending,
+  same-signal coalescing, absolute-past/zero, CPU process/thread timers, thread-target exit,
+  `SIGEV_THREAD_ID`; interval timer validation/NULL/old pointer/periodic pending/ignored/
+  CPU virtual+prof; blocking nanosleep/clock_nanosleep deadlines, EINTR rem/EFAULT, success/
+  absolute rem untouched, unknown flags, CPU sleeps sibling progress, unobserved-timer
+  deadlock; snapshot timer validation unit tests for refcounts/targets/pending signals/
+  limits/zombies.
+- Independent review fixes (regression-tested): wake-capability checks in the scheduler
+  timerfd observation predicate (`POLLIN`/armed/`EPOLLIN`/`EPOLLET`/`EPOLLONESHOT`) so
+  unwakeable periodic observers deadlock instead of looping; dead `SIGEV_THREAD_ID` wall-timer
+  rearm allowed/validated with snapshot/restore/fork fixture mode `target-rearm`; timerfd
+  relative-overflow validation before fd lookup; active-CPU-timer cache gating instruction
+  scans with snapshot validation; added fork-shared timerfd, exec timer-ID counter and
+  observer/overflow regression tests.
+- Core/SDK coverage: `timer.elf` deterministic output/zero unsupported syscalls; snapshot
+  restore/fork at initial/10/25/50/75/penultimate checkpoints and CPU-mode checkpoints;
+  captured blocked TimerFdRead/Sleep/EpollWait/Poll plus pending POSIX and ITIMER_REAL states
+  snapshot/restore/fork to identical output; exec preserves interval timers/deletes POSIX
+  timers; v8 canonical bytes/version rejection/checksum rejection; WASM/TS default+exec
+  timer fixture tests; release CLI timer fixture smoke.

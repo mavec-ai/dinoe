@@ -11,6 +11,7 @@ pub mod fcntl;
 pub mod mman;
 pub mod sysno;
 pub mod time;
+pub mod timerfd;
 
 /// Guest page size in bytes. Dinoe's user-space kernel uses 4 KiB pages.
 pub const PAGE_SIZE: usize = 4096;

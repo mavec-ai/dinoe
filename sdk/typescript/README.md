@@ -4,7 +4,12 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 4). The e
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3c scope (SDK/engine 0.8.0, WASM ABI v4): AArch64 Linux ELF64 guests (static
+> M3d scope (SDK/engine 0.9.0, WASM ABI v4): deterministic virtual timers
+> (`timerfd_create`/`timerfd_settime`/`timerfd_gettime`, POSIX
+> `timer_create`/`timer_settime`/`timer_gettime`/`timer_getoverrun`/`timer_delete`,
+> `getitimer`/`setitimer`, process/thread CPU clocks) and blocking signal-interruptible
+> `nanosleep`/`clock_nanosleep` with snapshot v8; snapshot v8 rejects v7 and earlier. AArch64
+> Linux ELF64 guests (static
 > `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a preloaded `PT_INTERP`, and `#!`
 > scripts), guest processes and threads via `clone`/`fork`/`execve`/`wait4`/`exit`/
 > `exit_group`, blocking pipes, `futex`, `eventfd2`, `epoll_create1`/`epoll_ctl`/
@@ -25,7 +30,7 @@ time; the same code path is tested in Bun against real AArch64 Linux ELF fixture
 > The CLI also ships a dual-era MCP stdio server (`dinoe mcp`). Registry/network OCI pull,
 > OCI runtime config application, networking/sockets, capability sets/user namespaces and
 > guest host-filesystem access are not implemented (see repository README and design doc
-> §15; root capabilities use the documented simplified model).
+> §16; root capabilities use the documented simplified model).
 
 ## Build and test
 
@@ -220,16 +225,21 @@ and filesystem-image validation; ABI v3 added
 `dinoe_fsimage_apply_oci_layer`; ABI v4 adds additive credential and explicit-mode exports
 (`dinoe_sandbox_set_uid`, `set_gid`, `add_group`, `add_file_with_mode`,
 `add_dir_with_mode`, `dinoe_fsimage_add_file_with_mode`, `add_dir_with_mode`), with all
-existing symbols preserved and zero imports.
+existing symbols preserved and zero imports. ABI v4 is unchanged by M3d (timers work through
+the existing engine/syscall surface; `DEFAULT_LIMITS` now also exposes `maxTimerfds: 64` and
+`maxPosixTimers: 64`). Virtual wall time advances only when all guest tasks block (or an
+already-due timer/sleep is armed); CPU clocks advance 1 ns per retired guest instruction;
+wall timers do not fire during guest busy-loops. See design §16 for the complete M3d timer
+semantics and documented deviations.
 
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §15. Defaults: 64 MiB guest pages
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §16. Defaults: 64 MiB guest pages
 across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
 4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
-buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), and 10,000,000
-steps per `run()` call. `FilesystemImage` blobs are capped at 64 MiB and validated with the
+buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), 64 timerfd
+objects, 64 POSIX timers per process, and 10,000,000 steps per `run()` call. `FilesystemImage` blobs are capped at 64 MiB and validated with the
 same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
 regular-file-only entries, a 256-level depth cap, and 4096-byte guest path/target lengths.
 OCI `applyOciLayer` bounds blobs at 64 MiB and decompressed tars at 64 MiB with a 32 MiB
@@ -237,7 +247,7 @@ zstd window; layout import bounds JSON documents to 4 MiB, nested indexes to dep
 index descriptors to 4,096, cumulative JSON metadata to 64 MiB, and validates each layer
 against the default filesystem limits. OCI import is local-layout/filesystem-only (no
 registry pull, runtime config or xattrs; layer modes/owners are enforced by M3c DAC; `/tmp`
-baseline and other deviations are documented in repository README and design doc §14/§15).
+baseline and other deviations are documented in repository README and design doc §14–§16).
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.
 SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
 model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB. `seed` accepts `bigint`, safe integer

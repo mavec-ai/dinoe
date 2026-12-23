@@ -75,14 +75,24 @@ impl Kernel {
                 act.handler == SIG_IGN || (act.handler == SIG_DFL && default_ignored(sig));
             if ignored {
                 let bit = 1u64 << (sig - 1);
+                let process_cleared = self
+                    .process(tgid)
+                    .is_some_and(|process| process.shared_pending & bit != 0);
                 if let Some(process) = self.process_mut(tgid) {
                     process.shared_pending &= !bit;
+                    process.shared_signal_info.remove(&sig);
                 }
+                let mut thread_bits = Vec::new();
                 for thread in self.threads.values_mut() {
                     if thread.tgid == tgid {
+                        if thread.signal.pending & bit != 0 {
+                            thread_bits.push(thread.tid);
+                        }
                         thread.signal.pending &= !bit;
+                        thread.signal.pending_info.remove(&sig);
                     }
                 }
+                self.flush_timers_after_signal_ignored(tgid, sig, process_cleared, &thread_bits);
             }
         }
         Ok(0)
@@ -443,15 +453,24 @@ impl Kernel {
             thread.signal.altstack_flags,
             thread.signal.altstack_size,
         );
-        // Dequeue from the private pending set first, then shared pending.
+        // Dequeue from the private pending set first, then shared pending,
+        // taking any timer metadata along with the pending bit.
         let was_private = thread.signal.pending & bin != 0;
-        if was_private {
+        let mut pending_info = if was_private {
             if let Some(thread) = self.thread_mut(tid) {
                 thread.signal.pending &= !bin;
+                thread.signal.pending_info.remove(&sig)
+            } else {
+                None
             }
         } else if let Some(process) = self.process_mut(tgid) {
             process.shared_pending &= !bin;
+            process.shared_signal_info.remove(&sig)
+        } else {
+            None
         }
+        .unwrap_or_default();
+        self.finalize_timers_on_dequeue(tgid, tid, sig, was_private, &mut pending_info);
         if sig == SIGKILL {
             self.finalize_group_exit(tgid, ExitStatus::Signaled(sig), Some(mem));
             return SignalDelivery::Terminated;
@@ -473,7 +492,17 @@ impl Kernel {
             .thread(tid)
             .is_some_and(|thread| thread.blocked.is_some());
         if was_blocked {
-            cpu.set_syscall_return(Errno::Intr.return_value());
+            let sleep_reason = self
+                .thread(tid)
+                .and_then(|thread| match thread.blocked.as_ref() {
+                    Some(reason @ BlockReason::Sleep { .. }) => Some(reason.clone()),
+                    _ => None,
+                });
+            let interrupt_errno = match sleep_reason {
+                Some(reason) => self.sleep_interrupt_errno(tgid, tid, &reason, mem),
+                None => Errno::Intr,
+            };
+            cpu.set_syscall_return(interrupt_errno.return_value());
             cpu.advance_pc_after_syscall();
         }
         let cleared_block = if let Some(thread) = self.thread_mut(tid) {
@@ -520,7 +549,12 @@ impl Kernel {
 
         let mut frame = vec![0u8; FRAME_SIZE];
         frame[0..4].copy_from_slice(&i32::from(sig).to_le_bytes());
-        frame[8..12].copy_from_slice(&0i32.to_le_bytes());
+        frame[8..12].copy_from_slice(&pending_info.code.to_le_bytes());
+        if let Some(timer_id) = pending_info.timer_id {
+            frame[16..20].copy_from_slice(&timer_id.to_le_bytes());
+            frame[20..24].copy_from_slice(&pending_info.overrun.to_le_bytes());
+            frame[24..32].copy_from_slice(&pending_info.value.to_le_bytes());
+        }
         let uc = SIGINFO_SIZE;
         frame[uc + 16..uc + 24].copy_from_slice(&alt_sp.to_le_bytes());
         frame[uc + 24..uc + 28].copy_from_slice(&alt_flags.to_le_bytes());

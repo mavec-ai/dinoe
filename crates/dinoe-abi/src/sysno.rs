@@ -72,8 +72,28 @@ pub enum Sysno {
     SetTidAddress = 96,
     /// `set_robust_list(2)`
     SetRobustList = 99,
+    /// `timerfd_create(2)`
+    TimerfdCreate = 85,
+    /// `timerfd_settime(2)`
+    TimerfdSettime = 86,
+    /// `timerfd_gettime(2)`
+    TimerfdGettime = 87,
     /// `nanosleep(2)`
     Nanosleep = 101,
+    /// `getitimer(2)`
+    Getitimer = 102,
+    /// `setitimer(2)`
+    Setitimer = 103,
+    /// `timer_create(2)`
+    TimerCreate = 107,
+    /// `timer_gettime(2)`
+    TimerGettime = 108,
+    /// `timer_getoverrun(2)`
+    TimerGetoverrun = 109,
+    /// `timer_settime(2)`
+    TimerSettime = 110,
+    /// `timer_delete(2)`
+    TimerDelete = 111,
     /// `clock_gettime(2)`
     ClockGettime = 113,
     /// `clock_getres(2)`
@@ -253,7 +273,17 @@ impl Sysno {
             94 => Some(Self::ExitGroup),
             96 => Some(Self::SetTidAddress),
             99 => Some(Self::SetRobustList),
+            85 => Some(Self::TimerfdCreate),
+            86 => Some(Self::TimerfdSettime),
+            87 => Some(Self::TimerfdGettime),
             101 => Some(Self::Nanosleep),
+            102 => Some(Self::Getitimer),
+            103 => Some(Self::Setitimer),
+            107 => Some(Self::TimerCreate),
+            108 => Some(Self::TimerGettime),
+            109 => Some(Self::TimerGetoverrun),
+            110 => Some(Self::TimerSettime),
+            111 => Some(Self::TimerDelete),
             113 => Some(Self::ClockGettime),
             114 => Some(Self::ClockGetres),
             115 => Some(Self::ClockNanosleep),
@@ -369,7 +399,17 @@ impl Sysno {
             Self::ExitGroup => "exit_group",
             Self::SetTidAddress => "set_tid_address",
             Self::SetRobustList => "set_robust_list",
+            Self::TimerfdCreate => "timerfd_create",
+            Self::TimerfdSettime => "timerfd_settime",
+            Self::TimerfdGettime => "timerfd_gettime",
             Self::Nanosleep => "nanosleep",
+            Self::Getitimer => "getitimer",
+            Self::Setitimer => "setitimer",
+            Self::TimerCreate => "timer_create",
+            Self::TimerGettime => "timer_gettime",
+            Self::TimerGetoverrun => "timer_getoverrun",
+            Self::TimerSettime => "timer_settime",
+            Self::TimerDelete => "timer_delete",
             Self::ClockGettime => "clock_gettime",
             Self::ClockGetres => "clock_getres",
             Self::ClockNanosleep => "clock_nanosleep",

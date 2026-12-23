@@ -363,7 +363,7 @@ auxv=1000.1000.1000.1000.0\n"
 }
 
 #[test]
-fn snapshot_v7_preserves_and_validates_credentials() {
+fn snapshot_v8_preserves_and_validates_credentials() {
     let credentials = Credentials::new(1234, 5678, vec![4, 5]);
     let sandbox = Sandbox::builder()
         .program(CRED)
@@ -373,7 +373,11 @@ fn snapshot_v7_preserves_and_validates_credentials() {
         .unwrap();
     let blob = sandbox.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 7u16.to_le_bytes());
+    assert_eq!(blob[8..10], 8u16.to_le_bytes());
+    let mut v7 = blob.clone();
+    v7[8] = 7;
+    v7[9] = 0;
+    assert!(Sandbox::restore(&v7).is_err());
     let restored = Sandbox::restore(&blob).unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
     let mut restored = Sandbox::restore(&blob).unwrap();

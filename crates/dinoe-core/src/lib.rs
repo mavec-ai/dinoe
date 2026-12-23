@@ -35,8 +35,9 @@ use dinoe_kernel::epoll::{
 };
 use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
-use dinoe_kernel::process::{NSIG, UNBLOCKABLE_MASK};
-use dinoe_kernel::process::{SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP};
+use dinoe_kernel::process::{
+    NSIG, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, UNBLOCKABLE_MASK,
+};
 pub use dinoe_kernel::vfs::{FileKind, NodeMeta, Timestamp};
 use dinoe_kernel::vfs::{FsError, MemFs, NodeInfo};
 use dinoe_kernel::{
@@ -67,7 +68,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 7;
+const SNAPSHOT_VERSION: u16 = 8;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -1029,6 +1030,7 @@ impl Sandbox {
                     executed += 1;
                     self.state.scheduler.quantum_used =
                         self.state.scheduler.quantum_used.saturating_add(1);
+                    self.state.kernel.account_guest_instruction(tid);
                     if matches!(step, Step::Syscall) {
                         let outcome = {
                             let MachineState {
@@ -1684,6 +1686,10 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
     let pipes = state.kernel.pipes();
     let eventfds = state.kernel.eventfds();
     let epolls = state.kernel.epolls();
+    state
+        .kernel
+        .validate_timer_state()
+        .map_err(Error::Snapshot)?;
     if pipes.len() > limits.max_pipes {
         return Err(Error::Snapshot(format!(
             "pipe count {} exceeds max_pipes {}",
@@ -1868,6 +1874,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         }
                     }
                 }
+                BlockReason::TimerFdRead { .. } | BlockReason::Sleep { .. } => {}
                 BlockReason::Poll {
                     watches, old_mask, ..
                 } => {
@@ -1985,7 +1992,8 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     }
                     *epoll_refs.entry(*id).or_insert(0) += 1;
                 }
-                FdEntry::Stdin
+                FdEntry::TimerFd { .. }
+                | FdEntry::Stdin
                 | FdEntry::Stdout
                 | FdEntry::Stderr
                 | FdEntry::File(_)
@@ -2102,7 +2110,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     }
                     *eventfd_refs.entry(*id).or_insert(0) += 1;
                 }
-                FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {}
+                FdEntry::TimerFd { .. } | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {}
                 FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::Epoll { .. } => {
                     return Err(Error::Snapshot(format!(
                         "epoll {epoll_id} interest {fd} has unsupported target"
@@ -2673,5 +2681,149 @@ mod validation_tests {
         };
         state.address_spaces.remove(&asid);
         assert!(validate_machine(&state).is_ok());
+    }
+
+    #[test]
+    fn timer_blocked_pending_and_poll_states_validate_snapshot_and_fork() {
+        const TIMER: &[u8] = include_bytes!("../../../guest/fixtures/timer.elf");
+        const EXPECTED: &str = "timerfd_periodic=1\ntimerfd_readv=1\ntimerfd_blocking=1\n\
+timerfd_poll=1\nposix_signal=1\nposix_none=1\nitimer_eintr=1\nitimer_periodic=1\n\
+fork_timers=1\n";
+        let make = || {
+            Sandbox::builder()
+                .program(TIMER)
+                .program_name("/bin/timer")
+                .file_with_mode("/bin/timer", TIMER.to_vec(), 0o755)
+                .max_steps(300_000)
+                .build()
+                .unwrap()
+        };
+        let mut sb = make();
+        // 0: blocked TimerFdRead; 1: blocked Sleep; 2: blocked EpollWait;
+        // 3: pending POSIX timer; 4: pending ITIMER_REAL; 5: blocked ppoll.
+        let mut captured = [false; 6];
+        let mut guard = 0;
+        while sb.state.stop.is_none() && guard < 20_000 {
+            let _ = sb.run_steps(1);
+            guard += 1;
+            let mut conditions = [false; 6];
+            for tid in sb.state.kernel.tids() {
+                if let Some(thread) = sb.state.kernel.thread(tid) {
+                    match &thread.blocked {
+                        Some(BlockReason::TimerFdRead { .. }) => conditions[0] = true,
+                        Some(BlockReason::Sleep { .. }) => conditions[1] = true,
+                        Some(BlockReason::EpollWait { .. }) => conditions[2] = true,
+                        Some(BlockReason::Poll { .. }) => conditions[5] = true,
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(process) = sb.state.kernel.process(1) {
+                if process.posix_timers.values().any(|timer| timer.pending) {
+                    conditions[3] = true;
+                }
+                if process.itimer_real.pending {
+                    conditions[4] = true;
+                }
+            }
+            for (idx, present) in conditions.iter().enumerate() {
+                if !*present || captured[idx] {
+                    continue;
+                }
+                captured[idx] = true;
+                assert!(
+                    validate_machine(&sb.state).is_ok(),
+                    "timer state {idx} must validate"
+                );
+                let blob = sb.snapshot().unwrap();
+                let restored = Sandbox::restore(&blob).unwrap();
+                assert_eq!(
+                    restored.snapshot().unwrap(),
+                    blob,
+                    "timer state {idx} must round-trip canonically"
+                );
+                let mut branch = restored.fork();
+                let result = branch.run();
+                assert_eq!(
+                    result.status,
+                    RunStatus::Exited(0),
+                    "timer state {idx}: stdout: {}\nstderr: {}",
+                    String::from_utf8_lossy(&result.stdout),
+                    String::from_utf8_lossy(&result.stderr)
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&result.stdout),
+                    EXPECTED,
+                    "timer state {idx}"
+                );
+                assert!(result.stderr.is_empty());
+                assert!(result.unsupported_syscalls.is_empty());
+            }
+            if captured.iter().all(|seen| *seen) {
+                break;
+            }
+        }
+        for (idx, seen) in captured.iter().enumerate() {
+            assert!(*seen, "timer fixture did not reach captured state {idx}");
+        }
+    }
+
+    #[test]
+    fn thread_targeted_timer_rearmed_after_target_exit_survives_snapshot() {
+        const TIMER: &[u8] = include_bytes!("../../../guest/fixtures/timer.elf");
+        let make = || {
+            Sandbox::builder()
+                .program(TIMER)
+                .program_name("/bin/timer")
+                .arg("target-rearm")
+                .max_steps(100_000)
+                .build()
+                .unwrap()
+        };
+        let mut sb = make();
+        let mut captured = false;
+        let mut guard = 0;
+        while sb.state.stop.is_none() && guard < 10_000 {
+            let _ = sb.run_steps(1);
+            guard += 1;
+            let active_missing = sb.state.kernel.process(1).is_some_and(|process| {
+                process.posix_timers.values().any(|timer| {
+                    timer.active
+                        && timer.signal().is_some_and(|(_, _, target)| {
+                            target.is_some_and(|tid| sb.state.kernel.thread(tid).is_none())
+                        })
+                })
+            });
+            if !active_missing {
+                continue;
+            }
+            captured = true;
+            assert!(validate_machine(&sb.state).is_ok());
+            let blob = sb.snapshot().unwrap();
+            let restored = Sandbox::restore(&blob).unwrap();
+            assert_eq!(restored.snapshot().unwrap(), blob);
+            let mut branch = restored.fork();
+            let result = branch.run();
+            assert_eq!(
+                result.status,
+                RunStatus::Exited(0),
+                "stdout: {}\nstderr: {}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&result.stdout),
+                "target_rearmed=1\ntarget_stopped=1\n"
+            );
+            assert!(result.stderr.is_empty());
+            assert!(result.unsupported_syscalls.is_empty());
+            break;
+        }
+        assert!(
+            captured,
+            "fixture did not reach active missing-target state"
+        );
+        let rest = sb.run();
+        assert_eq!(rest.status, RunStatus::Exited(0));
     }
 }

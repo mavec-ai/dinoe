@@ -56,6 +56,16 @@ fn syscall_numbers_match_linux_asm_generic() {
         (Sysno::Getrandom, 278),
         (Sysno::Linkat, 37),
         (Sysno::Fchmodat2, 452),
+        (Sysno::TimerfdCreate, 85),
+        (Sysno::TimerfdSettime, 86),
+        (Sysno::TimerfdGettime, 87),
+        (Sysno::Getitimer, 102),
+        (Sysno::Setitimer, 103),
+        (Sysno::TimerCreate, 107),
+        (Sysno::TimerGettime, 108),
+        (Sysno::TimerGetoverrun, 109),
+        (Sysno::TimerSettime, 110),
+        (Sysno::TimerDelete, 111),
     ];
     for (sysno, expected) in cases {
         assert_eq!(sysno.as_u64(), expected, "{sysno:?}");
@@ -71,6 +81,16 @@ fn syscall_numbers_match_linux_asm_generic() {
     assert_eq!(Sysno::Futex.name(), "futex");
     assert_eq!(Sysno::Linkat.name(), "linkat");
     assert_eq!(Sysno::Fchmodat2.name(), "fchmodat2");
+    assert_eq!(Sysno::TimerfdCreate.name(), "timerfd_create");
+    assert_eq!(Sysno::TimerfdSettime.name(), "timerfd_settime");
+    assert_eq!(Sysno::TimerfdGettime.name(), "timerfd_gettime");
+    assert_eq!(Sysno::Getitimer.name(), "getitimer");
+    assert_eq!(Sysno::Setitimer.name(), "setitimer");
+    assert_eq!(Sysno::TimerCreate.name(), "timer_create");
+    assert_eq!(Sysno::TimerGettime.name(), "timer_gettime");
+    assert_eq!(Sysno::TimerGetoverrun.name(), "timer_getoverrun");
+    assert_eq!(Sysno::TimerSettime.name(), "timer_settime");
+    assert_eq!(Sysno::TimerDelete.name(), "timer_delete");
     assert_eq!(dinoe_abi::AT_SYMLINK_FOLLOW, 0x400);
     assert_eq!(dinoe_abi::UTIME_NOW, 0x3fff_ffff);
     assert_eq!(dinoe_abi::UTIME_OMIT, 0x3fff_fffe);
@@ -138,6 +158,13 @@ fn clock_ids_and_page_size_match_linux() {
     assert_eq!(time::CLOCK_REALTIME, 0);
     assert_eq!(time::CLOCK_MONOTONIC, 1);
     assert_eq!(time::CLOCK_BOOTTIME, 7);
+    assert_eq!(time::CLOCK_PROCESS_CPUTIME_ID, 2);
+    assert_eq!(time::CLOCK_THREAD_CPUTIME_ID, 3);
+    assert_eq!(time::TIMER_ABSTIME, 1);
+    assert_eq!(dinoe_abi::timerfd::TFD_TIMER_ABSTIME, 1);
+    assert_eq!(dinoe_abi::timerfd::TFD_TIMER_CANCEL_ON_SET, 2);
+    assert_eq!(dinoe_abi::timerfd::TFD_NONBLOCK, fcntl::O_NONBLOCK);
+    assert_eq!(dinoe_abi::timerfd::TFD_CLOEXEC, fcntl::O_CLOEXEC);
     assert_eq!(dinoe_abi::PAGE_SIZE, 4096);
     assert_eq!(dinoe_abi::UTSNAME_LEN, 65);
 }

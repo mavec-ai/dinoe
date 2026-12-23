@@ -234,6 +234,16 @@ impl Kernel {
                     out
                 }
             },
+            FdEntry::TimerFd { id } => match self.timerfds.get(id) {
+                None => POLLERR,
+                Some(timer) => {
+                    if events & POLLIN != 0 && timer.ticks > 0 {
+                        POLLIN
+                    } else {
+                        0
+                    }
+                }
+            },
             FdEntry::Epoll { .. } => 0,
         }
     }

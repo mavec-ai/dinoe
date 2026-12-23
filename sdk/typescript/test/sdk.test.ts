@@ -198,6 +198,41 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(stuck.unsupportedSyscalls).toEqual([]);
   });
 
+  test("M3d timer fixture: timerfd, POSIX timers, itimer, sleeps and exec over WASM", async () => {
+    const timer = await guest("timer");
+    const sandbox = await Sandbox.builder().program(timer).create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe(
+        "timerfd_periodic=1\ntimerfd_readv=1\ntimerfd_blocking=1\ntimerfd_poll=1\n" +
+          "posix_signal=1\nposix_none=1\nitimer_eintr=1\nitimer_periodic=1\nfork_timers=1\n",
+      );
+      expect(result.stderr.length).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(result.fault).toBeUndefined();
+    } finally {
+      sandbox.close();
+    }
+
+    const execSandbox = await Sandbox.builder()
+      .program(timer)
+      .arg("exec")
+      .file("/bin/timer", timer, 0o755)
+      .create();
+    try {
+      const result = await execSandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe("exec_check=1\nexec_parent=1\n");
+      expect(result.stderr.length).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+    } finally {
+      execSandbox.close();
+    }
+  });
+
   test("args, env, stdin, files, clock, mmap, and unsupported syscalls cross the ABI", async () => {
     const abi = await guest("abi");
     const sandbox = await Sandbox.builder()

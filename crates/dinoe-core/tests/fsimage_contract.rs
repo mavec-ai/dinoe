@@ -774,7 +774,7 @@ fn decode_rejects_malformed_v2_images() {
 const META: &[u8] = include_bytes!("../../../guest/fixtures/meta.elf");
 
 #[test]
-fn guest_metadata_hardlinks_and_snapshot_v7_survive_export_restore() {
+fn guest_metadata_hardlinks_and_snapshot_v8_survive_export_restore() {
     let mut first = Sandbox::builder()
         .program(META)
         .credentials(dinoe_core::Credentials::new(0, 0, Vec::new()))
@@ -819,7 +819,7 @@ mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
 
     let snapshot = second.snapshot().unwrap();
     assert_eq!(&snapshot[..8], b"DINOESNP");
-    assert_eq!(snapshot[8..10], 7u16.to_le_bytes());
+    assert_eq!(snapshot[8..10], 8u16.to_le_bytes());
     let restored = Sandbox::restore(&snapshot).unwrap();
     assert_eq!(restored.snapshot().unwrap(), snapshot);
     assert_eq!(
@@ -827,7 +827,7 @@ mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
         exported.encode().unwrap()
     );
     let mut old = snapshot.clone();
-    old[8] = 6;
+    old[8] = 7;
     old[9] = 0;
     assert!(matches!(Sandbox::restore(&old), Err(Error::Snapshot(_))));
 }

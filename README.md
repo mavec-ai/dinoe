@@ -7,31 +7,31 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M3c (0.8.0) — DAC permissions, credentials and setuid/setgid.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3c turns stored
-> inode metadata into an enforced Linux DAC boundary and adds per-thread Linux credentials,
-> the `setuid`/`setgid` family plus `getresuid`/`getresgid`/`getgroups`/`setgroups`,
-> setuid/setgid transitions across guest `execve` with transactional credential rollback,
-> configurable initial identities (`--uid`/`--gid`/`--group`, builder/SDK/MCP/store
-> manifest format 2), host preload permission-bit preservation, snapshot v7 and WASM ABI 4.
-> It builds on M3b local OCI image layout import (no registry/network access; strict
-> `oci-layout`/`index.json` validation, nested-index/`linux/arm64` selection, descriptor
-> size/SHA-256 and layer DiffID checks, raw tar/gzip/zstd layers, OCI whiteouts/metadata/
-> symlinks/hardlinks, CLI `create --oci [--oci-ref]`, WASM `FilesystemImage.applyOciLayer`)
-> and M3a's inode-table filesystem (`DINOEFS\0` v2 with v1 decode). The engine ships 102
-> AArch64 asm-generic syscalls, process/thread/futex/eventfd/epoll semantics, file-backed
+> **Status: M3d (0.9.0) — deterministic timers.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3d adds
+> deterministic virtual timers and blocking signal-interruptible sleeps: `timerfd_create`/
+> `timerfd_settime`/`timerfd_gettime` (with `ppoll`/`epoll` readiness, blocking reads and
+> 8-byte tick counts), POSIX timers (`timer_create`/`timer_settime`/`timer_gettime`/
+> `timer_getoverrun`/`timer_delete`, `sigevent` signal/NONE/THREAD_ID notifications,
+> `siginfo_t` timer fields, overrun accounting and periodic rearm), `getitimer`/`setitimer`
+> (`ITIMER_REAL`/`VIRTUAL`/`PROF`), deterministic process/thread CPU clocks, and
+> `nanosleep`/`clock_nanosleep` as blocking, `EINTR`-interruptible, snapshotable sleeps with
+> Linux remaining-time semantics. It builds on M3c DAC permissions, per-thread Linux
+> credentials and setuid/setgid execution, M3b local OCI image layout import, and M3a's
+> inode-table filesystem (`DINOEFS\0` v2 with v1 decode). The engine ships 112 AArch64
+> asm-generic syscalls, process/thread/futex/eventfd/epoll/timer semantics, file-backed
 > private `mmap`, scalar FP, an AdvSIMD (NEON) subset, atomics, and the M2b2 daemonless
 > control plane: CLI `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp`, matching TypeScript
 > `LocalSandboxStore`, and a dual-era MCP stdio server (legacy `initialize` + modern
-> `2026-07-28` per-request metadata).
+> `2026-07-28` per-request metadata). State snapshots are version 8; WASM ABI 4 is unchanged.
 >
 > **Not yet implemented (M3+/M4):** registry/network OCI pull and sockets/networking, live
-> machine snapshots as CLI artifacts, shared/write-back mappings, deterministic timers,
-> `/proc` and real device nodes, capability sets/namespaces/ACLs/xattrs, x86-64, KVM/HVF,
-> and hosted/remote backends. M3c uses a deliberately simplified root-capabilities model and
-> per-thread raw credentials; see the deviations section below. Dinoe is not yet a drop-in
-> replacement for gVisor, nixvm, microsandbox, or unkernel; it is a clean-room Apache-2.0
-> engine built to get there.
+> machine snapshots as CLI artifacts, shared/write-back mappings, `/proc` and real device
+> nodes, capability sets/namespaces/ACLs/xattrs, x86-64, KVM/HVF, and hosted/remote
+> backends. Dinoe uses a deliberately simplified root-capabilities model and per-thread raw
+> credentials; see the deviations section below. Dinoe is not yet a drop-in replacement
+> for gVisor, nixvm, microsandbox, or unkernel; it is a clean-room Apache-2.0 engine built
+> to get there.
 ## Quick start
 
 Requirements: Rust (pinned toolchain in `rust-toolchain.toml`; MSRV 1.87), optionally
@@ -111,7 +111,7 @@ bun test
   and `.groups()` (at most 64 supplementary groups; modes `<= 07777`). A machine owns a
   task table and per-task address spaces, with a deterministic round-robin scheduler
   (`SCHED_QUANTUM=1024`) and explicit `RunStatus::Deadlock` detection.
-- **Linux ABI (102 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
+- **Linux ABI (112 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
   `chdir`, `fchdir`, `mkdirat`, `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
   `symlinkat`, `readlinkat`, `linkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`,
   `stat`-layout metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl`
@@ -126,7 +126,9 @@ bun test
   `umask`, `prctl`, `sched_getaffinity`, `sched_yield`, `sigaltstack`, `rt_sigaction`,
   `rt_sigprocmask`, `rt_sigsuspend`, `rt_sigreturn`, `kill`, `tkill`, `tgkill`, `clone`,
   `execve`, `wait4`, `pipe2`, `ppoll`, `setpgid`, `getpgid`, `setsid`, `getsid`, `futex`,
-  `eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `brk`, `mmap`,
+  `eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `timerfd_create`,
+  `timerfd_settime`, `timerfd_gettime`, `getitimer`, `setitimer`, `timer_create`,
+  `timer_gettime`, `timer_getoverrun`, `timer_settime`, `timer_delete`, `brk`, `mmap`,
   `munmap`, `mprotect`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`.
   Unknown syscalls and known calls returning `-ENOSYS` (for example thread-clone flags) are
   recorded in the unsupported-syscall set.
@@ -165,6 +167,25 @@ bun test
   notification, round-robin ready delivery, AArch64 16-byte `epoll_event` layout, virtual
   timeouts and temporary signal masks. Signals now distinguish process-directed pending sets
   from thread-directed private pending sets and select a deterministic deliverable thread.
+- **Deterministic timers and blocking sleeps** — `timerfd` objects support
+  `CLOCK_REALTIME`/`CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`, absolute/relative arming, disarm with
+  retained interval, periodic tick accumulation (including missed expirations), blocking
+  `read`/`readv` (8-byte count scattered across iovecs), nonblocking `EAGAIN`, `fcntl`,
+  noop `lseek`, synthetic `fstat`, and `ppoll`/`epoll` `POLLIN` readiness. POSIX timers are
+  per-process, not inherited by `fork`, deleted on `execve` (the timer-ID counter continues
+  across exec), validate `sigevent` (`SIGNAL`/`NONE`/`THREAD`/`THREAD_ID`) with Linux error
+  ordering and ID consumption, report `SI_TIMER` `siginfo_t` (`si_timerid`, `si_overrun`,
+  `si_value`), coalesce one pending signal per timer while tracking overrun and rearming
+  periodic timers on signal dequeue, and support `SIGEV_THREAD_ID` private delivery. Interval
+  timers (`ITIMER_REAL`→`SIGALRM`, `ITIMER_VIRTUAL`→`SIGVTALRM`, `ITIMER_PROF`→`SIGPROF`)
+  use microsecond `itimerval` conversion, pending/rearm semantics, ignored-signal stop and
+  preserved state across exec (not inherited by fork). CPU clocks are deterministic: one
+  retired guest instruction is 1 ns for `CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`;
+  `clock_gettime`/`clock_getres` support clocks 0/1/2/3/7. `nanosleep`/`clock_nanosleep`
+  block as scheduler tasks (yielding to sibling threads and snapshotable mid-sleep), wake
+  at virtual deadlines, return `EINTR` with remaining time (or `EFAULT` when that write
+  faults; `TIMER_ABSTIME` ignores the remaining pointer), leave the pointer untouched on
+  success, and accept unknown flag bits except `TIMER_ABSTIME` like the Linux kernel.
 - **AArch64 interpreter** — the M0 integer subset (moves, add/sub, logical, bitfields,
   conditional select/compare, multiply/divide, shifts, bit operations, loads/stores, branches,
   `SVC`, `BRK`, hints, TLS `TPIDR_EL0`, `NZCV`) plus M1:
@@ -215,20 +236,29 @@ bun test
   write check and truncates writable files; `access` uses real IDs while `AT_EACCESS` uses
   effective/filesystem IDs. File-backed private `mmap` copies the initial contents at map
   time.
-- **Deterministic sandbox** — virtual monotonic/realtime clock (including `ppoll` deadlines),
-  seeded SplitMix64 guest entropy, in-memory filesystem, captured stdout/stderr, and plain
-  serializable state. No host clock, RNG, threads, or filesystem are consulted at run time.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 7),
+- **Deterministic sandbox** — virtual monotonic/realtime clock shared by `ppoll`/`epoll`/
+  `futex` deadlines, blocking sleeps, `timerfd`, POSIX timers and interval timers, plus
+  deterministic CPU time (1 ns per retired guest instruction). Wall time advances only when
+  all tasks are blocked and the scheduler jumps to the earliest wake-capable deadline (or
+  when a timer/sleep is armed with an already-due absolute deadline); wall timers do not
+  fire during a guest busy-loop, while CPU timers do because CPU time advances per
+  instruction. Seeded SplitMix64 guest entropy, in-memory filesystem, captured stdout/stderr,
+  and plain serializable state; no host clock, RNG, threads, or filesystem are consulted at
+  run time.
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 8),
   checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
   address spaces, process/thread tables, per-thread credentials (validated group bound),
-  signals, futex waiters, pipes, eventfds, epoll interests, round-robin cursors,
-  inode/metadata/link-count filesystem state and all fd/object refcounts; resumable step
-  budgets (`StepLimit`). Snapshot v7 rejects v6 and earlier.
+  signals and pending timer `siginfo` metadata, futex waiters, pipes, eventfds, epoll
+  interests/cursors, timerfd objects/refcounts, POSIX/interval timers, CPU time counters and
+  blocked sleep/timerfd states, inode/metadata/link-count filesystem state and all
+  fd/object refcounts; resumable step budgets (`StepLimit`). Snapshot v8 rejects v7 and
+  earlier.
 - **Resource limits** — total guest pages across all address spaces, processes (64 default,
   zombies included until reaped), threads (256 default), live pipes (64 default, 64 KiB
-  buffer each), eventfds (64 default), epolls (64 default, 1024 interests each), instruction
-  budget, stdout+stderr bytes, file and filesystem bytes, filesystem entry count, open fds,
-  iovec count, per-call I/O, getrandom chunk, path length. W^X and non-mappable page zero.
+  buffer each), eventfds (64 default), epolls (64 default, 1024 interests each), timerfd
+  objects (64 default), POSIX timers per process (64 default), instruction budget,
+  stdout+stderr bytes, file and filesystem bytes, filesystem entry count, open fds, iovec
+  count, per-call I/O, getrandom chunk, path length. W^X and non-mappable page zero.
 - **Named sandbox control plane (`dinoe-control` + `dinoe-mcp`)** — daemonless local store
   at `--store DIR` / `$DINOE_STORE` (default `$XDG_STATE_HOME/dinoe` or
   `$HOME/.local/state/dinoe`). Layout: `sandboxes/<name>/{meta.json, fs.dinoefs,
@@ -265,7 +295,7 @@ bun test
   `create`; `exec` accepts optional per-call `--uid`/`--gid`/`--group` overrides. `exec`
   forwards streams and guest exit codes like `run`; mutations are silent in human mode and
   structured with `--json`.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~996 KiB (1,019,751 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.06 MiB (1,111,902 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v4); typed `Sandbox.builder()` with `program`/
   `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`symlink`/`filesystemImage`/`seed`/
   `maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups` and optional file/dir modes;
@@ -283,28 +313,29 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **237 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
-  interpreter, 72 kernel (11 credential/DAC contract + 25 syscall/VFS/inode-metadata + 18
-  process/signal/pipe + 13 thread/futex/event/epoll + 5 unit), 57 core (7 credential/exec/
-  snapshot contract + 18 M0/M1 + 7 filesystem-image + 6 process + 6 thread/event + 2
-  structural-image + 11 unit), 20 CLI (11 run + 6 control/MCP/identity + 2 OCI + 1 unit),
-  8 control-plane store tests (manifest v2/identity/overrides/v1 compat/host modes), 11 MCP
-  (8 contract + 3 unit), 14 `dinoe-oci` (10 layer + 4 layout), and 1 WASM ABI v4 unit test
-  (credential/mode export errors, phases and handle validation).
-- `bun run typecheck` clean; `bun test` — **28 tests pass** against the real WASM module:
-  19 engine SDK tests (including credential/auxv/mode/setuid-shebang execution, ABI v4
-  `FilesystemImage`/`applyOciLayer` raw+gzip+zstd layers, builder image/env/programName/
-  seed/limits and export, 64-bit seed crossing into guest `getrandom`, browser-safe entry,
-  and metadata/hardlink persistence across v2 export) and 9 `LocalSandboxStore` control-plane
-  tests (manifest v2 identities/overrides, v1 compat, host rootfs mode parity, CLI↔SDK
-  shared-store interop, metadata fixture, OCI layout import parity with byte-identical
-  `fs.dinoefs`, and byte-identical CLI/SDK rootfs + identity creation).
+- `cargo test --workspace` — **281 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
+  interpreter, 107 kernel (24 timer/deterministic-clock contract + 16 unit including timer
+  arithmetic/validation and credentials + 11 credential/DAC contract + 25 syscall/VFS/
+  inode-metadata + 18 process/signal/pipe + 13 thread/futex/event/epoll), 66 core (7 timer
+  end-to-end fixture/snapshot/fork contract + 18 M0/M1 + 7 credential/exec/snapshot + 7
+  filesystem-image + 6 process + 6 thread/event + 2 structural-image + 13 unit),
+  20 CLI (11 run + 6 control/MCP/identity + 2 OCI + 1 unit), 8 control-plane store tests
+  (manifest v2/identity/overrides/v1 compat/host modes), 11 MCP (8 contract + 3 unit),
+  14 `dinoe-oci` (10 layer + 4 layout), and 1 WASM ABI v4 unit test.
+- `bun run typecheck` clean; `bun test` — **29 tests pass** against the real WASM module:
+  20 engine SDK tests (including `timer.elf` timerfd/posix/itimer/sleep/exec execution,
+  credential/auxv/mode/setuid-shebang execution, ABI v4 `FilesystemImage`/`applyOciLayer`
+  raw+gzip+zstd layers, builder image/env/programName/seed/limits and export, 64-bit seed
+  crossing into guest `getrandom`, browser-safe entry, and metadata/hardlink persistence
+  across v2 export) and 9 `LocalSandboxStore` control-plane tests (manifest v2 identities/
+  overrides, v1 compat, host rootfs mode parity, CLI↔SDK shared-store interop, metadata
+  fixture, OCI layout import parity with byte-identical `fs.dinoefs`, and byte-identical
+  CLI/SDK rootfs + identity creation).
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,019,751` bytes, ABI version 4.
-- Release CLI `0.8.0` (`dinoe --version`), 102 syscalls; real Alpine 3.22 OCI layout smoke
-  verified root and non-root DAC (`/etc` writes and `/etc/shadow` reads denied for uid/gid
-  1000, `/tmp` writable, root read/write and exec identity overrides work, format-2
-  manifests).
+  `1,111,902` bytes, ABI version 4.
+- Release CLI `0.9.0` (`dinoe --version`), 112 syscalls; `guest/fixtures/timer.elf`
+  runs its deterministic timerfd/POSIX/itimer/sleep/fork suite with zero unsupported
+  syscalls; real Alpine 3.22 OCI layout smoke verified root/non-root DAC and timer sleeps.
 - **Control-plane verification:** CLI and `LocalSandboxStore` share the exact same store
   layout/manifest bytes; a committed Bun test runs cross-language CLI↔SDK create/exec/snap/
   fork/exec in both directions against one store using the release/debug CLI (or `$DINOE_BIN`).
@@ -580,30 +611,36 @@ control store, and TS control module; the engine itself never performs a host sy
 ### Determinism, fork, snapshot
 
 - No host clock, host RNG, threads, or host filesystem during a run. `CLOCK_MONOTONIC` and
-  `CLOCK_BOOTTIME` start at 0; `CLOCK_REALTIME` uses a fixed epoch; `nanosleep` and
-  `clock_nanosleep` advance the virtual clock atomically; `ppoll` deadlines advance it to the
-  earliest deadline when every task is blocked, then wake timed-out waiters. `getrandom` and
-  `AT_RANDOM` derive from the builder seed; failed `execve` rolls back RNG consumption.
+  `CLOCK_BOOTTIME` start at 0; `CLOCK_REALTIME` uses a fixed epoch; CPU clocks advance by
+  1 ns per retired guest instruction. `nanosleep`/`clock_nanosleep` block as scheduler
+  tasks; when every task is blocked the virtual clock jumps to the earliest wake-capable
+  deadline (sleep/poll/futex timeout, observed timerfd expiry, or a wall timer that can
+  queue a non-ignored signal), expires all due wall timers and wakes timed-out waiters.
+  Wall timers only fire when time advances, so a busy-looping guest does not advance wall
+  clocks; CPU timers fire during instruction execution. `getrandom` and `AT_RANDOM` derive
+  from the builder seed; failed `execve` rolls back RNG consumption.
 - `fork()` deep-clones CPU (including FP/SIMD registers, FPCR/FPSR, TLS), memory, filesystem,
-  all tasks/address spaces, process table, signals, pipe buffers/refcounts, outputs, clock,
-  RNG and limits. A machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version 7 (`u16` LE) · FNV-1a 64 checksum LE ·
+  all tasks/address spaces, process table, signals, timerfd/POSIX/interval timers, CPU
+  counters and blocked sleeps, pipe buffers/refcounts, outputs, clock, RNG and limits. A
+  machine branch is fully independent.
+- Snapshot format: `DINOESNP` magic · version 8 (`u16` LE) · FNV-1a 64 checksum LE ·
   postcard payload `{ step_limit, state }` where state includes tasks, shared address
-  spaces, scheduler state, kernel processes/threads/signals/per-thread credentials, pipes,
-  eventfds, epoll instances/interests/cursors, inode table/metadata/link counts and stop
-  status.
+  spaces, scheduler state, kernel processes/threads/signals/pending timer `siginfo`/per-thread
+  credentials/CPU time, timerfd objects and POSIX/interval timers, pipes, eventfds, epoll
+  instances/interests/cursors, inode table/metadata/link counts and stop status.
   Re-snapshotting an untouched restored machine is byte-identical. Restore validates
   magic/version/checksum, page-table invariants and total page limit, task/live-thread
   bijection (zombies own no thread/fds), address-space references/non-emptiness/next-asid,
-  process/thread limits, per-thread credential supplementary-group bounds, filesystem
+  process/thread limits, per-thread credential supplementary-group bounds, timer limits/
+  clock/target/pending-signal/refcount invariants and signal metadata, filesystem
   inode-graph/metadata/link-count invariants and entry/byte/file limits, pipe/eventfd/epoll
   limits and object refcounts (including epoll interest targets), descriptor/CLOEXEC bounds,
-  futex/blocked-wait state, scheduler tid/quantum, and terminal stop/exit-code consistency
-  before accepting the machine.
+  futex/sleep/blocked-wait state, scheduler tid/quantum, and terminal stop/exit-code
+  consistency before accepting the machine.
 - The checksum detects corruption only; **snapshots are trusted host artifacts**, not
   authenticated messages. Do not feed untrusted snapshot blobs to `restore()`.
 
-## Security model (M3c)
+## Security model (M3d)
 
 - **Threat model:** the host/embedder and snapshots are trusted; the guest program and its
   syscalls are not. Guests never name host paths, sockets, host processes, env vars, or host
@@ -621,19 +658,20 @@ control store, and TS control module; the engine itself never performs a host sy
   16,384 guest pages (64 MiB across all address spaces including ELF, interpreters, stacks,
   heaps and mmaps), 64 processes (zombies count until reaped), 256 live threads, 64 live
   pipes (64 KiB buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each),
-  4 MiB captured output, 8 MiB per guest file, 16 MiB and 4,096 entries total filesystem,
-  1024 fds per process, 1024 iovecs, 1 MiB per read/write/sendfile call, 64 KiB per
-  `getrandom`, 1024 `ppoll` descriptors, bounded argv/envp. Process/thread/task bijection,
-  one address space per thread group, global page budgets, pipe/eventfd/epoll object
-  refcounts including blocked-wait pins and epoll interest targets, epoll interest
-  masks/exclusive/armed state/cursor, futex keys, retry-flag consistency, blocked-syscall
-  descriptors and all object limits are validated on snapshot restore; per-thread
-  credentials are validated against the 64-group bound on restore.
-- Audit scope M3c: deterministic cooperative execution on a single host thread (no host
+  64 timerfd objects, 64 POSIX timers per process, 4 MiB captured output, 8 MiB per guest
+  file, 16 MiB and 4,096 entries total filesystem, 1024 fds per process, 1024 iovecs, 1 MiB
+  per read/write/sendfile call, 64 KiB per `getrandom`, 1024 `ppoll` descriptors, bounded
+  argv/envp. Process/thread/task bijection, one address space per thread group, global page
+  budgets, pipe/eventfd/epoll/timerfd object refcounts including blocked-wait pins and
+  epoll interest targets, timer clock/target/pending-signal invariants, pending signal
+  metadata, epoll interest masks/exclusive/armed state/cursor, futex keys, retry-flag
+  consistency, blocked-syscall descriptors and all object limits are validated on snapshot
+  restore; per-thread credentials are validated against the 64-group bound on restore.
+- Audit scope M3d: deterministic cooperative execution on a single host thread (no host
   concurrency/threads); no networking/sockets or host filesystem access from guests; guest
   threads and processes can block only through modeled kernel objects (pipes, eventfd,
-  `wait4`, `ppoll`, `epoll`, `futex`, `rt_sigsuspend`), and all-blocked states terminate as
-  `Deadlock`. The host-side control plane validates names, manifests (format 2 exact fields,
+  `wait4`, `ppoll`, `epoll`, `futex`, `rt_sigsuspend`, blocking sleeps and timerfd reads),
+  and all-blocked states without a wake-capable deadline terminate as `Deadlock`. The host-side control plane validates names, manifests (format 2 exact fields,
   types, id ranges, group bound; format 1 compat), images, sizes, UTF-8, and
   symlink/metadata types before trusting stored data; store blobs are bounded and decoded
   without panics. Filesystem mode/uid/gid metadata is enforced as a Linux DAC boundary for
@@ -651,7 +689,7 @@ control store, and TS control module; the engine itself never performs a host sy
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
 artifacts (M4), sockets/networking, shared or write-back file mappings, capability sets/
 user namespaces, `statx`, `mknodat`, `/proc` and real device/FIFO/socket nodes, xattrs/ACLs,
-deterministic timers, `O_PATH`/`O_TMPFILE`, registry/network OCI pull, x86-64, KVM/HVF,
+`O_PATH`/`O_TMPFILE`, registry/network OCI pull, x86-64, KVM/HVF,
 wall-clock cancellation, a browser demo page, daemon/remote backends, and hosted services.
 M3b OCI import is **local-layout filesystem import only**: no registry/network pull and no
 OCI runtime config application (layer modes/owners are enforced by guest syscalls; numeric
@@ -757,9 +795,80 @@ Intentional M3c deviations and limits (supersedes M3a metadata-only limits):
   unapplied; layer file modes/owners are enforced by guest syscalls and execution identity
   is configured with numeric `--uid`/`--gid`/`--group`, manifest identity, SDK/MCP options
   or builder credentials.
-- **Storage/version:** snapshot version is 7 (rejects v6 and earlier); `DINOEFS` v2 (v1 still
-  decodes with defaults) is unchanged; manifest format 2 (format 1 readable); WASM ABI 4;
-  workspace/SDK version `0.8.0`.
+- **Storage/version:** snapshot version is 8 (M3d; rejects v7 and earlier); `DINOEFS` v2 (v1
+  still decodes with defaults) is unchanged; manifest format 2 (format 1 readable); WASM ABI
+  4; workspace/SDK version `0.9.0`.
+
+Intentional M3d timer/clock deviations and limits (supersedes earlier sleep/timer statements):
+
+- **Virtual time model:** wall time (`CLOCK_MONOTONIC`/`CLOCK_BOOTTIME`/`CLOCK_REALTIME`)
+  advances only when all tasks are blocked (scheduler jumps to the earliest wake-capable
+  deadline) or when an already-due absolute timer/sleep is armed; it does not advance while a
+  guest busy-loops, so wall POSIX/interval timers/timerfds cannot fire during CPU loops
+  (Linux wall timers can). CPU clocks/timers do fire during loops: one retired guest
+  instruction is exactly 1 ns of process and thread CPU time; there is no user/system CPU
+  split, host sampling, clock-tick quantization or Linux's +1-tick CPU-timer arm offset.
+  `ITIMER_VIRTUAL` and `ITIMER_PROF` both use deterministic process CPU time.
+- **Clock IDs:** `clock_gettime`/`clock_getres`/`clock_nanosleep` support clocks 0/1/2/3/7
+  (`REALTIME`, `MONOTONIC`, `PROCESS_CPUTIME_ID`, `THREAD_CPUTIME_ID`, `BOOTTIME`) with 1 ns
+  resolution; TAI/raw/coarse/alarm clock IDs return `EINVAL` for those calls. `timer_create`
+  accepts 0/1/2/3/7, returns `EOPNOTSUPP` for raw/coarse clocks 4/5/6, `EPERM` for alarm
+  clocks 8/9 (Dinoe's simplified root capabilities omit `CAP_WAKE_ALARM`), and `EINVAL` for
+  TAI 11 and other IDs. `timerfd_create` accepts 0/1/7, returns `EPERM` for alarm clocks 8/9
+  and `EINVAL` for all others. Alarm clocks are not usable without `CAP_WAKE_ALARM`.
+- **Timespec/timeval bounds:** durations must fit in `u64` nanoseconds; overflowing
+  `timespec`/`timeval`/`itimerspec` conversions return `EINVAL` (Linux clamps to `KTIME_MAX`).
+  Periodic deadlines/ticks saturate at `u64` limits. Disarmed `SIGEV_NONE` timers report
+  strict zero remaining and zero interval (Linux exposes a stale internal hrtimer expiry
+  quirk). `timer_settime` and `clock_nanosleep` ignore unknown flag bits except
+  `TIMER_ABSTIME` (verified Linux kernel behavior; man pages are stricter); `timerfd`
+  flags are strictly validated. `timerfd` `TFD_TIMER_CANCEL_ON_SET` is accepted but never
+  cancels because there is no guest `clock_settime`/discontinuity; `TFD_IOC_SET_TICKS` is
+  absent (`ioctl` returns `ENOTTY`).
+- **Signals/siginfo:** standard signals still coalesce (no queued realtime payloads). POSIX
+  timer signals carry `si_code=SI_TIMER (-2)`, `si_timerid`, `si_overrun` and `si_value`;
+  interval-timer signals carry `si_code=SI_KERNEL (128)` with zero timer/sender fields; user
+  `kill` signals keep `SI_USER (0)` and sender pid/uid and fault `si_addr` remain
+  unpopulated. At most one signal is tracked pending per timer; while pending, a periodic
+  timer is inactive and computes overrun/rearms on dequeue (`floor((now-expiry)/interval)`).
+  Multiple timers sharing the same pending signal coalesce into one handler delivery (all
+  matching timers finalize/rearm and record overrun; only the delivered timer's fields are
+  in that frame). A pending timer signal whose disposition becomes `SIG_IGN` is flushed and
+  periodic timers rearm past `now`; ignored timers at expiry never queue (one-shot stops,
+  ignored interval timers stop retaining interval). `SIGEV_THREAD` is accepted by the raw
+  kernel syscall as process-directed signal delivery; Dinoe does not create libc helper
+  threads (libc normally emulates `SIGEV_THREAD` via `SIGEV_THREAD_ID`). `SIGEV_THREAD_ID`
+  targets a live thread in the caller's process; if that thread exits, timers targeting it
+  (including the creating thread of `CLOCK_THREAD_CPUTIME_ID` timers) stop without firing
+  and pending private signals disappear. `timer_create` with alarm clocks writes the
+  allocated timer ID before returning `EPERM` and consumes IDs on failed sigevent
+  validation, matching probed Linux behavior; per-process timer limit is 64 (`EAGAIN`).
+- **Blocking sleeps:** `nanosleep`/`clock_nanosleep` now block like other kernel waits, can
+  be snapshotted mid-sleep, yield to sibling threads and wake at virtual deadlines; caught
+  signals interrupt with `-EINTR`, write remaining time for relative sleeps (invalid
+  remaining pointer then returns `-EFAULT`), and `TIMER_ABSTIME`/NULL remaining pointers are
+  ignored. Successful and zero-duration sleeps leave the remaining pointer untouched
+  (previous Dinoe always zeroed it; Linux leaves it untouched). `SA_RESTART` remains
+  unhonored. Process-CPU-clock sleeps advance as sibling threads execute; a thread sleeping
+  on its own `CLOCK_THREAD_CPUTIME_ID` cannot self-advance and only a signal/other event can
+  wake it. Wall timers that cannot wake anyone (unobserved periodic timerfds, `SIGEV_NONE`,
+  ignored signals) do not keep an all-blocked scheduler spinning; such states terminate as
+  deterministic `Deadlock` once no wake-capable deadline remains.
+- **Timer objects/fds:** at most 64 live timerfds system-wide and 64 POSIX timers per
+  process. `timerfd` supports 8-byte tick reads/scattered `readv`, `POLLIN`/`EPOLLIN` only
+  when ticks > 0, `F_SETFL` shared nonblocking state, noop `lseek` returning 0, synthetic
+  `S_IFREG|0600` `fstat`, `write`/`writev` `EINVAL`, and dup/fork/epoll/blocked-read
+  refcounts. Blocked `TimerFdRead` waits pin the timer object; like other blocked syscalls,
+  retries look up the descriptor by number, so closing/reusing it from another thread
+  returns `EBADF` or acts on the replacement descriptor rather than completing on the
+  original open file description.
+- **Persistence/version:** snapshot v8 serializes timerfds, POSIX/interval timers, CPU time
+  counters, timer `siginfo` metadata and blocked sleep/timerfd waits; restore rejects v7 and
+  earlier and validates clocks, target threads, pending-signal relationships, object limits
+  and reference counts. WASM ABI stays 4 (no new exports; `DEFAULT_LIMITS` mirrors the two
+  new timer limits); `DINOEFS` v2 and manifest format 2 are unchanged. `alarm(2)` is a libc
+  wrapper over `setitimer(ITIMER_REAL)` (no asm-generic syscall); `signalfd`, `pselect6` and
+  `select` remain absent.
 
 Intentional M2b1 / M2a deviations and limits:
 
@@ -803,24 +912,24 @@ Intentional M2b1 / M2a deviations and limits:
   Blocked syscalls are retried by descriptor number: if another thread closes or reuses the
   descriptor while blocked, the retry returns `EBADF` or acts on the new descriptor rather
   than completing on the original open file description (Linux holds a file reference).
-- **Clocks/blocking:** `nanosleep`/`clock_nanosleep` still advance virtual time atomically
-  when called instead of blocking a task (M2a deviation), so they do not yield to sibling
-  threads and are not interruptible by signals. `ppoll`/`epoll`/`futex` deadlines use the
-  same virtual clock; when every task blocks, time jumps to the nearest deadline. A woken
-  `ppoll`/`epoll_pwait` is retried by re-reading its guest pollfd array/timespec and
-  recomputing any relative deadline, so another task advancing the clock before that retry
-  can shift the deadline and watch-array changes are observed on retry. Signal directedness:
-  process-directed pending signals live on the process and are delivered to a deterministic
-  unblocked thread; thread-directed pending live per thread. Default-ignored signals
-  (including default `SIGCHLD`) are discarded on generation rather than left pending.
+- **Clocks/blocking (superseded by M3d for sleeps/timers):** `ppoll`/`epoll`/`futex`
+  deadlines, blocking sleeps, `timerfd`, POSIX/interval timers and deterministic CPU clocks
+  share the virtual clock; when every task blocks, time jumps to the nearest wake-capable
+  deadline. A woken `ppoll`/`epoll_pwait` is retried by re-reading its guest pollfd array/
+  timespec and recomputing any relative deadline, so another task advancing the clock before
+  that retry can shift the deadline and watch-array changes are observed on retry. Signal
+  directedness: process-directed pending signals live on the process and are delivered to a
+  deterministic unblocked thread; thread-directed pending live per thread. Default-ignored
+  signals (including default `SIGCHLD`) are discarded on generation rather than left
+  pending.
 - **Inherited M2a limits:** stop signals are no-ops; `SA_RESTART` is not honored;
-  `siginfo_t` carries only `si_signo` and `si_code=SI_USER`; `SA_NOCLDSTOP`/`SA_NOCLDWAIT`
-  and `SS_AUTODISARM` are no-ops; handler return relies on `sa_restorer`; open-file offsets
-  are copied rather than shared across fork/dup; shebang is single-level; device nodes,
-  `/proc`, shared/write-back mmap, networking and OCI registry pull are absent (local OCI layout
-  import is M3b); `/dev/null` in
-  `--rootfs` is a regular MemFs file. Snapshot version 7 is intentionally incompatible with
-  v6 and earlier blobs.
+  `siginfo_t` carries `si_signo`/`si_errno`/`si_code` and, since M3d, timer `SI_TIMER`/
+  `SI_KERNEL` fields (sender pid/uid/fault `si_addr` remain absent);
+  `SA_NOCLDSTOP`/`SA_NOCLDWAIT` and `SS_AUTODISARM` are no-ops; handler return relies on
+  `sa_restorer`; open-file offsets are copied rather than shared across fork/dup; shebang is
+  single-level; device nodes, `/proc`, shared/write-back mmap, networking and OCI registry
+  pull are absent (local OCI layout import is M3b); `/dev/null` in `--rootfs` is a regular
+  MemFs file. Snapshot version 8 is intentionally incompatible with v7 and earlier blobs.
 
 - W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private and
   read-only/private file mappings by eagerly copying initial bytes; `MAP_SHARED` is rejected,
@@ -836,23 +945,25 @@ Intentional M2b1 / M2a deviations and limits:
   `__WALL`.
 - Descriptors: `dup`/`dup3`/`fcntl(F_DUPFD)`/`fork` copy a regular file descriptor's current
   offset instead of sharing one open-file-description offset (M1 deviation extended to
-  fork); pipes/eventfds/epolls are shared correctly via kernel object ids/refcounts. New fds
-  allocate from the lowest free number including 0/1/2. `F_SETPIPE_SZ`/`F_GETPIPE_SZ` and
-  other fcntl commands outside the documented subset return `EINVAL`. `sendfile` involving
-  pipes/eventfds/epolls is rejected.
+  fork); pipes/eventfds/epolls/timerfds are shared correctly via kernel object ids/refcounts.
+  New fds allocate from the lowest free number including 0/1/2. `F_SETPIPE_SZ`/`F_GETPIPE_SZ`
+  and other fcntl commands outside the documented subset return `EINVAL`. `sendfile`
+  involving pipes/eventfds/epolls/timerfds is rejected/clamped to file/stdio endpoints.
 - Signals: standard signals coalesce (no queued realtime payloads); process-directed signals
   live in the process-wide shared pending set and thread-directed signals live per thread.
-  `siginfo_t` carries `si_signo` and `si_code = SI_USER (0)`; sender pid/uid and fault
-  `si_addr` are not populated. `SA_RESTART` is not honored; blocked syscalls return `-EINTR`
-  after a caught signal. `SA_NOCLDSTOP`/`SA_NOCLDWAIT` and `SS_AUTODISARM` are no-ops;
-  handler return relies on `sa_restorer`; synchronous fault signals are forced fatal if their
-  handler is masked or ignored; `ProcessStatus` has no stopped state; temporary
-  `sigsuspend`/`ppoll`/`epoll` masks are restored before handler frames/returns.
-- `ppoll`, `epoll_pwait`/`epoll_pwait2` and `eventfd2` are implemented; `pselect6`/`select`
-  and timers (`timerfd`, POSIX timers) are absent. `ppoll` continues to accept regular files
-  and directories, while `epoll_ctl` rejects them with `EPERM`. Timeouts use the
-  deterministic virtual clock, not host wall time; `nanosleep`/`clock_nanosleep` advance
-  virtual time atomically rather than blocking/yielding.
+  Default user-generated signals carry `si_code = SI_USER (0)`; M3d adds timer metadata
+  (`SI_TIMER` with `si_timerid`/`si_overrun`/`si_value`, `SI_KERNEL` for interval timers);
+  sender pid/uid and fault `si_addr` are not populated. `SA_RESTART` is not honored; blocked
+  syscalls return `-EINTR` after a caught signal. `SA_NOCLDSTOP`/`SA_NOCLDWAIT` and
+  `SS_AUTODISARM` are no-ops; handler return relies on `sa_restorer`; synchronous fault
+  signals are forced fatal if their handler is masked or ignored; `ProcessStatus` has no
+  stopped state; temporary `sigsuspend`/`ppoll`/`epoll` masks are restored before handler
+  frames/returns.
+- `ppoll`, `epoll_pwait`/`epoll_pwait2`, `eventfd2`, `timerfd_*`, `getitimer`/`setitimer`
+  and `timer_*` are implemented; `pselect6`/`select` and `signalfd` remain absent. `ppoll`
+  continues to accept regular files and directories, while `epoll_ctl` rejects them with
+  `EPERM`. Timeouts, sleeps and timers use the deterministic virtual clock, not host wall
+  time.
 - `execve` handles one `#!` level only and resolves interpreters from the guest root. ELF
   loading accepts `ET_EXEC`, PIE/`ET_DYN`, and `PT_INTERP` within the page budget (M3c
   enforces execute permissions and setuid/setgid/auxv credential transitions). `rt_sigtimedwait`,
@@ -876,8 +987,8 @@ Intentional M2b1 / M2a deviations and limits:
   bits as observed by a Linux parent.
 - The ELF loader loads the main image and its `PT_INTERP` interpreter only; the guest dynamic
   linker resolves and maps `DT_NEEDED` libraries itself (through the normal `openat`/`mmap`
-  syscalls and the private rootfs). Snapshot version 7 is intentionally incompatible with
-  v6 and earlier snapshots (restore rejects old versions).
+  syscalls and the private rootfs). Snapshot version 8 is intentionally incompatible with
+  v7 and earlier snapshots (restore rejects old versions).
 
 Intentional M3b OCI-import deviations and limits:
 
@@ -919,15 +1030,14 @@ Intentional M3b OCI-import deviations and limits:
 - **Baseline/version:** import starts from Dinoe's standard empty image (root plus `/tmp`);
   a layer root/opaque or `.wh.tmp` whiteout can remove `/tmp`, otherwise `/tmp` remains by
   default, and root metadata uses Dinoe defaults unless a root directory entry sets it.
-  Workspace/SDK version `0.8.0` (M3c); WASM ABI 4; snapshot v7, `DINOEFS` v2 unchanged and
+  Workspace/SDK version `0.9.0` (M3d); WASM ABI 4; snapshot v8, `DINOEFS` v2 unchanged and
   manifest format 2 (v1 still readable); store layout stays unchanged.
 
 ## M3 and later (not implemented)
 
-Remaining M3 slices: deterministic timers, `/proc` and device nodes, registry/network OCI pull
-and policy + sockets, shared/write-back mappings. M4: x86-64, KVM/HVF, CLI live-snapshot
-artifacts `.dinoesnap`, daemon/remote backends, browser demo, and differential/fuzz
-hardening.
+Remaining M3 slices: `/proc` and device nodes, registry/network OCI pull and policy +
+sockets, shared/write-back mappings. M4: x86-64, KVM/HVF, CLI live-snapshot artifacts
+`.dinoesnap`, daemon/remote backends, browser demo, and differential/fuzz hardening.
 
 ## Development
 
@@ -966,8 +1076,8 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — Daytona vs microsandbox DX analysis and what Dinoe adopts now vs later.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
-  testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2, §13 M3a, §14 M3b and
-  §15 M3c (authoritative current behavior).
+  testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2, §13 M3a, §14 M3b,
+  §15 M3c and §16 M3d (authoritative current behavior).
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)
@@ -992,6 +1102,10 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — M3c slice comparison, verified Linux credential/DAC/exec/signal probe facts and design.
 - [`docs/superpowers/plans/2026-12-24-dinoe-m3c-dac-credentials-setuid.md`](docs/superpowers/plans/2026-12-24-dinoe-m3c-dac-credentials-setuid.md)
   — the M3c DAC/credentials/setuid implementation plan and verification record.
+- [`docs/research/2026-12-24-m3d-deterministic-timers.md`](docs/research/2026-12-24-m3d-deterministic-timers.md)
+  — M3d timer/blocking-sleep research, approach comparison and verified Linux probe facts.
+- [`docs/superpowers/plans/2026-12-24-dinoe-m3d-deterministic-timers.md`](docs/superpowers/plans/2026-12-24-dinoe-m3d-deterministic-timers.md)
+  — the M3d deterministic-timer implementation plan and verification record.
 
 ## License
 

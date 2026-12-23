@@ -14,7 +14,8 @@ use dinoe_abi::fcntl::{
 use dinoe_abi::mman::{MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE};
 use dinoe_abi::sysno::Sysno;
 use dinoe_abi::time::{
-    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, NANOS_PER_SEC, REALTIME_EPOCH_NS,
+    CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
+    CLOCK_THREAD_CPUTIME_ID, NANOS_PER_SEC, REALTIME_EPOCH_NS,
 };
 use dinoe_abi::{
     AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, PAGE_SIZE_U64,
@@ -28,6 +29,7 @@ use crate::credentials::{
     may_access,
 };
 use crate::process::{BlockReason, SIGPIPE};
+use crate::timer::TimerFd;
 use crate::vfs::{FileKind, FsError, MODE_MASK, NodeInfo, NodeMeta, Timestamp};
 use crate::{
     Access, FdEntry, GUEST_GID, GUEST_UID, Kernel, MAX_IO_CHUNK, MAX_IOVECS, MAX_OPEN_FDS,
@@ -72,6 +74,18 @@ impl Kernel {
             Sysno::EpollPwait => self.sys_epoll_pwait(args, mem, false),
             Sysno::EpollPwait2 => self.sys_epoll_pwait(args, mem, true),
             Sysno::Futex => self.sys_futex(args, mem),
+            Sysno::TimerfdCreate => self.sys_timerfd_create(args),
+            Sysno::TimerfdSettime => self.sys_timerfd_settime(args, mem),
+            Sysno::TimerfdGettime => self.sys_timerfd_gettime(args, mem),
+            Sysno::TimerCreate => self.sys_timer_create(args, mem).map(SyscallReply::Value),
+            Sysno::TimerSettime => self.sys_timer_settime(args, mem).map(SyscallReply::Value),
+            Sysno::TimerGettime => self.sys_timer_gettime(args, mem).map(SyscallReply::Value),
+            Sysno::TimerGetoverrun => self.sys_timer_getoverrun(args).map(SyscallReply::Value),
+            Sysno::TimerDelete => self.sys_timer_delete(args).map(SyscallReply::Value),
+            Sysno::Getitimer => self.sys_getitimer(args, mem).map(SyscallReply::Value),
+            Sysno::Setitimer => self.sys_setitimer(args, mem).map(SyscallReply::Value),
+            Sysno::Nanosleep => self.sys_nanosleep(args, mem),
+            Sysno::ClockNanosleep => self.sys_clock_nanosleep(args, mem),
             Sysno::Read => self.sys_read(args, mem),
             Sysno::Write => self.sys_write(args, mem),
             Sysno::Readv => self.sys_readv(args, mem),
@@ -140,10 +154,8 @@ impl Kernel {
                 Ok(tid)
             }
             Sysno::SetRobustList => self.sys_set_robust_list(args),
-            Sysno::Nanosleep => self.sys_nanosleep(args, mem),
             Sysno::ClockGettime => self.sys_clock_gettime(args, mem),
             Sysno::ClockGetres => self.sys_clock_getres(args, mem),
-            Sysno::ClockNanosleep => self.sys_clock_nanosleep(args, mem),
             Sysno::SchedGetaffinity => self.sys_sched_getaffinity(args, mem),
             Sysno::SchedYield => Ok(0),
             Sysno::Setregid
@@ -194,6 +206,18 @@ impl Kernel {
             | Sysno::ExitGroup
             | Sysno::Pipe2
             | Sysno::Ppoll
+            | Sysno::TimerfdCreate
+            | Sysno::TimerfdSettime
+            | Sysno::TimerfdGettime
+            | Sysno::Getitimer
+            | Sysno::Setitimer
+            | Sysno::TimerCreate
+            | Sysno::TimerGettime
+            | Sysno::TimerGetoverrun
+            | Sysno::TimerSettime
+            | Sysno::TimerDelete
+            | Sysno::Nanosleep
+            | Sysno::ClockNanosleep
             | Sysno::Read
             | Sysno::Write
             | Sysno::Readv
@@ -274,6 +298,7 @@ impl Kernel {
             | FdEntry::PipeRead { .. }
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
+            | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. } => Err(Errno::NotDir),
         }
     }
@@ -388,6 +413,7 @@ impl Kernel {
             | FdEntry::PipeRead { .. }
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
+            | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. } => Ok(None),
         }
     }
@@ -557,6 +583,10 @@ impl Kernel {
                             .is_some_and(|eventfd| eventfd.nonblock);
                         u64::from(O_RDWR | if nonblock { O_NONBLOCK } else { 0 })
                     }
+                    FdEntry::TimerFd { id } => {
+                        let nonblock = self.timerfds.get(id).is_some_and(|timer| timer.nonblock);
+                        u64::from(O_RDWR | if nonblock { O_NONBLOCK } else { 0 })
+                    }
                     FdEntry::Epoll { .. } => u64::from(O_RDWR),
                     FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => u64::from(O_RDWR),
                 };
@@ -584,6 +614,11 @@ impl Kernel {
                     FdEntry::EventFd { id } => {
                         if let Some(eventfd) = self.eventfds.get_mut(&id) {
                             eventfd.nonblock = nonblock;
+                        }
+                    }
+                    FdEntry::TimerFd { id } => {
+                        if let Some(timer) = self.timerfds.get_mut(&id) {
+                            timer.nonblock = nonblock;
                         }
                     }
                     _ => {}
@@ -843,6 +878,7 @@ impl Kernel {
             | FdEntry::PipeRead { .. }
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
+            | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. } => return Err(Errno::Inval),
         };
         let now = self.now_timestamp()?;
@@ -930,6 +966,7 @@ impl Kernel {
             | FdEntry::PipeRead { .. }
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
+            | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. } => return Err(Errno::NotDir),
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::BadF),
         };
@@ -1108,6 +1145,7 @@ impl Kernel {
             File { path: String, offset: u64 },
             PipeRead { id: u64, nonblock: bool },
             EventFd { id: u64 },
+            TimerFd { id: u64 },
         }
         let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => Plan::Stdin,
@@ -1125,6 +1163,7 @@ impl Kernel {
                 nonblock: *nonblock,
             },
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
+            FdEntry::TimerFd { id } => Plan::TimerFd { id: *id },
             FdEntry::Dir(_) => return Err(Errno::IsDir),
             FdEntry::Stdout
             | FdEntry::Stderr
@@ -1206,6 +1245,24 @@ impl Kernel {
                 }
                 Ok(IoOutcome::Done(8))
             }
+            Plan::TimerFd { id } => {
+                if count < 8 {
+                    return Err(Errno::Inval);
+                }
+                let Some(timer) = self.timerfds.get(&id) else {
+                    return Err(Errno::BadF);
+                };
+                if timer.ticks == 0 {
+                    if timer.nonblock {
+                        return Err(Errno::Again);
+                    }
+                    return Ok(IoOutcome::Blocked(BlockReason::TimerFdRead { timerfd: id }));
+                }
+                let ticks = self.timerfds.get_mut(&id).map_or(0, TimerFd::take_ticks);
+                mem.write(buf, &ticks.to_le_bytes())
+                    .map_err(|_| Errno::Fault)?;
+                Ok(IoOutcome::Done(8))
+            }
         }
     }
 
@@ -1250,6 +1307,7 @@ impl Kernel {
                 nonblock: *nonblock,
             },
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
+            FdEntry::TimerFd { .. } => return Err(Errno::Inval),
             FdEntry::Dir(_) | FdEntry::PipeRead { .. } | FdEntry::Epoll { .. } => {
                 return Err(Errno::BadF);
             }
@@ -1389,7 +1447,7 @@ impl Kernel {
             Some(FdEntry::Stdin) if for_write => Err(Errno::BadF),
             Some(FdEntry::Stdout | FdEntry::Stderr) if !for_write => Err(Errno::BadF),
             Some(FdEntry::Epoll { .. }) => Err(Errno::BadF),
-            Some(FdEntry::EventFd { .. }) => Ok(()),
+            Some(FdEntry::EventFd { .. } | FdEntry::TimerFd { .. }) => Ok(()),
             Some(_) => Ok(()),
         }
     }
@@ -1398,6 +1456,46 @@ impl Kernel {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         self.validate_fd(fd, false)?;
         let count = iovec_count(args[2])?;
+        if let Some(FdEntry::TimerFd { id }) = self.active_process().fds.get(&fd) {
+            let timer_id = *id;
+            let mut total_bytes = 0u64;
+            for idx in 0..count {
+                let (_, len) = read_iovec(mem, args[1], idx)?;
+                total_bytes = total_bytes.saturating_add(len);
+            }
+            if total_bytes < 8 {
+                return Err(Errno::Inval);
+            }
+            let Some(timer) = self.timerfds.get(&timer_id) else {
+                return Err(Errno::BadF);
+            };
+            if timer.ticks == 0 {
+                if timer.nonblock {
+                    return Err(Errno::Again);
+                }
+                self.set_blocked_reason(BlockReason::TimerFdRead { timerfd: timer_id });
+                return Ok(SyscallReply::Blocked);
+            }
+            let ticks = self
+                .timerfds
+                .get_mut(&timer_id)
+                .map_or(0, TimerFd::take_ticks)
+                .to_le_bytes();
+            let mut written = 0usize;
+            for idx in 0..count {
+                if written >= 8 {
+                    break;
+                }
+                let (base, len) = read_iovec(mem, args[1], idx)?;
+                let take = usize::try_from(len.min((8 - written) as u64)).unwrap_or(0);
+                if take > 0 {
+                    mem.write(base, &ticks[written..written + take])
+                        .map_err(|_| Errno::Fault)?;
+                    written += take;
+                }
+            }
+            return Ok(SyscallReply::Value(8));
+        }
         let mut total = 0u64;
         for idx in 0..count {
             let (base, len) = read_iovec(mem, args[1], idx)?;
@@ -1468,6 +1566,12 @@ impl Kernel {
 
     fn sys_lseek(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if matches!(
+            self.active_process().fds.get(&fd),
+            Some(FdEntry::TimerFd { .. })
+        ) {
+            return Ok(0);
+        }
         let offset = args[1] as i64;
         let whence = args[2];
         if let Some(FdEntry::Dir(dir)) = self.active_process().fds.get(&fd) {
@@ -1494,6 +1598,7 @@ impl Kernel {
             | FdEntry::PipeRead { .. }
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
+            | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. } => return Err(Errno::SPipe),
             FdEntry::Dir(_) => unreachable!(),
         };
@@ -1525,6 +1630,7 @@ impl Kernel {
             | FdEntry::PipeRead { .. }
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
+            | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. } => {
                 return Err(Errno::NotDir);
             }
@@ -1601,6 +1707,7 @@ impl Kernel {
                 | FdEntry::PipeRead { .. }
                 | FdEntry::PipeWrite { .. }
                 | FdEntry::EventFd { .. }
+                | FdEntry::TimerFd { .. }
                 | FdEntry::Epoll { .. } => return Err(Errno::Inval),
             };
         if offset_ptr != 0 {
@@ -1641,6 +1748,7 @@ impl Kernel {
             | FdEntry::PipeRead { .. }
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
+            | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. } => return Err(Errno::BadF),
         };
         let written = match out {
@@ -2017,6 +2125,22 @@ impl Kernel {
                 mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
                 return Ok(0);
             }
+            FdEntry::TimerFd { id } => {
+                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
+                let stat = encode_stat_raw(
+                    S_IFREG | 0o600,
+                    0x300u64 + *id,
+                    1,
+                    GUEST_UID as u32,
+                    GUEST_GID as u32,
+                    0,
+                    now,
+                    now,
+                    now,
+                );
+                mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
+                return Ok(0);
+            }
         };
         let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
         let stat = encode_stat(&info);
@@ -2211,6 +2335,7 @@ impl Kernel {
                 | FdEntry::PipeRead { .. }
                 | FdEntry::PipeWrite { .. }
                 | FdEntry::EventFd { .. }
+                | FdEntry::TimerFd { .. }
                 | FdEntry::Epoll { .. } => {
                     return Err(Errno::BadF);
                 }
@@ -2356,62 +2481,14 @@ impl Kernel {
         Ok(0)
     }
 
-    fn sys_clock_nanosleep(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
-        let clock_id = args[0];
-        let flags = args[1];
-        if flags & !1 != 0 {
-            return Err(Errno::Inval);
-        }
-        let now = self.clock_value(clock_id)?;
-        let raw = mem.read(args[2], 16).map_err(|_| Errno::Fault)?;
-        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
-        let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
-        if sec < 0 || !(0..NANOS_PER_SEC as i64).contains(&nsec) {
-            return Err(Errno::Inval);
-        }
-        let duration = (sec as u64)
-            .checked_mul(NANOS_PER_SEC)
-            .and_then(|v| v.checked_add(nsec as u64))
-            .ok_or(Errno::Inval)?;
-        let target = if flags & 1 != 0 {
-            duration
-        } else {
-            now.saturating_add(duration)
-        };
-        if target > now {
-            self.clock_ns = self.clock_ns.saturating_add(target - now);
-        }
-        if args[3] != 0 {
-            // Sleep is never interrupted in the single-task sandbox.
-            mem.write(args[3], &[0u8; 16]).map_err(|_| Errno::Fault)?;
-        }
-        Ok(0)
-    }
-
     fn clock_value(&self, clock_id: u64) -> Result<u64, Errno> {
         match clock_id {
             CLOCK_REALTIME => Ok(REALTIME_EPOCH_NS.saturating_add(self.clock_ns)),
             CLOCK_MONOTONIC | CLOCK_BOOTTIME => Ok(self.clock_ns),
+            CLOCK_PROCESS_CPUTIME_ID => Ok(self.active_process().cpu_time_ns),
+            CLOCK_THREAD_CPUTIME_ID => Ok(self.active_thread().cpu_time_ns),
             _ => Err(Errno::Inval),
         }
-    }
-
-    fn sys_nanosleep(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
-        let raw = mem.read(args[0], 16).map_err(|_| Errno::Fault)?;
-        let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
-        let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
-        if sec < 0 || !(0..NANOS_PER_SEC as i64).contains(&nsec) {
-            return Err(Errno::Inval);
-        }
-        let duration = (sec as u64)
-            .checked_mul(NANOS_PER_SEC)
-            .and_then(|v| v.checked_add(nsec as u64))
-            .ok_or(Errno::Inval)?;
-        if args[1] != 0 {
-            mem.write(args[1], &[0u8; 16]).map_err(|_| Errno::Fault)?;
-        }
-        self.clock_ns = self.clock_ns.saturating_add(duration);
-        Ok(0)
     }
 
     fn sys_gettimeofday(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
