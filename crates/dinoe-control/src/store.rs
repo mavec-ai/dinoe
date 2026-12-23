@@ -30,6 +30,29 @@ enum BoundedReadError {
     Io(std::io::Error),
 }
 
+/// Return `Ok(true)` when `path` exists as a real directory, `Ok(false)` when
+/// it is missing, and a corrupt-store/IO error when it is a symlink or other
+/// non-directory entry.
+fn real_dir_state(path: &Path, label: &str) -> Result<bool, ControlError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                Ok(true)
+            } else {
+                Err(ControlError::CorruptStore(format!(
+                    "{label} {} is not a real directory",
+                    path.display()
+                )))
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(ControlError::StoreIo {
+            path: path.to_path_buf(),
+            source,
+        }),
+    }
+}
+
 /// A daemonless directory-backed store for named sandboxes.
 #[derive(Debug, Clone)]
 pub struct SandboxStore {
@@ -68,6 +91,9 @@ impl SandboxStore {
     }
 
     fn read_manifest(&self, name: &str) -> Result<u64, ControlError> {
+        if !real_dir_state(&self.sandboxes_dir(), "sandboxes directory")? {
+            return Err(ControlError::NotFound(name.to_string()));
+        }
         let dir = self.sandbox_dir(name)?;
         let dir_meta = match fs::symlink_metadata(&dir) {
             Ok(meta) => meta,
@@ -191,9 +217,17 @@ impl SandboxStore {
     ) -> Result<FilesystemImage, ControlError> {
         validate_name(NameKind::Snapshot, snapshot)?;
         let _ = self.read_manifest(name)?;
-        let path = self
-            .snapshots_dir(name)?
-            .join(format!("{snapshot}.dinoefs"));
+        let snapshots_dir = self.snapshots_dir(name)?;
+        if !real_dir_state(
+            &snapshots_dir,
+            &format!("snapshots directory for sandbox {name:?}"),
+        )? {
+            return Err(ControlError::SnapshotNotFound {
+                sandbox: name.to_string(),
+                snapshot: snapshot.to_string(),
+            });
+        }
+        let path = snapshots_dir.join(format!("{snapshot}.dinoefs"));
         let bytes = match read_bounded(&path, MAX_ENCODED_FILESYSTEM_BYTES) {
             Ok(bytes) => bytes,
             Err(BoundedReadError::NotFound) => {
@@ -233,6 +267,9 @@ impl SandboxStore {
 
     fn read_snapshot_names(&self, name: &str) -> Result<Vec<String>, ControlError> {
         let dir = self.snapshots_dir(name)?;
+        if !real_dir_state(&dir, &format!("snapshots directory for sandbox {name:?}"))? {
+            return Ok(Vec::new());
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -296,10 +333,18 @@ impl SandboxStore {
         image.validate(&Limits::default()).map_err(map_core)?;
         let bytes = image.encode().map_err(map_core)?;
         let sandboxes = self.sandboxes_dir();
-        fs::create_dir_all(&sandboxes).map_err(|source| ControlError::StoreIo {
-            path: sandboxes.clone(),
-            source,
-        })?;
+        if !real_dir_state(&sandboxes, "sandboxes directory")? {
+            fs::create_dir_all(&sandboxes).map_err(|source| ControlError::StoreIo {
+                path: sandboxes.clone(),
+                source,
+            })?;
+            if !real_dir_state(&sandboxes, "sandboxes directory")? {
+                return Err(ControlError::CorruptStore(format!(
+                    "sandboxes directory {} is not a real directory",
+                    sandboxes.display()
+                )));
+            }
+        }
         let dest = sandboxes.join(name);
         match fs::symlink_metadata(&dest) {
             Ok(_) => return Err(ControlError::AlreadyExists(name.to_string())),
@@ -410,10 +455,18 @@ impl SandboxStore {
         let (seed, image) = self.load_image(name)?;
         let bytes = image.encode().map_err(map_core)?;
         let dir = self.snapshots_dir(name)?;
-        fs::create_dir_all(&dir).map_err(|source| ControlError::StoreIo {
-            path: dir.clone(),
-            source,
-        })?;
+        if !real_dir_state(&dir, &format!("snapshots directory for sandbox {name:?}"))? {
+            fs::create_dir(&dir).map_err(|source| ControlError::StoreIo {
+                path: dir.clone(),
+                source,
+            })?;
+            if !real_dir_state(&dir, &format!("snapshots directory for sandbox {name:?}"))? {
+                return Err(ControlError::CorruptStore(format!(
+                    "snapshots directory {} is not a real directory",
+                    dir.display()
+                )));
+            }
+        }
         let path = dir.join(format!("{snapshot}.dinoefs"));
         let created = exclusive_write(&path, &bytes).map_err(|source| ControlError::StoreIo {
             path: path.clone(),
@@ -488,6 +541,9 @@ impl SandboxStore {
     /// Returns store/manifest errors.
     pub fn ls(&self) -> Result<Vec<SandboxInfo>, ControlError> {
         let dir = self.sandboxes_dir();
+        if !real_dir_state(&dir, "sandboxes directory")? {
+            return Ok(Vec::new());
+        }
         let entries = match fs::read_dir(&dir) {
             Ok(entries) => entries,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -532,6 +588,9 @@ impl SandboxStore {
     /// Returns missing/corrupt-store/IO errors.
     pub fn rm(&self, name: &str) -> Result<(), ControlError> {
         validate_name(NameKind::Sandbox, name)?;
+        if !real_dir_state(&self.sandboxes_dir(), "sandboxes directory")? {
+            return Err(ControlError::NotFound(name.to_string()));
+        }
         let dir = self.sandbox_dir(name)?;
         let meta = match fs::symlink_metadata(&dir) {
             Ok(meta) => meta,

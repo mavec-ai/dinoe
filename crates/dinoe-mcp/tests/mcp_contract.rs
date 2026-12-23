@@ -682,3 +682,143 @@ fn serve_stdio_writes_only_newline_delimited_messages_and_exits_on_eof() {
     let modern_list: Value = serde_json::from_str(lines[3]).unwrap();
     assert_eq!(modern_list["result"]["resultType"], "complete");
 }
+
+#[test]
+fn legacy_requests_with_meta_are_served_as_legacy() {
+    let (_temp, _store, mut server) = setup();
+    legacy_initialize(&mut server, "2025-06-18");
+
+    let list = request(
+        &mut server,
+        2,
+        "tools/list",
+        json!({"_meta": {"progressToken": "p1", "custom/key": 1}}),
+    );
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert!(list["result"].get("resultType").is_none());
+
+    let ping = request(
+        &mut server,
+        3,
+        "ping",
+        json!({"_meta": {"progressToken": "p2"}}),
+    );
+    assert_eq!(ping["result"], json!({}));
+
+    let call = request(
+        &mut server,
+        4,
+        "tools/call",
+        json!({
+            "name": "sandbox_ls",
+            "arguments": {},
+            "_meta": {"progressToken": "p3", "io.example.com/note": "legacy"}
+        }),
+    );
+    let value = tool_result_structured(&call);
+    assert_eq!(value["sandboxes"][0]["name"], "dev");
+    assert!(call["result"].get("resultType").is_none());
+
+    // Non-object _meta is still invalid after a legacy handshake.
+    let bad_meta = request(
+        &mut server,
+        5,
+        "tools/list",
+        json!({"_meta": "not-an-object"}),
+    );
+    assert_eq!(bad_meta["error"]["code"], -32602);
+
+    // Modern reserved keys still switch era classification.
+    let modern = request(
+        &mut server,
+        6,
+        "tools/list",
+        json!({"_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}}),
+    );
+    assert_eq!(modern["error"]["code"], -32602);
+    assert!(
+        modern["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("clientCapabilities")
+    );
+}
+
+#[test]
+fn tool_exec_budgets_and_create_sizes_are_hard_bounded() {
+    let (_temp, _store, mut server) = setup();
+
+    let too_many_steps = request(
+        &mut server,
+        2,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_exec",
+            "arguments": {
+                "name": "dev",
+                "program": "/bin/echo",
+                "maxSteps": dinoe_mcp::MAX_TOOL_STEPS + 1
+            }
+        })),
+    );
+    assert_eq!(too_many_steps["result"]["isError"], true);
+    assert!(
+        too_many_steps["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("maxSteps must be <=")
+    );
+
+    let too_many_bytes = request(
+        &mut server,
+        3,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_exec",
+            "arguments": {
+                "name": "dev",
+                "program": "/bin/echo",
+                "maxOutputBytes": dinoe_mcp::MAX_TOOL_OUTPUT_BYTES + 1
+            }
+        })),
+    );
+    assert_eq!(too_many_bytes["result"]["isError"], true);
+    assert!(
+        too_many_bytes["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("maxOutputBytes must be <=")
+    );
+
+    // Over-count inline entries are rejected before any image is built.
+    let dirs = vec!["/d"; 4097];
+    let create = request(
+        &mut server,
+        4,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_create",
+            "arguments": {"name": "huge", "dirs": dirs}
+        })),
+    );
+    assert_eq!(create["result"]["isError"], true);
+    assert!(
+        create["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("max_files")
+    );
+    let ls = request(
+        &mut server,
+        5,
+        "tools/call",
+        modern_params(json!({"name": "sandbox_ls", "arguments": {}})),
+    );
+    assert_eq!(
+        tool_result_structured(&ls)["sandboxes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}

@@ -632,27 +632,76 @@ fn corrupt_store_and_manifest_data_is_rejected_without_panics() {
     }
 }
 
+#[cfg(unix)]
 #[test]
-fn store_sandboxes_dir_symlink_or_sandbox_symlink_is_not_followed() {
+fn store_symlinked_directories_and_sandbox_entries_are_rejected() {
     let temp = TempDir::new("dir-safety");
     let store = SandboxStore::new(&temp.path);
     store.create("real", simple_image(), 0).unwrap();
-    #[cfg(unix)]
-    {
-        let outside = TempDir::new("outside");
-        fs::create_dir_all(outside.path.join("victim")).unwrap();
-        let link = temp.path.join(SANDBOXES_DIR).join("link");
-        std::os::unix::fs::symlink(outside.path.join("victim"), &link).unwrap();
-        // ls sees the name but read_manifest/ls reject a symlink sandbox dir.
-        assert!(matches!(
-            store.ls(),
-            Err(ControlError::InvalidManifest { .. })
-        ));
-        assert!(matches!(
-            store.rm("link"),
-            Err(ControlError::CorruptStore(_))
-        ));
-        assert!(outside.path.join("victim").is_dir());
-    }
+
+    // Symlinked sandbox entry itself is rejected.
+    let outside = TempDir::new("outside");
+    fs::create_dir_all(outside.path.join("victim")).unwrap();
+    let link = temp.path.join(SANDBOXES_DIR).join("link");
+    std::os::unix::fs::symlink(outside.path.join("victim"), &link).unwrap();
+    assert!(matches!(
+        store.ls(),
+        Err(ControlError::InvalidManifest { .. })
+    ));
+    assert!(matches!(
+        store.rm("link"),
+        Err(ControlError::CorruptStore(_))
+    ));
+    assert!(outside.path.join("victim").is_dir());
+    fs::remove_file(&link).unwrap();
+
+    // Symlinked snapshots/ directory is never followed for reads or writes.
+    let snapshots = temp.path.join(SANDBOXES_DIR).join("real/snapshots");
+    fs::remove_dir(&snapshots).unwrap();
+    let snap_outside = TempDir::new("snap-outside");
+    std::os::unix::fs::symlink(&snap_outside.path, &snapshots).unwrap();
+    assert!(matches!(
+        store.snapshots("real"),
+        Err(ControlError::CorruptStore(_))
+    ));
+    assert!(matches!(store.ls(), Err(ControlError::CorruptStore(_))));
+    assert!(matches!(
+        store.snap("real", "s"),
+        Err(ControlError::CorruptStore(_))
+    ));
+    assert!(matches!(
+        store.fork("real", "copy", Some("s")),
+        Err(ControlError::CorruptStore(_))
+    ));
+    assert!(fs::read_dir(&snap_outside.path).unwrap().next().is_none());
+    fs::remove_file(&snapshots).unwrap();
+    fs::create_dir(&snapshots).unwrap();
     store.rm("real").unwrap();
+
+    // Symlinked sandboxes/ directory is rejected for every operation.
+    let temp2 = TempDir::new("store-root-symlink");
+    fs::create_dir_all(temp2.path.join("store")).unwrap();
+    let outside_sandboxes = TempDir::new("outside-sandboxes");
+    std::os::unix::fs::symlink(
+        &outside_sandboxes.path,
+        temp2.path.join("store").join(SANDBOXES_DIR),
+    )
+    .unwrap();
+    let store2 = SandboxStore::new(temp2.path.join("store"));
+    assert!(matches!(store2.ls(), Err(ControlError::CorruptStore(_))));
+    assert!(matches!(
+        store2.create("x", simple_image(), 0),
+        Err(ControlError::CorruptStore(_))
+    ));
+    assert!(matches!(store2.rm("x"), Err(ControlError::CorruptStore(_))));
+    assert!(matches!(
+        store2.exec("x", "/bin/echo", &ExecOptions::default()),
+        Err(ControlError::CorruptStore(_))
+    ));
+    assert!(
+        fs::read_dir(&outside_sandboxes.path)
+            .unwrap()
+            .next()
+            .is_none()
+    );
 }

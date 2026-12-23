@@ -708,6 +708,31 @@ fn parse_dirents(bytes: &[u8]) -> Vec<(String, u8, u64)> {
 }
 
 #[test]
+fn symlink_expansion_cannot_exceed_path_max() {
+    let mut fs = MemFs::new();
+    let component = "a".repeat(150);
+    let parts: Vec<&str> = (0..27).map(|_| component.as_str()).collect();
+    let deep_dir = format!("/{}", parts.join("/"));
+    assert!(deep_dir.len() < dinoe_kernel::PATH_MAX);
+    fs.add_dir(&deep_dir).unwrap();
+    fs.add_symlink("/link", &deep_dir).unwrap();
+
+    // Raw path is tiny, but symlink expansion plus the final component exceeds
+    // PATH_MAX and must be rejected rather than producing an unencodable path.
+    let raw = format!("/link/{}", "b".repeat(20));
+    assert_eq!(fs.resolve_path("/", &raw, true), Err(FsError::NameTooLong));
+    // Exactly at PATH_MAX is still accepted lexically.
+    let fits = format!(
+        "/link/{}",
+        "b".repeat(dinoe_kernel::PATH_MAX - deep_dir.len() - 1)
+    );
+    assert_eq!(
+        fs.resolve_path("/", &fits, true).unwrap().len(),
+        dinoe_kernel::PATH_MAX
+    );
+}
+
+#[test]
 fn symlinks_are_resolved_read_and_created_inside_the_tree() {
     let mut fs = MemFs::new();
     fs.add_file("/etc/motd", b"hello\n").unwrap();

@@ -2086,6 +2086,7 @@ pub(crate) fn fs_errno(err: FsError) -> Errno {
         FsError::SymlinkLoop => Errno::Loop,
         FsError::NotEmpty => Errno::NotEmpty,
         FsError::NotSymlink => Errno::Inval,
+        FsError::NameTooLong => Errno::NameTooLong,
     }
 }
 

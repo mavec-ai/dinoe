@@ -69,6 +69,9 @@ pub enum FsError {
     /// The target was not a symbolic link.
     #[error("not a symbolic link")]
     NotSymlink,
+    /// The resolved path exceeds `PATH_MAX`.
+    #[error("path too long")]
+    NameTooLong,
 }
 
 /// Metadata for one filesystem node (used to build `struct stat`).
@@ -216,6 +219,9 @@ impl MemFs {
         }
         let mut out = String::from("/");
         out.push_str(&stack.join("/"));
+        if out.len() > crate::PATH_MAX {
+            return Err(FsError::NameTooLong);
+        }
         Ok(out)
     }
 

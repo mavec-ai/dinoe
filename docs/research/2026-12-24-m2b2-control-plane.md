@@ -83,13 +83,13 @@ A canonical directory layout shared by Rust CLI/MCP and the TypeScript SDK:
 
 - Names and snapshot names are lowercase ASCII `[a-z0-9][a-z0-9_-]{0,63}` (no dots, no
   path separators, case-safe on macOS/Windows, no traversal).
-- `filesystem.dinoefs` is encoded by `dinoe-core` with magic `DINOEFS\0`, version `1`,
+- `fs.dinoefs` is encoded by `dinoe-core` with magic `DINOEFS\0`, version `1`,
   FNV-1a-64 checksum (corruption detection, not authentication), and a length-prefixed
   sequence of canonical directory/file/symlink entries. Each file is bounded by
   `Limits::default().max_file_bytes` (8 MiB), total bytes 16 MiB, entries 4096, paths/
   symlink targets <= `PATH_MAX` (4096). The blob is opaque to TypeScript; the WASM ABI v2
-  exports `FilesystemImage` create/load/read/add/encode operations so both languages use
-  the same core encoder/decoder.
+  exports `FilesystemImage` create/load/read/add/validate/encode operations so both languages
+  use the same core encoder/decoder.
 - `seed` is a decimal JSON string to preserve `u64` across JavaScript's 2^53 limit.
 - Writes use temp files/directories in the same directory plus atomic rename; snapshot
   creation uses write-temp + hard-link exclusive creation so an existing snapshot is never

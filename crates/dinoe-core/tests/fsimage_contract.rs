@@ -301,6 +301,32 @@ fn decode_rejects_malformed_images() {
         &wire_blob(&wire_payload(&[], &[], &[(&b"/l"[..], &b""[..])])),
         "empty target",
     );
+    // Structural conflicts discovered while building MemFs are image errors.
+    assert_invalid(
+        &wire_blob(&wire_payload(
+            &[],
+            &[(&b"/a/b"[..], &b"x"[..]), (&b"/a"[..], &b"y"[..])],
+            &[],
+        )),
+        "file/dir conflict",
+    );
+    assert_invalid(
+        &wire_blob(&wire_payload(
+            &[],
+            &[(&b"/a"[..], &b"x"[..])],
+            &[(&b"/a/b"[..], &b"target"[..])],
+        )),
+        "file/symlink conflict",
+    );
+    // Combined directory+file count beyond the structural cap (even though each
+    // category alone is within it) is rejected before duplicate validation.
+    let repeated_dirs = vec![&b"/a"[..]; 32_769];
+    let empty: &[u8] = b"";
+    let repeated_files = vec![(&b"/b"[..], empty); 32_769];
+    assert_invalid(
+        &wire_blob(&wire_payload(&repeated_dirs, &repeated_files, &[])),
+        "combined entry cap",
+    );
     let mut bad_count = Vec::new();
     bad_count.extend_from_slice(b"DINOEFS\0");
     bad_count.extend_from_slice(&1u16.to_le_bytes());

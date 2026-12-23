@@ -213,6 +213,8 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
       expect(out).toContain("argv0=/bin/abi\n");
       expect(out).toContain("env=DINOE_TEST=wasm-env\n");
       expect(out).toContain("motd=image-motd\n");
+      // Seed 7 crosses the ABI (lo/hi words) into guest getrandom.
+      expect(out).toContain("rnd=d70d3259e4e1cb631c663cf4d73c4c04\n");
       expect(result.unsupportedSyscalls).toEqual([999]);
       const exported = await FilesystemImage.fromBytes(sandbox.filesystemImage());
       expect(decoder.decode(exported.readFile("/etc/override")!)).toBe("new");
@@ -348,6 +350,34 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     await expect(
       (async () => Sandbox.builder().program(hello).arg("bad\0arg").create())(),
     ).rejects.toThrow("NUL");
+  });
+
+  test("64-bit seed reaches guest getrandom across the ABI lo/hi words", async () => {
+    const abi = await guest("abi");
+    const seed = (0x1122334455667788n).toString();
+    expect(seed).toBe("1234605616436508552");
+    const sandbox = await Sandbox.builder()
+      .program(abi)
+      .file("/etc/motd", "m\n")
+      .stdin("abcde")
+      .seed(seed)
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      const out = decoder.decode(result.stdout);
+      expect(out).toContain("getrandom=16\n");
+      expect(out).toContain("rnd=a91b22fe5de87a75159a0abf667dc922\n");
+    } finally {
+      sandbox.close();
+    }
+  });
+
+  test("main SDK entry has no Node imports and stays browser-safe", async () => {
+    const source = await readFile(resolve(here, "../src/index.ts"), "utf8");
+    expect(source).not.toMatch(/(?:from|import)\s*\(?\s*["']node:/);
+    expect(source).not.toMatch(/from\s+["'](?:fs|path|os|url|buffer|crypto|child_process)["']/);
   });
 
   test("closed sandboxes reject further use", async () => {

@@ -70,6 +70,7 @@ fn make_rootfs(temp: &TempDir) -> PathBuf {
     fs::copy(fixture("persist"), root.join("bin/persist")).unwrap();
     fs::copy(fixture("abi"), root.join("bin/abi")).unwrap();
     fs::copy(fixture("exit_code"), root.join("bin/fail")).unwrap();
+    fs::copy(fixture("fault"), root.join("bin/fault")).unwrap();
     fs::write(root.join("etc/motd"), b"cli-motd\n").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("echo", root.join("bin/echo-link")).unwrap();
@@ -249,6 +250,37 @@ fn control_lifecycle_via_cli_human_and_json() {
         BASE64.decode(report["stderr"].as_str().unwrap()).unwrap(),
         b"err\n"
     );
+
+    // Guest fault and step-limit exec outcomes use run-compatible codes/reports.
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/fault", "ill"]);
+    assert_eq!(out.status.code(), Some(132));
+    assert!(
+        stderr(&out).contains("guest fault: illegal_instruction"),
+        "{}",
+        stderr(&out)
+    );
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/fault", "ill", "--json"]);
+    assert_eq!(out.status.code(), Some(132));
+    let report = json_stdout(&out);
+    assert_eq!(report["status"], "fault");
+    assert_eq!(report["fault"]["kind"], "illegal_instruction");
+    assert_eq!(report["fault"]["signal"], 4);
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "exec",
+            "dev",
+            "/bin/fault",
+            "spin",
+            "--max-steps",
+            "10",
+            "--json",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(124));
+    let report = json_stdout(&out);
+    assert_eq!(report["status"], "step_limit");
+    assert_eq!(report["steps"], 10);
 
     // Snapshot create/list, fork from snapshot/current, independence.
     let out = dinoe_with_store(&store, &["snap", "dev", "clean", "--json"]);

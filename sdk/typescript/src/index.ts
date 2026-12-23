@@ -486,9 +486,7 @@ export class SandboxBuilder {
         );
         if (code !== 0) {
           const message = readError(engine, handle);
-          throw new DinoeError(
-            message === "" ? "invalid filesystem image" : `invalid filesystem image: ${message}`,
-          );
+          throw new DinoeError(message === "" ? "invalid filesystem image" : message);
         }
       }
       if (this.#seed !== undefined) {

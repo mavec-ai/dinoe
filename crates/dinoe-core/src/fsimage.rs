@@ -253,12 +253,15 @@ impl FilesystemImage {
             return Err(Error::FilesystemImage("checksum mismatch".to_string()));
         }
         let mut reader = Reader::new(payload);
+        let mut total_entries = 0usize;
         let dir_count = reader.read_count("directories")?;
+        total_entries = add_decoded_count(total_entries, dir_count)?;
         let mut dirs = Vec::with_capacity(dir_count);
         for _ in 0..dir_count {
             dirs.push(reader.read_guest_path()?);
         }
         let file_count = reader.read_count("files")?;
+        total_entries = add_decoded_count(total_entries, file_count)?;
         let mut files = Vec::with_capacity(file_count);
         for _ in 0..file_count {
             let path = reader.read_guest_path()?;
@@ -266,6 +269,7 @@ impl FilesystemImage {
             files.push((path, data));
         }
         let link_count = reader.read_count("symlinks")?;
+        let _ = add_decoded_count(total_entries, link_count)?;
         let mut symlinks = Vec::with_capacity(link_count);
         for _ in 0..link_count {
             let path = reader.read_guest_path()?;
@@ -294,7 +298,8 @@ impl FilesystemImage {
                     "duplicate image entry {path}"
                 )));
             }
-            fs.add_dir(&path).map_err(|err| fs_error(&path, err))?;
+            fs.add_dir(&path)
+                .map_err(|err| image_fs_error(&path, err))?;
         }
         for (path, data) in files {
             if path == "/" {
@@ -308,7 +313,7 @@ impl FilesystemImage {
                 )));
             }
             fs.add_file(&path, &data)
-                .map_err(|err| fs_error(&path, err))?;
+                .map_err(|err| image_fs_error(&path, err))?;
         }
         for (path, target) in symlinks {
             if path == "/" {
@@ -322,7 +327,7 @@ impl FilesystemImage {
                 )));
             }
             fs.add_symlink(&path, &target)
-                .map_err(|err| fs_error(&path, err))?;
+                .map_err(|err| image_fs_error(&path, err))?;
         }
         Ok(Self { fs })
     }
@@ -399,6 +404,10 @@ fn fs_error(path: &str, err: FsError) -> Error {
     Error::Filesystem(format!("{path}: {err}"))
 }
 
+fn image_fs_error(path: &str, err: FsError) -> Error {
+    Error::FilesystemImage(format!("{path}: {err}"))
+}
+
 fn checked_len(current: usize, add: usize) -> Result<usize, Error> {
     let total = current
         .checked_add(add)
@@ -416,6 +425,13 @@ fn write_count(out: &mut Vec<u8>, count: usize) -> Result<(), Error> {
         .map_err(|_| Error::FilesystemImage("entry count overflow".to_string()))?;
     out.extend_from_slice(&count.to_le_bytes());
     Ok(())
+}
+
+fn add_decoded_count(current: usize, add: usize) -> Result<usize, Error> {
+    current
+        .checked_add(add)
+        .filter(|total| *total <= MAX_FILESYSTEM_IMAGE_ENTRIES)
+        .ok_or_else(|| Error::FilesystemImage("entry count exceeds structural limit".to_string()))
 }
 
 fn write_str(out: &mut Vec<u8>, value: &str) -> Result<(), Error> {

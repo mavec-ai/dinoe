@@ -15,7 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use dinoe_control::{ExecOptions, SandboxInfo, SandboxStore};
 use dinoe_core::{
-    DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, FilesystemImage, RunResult, RunStatus,
+    DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, FilesystemImage, Limits, RunResult, RunStatus,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -41,6 +41,10 @@ const TOOL_NAMES: [&str; 6] = [
     "sandbox_rm",
     "sandbox_snap",
 ];
+/// Hard ceiling on model-supplied `maxSteps` in `sandbox_exec`.
+pub const MAX_TOOL_STEPS: u64 = 10_000_000;
+/// Hard ceiling on model-supplied `maxOutputBytes` in `sandbox_exec`.
+pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 const CACHE_TTL_MS: u64 = 60_000;
 const CACHE_SCOPE: &str = "public";
 
@@ -233,6 +237,12 @@ impl McpServer {
         if method == "initialize" {
             return self.handle_initialize(params);
         }
+        if method == "ping"
+            && self.legacy_initialized
+            && !params.get("_meta").is_some_and(has_modern_meta_keys)
+        {
+            return Ok(json!({}));
+        }
         let meta = params.get("_meta");
         let era = if method == "server/discover" {
             let Some(meta) = meta else {
@@ -242,10 +252,15 @@ impl McpServer {
             };
             validate_modern_meta(meta)?;
             Era::Modern
-        } else if let Some(meta) = meta {
-            validate_modern_meta(meta)?;
+        } else if meta.is_some_and(has_modern_meta_keys) {
+            validate_modern_meta(meta.expect("has_modern_meta_keys implies Some"))?;
             Era::Modern
         } else if self.legacy_initialized {
+            if let Some(meta) = meta {
+                if !meta.is_object() {
+                    return Err(invalid_params("Invalid params: _meta must be an object"));
+                }
+            }
             Era::Legacy
         } else {
             return Err(invalid_params(
@@ -347,14 +362,15 @@ impl McpServer {
 
     fn tool_sandbox_create(&self, args: &Value) -> Result<Value, String> {
         let args: CreateArgs = parse_tool_args(args)?;
+        let limits = Limits::default();
+        let decoded_files = preflight_create_files(&args, &limits)?;
         let mut image = FilesystemImage::new();
         for dir in &args.dirs {
             image.add_dir(dir).map_err(|err| err.to_string())?;
         }
-        for file in &args.files {
-            let data = decode_inline_file(file)?;
+        for (file, data) in args.files.iter().zip(decoded_files.iter()) {
             image
-                .add_file(&file.path, &data)
+                .add_file(&file.path, data)
                 .map_err(|err| err.to_string())?;
         }
         for link in &args.symlinks {
@@ -375,6 +391,16 @@ impl McpServer {
 
     fn tool_sandbox_exec(&self, args: &Value) -> Result<Value, String> {
         let args: ExecArgs = parse_tool_args(args)?;
+        if let Some(max_steps) = args.max_steps {
+            if max_steps > MAX_TOOL_STEPS {
+                return Err(format!("maxSteps must be <= {MAX_TOOL_STEPS}"));
+            }
+        }
+        if let Some(limit) = args.max_output_bytes {
+            if limit > MAX_TOOL_OUTPUT_BYTES {
+                return Err(format!("maxOutputBytes must be <= {MAX_TOOL_OUTPUT_BYTES}"));
+            }
+        }
         let seed = match &args.seed {
             Some(seed) => Some(seed.parse()?),
             None => None,
@@ -446,6 +472,13 @@ fn add_modern_result_fields(result: &mut Value, era: Era) {
             json!({"io.modelcontextprotocol/serverInfo": server_info()}),
         );
     }
+}
+
+fn has_modern_meta_keys(meta: &Value) -> bool {
+    meta.as_object().is_some_and(|obj| {
+        obj.keys()
+            .any(|key| key.starts_with("io.modelcontextprotocol/"))
+    })
 }
 
 fn validate_modern_meta(meta: &Value) -> Result<(), RpcError> {
@@ -529,6 +562,7 @@ fn tool_definitions() -> Vec<Value> {
                 "seed": seed_schema,
                 "files": {
                     "type": "array",
+                    "maxItems": 4096,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -540,9 +574,10 @@ fn tool_definitions() -> Vec<Value> {
                         "additionalProperties": false
                     }
                 },
-                "dirs": {"type": "array", "items": {"type": "string"}},
+                "dirs": {"type": "array", "maxItems": 4096, "items": {"type": "string"}},
                 "symlinks": {
                     "type": "array",
+                    "maxItems": 4096,
                     "items": {
                         "type": "object",
                         "properties": {
@@ -570,8 +605,8 @@ fn tool_definitions() -> Vec<Value> {
                 "env": {"type": "object", "additionalProperties": {"type": "string"}},
                 "stdin": {"type": "string"},
                 "seed": seed_schema,
-                "maxSteps": {"type": "integer", "minimum": 0},
-                "maxOutputBytes": {"type": "integer", "minimum": 0}
+                "maxSteps": {"type": "integer", "minimum": 0, "maximum": MAX_TOOL_STEPS},
+                "maxOutputBytes": {"type": "integer", "minimum": 0, "maximum": MAX_TOOL_OUTPUT_BYTES}
             },
             "required": ["name", "program"],
             "additionalProperties": false
@@ -671,7 +706,7 @@ fn parse_tool_args<T: DeserializeOwned>(args: &Value) -> Result<T, String> {
     serde_json::from_value(args.clone()).map_err(|err| format!("invalid arguments: {err}"))
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum SeedInput {
     String(String),
@@ -701,7 +736,7 @@ fn parse_u64_text(raw: &str) -> Result<u64, String> {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InlineFile {
     path: String,
@@ -710,27 +745,88 @@ struct InlineFile {
     encoding: Option<String>,
 }
 
-fn decode_inline_file(file: &InlineFile) -> Result<Vec<u8>, String> {
-    match file.encoding.as_deref().unwrap_or("utf8") {
-        "utf8" => Ok(file.content.as_bytes().to_vec()),
-        "base64" => BASE64
-            .decode(&file.content)
-            .map_err(|err| format!("invalid base64 content for {}: {err}", file.path)),
-        other => Err(format!(
-            "invalid encoding {other:?} for {}: expected utf8 or base64",
-            file.path
-        )),
+fn preflight_create_files(args: &CreateArgs, limits: &Limits) -> Result<Vec<Vec<u8>>, String> {
+    let total_entries = args
+        .dirs
+        .len()
+        .checked_add(args.files.len())
+        .and_then(|count| count.checked_add(args.symlinks.len()))
+        .ok_or_else(|| "limit exceeded: too many entries".to_string())?;
+    if total_entries > limits.max_files {
+        return Err(format!(
+            "limit exceeded: sandbox would exceed max_files {}",
+            limits.max_files
+        ));
     }
+    let mut decoded = Vec::with_capacity(args.files.len());
+    let mut total_bytes = 0u64;
+    for file in &args.files {
+        let data = decode_inline_file(file, limits.max_file_bytes)?;
+        total_bytes = total_bytes
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| "limit exceeded: total file bytes overflow".to_string())?;
+        if total_bytes > limits.max_fs_bytes {
+            return Err(format!(
+                "limit exceeded: preloaded files exceed max_fs_bytes {}",
+                limits.max_fs_bytes
+            ));
+        }
+        decoded.push(data);
+    }
+    Ok(decoded)
 }
 
-#[derive(Debug, Deserialize)]
+fn decode_inline_file(file: &InlineFile, max_file_bytes: u64) -> Result<Vec<u8>, String> {
+    let max = usize::try_from(max_file_bytes).unwrap_or(usize::MAX);
+    let data = match file.encoding.as_deref().unwrap_or("utf8") {
+        "utf8" => {
+            let bytes = file.content.as_bytes();
+            if bytes.len() > max {
+                return Err(format!(
+                    "limit exceeded: file {} exceeds max_file_bytes {max_file_bytes}",
+                    file.path
+                ));
+            }
+            bytes.to_vec()
+        }
+        "base64" => {
+            let max_encoded = max.saturating_add(2) / 3;
+            let max_encoded = max_encoded.saturating_mul(4);
+            if file.content.len() > max_encoded {
+                return Err(format!(
+                    "limit exceeded: file {} exceeds max_file_bytes {max_file_bytes}",
+                    file.path
+                ));
+            }
+            let bytes = BASE64
+                .decode(&file.content)
+                .map_err(|err| format!("invalid base64 content for {}: {err}", file.path))?;
+            if bytes.len() > max {
+                return Err(format!(
+                    "limit exceeded: file {} exceeds max_file_bytes {max_file_bytes}",
+                    file.path
+                ));
+            }
+            bytes
+        }
+        other => {
+            return Err(format!(
+                "invalid encoding {other:?} for {}: expected utf8 or base64",
+                file.path
+            ));
+        }
+    };
+    Ok(data)
+}
+
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct InlineSymlink {
     path: String,
     target: String,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CreateArgs {
     name: String,
@@ -864,12 +960,21 @@ fn read_limited_line<R: BufRead>(
 /// Returns [`McpError::Io`] on stdin/stdout I/O failure.
 pub fn serve_stdio<R: BufRead, W: Write>(
     store: SandboxStore,
+    input: R,
+    output: W,
+) -> Result<(), McpError> {
+    serve_stdio_with_limit(store, input, output, MAX_MESSAGE_BYTES)
+}
+
+fn serve_stdio_with_limit<R: BufRead, W: Write>(
+    store: SandboxStore,
     mut input: R,
     mut output: W,
+    max_message_bytes: usize,
 ) -> Result<(), McpError> {
     let mut server = McpServer::new(store);
     loop {
-        match read_limited_line(&mut input, MAX_MESSAGE_BYTES) {
+        match read_limited_line(&mut input, max_message_bytes) {
             Ok(None) => break,
             Ok(Some(bytes)) => {
                 if let Some(response) = server.handle_message_bytes(&bytes) {
@@ -883,7 +988,7 @@ pub fn serve_stdio<R: BufRead, W: Write>(
                     Value::Null,
                     RpcError::new(
                         PARSE_ERROR,
-                        format!("message exceeds maximum size of {MAX_MESSAGE_BYTES} bytes"),
+                        format!("message exceeds maximum size of {max_message_bytes} bytes"),
                     ),
                 );
                 output.write_all(response.as_bytes())?;
@@ -935,5 +1040,96 @@ mod tests {
             read_limited_line(&mut reader, 3),
             Err(LineReadError::TooLarge)
         ));
+    }
+
+    #[test]
+    fn create_preflight_bounds_entries_files_and_total_bytes() {
+        let limits = Limits {
+            max_files: 2,
+            max_file_bytes: 4,
+            max_fs_bytes: 5,
+            ..Limits::default()
+        };
+        let base = CreateArgs {
+            name: "x".to_string(),
+            seed: None,
+            files: Vec::new(),
+            dirs: Vec::new(),
+            symlinks: Vec::new(),
+        };
+        let mut too_many_dirs = base.clone();
+        too_many_dirs.dirs = vec!["/a".to_string(), "/b".to_string(), "/c".to_string()];
+        assert!(
+            preflight_create_files(&too_many_dirs, &limits)
+                .unwrap_err()
+                .contains("max_files")
+        );
+        let mut big_file = base.clone();
+        big_file.files = vec![InlineFile {
+            path: "/big".to_string(),
+            content: "12345".to_string(),
+            encoding: None,
+        }];
+        assert!(
+            preflight_create_files(&big_file, &limits)
+                .unwrap_err()
+                .contains("max_file_bytes")
+        );
+        let mut total_too_big = base.clone();
+        total_too_big.files = vec![
+            InlineFile {
+                path: "/a".to_string(),
+                content: "123".to_string(),
+                encoding: None,
+            },
+            InlineFile {
+                path: "/b".to_string(),
+                content: "456".to_string(),
+                encoding: None,
+            },
+        ];
+        assert!(
+            preflight_create_files(&total_too_big, &limits)
+                .unwrap_err()
+                .contains("max_fs_bytes")
+        );
+        let ok = CreateArgs {
+            name: "ok".to_string(),
+            seed: None,
+            files: vec![InlineFile {
+                path: "/a".to_string(),
+                content: "abcd".to_string(),
+                encoding: None,
+            }],
+            dirs: vec!["/d".to_string()],
+            symlinks: Vec::new(),
+        };
+        assert_eq!(
+            preflight_create_files(&ok, &limits).unwrap(),
+            vec![b"abcd".to_vec()]
+        );
+    }
+
+    #[test]
+    fn serve_stdio_oversize_line_reports_parse_error_and_continues() {
+        let store = SandboxStore::new(std::env::temp_dir().join("dinoe-mcp-oversize-test"));
+        let input =
+            b"1234567890123456789012345678901234567890123456789012345678901234567890\n{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n"
+                .to_vec();
+        let mut output = Vec::new();
+        serve_stdio_with_limit(store, Cursor::new(input), &mut output, 64).unwrap();
+        let text = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 2, "{text}");
+        let first: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(first["error"]["code"], -32700);
+        assert!(
+            first["error"]["message"]
+                .as_str()
+                .unwrap()
+                .contains("exceeds maximum size of 64 bytes")
+        );
+        let second: Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(second["error"]["code"], -32602);
     }
 }

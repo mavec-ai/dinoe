@@ -1,6 +1,6 @@
 # M2b2 — Control plane, named sandboxes, SDK parity and MCP Implementation Plan
 
-> **For agentic workers:** follow task-by-task, keep tests failing-then-passing where practical, and verify with the full gates at the end. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** follow task-by-task, keep tests failing-then-passing where practical, and verify with the full gates at the end. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Deliver M2b2 control protocol: a daemonless directory-backed store for named persistent sandboxes, CLI verbs `create/exec/fork/snap/ls/rm`, TypeScript SDK control-plane parity over the same store format, and a dual-era stdio MCP server.
 
@@ -43,11 +43,11 @@
 - Produces: `FilesystemImage::{new, add_file, add_dir, add_symlink, read_file, validate, encode, decode, entry_count, total_bytes}`, `SandboxBuilder::filesystem_image(FilesystemImage)`, `Sandbox::filesystem_image() -> Result<FilesystemImage, Error>`, `Error::FilesystemImage(String)`, `MAX_ENCODED_FILESYSTEM_BYTES = 64 MiB`.
 - Wire: magic `DINOEFS\0`, version u16 LE =1, FNV-1a-64 checksum u64 LE of payload; payload counts (u32 LE) + length-prefixed canonical paths/UTF-8 targets/file bytes; hard header+payload cap.
 
-- [ ] Step 1: Write failing tests for add/read/encode/decode roundtrip, symlink read_file, builder+export roundtrip preserving files and /tmp, per-file/total/entry/path limits, corrupt magic/version/checksum/truncation/oversized-claim/duplicate/invalid UTF-8 rejection.
-- [ ] Step 2: Run tests and verify failure.
-- [ ] Step 3: Implement `FilesystemImage`, `MemFs::max_file_size`, builder/export integration and validation.
-- [ ] Step 4: Run core tests (pass) and clippy.
-- [ ] Step 5: Commit.
+- [x] Step 1: Write failing tests for add/read/encode/decode roundtrip, symlink read_file, builder+export roundtrip preserving files and /tmp, per-file/total/entry/path limits, corrupt magic/version/checksum/truncation/oversized-claim/duplicate/invalid UTF-8 rejection.
+- [x] Step 2: Run tests and verify failure.
+- [x] Step 3: Implement `FilesystemImage`, `MemFs::max_file_size`, builder/export integration and validation.
+- [x] Step 4: Run core tests (pass) and clippy.
+- [x] Step 5: Commit.
 
 ### Task 2: WASM ABI v2 and TypeScript engine SDK additions
 
@@ -62,11 +62,11 @@
 - TS builder `.filesystemImage(bytes)`, `.programName(name)`, `.env(key,value)` / `.envs(record)`, `.seed(bigint|number|string)`, `.maxOutputBytes(bytes)`, `Sandbox.filesystemImage(): Uint8Array`.
 - Produces for Task 3/5: encoded filesystem image bytes, env/seed/program-name behavior.
 
-- [ ] Step 1: Add failing SDK tests for filesystem image encode/load/read, builder filesystem image + programName + env + seed + maxOutputBytes, sandbox filesystem export after file writes, invalid image handle closed behavior.
-- [ ] Step 2: Implement core→WASM exports with safe pointer/phase/error validation; bump ABI version to 2.
-- [ ] Step 3: Implement TS wrapper methods/types; update `EXPECTED_ABI=2`; keep browser-safe runtime imports.
-- [ ] Step 4: Build WASM release, embed, typecheck, run Bun tests; verify zero imports and clippy native+wasm.
-- [ ] Step 5: Commit.
+- [x] Step 1: Add failing SDK tests for filesystem image encode/load/read, builder filesystem image + programName + env + seed + maxOutputBytes, sandbox filesystem export after file writes, invalid image handle closed behavior.
+- [x] Step 2: Implement core→WASM exports with safe pointer/phase/error validation; bump ABI version to 2.
+- [x] Step 3: Implement TS wrapper methods/types; update `EXPECTED_ABI=2`; keep browser-safe runtime imports.
+- [x] Step 4: Build WASM release, embed, typecheck, run Bun tests; verify zero imports and clippy native+wasm.
+- [x] Step 5: Commit.
 
 ### Task 3: `dinoe-control` crate — store, host rootfs collection, operations
 
@@ -85,10 +85,10 @@
 - `ControlError` enum (InvalidName, InvalidSnapshotName, AlreadyExists, NotFound, SnapshotNotFound, SnapshotExists, InvalidManifest, CorruptImage, Io, Core, ProgramNotFound, etc.) with thiserror; Display clear.
 - Atomic temp file/dir + rename; issue: `exec` reads `fs.dinoefs`, decodes/validates `FilesystemImage`, resolves program with `read_file`, builds/runs, exports/encodes/validates resulting image, atomically replaces `fs.dinoefs`; host/build error leaves unchanged.
 
-- [ ] Step 1: Write failing contract tests for create/list/exec persistence (guest writes across exec), snapshots isolation, fork current/snapshot isolation, rm, duplicate/missing errors, invalid names, manifest exact bytes, corrupt store/image detection, rootfs bounded collection (symlink/non-regular/too large/too many), exec guest fault/step-limit persistence and missing program unchanged.
-- [ ] Step 2: Implement crate/store/hostfs/operations with strict parsing and atomic writes; add guest fixture `persist.elf` if needed for persistence tests.
-- [ ] Step 3: Run tests + clippy; ensure no unsafe and no warnings.
-- [ ] Step 4: Commit.
+- [x] Step 1: Write failing contract tests for create/list/exec persistence (guest writes across exec), snapshots isolation, fork current/snapshot isolation, rm, duplicate/missing errors, invalid names, manifest exact bytes, corrupt store/image detection, rootfs bounded collection (symlink/non-regular/too large/too many), exec guest fault/step-limit persistence and missing program unchanged.
+- [x] Step 2: Implement crate/store/hostfs/operations with strict parsing and atomic writes; add guest fixture `persist.elf` if needed for persistence tests.
+- [x] Step 3: Run tests + clippy; ensure no unsafe and no warnings.
+- [x] Step 4: Commit.
 
 ### Task 4: CLI control verbs
 
@@ -101,10 +101,10 @@
 - Commands: `CreateArgs` (`name`, `--rootfs`, `--file`, `--dir`, `--symlink`, `--seed`, `--max-output-bytes`? no), `ExecArgs` (name, program+args, stdin/stdin-file, env, seed, max-steps, max-output-bytes, json), `SnapArgs` (name, snapshot?, --list, --json), `ForkArgs` (source, name, --snapshot), `LsArgs` (--json), `RmArgs` (name), `McpArgs` (implemented Task 6).
 - Human output: mutations silent; `ls` names; `snap --list` snapshot names; `exec` forwards streams and exit codes like `run`; JSON shapes documented in research. Errors `dinoe: <msg>` exit 1; usage errors clap exit 2.
 
-- [ ] Step 1: Write failing CLI integration tests for full lifecycle (`create` with rootfs/files/symlink, `ls` human/JSON, `exec` stdin/env/args/program symlink/persistence/nonzero exit/JSON, `snap`/`--list`, `fork` current+snapshot, `rm`, duplicates/missing/corrupt errors, invalid names, `DINOE_STORE` env, help/version).
-- [ ] Step 2: Implement CLI verbs and shared rootfs collection using `dinoe-control`.
-- [ ] Step 3: Run CLI tests and full workspace fmt/clippy.
-- [ ] Step 4: Commit.
+- [x] Step 1: Write failing CLI integration tests for full lifecycle (`create` with rootfs/files/symlink, `ls` human/JSON, `exec` stdin/env/args/program symlink/persistence/nonzero exit/JSON, `snap`/`--list`, `fork` current+snapshot, `rm`, duplicates/missing/corrupt errors, invalid names, `DINOE_STORE` env, help/version).
+- [x] Step 2: Implement CLI verbs and shared rootfs collection using `dinoe-control`.
+- [x] Step 3: Run CLI tests and full workspace fmt/clippy.
+- [x] Step 4: Commit.
 
 ### Task 5: TypeScript control-plane parity (`@mavec/dinoe/control`)
 
@@ -117,10 +117,10 @@
 - `LocalSandboxStore(storeDir: string)` methods `create(name, options)`, `exec(name, program, options?)`, `fork(source, into, options?)`, `snap(name, snapshot)`, `snapshots(name)`, `ls()`, `rm(name)`.
 - Shared manifest/layout/name rules/atomic writes; host rootfs collection with limits; same guest outcome/error semantics and `DinoeError` wrapping; seed `bigint|number|string` → u64 decimal string.
 
-- [ ] Step 1: Write failing Bun tests for full lifecycle, shared manifest bytes/layout, persistence across exec, snapshot/fork isolation, inline files/dirs/symlinks, env/stdin/programName/seed, errors for invalid names/duplicates/missing/corrupt store, no browser Node imports in `index.ts`.
-- [ ] Step 2: Implement `control.ts` using WASM ABI v2 + `node:fs/promises` atomic stores.
-- [ ] Step 3: Typecheck/build/test; verify Rust CLI↔TS cross-interop locally (create CLI → exec SDK → snap → fork → CLI exec).
-- [ ] Step 4: Commit.
+- [x] Step 1: Write failing Bun tests for full lifecycle, shared manifest bytes/layout, persistence across exec, snapshot/fork isolation, inline files/dirs/symlinks, env/stdin/programName/seed, errors for invalid names/duplicates/missing/corrupt store, no browser Node imports in `index.ts`.
+- [x] Step 2: Implement `control.ts` using WASM ABI v2 + `node:fs/promises` atomic stores.
+- [x] Step 3: Typecheck/build/test; verify Rust CLI↔TS cross-interop locally (create CLI → exec SDK → snap → fork → CLI exec).
+- [x] Step 4: Commit.
 
 ### Task 6: `dinoe-mcp` dual-era stdio server and CLI `mcp`
 
@@ -134,10 +134,10 @@
 - Dual-era: legacy `initialize` (versions 2025-11-25/2025-06-18), `notifications/initialized`; modern 2026-07-28 `server/discover`, per-request `_meta` validation (`protocolVersion`, `clientCapabilities`), `-32022` error with `supported`, `resultType:"complete"`, `_meta.serverInfo`, `ttlMs`/`cacheScope` on discover/list; deterministic tool order; `tools/list` schemas 2020-12; `tools/call` structuredContent + JSON text + `isError` for input/business errors; unknown tool `-32602`; parse error `-32700`; newline-delimited stdout; bounded line length; EOF exit.
 - Tools: `sandbox_create` (inline files/dirs/symlinks, seed; NO host paths), `sandbox_exec`, `sandbox_snap`, `sandbox_fork`, `sandbox_ls`, `sandbox_rm`.
 
-- [ ] Step 1: Write failing tests for legacy and modern discovery/init, list/call all six tools, persistence/snapshot/fork, inline files, unknown tool/method, malformed JSON, missing/unsupported protocol version, tool validation `isError`, stdout discipline/EOF.
-- [ ] Step 2: Implement crate and CLI dispatch.
-- [ ] Step 3: Run tests + clippy; binary stdio smoke.
-- [ ] Step 4: Commit.
+- [x] Step 1: Write failing tests for legacy and modern discovery/init, list/call all six tools, persistence/snapshot/fork, inline files, unknown tool/method, malformed JSON, missing/unsupported protocol version, tool validation `isError`, stdout discipline/EOF.
+- [x] Step 2: Implement crate and CLI dispatch.
+- [x] Step 3: Run tests + clippy; binary stdio smoke.
+- [x] Step 4: Commit.
 
 ### Task 7: Docs, version, gates, final verification
 
@@ -145,7 +145,77 @@
 - Modify: `README.md`, `docs/superpowers/specs/2026-12-23-dinoe-design.md` (§12 M2b2 addendum + status/roadmap), `sdk/typescript/README.md`, `docs/superpowers/plans/2026-12-24-dinoe-m2b2-control-plane.md` (checkboxes/notes), `Cargo.toml`, `sdk/typescript/package.json`, `docs/research/...` if decisions refined.
 - Test: full workspace, CLI, SDK, MCP, release smoke, cross-language smoke.
 
-- [ ] Step 1: Update docs with exact CLI/SDK/MCP usage, store layout, semantics, deviations (file-only snapshots, no daemon/concurrency, MCP no host paths, dual-era MCP), limits and test counts; bump 0.5.0.
-- [ ] Step 2: Run fmt, clippy native+wasm, full Rust tests, WASM release size/imports, SDK build/typecheck/test, release CLI smoke, cross-language CLI↔SDK smoke, grep unrelated names.
-- [ ] Step 3: Independent code review; fix findings; rerun gates.
-- [ ] Step 4: Commit, push, watch CI green.
+- [x] Step 1: Update docs with exact CLI/SDK/MCP usage, store layout, semantics, deviations (file-only snapshots, no daemon/concurrency, MCP no host paths, dual-era MCP), limits and test counts; bump 0.5.0.
+- [x] Step 2: Run fmt, clippy native+wasm, full Rust tests, WASM release size/imports, SDK build/typecheck/test, release CLI smoke, cross-language CLI↔SDK smoke, grep unrelated names.
+- [x] Step 3: Independent code review; fix findings; rerun gates.
+- [x] Step 4: Commit, push, watch CI green.
+
+
+## Implementation notes (final)
+
+- All tasks delivered on `main` as incremental commits; M2b2 adds no guest syscalls and keeps
+  snapshot version 5. Version bumped to `0.5.0` in workspace crates and `@mavec/dinoe`.
+- **Core:** `FilesystemImage` (`DINOEFS\0` v1 + FNV-1a checksum + bounded custom
+  length-prefixed wire format, 64 MiB / structural entry caps, canonical paths, strict
+  decode, `validate` including `max_file_bytes`), `SandboxBuilder::filesystem_image`,
+  `Sandbox::filesystem_image` (infallible export), and builder per-file `max_file_bytes`
+  enforcement. `MemFs::max_file_size` added.
+- **WASM ABI v2 / SDK:** added fsimage handles (`new/load/add_file/add_dir/add_symlink/
+  file_len/file_copy/validate/encoded_len/encoded_copy`) and sandbox builder/export controls
+  (`set_filesystem/program_name/add_env/set_seed/set_max_output_bytes/filesystem_len/
+  filesystem_copy`); `Phase::Building` boxed to satisfy clippy. TS engine SDK adds
+  `FilesystemImage`, `DEFAULT_LIMITS`, `DEFAULT_SEED`, builder `.programName/.env/.envs/
+  .filesystemImage/.seed/.maxOutputBytes`, `Sandbox.filesystemImage`, and `Sandbox.run`
+  options; `EXPECTED_ABI = 2`. Main entry remains free of Node imports.
+- **Control plane:** `dinoe-control` implements the shared store layout/manifest/names,
+  bounded host rootfs collection, atomic create/update/exclusive-snapshot persistence, and
+  create/exec/snap/fork/snapshots/info/ls/rm with strict manifest/image validation and
+  symlink-entry rejection. `exec` persists filesystem writes for all terminal guest statuses
+  and leaves state unchanged on host/build errors.
+- **CLI:** global `--store` (with `DINOE_STORE`/XDG/HOME resolution) and `create/exec/snap/
+  fork/ls/rm/mcp` verbs; human mutations are silent, `--json` reports `SandboxInfo` (seed
+  as decimal string) / run report / removal; `exec` shares `run` output and exit-code
+  mapping. `run` uses the bounded control-plane rootfs/file loader.
+- **TypeScript parity:** `@mavec/dinoe/control` exports `LocalSandboxStore` over
+  `node:fs/promises` with identical store format/semantics, including atomic writes,
+  exclusive snapshots, strict corrupt-store handling, rootfs bounds, and persistent exec
+  writes; verified locally that CLI-created sandboxes can be executed/snapshotted/forked by
+  SDK and vice versa.
+- **MCP:** `dinoe-mcp` dual-era stdio server plus CLI `dinoe mcp`; legacy `initialize`
+  (`2025-11-25`/`2025-06-18`), modern stateless `2026-07-28` (`_meta`, `server/discover`,
+  `resultType`, `ttlMs`/`cacheScope`, `serverInfo`), deterministic six-tool list, structured
+  results, `isError` tool errors, protocol error codes (`-32700/-32600/-32601/-32602/
+  -32022`), newline-only stdout, 32 MiB line cap and EOF shutdown. Tools never accept host
+  paths; `sandbox_create` accepts inline UTF-8/base64 files.
+- **Fixtures/tests:** added `persist.elf` (`/tmp/count` counter plus `spin`/`fault` modes).
+  Final counts: **179 Rust tests** (ABI 4, mem 10, ELF 12, CPU 28, kernel 52, core 42,
+  CLI 16, control 6, MCP 9) and **22 Bun tests** (16 engine SDK + 6 `LocalSandboxStore`,
+  including committed CLI↔SDK shared-store interop and symlinked-directory rejection);
+  wasm release **579,214 bytes** with zero imports; native+wasm clippy and fmt clean.
+- **Documented deviations:** filesystem-only persistence/fresh machine per `exec`;
+  filesystem-only snap/fork (no live process checkpoints; `.dinoesnap` artifacts remain M4);
+  no daemon/streaming/PTY/wall-clock timeout; atomic writes but last-writer-wins concurrency;
+  FNV checksum not authentication and store trusted local state; SDK `u32` maxSteps/
+  maxOutputBytes; `LocalSandboxStore` Bun/Node-only and explicit store directory; MCP
+  stdio-only, no host paths, no file read/write/list tools, static tool list. See design
+  §12.2 and README known gaps.
+- **Verification:** fmt, clippy native+wasm, full workspace tests (179), WASM release
+  build/size/imports (579,214 bytes, zero imports), SDK build/typecheck/tests (22), release
+  CLI fixture/rootfs/control/MCP smoke, real musl pthread/eventfd/epoll/BusyBox regression,
+  and committed cross-language store interop. Final independent review and CI run recorded
+  before push.
+- **Independent review fixes:** legacy requests carrying non-reserved `_meta`
+  (`progressToken`/custom keys) stay on the legacy path while reserved
+  `io.modelcontextprotocol/*` keys classify modern; legacy pre-init `ping` still allowed;
+  MCP `sandbox_exec` enforces hard 10,000,000 `maxSteps` / 16 MiB `maxOutputBytes` ceilings
+  (also schema maximums); `sandbox_create` pre-validates total entries and per-file/total
+  bytes before image construction; Rust and TS reject symlinked `sandboxes/` and
+  `snapshots/` directories (tests for both); `FilesystemImage::decode` maps MemFs conflicts
+  to `Error::FilesystemImage` with a combined-entry-cap test; guest `resolve_path` rejects
+  resolved paths past `PATH_MAX` with `ENAMETOOLONG`; host `collect_rootfs` clamps
+  allocation/reads to encoded filesystem bounds; TS rejects invalid UTF-8 host names/
+  symlink targets, retries temp-file collisions, fsyncs created manifest/image files, and
+  no longer double-prefixes image errors; tests added for 64-bit seed crossing the WASM ABI,
+  browser-safe main entry (no Node imports), MCP oversize-line `serve_stdio`, and TS/Rust
+  store-directory symlink rejection. Docs corrected `fs.dinoefs` naming and CLI `--file`
+  loader wording.

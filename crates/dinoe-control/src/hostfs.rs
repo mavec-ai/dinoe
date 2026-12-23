@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use dinoe_core::{Error as CoreError, FilesystemImage, Limits};
+use dinoe_core::{Error as CoreError, FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES};
 
 use crate::ControlError;
 
@@ -162,21 +162,25 @@ fn walk_rootfs(
                     message: "not a regular file, directory, or symlink".to_string(),
                 });
             }
+            let max_file = limits
+                .max_file_bytes
+                .min(MAX_ENCODED_FILESYSTEM_BYTES as u64);
+            let max_total = limits.max_fs_bytes.min(MAX_ENCODED_FILESYSTEM_BYTES as u64);
             let len = file_meta.len();
-            if len > limits.max_file_bytes {
+            if len > max_file {
                 return Err(ControlError::LimitExceeded(format!(
-                    "rootfs file {} exceeds max_file_bytes {}",
+                    "rootfs file {} exceeds file-size limit {}",
                     host_path.display(),
-                    limits.max_file_bytes
+                    max_file
                 )));
             }
-            if total_bytes.saturating_add(len) > limits.max_fs_bytes {
+            if total_bytes.saturating_add(len) > max_total {
                 return Err(ControlError::LimitExceeded(
-                    "rootfs exceeds max_fs_bytes".to_string(),
+                    "rootfs exceeds filesystem-size limit".to_string(),
                 ));
             }
-            let mut data = Vec::with_capacity(usize::try_from(len).unwrap_or(0));
-            let mut limited = file.take(limits.max_file_bytes.saturating_add(1));
+            let mut data = Vec::with_capacity(usize::try_from(len.min(64 * 1024)).unwrap_or(0));
+            let mut limited = file.take(max_file.saturating_add(1));
             limited
                 .read_to_end(&mut data)
                 .map_err(|source| ControlError::HostIo {
@@ -185,16 +189,16 @@ fn walk_rootfs(
                     source,
                 })?;
             let actual = data.len() as u64;
-            if actual > limits.max_file_bytes {
+            if actual > max_file {
                 return Err(ControlError::LimitExceeded(format!(
-                    "rootfs file {} exceeds max_file_bytes {}",
+                    "rootfs file {} exceeds file-size limit {}",
                     host_path.display(),
-                    limits.max_file_bytes
+                    max_file
                 )));
             }
-            if total_bytes.saturating_add(actual) > limits.max_fs_bytes {
+            if total_bytes.saturating_add(actual) > max_total {
                 return Err(ControlError::LimitExceeded(
-                    "rootfs exceeds max_fs_bytes".to_string(),
+                    "rootfs exceeds filesystem-size limit".to_string(),
                 ));
             }
             *total_bytes = total_bytes.saturating_add(actual);

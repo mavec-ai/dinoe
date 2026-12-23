@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a and M2b1 implemented and verified (0.4.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum and §11 the authoritative M2b1 addendum and remaining roadmap.
+**Status:** M0, M1, M2a, M2b1 and M2b2 implemented and verified (0.5.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum and §12 the authoritative M2b2 addendum and remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -358,15 +358,16 @@ Ordered after M0, each as its own design + plan:
    threads, thread-aware signals/exit/wait/exec, `futex`, `eventfd2`, `epoll_create1`/
    `epoll_ctl`/`epoll_pwait`/`epoll_pwait2`, snapshot v5. Verified with real musl pthread,
    eventfd and epoll programs.
-4. **M2b2 — Control protocol (next):** long-lived named sandboxes, CLI
-   `create/exec/fork/snap/ls/rm`, SDK control-plane parity, MCP server. Not yet implemented
-   or advertised.
-5. **M3 — Capabilities & images:** OCI image pull/flatten into overlay MemFs, network policy
-   + sockets (WASM host-mediated; no raw host passthrough), shared/write-back mappings and
-   permission/ownership metadata, timers, `/proc` and device nodes.
-6. **M4 — Platform:** CLI snapshot artifacts, daemon/remote backend abstraction,
-   optional KVM/HVF native backends via the same `CpuState`/kernel seam, x86-64 evaluation,
-   browser demo page, fuzzing/differential testing against Linux.
+4. **M2b2 — Control protocol (done; see §12):** daemonless named persistent sandboxes,
+   CLI `create/exec/fork/snap/ls/rm` plus `mcp`, SDK control-plane parity
+   (`@mavec/dinoe/control`, WASM ABI v2), dual-era MCP stdio server, validated filesystem
+   image format. Verified with CLI/SDK shared-store interop and MCP contract tests.
+5. **M3 — Capabilities & images (next):** OCI image pull/flatten into overlay MemFs, network
+   policy + sockets (WASM host-mediated; no raw host passthrough), shared/write-back mappings
+   and permission/ownership metadata, timers, `/proc` and device nodes.
+6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
+   backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
+   seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
 7. **Hardening:** fuzz ELF loader, syscall paths, interpreter decoder; differential tests vs
    real Linux for covered syscalls; wall-clock eager cancellation; resource accounting
    (file count, task count); independent security review.
@@ -467,11 +468,14 @@ M2. This addendum supersedes M0 statements where they differ.
 - **Delivered in M2b1 (§11):** guest threads (`CLONE_VM`/`CLONE_THREAD`), `futex`,
   `eventfd2`, `epoll_create1`/`epoll_ctl`/`epoll_pwait`/`epoll_pwait2`, thread-aware
   signals/exit/wait/exec, snapshot v5.
-- **Still missing (M2b2/M3+):** named persistent sandboxes/control protocol/CLI verbs/SDK
-  control parity/MCP server, `pselect6`/`select`, timers, shared/write-back mappings, file
-  permission/ownership metadata, hard links/`linkat`, `/proc`, real device nodes,
-  `O_PATH`/`O_TMPFILE`, sockets/networking, OCI images, glibc dynamic support (unverified),
-  x86-64, KVM/HVF, browser demo, wall-clock cancellation.
+- **Delivered in M2b2 (§12):** daemonless named persistent sandboxes, CLI
+  `create/exec/fork/snap/ls/rm` + `mcp`, `@mavec/dinoe/control` `LocalSandboxStore`, WASM
+  ABI v2 `FilesystemImage`/export/builder options, dual-era MCP stdio server.
+- **Still missing (M3+):** CLI live-machine snapshot artifacts `.dinoesnap`, `pselect6`/
+  `select`, timers, shared/write-back mappings, file permission/ownership metadata, hard
+  links/`linkat`, `/proc`, real device nodes, `O_PATH`/`O_TMPFILE`, sockets/networking, OCI
+  images, glibc dynamic support (unverified), x86-64, KVM/HVF, browser demo, daemon/remote
+  backends, wall-clock cancellation.
 
 
 ## 10. M2a addendum — guest processes, pipes, signals and `execve` (implemented, 0.3.0)
@@ -829,3 +833,163 @@ man-pages 6.20 (`docs/research/2026-12-23-m2b1-abi-facts.md`).
   imports); SDK script build, `bun run typecheck`, `bun test` (13 tests); release CLI build
   and fixture/rootfs smoke tests; real musl pthread/eventfd/epoll and BusyBox shell battery
   described in §11.1. CI runs the same gates on pushed `main`.
+
+
+## 12. M2b2 addendum — named sandboxes, control plane, SDK parity and MCP (implemented, 0.5.0)
+
+M2b2 delivers the control protocol defined in the roadmap without adding guest syscalls or
+changing snapshot version 5. Design decisions and verified protocol facts are recorded in
+`docs/research/2026-12-24-m2b2-control-plane.md`; this section is authoritative where it
+extends earlier sections.
+
+### 12.1 Delivered
+
+- **Core filesystem image (`dinoe-core`)** — `FilesystemImage` wraps a validated guest
+  `MemFs` with `add_file`/`add_dir`/`add_symlink`/`read_file`/`validate`/`encode`/`decode`,
+  `entry_count`/`total_bytes`. Wire format: magic `DINOEFS\0`, version `u16` LE = 1,
+  FNV-1a-64 checksum of payload, then sorted length-prefixed directories/files/symlinks
+  (paths canonical absolute UTF-8, <= `PATH_MAX`, duplicate-free; UTF-8 targets <=
+  `PATH_MAX`). Decode is bounded before allocation (`MAX_ENCODED_FILESYSTEM_BYTES = 64 MiB`,
+  structural entry cap 65,536, count/length checks against remaining bytes), rejects
+  bad magic/version/checksum/truncation/trailing bytes/non-canonical or duplicate paths, and
+  never panics. `FilesystemImage::validate` enforces `max_fs_bytes`, `max_files`, and
+  (newly) `max_file_bytes`. `SandboxBuilder::filesystem_image` preloads an image (extra
+  `file`/`dir`/`symlink` preloads overlay it) and `Sandbox::filesystem_image` exports the
+  current guest filesystem. Builder build now rejects oversized preloaded files
+  (`max_file_bytes`) as well as total/entry limits.
+- **WASM ABI v2 + engine SDK additions (`dinoe-wasm`, `@mavec/dinoe`)** — ABI version bumped
+  to 2 (additive exports): `dinoe_fsimage_new/load/add_file/add_dir/add_symlink/file_len/
+  file_copy/validate/encoded_len/encoded_copy`; `dinoe_sandbox_set_filesystem/
+  set_program_name/add_env/set_seed(lo,hi)/set_max_output_bytes/filesystem_len/
+  filesystem_copy`. Handles are phase-checked and closed through the existing close export.
+  TypeScript SDK adds browser-safe `FilesystemImage`, `DEFAULT_LIMITS`/`DEFAULT_SEED`,
+  builder `.programName/.env/.envs/.seed/.filesystemImage/.maxOutputBytes`, and
+  `Sandbox.filesystemImage()`. All new exports validate pointers/handles and report errors
+  through existing error slots; zero WASM imports remain.
+- **Control plane (`dinoe-control`)** — native `#![forbid(unsafe_code)]` crate owning:
+  - **Names:** lowercase ASCII `[a-z0-9][a-z0-9_-]{0,63}` for sandboxes/snapshots (safe path
+    components on case-insensitive filesystems, no traversal).
+  - **Store layout:** `<store>/sandboxes/<name>/{meta.json, fs.dinoefs,
+    snapshots/<snap>.dinoefs}`; `meta.json` is exact JSON
+    `{"format":1,"name":"...","seed":"<u64 decimal>"}` (strict parse: format/name/seed/unknown
+    fields/leading zeros rejected; seed string preserves u64 across JS). Default store root
+    resolution: `--store`, `$DINOE_STORE`, `$XDG_STATE_HOME/dinoe`, `$HOME/.local/state/dinoe`.
+  - **Atomic persistence:** temp file/dir + rename for updates/create; write-temp + hard-link
+    for exclusive snapshot creation; dot-prefixed temp entries ignored by `ls`; symlinked
+    sandbox/manifest/image/snapshot entries and symlinked `sandboxes/` or `snapshots/`
+    directories rejected as corrupt rather than followed; bounded reads (`meta.json` 64 KiB,
+    image/snapshot 64 MiB) and no panics on corrupt data.
+  - **Host preloads:** `collect_rootfs`/`build_image` recursively collect regular files,
+    directories and verbatim symlinks (never following symlinks), rejecting non-regular host
+    entries, invalid UTF-8 names/targets, paths/targets > 4096, depth > 256, and enforcing
+    default `max_files`/`max_file_bytes`/`max_fs_bytes` before/during reads (bounded
+    `Read::take`). Extra files may replace rootfs files; extra symlinks reject existing
+    paths.
+  - **Operations:** `create` (validated image + seed), `exec` (loads/validates image,
+    resolves guest program via `read_file` with symlink expansion and regular-file check,
+    builds a fresh `Sandbox` with stored seed or per-call override, args/env/stdin/limits,
+    runs, exports/validates/encodes the resulting filesystem, atomically replaces
+    `fs.dinoefs`; host/build errors leave state unchanged, terminal guest statuses including
+    fault/step-limit/deadlock persist writes), `snap`, `fork` (current or snapshot; snapshots
+    not copied), `info`/`snapshots`, `ls` (sorted), `rm` (recursive).
+- **CLI (`dinoe-cli`)** — global `--store`; verbs `create` (`--rootfs`, `--file`, `--dir`,
+  `--symlink`, `--seed`, `--json`), `exec` (stdin/stdin-file, env, per-call seed, max-steps,
+  max-output-bytes, json, guest program path + args), `snap` (create or `--list` + json),
+  `fork` (current/`--snapshot`), `ls` (`--json`), `rm` (`--json`), and `mcp`. Mutating verbs
+  are silent on success in human mode; `exec` reuses `run` human/JSON reporting and shell
+  exit codes (guest status, 124 step limit, 125 deadlock, 128+signal fault); host errors
+  print `dinoe: <message>` and exit 1; clap usage errors exit 2. `run` shares bounded
+  rootfs collection from `dinoe-control` and bounded `--file` loading with `create` in the CLI.
+- **TypeScript control-plane parity (`@mavec/dinoe/control`)** — Bun/Node `LocalSandboxStore`
+  over `node:fs/promises` with `create`, `exec`, `snap`, `fork`, `snapshots`, `ls`, `rm`
+  using the identical store layout/manifest/image bytes and semantics as Rust:
+  bounded rootfs collection/size checks, strict manifest/image validation, atomic
+  temp+rename/hard-link updates, guest path resolution via WASM `FilesystemImage`, persistent
+  filesystem writes after any terminal guest result, typed `DinoeError` for host/config
+  errors, and guest results as `RunResult` data. The browser-safe engine entry imports no
+  Node modules; the control module is a separate package export (`"./control"`).
+- **MCP server (`dinoe-mcp`)** — `#![forbid(unsafe_code)]` dual-era JSON-RPC 2.0 stdio server
+  over `SandboxStore`; CLI `dinoe mcp` runs it against `--store`/env/default store.
+  - Legacy era: `initialize` (`protocolVersion`, `capabilities`, `clientInfo`) negotiates
+    `2025-11-25`/`2025-06-18` (other requested versions negotiate to `2025-11-25`),
+    `notifications/initialized` enables legacy operation, legacy `ping`, `tools/list`,
+    `tools/call`; results omit `resultType`/`ttlMs`/`cacheScope`.
+  - Modern era `2026-07-28`: stateless per-request `_meta` with
+    `io.modelcontextprotocol/protocolVersion` and `.../clientCapabilities` (optional
+    `clientInfo`); `server/discover` advertises `supportedVersions: ["2026-07-28"]`,
+    capabilities, serverInfo, instructions, `ttlMs: 60000`, `cacheScope: "public"`; every
+    result includes `resultType: "complete"` and `_meta.io.modelcontextprotocol/serverInfo`;
+    `tools/list` is deterministic with `ttlMs`/`cacheScope`; unsupported versions return
+    JSON-RPC `-32022` with `data.supported`/`data.requested`; missing/invalid required
+    `_meta` returns `-32602`; legacy requests carrying non-reserved `_meta` (for example
+    `progressToken` or custom keys) are still classified legacy, while reserved
+    `io.modelcontextprotocol/*` keys classify a request as modern.
+  - Tools (fixed deterministic order): `sandbox_create` (inline files UTF-8/base64, dirs,
+    symlinks, seed; no host paths), `sandbox_exec` (args/env/stdin/seed/maxSteps/
+    maxOutputBytes; structured result includes sandbox name, status, exitCode, steps,
+    base64 stdout/stderr, unsupportedSyscalls, fault), `sandbox_fork`, `sandbox_ls`,
+    `sandbox_rm`, `sandbox_snap`. Successful results include JSON text content plus
+    `structuredContent`; tool input/business errors are `isError: true` content results;
+    unknown tools/methods and malformed params are JSON-RPC errors (`-32602`/`-32601`);
+    parse errors `-32700` with null id; notifications produce no response; newline-delimited
+    stdout carries only MCP messages (32 MiB line cap, oversize lines consume to newline and
+    return parse error); EOF exits cleanly. `sandbox_create` pre-validates total inline
+    entries against `max_files` (4,096) and per-file/total bytes against
+    `max_file_bytes`/`max_fs_bytes` before building an image; `sandbox_exec` imposes hard
+    ceilings of 10,000,000 `maxSteps` and 16 MiB `maxOutputBytes` (also in the tool schema),
+    returning `isError: true` above them so model-supplied arguments cannot bypass default
+    resource bounds.
+- **Fixtures/tests** — new fixture `persist.elf` (binary counter in `/tmp/count`, optional
+  `spin`/`fault` modes after writing to test persistence on abnormal stops). New tests:
+  core `fsimage_contract.rs` (4), WASM/TS SDK ABI v2/seed/browser-safe tests (16 SDK), control
+  contract (6), CLI control integration (4 including MCP stdio smoke), MCP contract (6) +
+  3 unit tests, TS control tests (6, including committed CLI↔SDK shared-store interop and
+  symlinked-directory rejection). Totals: **179 Rust tests** (4 ABI, 10 memory, 12 ELF, 28
+  CPU, 52 kernel, 42 core, 16 CLI, 6 control, 9 MCP) and **22 Bun tests** (16 SDK + 6
+  control); native+wasm clippy and fmt clean; wasm release module **579,214 bytes** with
+  zero imports; version `0.5.0` across workspace and SDK package. CLI and
+  `LocalSandboxStore` share the same store (interop exercised in both directions).
+
+### 12.2 M2b2 deviations and explicit limits
+
+- **Persistence model:** named sandboxes persist only a filesystem image plus manifest seed.
+  Each `exec` boots a fresh deterministic machine (pid 1, cwd `/`, default umask, virtual
+  clock 0, RNG from manifest/override); process/fd/pipe/eventfd/epoll/zombie state and
+  clock/RNG position do not persist. `snap`/`fork` are immutable filesystem checkpoints, not
+  live process snapshots; CLI `.dinoesnap` live-machine snapshot artifacts remain M4. `exec`
+  persists filesystem writes for all terminal guest statuses; host/build failures before
+  execution leave the image unchanged.
+- **No daemon/concurrency:** no streaming exec/PTY/wall-clock timeout or concurrent mutation
+  arbitration. Atomic replacements prevent corruption, but concurrent mutations of the same
+  sandbox are last-writer-wins. `snap`/`fork` do not copy snapshots; `snap` requires
+  `SNAPSHOT` or `--list`; names are restricted as above.
+- **Store trust:** manifests/images are trusted local state; FNV-1a is corruption detection,
+  not authentication. Bounded validation rejects malformed JSON/manifests/images, oversized
+  data, invalid UTF-8/paths, duplicate entries, and symlinked store entries; symlink races in
+  the host filesystem remain outside the trusted-local-store threat model.
+- **SDK parity limits:** `LocalSandboxStore` is Bun/Node-only (uses `node:fs/promises`) and
+  requires an explicit store directory; the main SDK entry remains browser-safe. SDK
+  `maxSteps`/`maxOutputBytes` are `u32`-bounded by WASM ABI v2; rootfs collection mirrors the
+  Rust bounds, including strict UTF-8 rejection for host entry names and symlink targets and
+  `fsync` of created manifest/image files. Guest symlink expansion that would resolve past
+  `PATH_MAX` fails with `ENAMETOOLONG`, so persisted filesystem export always encodes.
+- **MCP limits:** stdio only (no Streamable HTTP/SSE); no host path tools, no file
+  read/write/list tools in M2b2; modern tool list is static (no `listChanged`/subscriptions);
+  legacy versions supported are `2025-11-25`/`2025-06-18`; requests before legacy
+  `notifications/initialized` (except initialize/ping) are rejected with `-32602`; modern
+  `2026-07-28` remains stateless and independent of legacy handshake state. Model-supplied
+  `maxSteps` is capped at 10,000,000 and `maxOutputBytes` at 16 MiB; inline create input is
+  pre-validated against default filesystem limits. `sandbox_exec` has no wall-clock timeout
+  or cancellation, so the step ceiling is the deterministic bound on a single call. `tools/call`
+  results include `structuredContent` and serialized JSON text for both eras (2025-06-18
+  and later support structured content).
+
+### 12.3 Verification
+
+- Local gates at M2b2: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+  -- -D warnings`; `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D
+  warnings`; `cargo test --workspace` (179 tests); wasm32 release build (579,214 bytes, zero
+  imports); SDK `bun run build` embed, `bun run typecheck`, `bun test` (22 tests); release
+  CLI fixture/rootfs/control/MCP smoke; committed cross-language CLI↔SDK store interop
+  test; real pthread/eventfd/epoll/BusyBox regression battery. CI runs fmt/clippy/tests/
+  WASM/CLI/SDK gates on pushed `main`.

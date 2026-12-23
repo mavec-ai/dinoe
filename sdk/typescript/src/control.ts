@@ -5,7 +5,19 @@
 // embedded no-import WASM engine; this module only provides host persistence
 // and bounded rootfs reading.
 
-import { link, lstat, mkdir, open, readdir, readlink, rename, rm, unlink, writeFile } from "node:fs/promises";
+import {
+  type FileHandle,
+  link,
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readlink,
+  rename,
+  rm,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 
 import {
@@ -30,7 +42,7 @@ const SNAPSHOTS_DIR = "snapshots";
 const MAX_U64 = (1n << 64n) - 1n;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder();
+const decoder = new TextDecoder("utf-8", { fatal: true });
 let tempCounter = 0;
 
 /** Summary returned by control-plane operations (seed is a decimal string). */
@@ -85,6 +97,28 @@ function errno(error: unknown): string | undefined {
   return typeof error === "object" && error !== null && "code" in error
     ? String((error as { code?: unknown }).code)
     : undefined;
+}
+
+async function realDirState(path: string, label: string): Promise<boolean> {
+  let st;
+  try {
+    st = await lstat(path);
+  } catch (error) {
+    if (errno(error) === "ENOENT") return false;
+    throw error;
+  }
+  if (!st.isDirectory()) {
+    throw new DinoeControlError(`corrupt store: ${label} ${path} is not a real directory`);
+  }
+  return true;
+}
+
+function decodeStrictUtf8(bytes: Uint8Array, message: string): string {
+  try {
+    return decoder.decode(bytes);
+  } catch {
+    throw new DinoeControlError(message);
+  }
 }
 
 function validateName(kind: "sandbox" | "snapshot", name: string): void {
@@ -195,19 +229,42 @@ function nextTempPath(dir: string): string {
   return join(dir, `.tmp-${pid}-${tempCounter}`);
 }
 
+async function openTempFile(dir: string): Promise<{ path: string; handle: FileHandle }> {
+  for (let i = 0; i < 1024; i += 1) {
+    const candidate = nextTempPath(dir);
+    try {
+      const handle = await open(candidate, "wx");
+      return { path: candidate, handle };
+    } catch (error) {
+      if (errno(error) === "EEXIST") continue;
+      throw error;
+    }
+  }
+  throw new DinoeControlError("could not allocate a temporary file");
+}
+
+async function writeNewFileSync(path: string, bytes: Uint8Array): Promise<void> {
+  const handle = await open(path, "wx");
+  try {
+    await handle.writeFile(bytes);
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
 async function atomicWriteReplace(path: string, bytes: Uint8Array): Promise<void> {
   const parent = dirname(path);
-  const temp = nextTempPath(parent);
-  let handle;
+  const { path: temp, handle } = await openTempFile(parent);
+  let handleOpen = true;
   try {
-    handle = await open(temp, "wx");
     await handle.writeFile(bytes);
     await handle.sync();
     await handle.close();
-    handle = undefined;
+    handleOpen = false;
     await rename(temp, path);
   } catch (error) {
-    if (handle) {
+    if (handleOpen) {
       try {
         await handle.close();
       } catch {
@@ -225,16 +282,14 @@ async function atomicWriteReplace(path: string, bytes: Uint8Array): Promise<void
 
 async function exclusiveWrite(path: string, bytes: Uint8Array): Promise<boolean> {
   const parent = dirname(path);
-  const temp = nextTempPath(parent);
+  const { path: temp, handle } = await openTempFile(parent);
+  let handleOpen = true;
   let created = false;
   try {
-    const handle = await open(temp, "wx");
-    try {
-      await handle.writeFile(bytes);
-      await handle.sync();
-    } finally {
-      await handle.close();
-    }
+    await handle.writeFile(bytes);
+    await handle.sync();
+    await handle.close();
+    handleOpen = false;
     try {
       await link(temp, path);
       created = true;
@@ -243,6 +298,15 @@ async function exclusiveWrite(path: string, bytes: Uint8Array): Promise<boolean>
       throw error;
     }
     return created;
+  } catch (error) {
+    if (handleOpen) {
+      try {
+        await handle.close();
+      } catch {
+        // ignore close failure while cleaning up
+      }
+    }
+    throw error;
   } finally {
     try {
       await unlink(temp);
@@ -257,6 +321,31 @@ type BoundedRead =
   | { kind: "missing" }
   | { kind: "not-regular" }
   | { kind: "too-large" };
+
+async function readHandleBounded(
+  handle: FileHandle,
+  max: number,
+): Promise<Uint8Array | undefined> {
+  // Returns undefined when the file grows beyond `max` while being read.
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const chunkSize = Math.min(64 * 1024, max + 1);
+  const buffer = new Uint8Array(chunkSize);
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+    if (bytesRead === 0) break;
+    total += bytesRead;
+    if (total > max) return undefined;
+    chunks.push(buffer.slice(0, bytesRead));
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return out;
+}
 
 async function readBounded(path: string, max: number): Promise<BoundedRead> {
   let st;
@@ -279,9 +368,9 @@ async function readBounded(path: string, max: number): Promise<BoundedRead> {
     const fst = await handle.stat();
     if (!fst.isFile()) return { kind: "not-regular" };
     if (fst.size > max) return { kind: "too-large" };
-    const data = await handle.readFile();
-    if (data.length > max) return { kind: "too-large" };
-    return { kind: "ok", data: new Uint8Array(data) };
+    const data = await readHandleBounded(handle, max);
+    if (data === undefined) return { kind: "too-large" };
+    return { kind: "ok", data };
   } finally {
     await handle.close();
   }
@@ -313,15 +402,17 @@ async function collectRootfs(root: string): Promise<HostTree> {
         `host path ${hostDir}: rootfs nesting exceeds ${MAX_ROOTFS_DEPTH} levels`,
       );
     }
-    let entries;
+    let rawEntries;
     try {
-      entries = await readdir(hostDir, { withFileTypes: true });
+      rawEntries = await readdir(hostDir, { encoding: "buffer" });
     } catch (error) {
       throw new DinoeControlError(`cannot read rootfs dir ${hostDir}: ${String(error)}`);
     }
-    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
-    for (const entry of entries) {
-      const name = entry.name;
+    const entries = rawEntries.map((name) =>
+      decodeStrictUtf8(name, `host path ${hostDir}: rootfs entry name is not valid UTF-8`),
+    );
+    entries.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    for (const name of entries) {
       if (name.length === 0 || name.includes("/") || name === "." || name === "..") {
         throw new DinoeControlError(
           `host path ${hostDir}: rootfs entry ${JSON.stringify(name)} is not a valid path component`,
@@ -345,12 +436,16 @@ async function collectRootfs(root: string): Promise<HostTree> {
         throw new DinoeControlError(`cannot inspect rootfs entry ${hostPath}: ${String(error)}`);
       }
       if (est.isSymbolicLink()) {
-        let target: string;
+        let targetBytes;
         try {
-          target = await readlink(hostPath);
+          targetBytes = await readlink(hostPath, { encoding: "buffer" });
         } catch (error) {
           throw new DinoeControlError(`cannot read symlink ${hostPath}: ${String(error)}`);
         }
+        const target = decodeStrictUtf8(
+          targetBytes,
+          `host path ${hostPath}: symlink target is not valid UTF-8`,
+        );
         if (
           target.length === 0 ||
           encoder.encode(target).length > MAX_GUEST_PATH ||
@@ -386,8 +481,8 @@ async function collectRootfs(root: string): Promise<HostTree> {
           if (totalBytes + fst.size > limits.maxFsBytes) {
             throw new DinoeControlError("limit exceeded: rootfs exceeds max_fs_bytes");
           }
-          const data = new Uint8Array(await handle.readFile());
-          if (data.length > limits.maxFileBytes) {
+          const data = await readHandleBounded(handle, limits.maxFileBytes);
+          if (data === undefined) {
             throw new DinoeControlError(
               `limit exceeded: rootfs file ${hostPath} exceeds max_file_bytes ${limits.maxFileBytes}`,
             );
@@ -466,6 +561,9 @@ export class LocalSandboxStore {
   }
 
   async #readManifest(name: string): Promise<bigint> {
+    if (!(await realDirState(this.#sandboxesDir(), "sandboxes directory"))) {
+      throw new DinoeControlError(`sandbox ${JSON.stringify(name)} not found`);
+    }
     const dir = this.#sandboxDir(name);
     let st;
     try {
@@ -490,6 +588,9 @@ export class LocalSandboxStore {
 
   async #readSnapshotNames(name: string): Promise<string[]> {
     const dir = join(this.#sandboxDir(name), SNAPSHOTS_DIR);
+    if (!(await realDirState(dir, `snapshots directory for sandbox ${JSON.stringify(name)}`))) {
+      return [];
+    }
     let entries;
     try {
       entries = await readdir(dir, { withFileTypes: true });
@@ -580,7 +681,18 @@ export class LocalSandboxStore {
   ): Promise<{ seed: bigint; image: FilesystemImage; bytes: Uint8Array }> {
     validateName("snapshot", snapshot);
     const seed = await this.#readManifest(name);
-    const path = join(this.#sandboxDir(name), SNAPSHOTS_DIR, `${snapshot}.dinoefs`);
+    const snapshotsDir = join(this.#sandboxDir(name), SNAPSHOTS_DIR);
+    if (
+      !(await realDirState(
+        snapshotsDir,
+        `snapshots directory for sandbox ${JSON.stringify(name)}`,
+      ))
+    ) {
+      throw new DinoeControlError(
+        `snapshot ${JSON.stringify(snapshot)} not found in sandbox ${JSON.stringify(name)}`,
+      );
+    }
+    const path = join(snapshotsDir, `${snapshot}.dinoefs`);
     const read = await readBounded(path, MAX_ENCODED_FILESYSTEM_BYTES);
     if (read.kind === "missing") {
       throw new DinoeControlError(
@@ -605,7 +717,14 @@ export class LocalSandboxStore {
   async #createWithImage(name: string, imageBytes: Uint8Array, seed: bigint): Promise<SandboxInfo> {
     validateName("sandbox", name);
     const sandboxes = this.#sandboxesDir();
-    await mkdir(sandboxes, { recursive: true });
+    if (!(await realDirState(sandboxes, "sandboxes directory"))) {
+      await mkdir(sandboxes, { recursive: true });
+      if (!(await realDirState(sandboxes, "sandboxes directory"))) {
+        throw new DinoeControlError(
+          `corrupt store: sandboxes directory ${sandboxes} is not a real directory`,
+        );
+      }
+    }
     const dest = join(sandboxes, name);
     let destExists = false;
     try {
@@ -616,22 +735,23 @@ export class LocalSandboxStore {
     }
     if (destExists) throw new DinoeControlError(`sandbox ${JSON.stringify(name)} already exists`);
     let temp: string | undefined;
+    let tempCreated = false;
     try {
-      let created = false;
-      for (let i = 0; i < 1024 && !created; i += 1) {
-        temp = nextTempPath(sandboxes);
+      for (let i = 0; i < 1024 && !tempCreated; i += 1) {
+        const candidate = nextTempPath(sandboxes);
         try {
-          await mkdir(temp);
-          created = true;
+          await mkdir(candidate);
+          temp = candidate;
+          tempCreated = true;
         } catch (error) {
           if (errno(error) !== "EEXIST") throw error;
         }
       }
-      if (!temp || !created) {
+      if (!temp || !tempCreated) {
         throw new DinoeControlError("could not allocate a temporary sandbox directory");
       }
-      await writeFile(join(temp, MANIFEST_FILE), manifestBytes(name, seed), { flag: "wx" });
-      await writeFile(join(temp, IMAGE_FILE), imageBytes, { flag: "wx" });
+      await writeNewFileSync(join(temp, MANIFEST_FILE), manifestBytes(name, seed));
+      await writeNewFileSync(join(temp, IMAGE_FILE), imageBytes);
       await mkdir(join(temp, SNAPSHOTS_DIR));
       try {
         await rename(temp, dest);
@@ -646,7 +766,7 @@ export class LocalSandboxStore {
       }
       temp = undefined;
     } finally {
-      if (temp !== undefined) {
+      if (temp !== undefined && tempCreated) {
         try {
           await rm(temp, { recursive: true, force: true });
         } catch {
@@ -739,7 +859,24 @@ export class LocalSandboxStore {
       const loaded = await this.#loadImage(name);
       loaded.image.close();
       const dir = join(this.#sandboxDir(name), SNAPSHOTS_DIR);
-      await mkdir(dir, { recursive: true });
+      if (
+        !(await realDirState(
+          dir,
+          `snapshots directory for sandbox ${JSON.stringify(name)}`,
+        ))
+      ) {
+        await mkdir(dir);
+        if (
+          !(await realDirState(
+            dir,
+            `snapshots directory for sandbox ${JSON.stringify(name)}`,
+          ))
+        ) {
+          throw new DinoeControlError(
+            `corrupt store: snapshots directory ${dir} is not a real directory`,
+          );
+        }
+      }
       const path = join(dir, `${snapshot}.dinoefs`);
       if (!(await exclusiveWrite(path, loaded.bytes))) {
         throw new DinoeControlError(
@@ -788,6 +925,7 @@ export class LocalSandboxStore {
   async ls(): Promise<SandboxInfo[]> {
     try {
       const dir = this.#sandboxesDir();
+      if (!(await realDirState(dir, "sandboxes directory"))) return [];
       let entries;
       try {
         entries = await readdir(dir, { withFileTypes: true });
@@ -822,6 +960,9 @@ export class LocalSandboxStore {
   async rm(name: string): Promise<void> {
     try {
       validateName("sandbox", name);
+      if (!(await realDirState(this.#sandboxesDir(), "sandboxes directory"))) {
+        throw new DinoeControlError(`sandbox ${JSON.stringify(name)} not found`);
+      }
       const dir = this.#sandboxDir(name);
       let st;
       try {

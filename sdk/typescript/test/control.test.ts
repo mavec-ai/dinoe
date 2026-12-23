@@ -1,4 +1,6 @@
 import { describe, expect, test } from "bun:test";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import {
   copyFile,
   mkdir,
@@ -18,8 +20,20 @@ import { DEFAULT_SEED, DinoeError } from "../src/index";
 import { LocalSandboxStore } from "../src/control";
 
 const here = dirname(fileURLToPath(import.meta.url));
-const fixtures = resolve(here, "../../../guest/fixtures");
+const repoRoot = resolve(here, "../../..");
+const fixtures = resolve(repoRoot, "guest/fixtures");
 const decoder = new TextDecoder();
+
+function findCli(): string | undefined {
+  const candidates = [
+    process.env.DINOE_BIN,
+    resolve(repoRoot, "target/release/dinoe"),
+    resolve(repoRoot, "target/debug/dinoe"),
+  ];
+  return candidates.find((candidate): candidate is string =>
+    candidate !== undefined && existsSync(candidate),
+  );
+}
 
 async function guest(name: string): Promise<Uint8Array> {
   return new Uint8Array(await readFile(resolve(fixtures, `${name}.elf`)));
@@ -291,6 +305,127 @@ describe("LocalSandboxStore control plane", () => {
       await rm(join(temp, "store", "sandboxes", "Bad Name"), { recursive: true });
       await writeFile(join(dir, "snapshots", "unexpected.txt"), "x");
       await expect(store.snapshots("dev")).rejects.toThrow("corrupt store");
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI and SDK share the same on-disk store in both directions", async () => {
+    const cli = findCli();
+    expect(cli).toBeDefined();
+    const run = (storeDir: string, args: string[]) => {
+      const result = spawnSync(cli as string, ["--store", storeDir, ...args], {
+        encoding: "utf8",
+      });
+      if (result.error) throw result.error;
+      return result;
+    };
+    const temp = await tempDir("interop");
+    try {
+      const storeDir = join(temp, "store");
+      const root = await makeRootfs(temp);
+      const sdk = new LocalSandboxStore(storeDir);
+
+      // CLI create -> SDK exec/snap/fork -> CLI exec/fork/exec.
+      let res = run(storeDir, ["create", "cli-dev", "--rootfs", root, "--seed", "42", "--json"]);
+      expect(res.status).toBe(0);
+      expect(JSON.parse(res.stdout)).toEqual({
+        name: "cli-dev",
+        seed: "42",
+        snapshots: [],
+      });
+      let runResult = await sdk.exec("cli-dev", "/bin/persist");
+      expect(outText(runResult)).toBe("count=0\n");
+      await sdk.snap("cli-dev", "s1");
+      await sdk.fork("cli-dev", "sdk-copy", { snapshot: "s1" });
+
+      res = run(storeDir, ["exec", "cli-dev", "/bin/persist"]);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("count=1\n");
+      res = run(storeDir, ["fork", "cli-dev", "cli-copy", "--snapshot", "s1", "--json"]);
+      expect(res.status).toBe(0);
+      expect(JSON.parse(res.stdout).name).toBe("cli-copy");
+      res = run(storeDir, ["exec", "cli-copy", "/bin/persist"]);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("count=1\n");
+      runResult = await sdk.exec("sdk-copy", "/bin/persist");
+      expect(outText(runResult)).toBe("count=1\n");
+      res = run(storeDir, ["exec", "cli-copy", "/bin/persist"]);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("count=2\n");
+
+      // SDK create -> CLI exec/fork -> SDK exec, with exact shared manifest bytes.
+      await sdk.create("sdk-dev", { rootfs: root, seed: "1234605616436508552" });
+      const meta = await readFile(join(storeDir, "sandboxes", "sdk-dev", "meta.json"), "utf8");
+      expect(meta).toBe('{"format":1,"name":"sdk-dev","seed":"1234605616436508552"}');
+      res = run(storeDir, ["exec", "sdk-dev", "/bin/persist"]);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("count=0\n");
+      runResult = await sdk.exec("sdk-dev", "/bin/persist");
+      expect(outText(runResult)).toBe("count=1\n");
+      await sdk.snap("sdk-dev", "after-cli");
+      res = run(storeDir, ["snap", "sdk-dev", "--list", "--json"]);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("after-cli");
+      res = run(storeDir, ["fork", "sdk-dev", "cli-of-sdk", "--snapshot", "after-cli", "--json"]);
+      expect(res.status).toBe(0);
+      runResult = await sdk.exec("cli-of-sdk", "/bin/persist");
+      expect(outText(runResult)).toBe("count=2\n");
+
+      res = run(storeDir, ["ls", "--json"]);
+      expect(res.status).toBe(0);
+      expect(JSON.parse(res.stdout).map((entry: { name: string }) => entry.name).sort()).toEqual([
+        "cli-copy",
+        "cli-dev",
+        "cli-of-sdk",
+        "sdk-copy",
+        "sdk-dev",
+      ]);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("symlinked sandboxes and snapshots directories are never followed", async () => {
+    const temp = await tempDir("symlink-dirs");
+    try {
+      const store = new LocalSandboxStore(join(temp, "store"));
+      const root = await makeRootfs(temp);
+      await store.create("dev", { rootfs: root, seed: "1" });
+
+      const outsideSnaps = join(temp, "outside-snaps");
+      await mkdir(outsideSnaps);
+      const snapshots = join(temp, "store", "sandboxes", "dev", "snapshots");
+      await rm(snapshots, { recursive: true, force: true });
+      await symlink(outsideSnaps, snapshots);
+      await expect(store.snapshots("dev")).rejects.toThrow("not a real directory");
+      await expect(store.ls()).rejects.toThrow("not a real directory");
+      await expect(store.snap("dev", "s")).rejects.toThrow("not a real directory");
+      await expect(store.fork("dev", "copy", { snapshot: "s" })).rejects.toThrow(
+        "not a real directory",
+      );
+      expect(await readdir(outsideSnaps)).toEqual([]);
+      await rm(snapshots);
+      await mkdir(snapshots);
+
+      // Symlinked sandboxes/ directory is rejected, not populated.
+      const temp2 = await tempDir("symlink-sandboxes");
+      try {
+        await mkdir(join(temp2, "store"));
+        const outsideSandboxes = join(temp2, "outside-sandboxes");
+        await mkdir(outsideSandboxes);
+        await symlink(outsideSandboxes, join(temp2, "store", "sandboxes"));
+        const store2 = new LocalSandboxStore(join(temp2, "store"));
+        await expect(store2.ls()).rejects.toThrow("not a real directory");
+        await expect(store2.create("x", { files: { "/a": "x" } })).rejects.toThrow(
+          "not a real directory",
+        );
+        await expect(store2.rm("x")).rejects.toThrow("not a real directory");
+        await expect(store2.exec("x", "/bin/echo")).rejects.toThrow("not a real directory");
+        expect(await readdir(outsideSandboxes)).toEqual([]);
+      } finally {
+        await rm(temp2, { recursive: true, force: true });
+      }
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
