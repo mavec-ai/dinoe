@@ -325,7 +325,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 ## Research and design
 
 - [`docs/research/2026-12-23-engine-landscape.md`](docs/research/2026-12-23-engine-landscape.md)
-  — gVisor, nixvm, microsandbox, unkernel/nocket comparison and decisions.
+  — gVisor, nixvm, microsandbox, and unkernel comparison and decisions.
 - [`docs/research/2026-12-23-dx-landscape.md`](docs/research/2026-12-23-dx-landscape.md)
   — Daytona vs microsandbox DX analysis and what Dinoe adopts now vs later.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
@@ -339,7 +339,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 Apache License 2.0 — see [`LICENSE`](LICENSE). Copyright 2026 Mavec.
 
 Dinoe is a clean-room implementation. No source code from gVisor, nixvm, microsandbox,
-unkernel, nocket, or Linux was copied. Linux syscall numbers, errno values, flag values and
+unkernel, or Linux was copied. Linux syscall numbers, errno values, flag values and
 `struct` sizes are ABI facts; AArch64 instruction encodings follow the public Arm architecture
 specification. Guest fixtures under `guest/` are our own Apache-2.0 C programs, compiled with
 zig cc. Dependencies are permissively licensed (serde, postcard, thiserror, clap, base64,

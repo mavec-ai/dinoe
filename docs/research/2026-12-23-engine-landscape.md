@@ -1,4 +1,4 @@
-# Engine landscape: gVisor, nixvm, microsandbox, and the unkernel/nocket line
+# Engine landscape: gVisor, nixvm, microsandbox, and the unkernel line
 
 **Date:** 2026-12-23
 **Author:** Dinoe engineering (Mavec)
@@ -12,7 +12,6 @@ reviewed revisions; verify current upstream state before relying on them.
 | nixvm | `KarpelesLab/nixvm` checkout; `Cargo.toml` version 0.0.17, `ROADMAP.md`, `src/{vcpu,kernel,loader,sandbox}` | MIT |
 | microsandbox | `superradcompany/microsandbox` checkout; workspace version 0.8.7, `crates/runtime`, `crates/cli`, `sdk/node-ts`, docs | Apache-2.0 |
 | unkernel | `pithings/unkernel` README and `THIRD-PARTY.md` (via GitHub) | GPL-2.0-or-later engine; SDK/page MIT |
-| nocket | `mavec-ai/nocket` README and docs index (prior Mavec product) | MIT packages on a GPL-2.0 unkernel base |
 
 ## 1. gVisor: the reference model
 
@@ -84,22 +83,19 @@ machines rather than ad-hoc files. Its engine is not a substitute for Dinoe's: i
 hypervisor and cannot run inside a browser or a plain WASM runtime. Do not rebuild its cloud
 control plane in M0.
 
-## 4. The unkernel / nocket line and the license constraint
+## 4. The unkernel line and the license constraint
 
 - **unkernel** compiles a real Linux kernel to `wasm32` (`arch/wasm`, real MMU) and runs
   unmodified AArch64 Linux binaries on `kwemu`, an AArch64 CPU emulator/JIT written in Zig
   linked into the kernel. System calls, scheduler, filesystems, and TCP/IP are Linux's own
   code running as native WASM. The kernel bundle carries Linux (GPL-2.0) and BusyBox
   (GPL-2.0); unkernel's own code is GPL-2.0-or-later; its SDK and page are MIT.
-- **nocket** (Mavec's prior portable Linux machine product) is a TypeScript package suite
-  (`@nocket/node`, `@nocket/cli`, `@nocket/core`, `@nocket/web`, `@nocket/mcp`) built around
-  the unkernel engine; its README explicitly notes the MIT-wrapper/GPL-engine boundary.
 
 This is why Dinoe is **not** a kernel port and not a wrapper: a port of Linux code is a
 derivative work under GPL-2.0 and cannot be shipped as an Apache-2.0 engine. Dinoe's answer
-is a clean-room user-space kernel and interpreter in Rust, licensed Apache-2.0. unkernel and
-nocket also demonstrate real demand for a portable Linux machine and the value of a clean
-TypeScript/CLI/MCP surface, which Dinoe's DX borrows at the level of ideas.
+is a clean-room user-space kernel and interpreter in Rust, licensed Apache-2.0. unkernel
+also demonstrates real demand for a portable Linux machine and the value of a clean
+TypeScript/CLI surface, which Dinoe's DX borrows at the level of ideas.
 
 ## 5. Comparison
 

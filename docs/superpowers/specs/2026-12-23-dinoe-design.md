@@ -38,8 +38,8 @@ Research notes live in `docs/research/2026-12-23-engine-landscape.md` and
 - microsandbox (Apache-2.0) is a microVM runtime (libkrun + libkrunfw + agentd), not a WASM
   engine, and is the DX reference: local-first, no daemon/account, typed errors, snapshot/fork
   vocabulary, agent-readable docs.
-- unkernel (real Linux kernel compiled to WASM) carries GPL-2.0 kernel code; nocket wraps it
-  under MIT packages. That path cannot produce an Apache-2.0 engine, so Dinoe is clean-room.
+- unkernel (real Linux kernel compiled to WASM) carries GPL-2.0 kernel code. That path
+  cannot produce an Apache-2.0 engine, so Dinoe is clean-room.
 
 ## 3. Goals (M0)
 
