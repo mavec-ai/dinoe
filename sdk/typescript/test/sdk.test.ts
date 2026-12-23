@@ -380,6 +380,45 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(source).not.toMatch(/from\s+["'](?:fs|path|os|url|buffer|crypto|child_process)["']/);
   });
 
+  test("metadata and hardlink guest syscalls persist through v2 image export", async () => {
+    const meta = await guest("meta");
+    const sandbox = await Sandbox.builder().program(meta).create();
+    let exported: Uint8Array;
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      const out = decoder.decode(result.stdout);
+      expect(out).toContain("chmod mode=100600 nlink=2 uid=1234 gid=42 size=6");
+      expect(out).toContain("times=100.111:200.222:1700000005.0");
+      expect(out).toContain("symlink-link-ok=1 lstat-mode=120777");
+      expect(out).toContain("mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0");
+      exported = sandbox.filesystemImage();
+      expect(exported[8]).toBe(2);
+    } finally {
+      sandbox.close();
+    }
+    const loaded = await FilesystemImage.fromBytes(exported);
+    try {
+      expect(loaded.toBytes()).toEqual(exported);
+    } finally {
+      loaded.close();
+    }
+    const verify = await Sandbox.builder()
+      .program(meta)
+      .arg("verify")
+      .filesystemImage(exported)
+      .create();
+    try {
+      const result = await verify.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe("verify-ok=1\n");
+    } finally {
+      verify.close();
+    }
+  });
+
   test("closed sandboxes reject further use", async () => {
     const hello = await guest("hello");
     const sandbox = await Sandbox.builder().program(hello).create();

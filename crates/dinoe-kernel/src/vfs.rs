@@ -1,28 +1,204 @@
-//! In-memory filesystem for Dinoe's user-space kernel.
+//! In-memory, inode-based filesystem for Dinoe's user-space kernel.
 //!
 //! There is no host passthrough: every guest file lives inside this tree, so a
 //! guest cannot name a host path, follow a host symlink, or race the host
 //! filesystem. Paths are normalized (`..` clamps at root), symlinks are
 //! resolved inside the tree with a bounded expansion count, and every byte
 //! written by a guest is charged against the sandbox's limits.
+//!
+//! Inodes carry mode/ownership/timestamp metadata and a link count. Hard links
+//! are multiple directory entries pointing at one non-directory inode, so all
+//! names share data and metadata. Directories are singly linked; their link
+//! count follows Linux (`2 + child directories`).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use dinoe_abi::time::REALTIME_EPOCH_NS;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Maximum number of symlinks expanded while resolving one path.
 pub const MAX_SYMLINK_DEPTH: usize = 40;
+/// Mask of the mode bits stored per inode (permission and special bits).
+pub const MODE_MASK: u32 = 0o7777;
+/// Default permission mode for files created without an explicit mode.
+pub const DEFAULT_FILE_MODE: u32 = 0o644;
+/// Default permission mode for directories created without an explicit mode.
+pub const DEFAULT_DIR_MODE: u32 = 0o755;
+/// Default permission mode for symlinks.
+pub const DEFAULT_SYMLINK_MODE: u32 = 0o777;
+/// Inode identifier inside one [`MemFs`]. The root is always inode 1.
+pub type InodeId = u64;
+/// Fixed inode id of the root directory.
+pub const ROOT_INODE: InodeId = 1;
 
-/// A node in the in-memory filesystem.
+const ONE_BILLION: u32 = 1_000_000_000;
+
+/// A timestamp stored per inode (seconds and nanoseconds since the Unix epoch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct Timestamp {
+    /// Seconds since the Unix epoch.
+    pub sec: i64,
+    /// Nanoseconds within the second (`0..1_000_000_000`).
+    pub nsec: u32,
+}
+
+impl Timestamp {
+    /// The fixed virtual realtime epoch used for default image metadata
+    /// (`2023-11-14T22:13:20Z`, matching `REALTIME_EPOCH_NS`).
+    pub const INITIAL: Self = Self::from_unix_ns(REALTIME_EPOCH_NS);
+
+    /// Convert nanoseconds since the Unix epoch into a timestamp.
+    #[must_use]
+    pub const fn from_unix_ns(ns: u64) -> Self {
+        Self {
+            sec: (ns / 1_000_000_000) as i64,
+            nsec: (ns % 1_000_000_000) as u32,
+        }
+    }
+
+    /// Build a timestamp, rejecting an out-of-range nanosecond field.
+    #[must_use]
+    pub const fn from_parts(sec: i64, nsec: i64) -> Option<Self> {
+        if nsec < 0 || nsec >= ONE_BILLION as i64 {
+            None
+        } else {
+            Some(Self {
+                sec,
+                nsec: nsec as u32,
+            })
+        }
+    }
+
+    /// True when the nanosecond field is in range.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.nsec < ONE_BILLION
+    }
+}
+
+impl Default for Timestamp {
+    fn default() -> Self {
+        Self::INITIAL
+    }
+}
+
+/// Metadata stored per inode. `mode` contains only the 12 mode bits
+/// (`07777`); the file type comes from the node kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeMeta {
+    /// Permission and special bits (`mode & 07777`).
+    pub mode: u32,
+    /// Owner user id.
+    pub uid: u32,
+    /// Owner group id.
+    pub gid: u32,
+    /// Last access time (stored; reads do not auto-update it).
+    pub atime: Timestamp,
+    /// Last modification time.
+    pub mtime: Timestamp,
+    /// Last status-change time.
+    pub ctime: Timestamp,
+}
+
+impl NodeMeta {
+    /// Default metadata for a regular file.
+    #[must_use]
+    pub const fn file_default() -> Self {
+        Self {
+            mode: DEFAULT_FILE_MODE,
+            uid: crate::GUEST_UID as u32,
+            gid: crate::GUEST_GID as u32,
+            atime: Timestamp::INITIAL,
+            mtime: Timestamp::INITIAL,
+            ctime: Timestamp::INITIAL,
+        }
+    }
+
+    /// Default metadata for a directory.
+    #[must_use]
+    pub const fn dir_default() -> Self {
+        Self {
+            mode: DEFAULT_DIR_MODE,
+            uid: crate::GUEST_UID as u32,
+            gid: crate::GUEST_GID as u32,
+            atime: Timestamp::INITIAL,
+            mtime: Timestamp::INITIAL,
+            ctime: Timestamp::INITIAL,
+        }
+    }
+
+    /// Default metadata for a symbolic link.
+    #[must_use]
+    pub const fn symlink_default() -> Self {
+        Self {
+            mode: DEFAULT_SYMLINK_MODE,
+            uid: crate::GUEST_UID as u32,
+            gid: crate::GUEST_GID as u32,
+            atime: Timestamp::INITIAL,
+            mtime: Timestamp::INITIAL,
+            ctime: Timestamp::INITIAL,
+        }
+    }
+
+    /// Build metadata with all three timestamps equal to `mtime`.
+    #[must_use]
+    pub const fn new(mode: u32, uid: u32, gid: u32, mtime: Timestamp) -> Self {
+        Self {
+            mode,
+            uid,
+            gid,
+            atime: mtime,
+            mtime,
+            ctime: mtime,
+        }
+    }
+
+    /// Return this metadata with explicit timestamps.
+    #[must_use]
+    pub const fn with_times(
+        mut self,
+        atime: Timestamp,
+        mtime: Timestamp,
+        ctime: Timestamp,
+    ) -> Self {
+        self.atime = atime;
+        self.mtime = mtime;
+        self.ctime = ctime;
+        self
+    }
+
+    /// True when the mode has no bits outside `07777` and timestamps are valid.
+    #[must_use]
+    pub const fn is_valid(&self) -> bool {
+        self.mode & !MODE_MASK == 0
+            && self.atime.is_valid()
+            && self.mtime.is_valid()
+            && self.ctime.is_valid()
+    }
+}
+
+/// A node payload inside an inode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Node {
     /// Regular file contents.
     File(Vec<u8>),
-    /// Directory entries keyed by name.
-    Dir(BTreeMap<String, Node>),
+    /// Directory entries keyed by name, pointing at inode ids.
+    Dir(BTreeMap<String, InodeId>),
     /// Symbolic link target (stored verbatim, relative or absolute).
     Symlink(String),
+}
+
+/// One inode: metadata, payload and hard-link count.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Inode {
+    /// Mode/ownership/timestamp metadata.
+    pub meta: NodeMeta,
+    /// File, directory or symlink payload.
+    pub node: Node,
+    /// Number of directory entries referring to this inode. Directories use
+    /// the Linux `2 + child directories` convention.
+    pub links: u32,
 }
 
 /// Kind of filesystem entry.
@@ -72,6 +248,10 @@ pub enum FsError {
     /// The resolved path exceeds `PATH_MAX`.
     #[error("path too long")]
     NameTooLong,
+    /// The operation is not permitted for this entry (for example a hard link
+    /// to a directory).
+    #[error("operation not permitted")]
+    Perm,
 }
 
 /// Metadata for one filesystem node (used to build `struct stat`).
@@ -81,12 +261,30 @@ pub struct NodeInfo {
     pub kind: FileKind,
     /// Size in bytes (file length, or symlink target length).
     pub size: u64,
+    /// Inode number.
+    pub ino: InodeId,
+    /// Mode bits (`07777`).
+    pub mode: u32,
+    /// Owner user id.
+    pub uid: u32,
+    /// Owner group id.
+    pub gid: u32,
+    /// Hard-link count.
+    pub nlink: u32,
+    /// Last access time.
+    pub atime: Timestamp,
+    /// Last modification time.
+    pub mtime: Timestamp,
+    /// Last status-change time.
+    pub ctime: Timestamp,
 }
 
-/// An in-memory filesystem tree. The root is always a directory.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// An in-memory filesystem tree stored as an inode table.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemFs {
-    root: BTreeMap<String, Node>,
+    root: InodeId,
+    inodes: BTreeMap<InodeId, Inode>,
+    next_inode: InodeId,
 }
 
 impl Default for MemFs {
@@ -100,9 +298,30 @@ impl MemFs {
     /// writable `/tmp` directory (the only directory guaranteed to exist).
     #[must_use]
     pub fn new() -> Self {
-        let mut root = BTreeMap::new();
-        root.insert("tmp".to_string(), Node::Dir(BTreeMap::new()));
-        Self { root }
+        let mut root_children = BTreeMap::new();
+        root_children.insert("tmp".to_string(), 2);
+        let mut inodes = BTreeMap::new();
+        inodes.insert(
+            ROOT_INODE,
+            Inode {
+                meta: NodeMeta::dir_default(),
+                node: Node::Dir(root_children),
+                links: 3,
+            },
+        );
+        inodes.insert(
+            2,
+            Inode {
+                meta: NodeMeta::dir_default(),
+                node: Node::Dir(BTreeMap::new()),
+                links: 2,
+            },
+        );
+        Self {
+            root: ROOT_INODE,
+            inodes,
+            next_inode: 3,
+        }
     }
 
     /// Normalize `raw` against `cwd` into an absolute path.
@@ -177,37 +396,55 @@ impl MemFs {
                 }
                 _ => {}
             }
-            let mut cursor = &self.root;
+            let mut cursor = self.root;
             for comp in &stack {
-                match cursor.get(comp) {
-                    Some(Node::Dir(children)) => cursor = children,
-                    Some(_) => return Err(FsError::NotDir),
-                    None => return Err(FsError::NotFound),
-                }
+                let Some(inode) = self.inodes.get(&cursor) else {
+                    return Err(FsError::NotFound);
+                };
+                let Node::Dir(children) = &inode.node else {
+                    return Err(FsError::NotDir);
+                };
+                cursor = *children.get(comp).ok_or(FsError::NotFound)?;
             }
+            let Some(dir_inode) = self.inodes.get(&cursor) else {
+                return Err(FsError::NotFound);
+            };
+            let Node::Dir(children) = &dir_inode.node else {
+                return Err(FsError::NotDir);
+            };
             let is_last = pending.is_empty();
-            match cursor.get(&part) {
-                Some(Node::Symlink(target)) if follow_final || !is_last => {
-                    links += 1;
-                    if links > MAX_SYMLINK_DEPTH {
-                        return Err(FsError::SymlinkLoop);
-                    }
-                    if target.is_empty() || target.contains('\0') {
-                        return Err(FsError::InvalidPath);
-                    }
-                    if target.starts_with('/') {
-                        stack.clear();
-                    }
-                    let parts: Vec<String> = target
-                        .split('/')
-                        .filter(|p| !p.is_empty())
-                        .map(str::to_string)
-                        .collect();
-                    for p in parts.into_iter().rev() {
-                        pending.push_front(p);
+            match children.get(&part) {
+                Some(&child_id) => {
+                    let Some(child) = self.inodes.get(&child_id) else {
+                        return Err(FsError::NotFound);
+                    };
+                    if let Node::Symlink(target) = &child.node {
+                        if follow_final || !is_last {
+                            links += 1;
+                            if links > MAX_SYMLINK_DEPTH {
+                                return Err(FsError::SymlinkLoop);
+                            }
+                            if target.is_empty() || target.contains('\0') {
+                                return Err(FsError::InvalidPath);
+                            }
+                            if target.starts_with('/') {
+                                stack.clear();
+                            }
+                            let parts: Vec<String> = target
+                                .split('/')
+                                .filter(|p| !p.is_empty())
+                                .map(str::to_string)
+                                .collect();
+                            for p in parts.into_iter().rev() {
+                                pending.push_front(p);
+                            }
+                        } else {
+                            stack.push(part);
+                        }
+                    } else {
+                        stack.push(part);
                     }
                 }
-                Some(_) => stack.push(part),
                 None => {
                     if pending.is_empty() {
                         stack.push(part);
@@ -225,57 +462,115 @@ impl MemFs {
         Ok(out)
     }
 
-    /// Add or replace a file, creating parent directories as needed.
+    /// Add or replace a regular file with default metadata, creating parent
+    /// directories as needed.
     pub fn add_file(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
+        self.add_file_with_meta(path, data, NodeMeta::file_default())
+    }
+
+    /// Add or replace a regular file with explicit metadata. Existing
+    /// non-directory entries are detached (other hard links keep their inode);
+    /// replacing a directory fails with [`FsError::IsDir`].
+    pub fn add_file_with_meta(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        meta: NodeMeta,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
         let normalized = Self::normalize("/", path);
         let parts = split_absolute(&normalized).ok_or(FsError::InvalidPath)?;
         if parts.is_empty() {
             return Err(FsError::IsDir);
         }
-        let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            let entry = dir
-                .entry((*part).to_string())
-                .or_insert_with(|| Node::Dir(BTreeMap::new()));
-            dir = match entry {
-                Node::Dir(children) => children,
-                Node::File(_) | Node::Symlink(_) => return Err(FsError::NotDir),
+        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
+        let now = Timestamp::INITIAL;
+        let parent = self.ensure_parent_dirs(parents, now)?;
+        let existing = self.dir_child(parent, leaf)?;
+        if let Some(existing_id) = existing {
+            let Some(inode) = self.inodes.get(&existing_id) else {
+                return Err(FsError::NotFound);
             };
-        }
-        match dir.get_mut(*leaf) {
-            Some(Node::Dir(_)) => Err(FsError::IsDir),
-            Some(slot) => {
-                *slot = Node::File(data.to_vec());
-                Ok(())
+            if matches!(inode.node, Node::Dir(_)) {
+                return Err(FsError::IsDir);
             }
-            None => {
-                dir.insert((*leaf).to_string(), Node::File(data.to_vec()));
-                Ok(())
-            }
+            self.detach_entry(parent, leaf, existing_id, false, now)?;
         }
-    }
-
-    /// Create a directory (and any missing parents). Existing directories are
-    /// left untouched.
-    pub fn add_dir(&mut self, path: &str) -> Result<(), FsError> {
-        let normalized = Self::normalize("/", path);
-        let parts = split_absolute(&normalized).ok_or(FsError::InvalidPath)?;
-        let mut dir = &mut self.root;
-        for part in parts {
-            let entry = dir
-                .entry(part.to_string())
-                .or_insert_with(|| Node::Dir(BTreeMap::new()));
-            dir = match entry {
-                Node::Dir(children) => children,
-                Node::File(_) | Node::Symlink(_) => return Err(FsError::NotDir),
-            };
-        }
+        let new_id = self.insert_inode(meta, Node::File(data.to_vec()), 1)?;
+        self.insert_dir_entry(parent, leaf.to_string(), new_id, now)?;
         Ok(())
     }
 
-    /// Add a symbolic link, creating parent directories as needed.
+    /// Create a directory (and missing parent directories). Existing
+    /// directories are left untouched.
+    pub fn add_dir(&mut self, path: &str) -> Result<(), FsError> {
+        let normalized = Self::normalize("/", path);
+        let parts = split_absolute(&normalized).ok_or(FsError::InvalidPath)?;
+        if parts.is_empty() {
+            return Ok(());
+        }
+        let now = Timestamp::INITIAL;
+        let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
+        let parent = self.ensure_parent_dirs(parents, now)?;
+        match self.dir_child(parent, leaf)? {
+            Some(id) => match self.inodes.get(&id).map(|inode| &inode.node) {
+                Some(Node::Dir(_)) => Ok(()),
+                Some(_) => Err(FsError::NotDir),
+                None => Err(FsError::NotFound),
+            },
+            None => {
+                let id =
+                    self.insert_inode(NodeMeta::dir_default(), Node::Dir(BTreeMap::new()), 2)?;
+                self.insert_dir_entry(parent, leaf.to_string(), id, now)
+            }
+        }
+    }
+
+    /// Create a directory or update the metadata of an existing directory.
+    pub fn add_dir_with_meta(&mut self, path: &str, meta: NodeMeta) -> Result<(), FsError> {
+        validate_meta(&meta)?;
+        let normalized = Self::normalize("/", path);
+        let parts = split_absolute(&normalized).ok_or(FsError::InvalidPath)?;
+        let now = Timestamp::INITIAL;
+        if parts.is_empty() {
+            let root = self.inodes.get_mut(&self.root).ok_or(FsError::NotFound)?;
+            root.meta = meta;
+            return Ok(());
+        }
+        let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
+        let parent = self.ensure_parent_dirs(parents, now)?;
+        match self.dir_child(parent, leaf)? {
+            Some(id) => {
+                let Some(inode) = self.inodes.get_mut(&id) else {
+                    return Err(FsError::NotFound);
+                };
+                if !matches!(inode.node, Node::Dir(_)) {
+                    return Err(FsError::NotDir);
+                }
+                inode.meta = meta;
+                Ok(())
+            }
+            None => {
+                let id = self.insert_inode(meta, Node::Dir(BTreeMap::new()), 2)?;
+                self.insert_dir_entry(parent, leaf.to_string(), id, now)
+            }
+        }
+    }
+
+    /// Add a symbolic link with default metadata, creating parent directories
+    /// as needed.
     pub fn add_symlink(&mut self, path: &str, target: &str) -> Result<(), FsError> {
+        self.add_symlink_with_meta(path, target, NodeMeta::symlink_default())
+    }
+
+    /// Add a symbolic link with explicit metadata.
+    pub fn add_symlink_with_meta(
+        &mut self,
+        path: &str,
+        target: &str,
+        meta: NodeMeta,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
         if target.is_empty() || target.contains('\0') {
             return Err(FsError::InvalidPath);
         }
@@ -284,22 +579,46 @@ impl MemFs {
         if parts.is_empty() {
             return Err(FsError::IsDir);
         }
-        let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            let entry = dir
-                .entry((*part).to_string())
-                .or_insert_with(|| Node::Dir(BTreeMap::new()));
-            dir = match entry {
-                Node::Dir(children) => children,
-                Node::File(_) | Node::Symlink(_) => return Err(FsError::NotDir),
-            };
-        }
-        if dir.contains_key(*leaf) {
+        let now = Timestamp::INITIAL;
+        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
+        let parent = self.ensure_parent_dirs(parents, now)?;
+        if self.dir_child(parent, leaf)?.is_some() {
             return Err(FsError::Exists);
         }
-        dir.insert((*leaf).to_string(), Node::Symlink(target.to_string()));
+        let id = self.insert_inode(meta, Node::Symlink(target.to_string()), 1)?;
+        self.insert_dir_entry(parent, leaf.to_string(), id, now)?;
         Ok(())
+    }
+
+    /// Add a hard link to an existing non-directory inode (builder helper).
+    /// Missing parent directories are created with default metadata. The
+    /// target inode's metadata and timestamps are preserved.
+    pub fn add_hard_link(&mut self, existing: &str, new_path: &str) -> Result<(), FsError> {
+        let now = Timestamp::INITIAL;
+        let source_path = self.resolve_path("/", existing, false)?;
+        let source_id = self
+            .resolve_ino_direct(&source_path)
+            .ok_or(FsError::NotFound)?;
+        let source = self.inodes.get(&source_id).ok_or(FsError::NotFound)?;
+        if matches!(source.node, Node::Dir(_)) {
+            return Err(FsError::Perm);
+        }
+        let links = source.links.checked_add(1).ok_or(FsError::NoSpace)?;
+        let normalized = Self::normalize("/", new_path);
+        let parts = split_absolute(&normalized).ok_or(FsError::InvalidPath)?;
+        if parts.is_empty() {
+            return Err(FsError::Exists);
+        }
+        let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
+        let parent = self.ensure_parent_dirs(parents, now)?;
+        if self.dir_child(parent, leaf)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let Some(source) = self.inodes.get_mut(&source_id) else {
+            return Err(FsError::NotFound);
+        };
+        source.links = links;
+        self.insert_dir_entry(parent, leaf.to_string(), source_id, now)
     }
 
     /// Look up the kind of entry at a canonical absolute path, following a
@@ -314,30 +633,40 @@ impl MemFs {
     /// without following a final symlink.
     #[must_use]
     pub fn kind_direct(&self, path: &str) -> Option<FileKind> {
-        if path == "/" {
-            return Some(FileKind::Dir);
-        }
-        self.resolve(path).map(node_kind)
+        let id = self.resolve_ino_direct(path)?;
+        self.inodes.get(&id).map(|inode| node_kind(&inode.node))
     }
 
     /// Metadata for a canonical absolute path without following a final
     /// symlink.
     #[must_use]
+    pub fn metadata(&self, path: &str) -> Option<NodeMeta> {
+        let id = self.resolve_ino_direct(path)?;
+        self.inodes.get(&id).map(|inode| inode.meta)
+    }
+
+    /// Metadata and kind for a canonical absolute path without following a
+    /// final symlink.
+    #[must_use]
     pub fn node_info(&self, path: &str) -> Option<NodeInfo> {
-        if path == "/" {
-            return Some(NodeInfo {
-                kind: FileKind::Dir,
-                size: 0,
-            });
-        }
-        let node = self.resolve(path)?;
+        let id = self.resolve_ino_direct(path)?;
+        let inode = self.inodes.get(&id)?;
+        let size = match &inode.node {
+            Node::File(data) => data.len() as u64,
+            Node::Dir(_) => 0,
+            Node::Symlink(target) => target.len() as u64,
+        };
         Some(NodeInfo {
-            kind: node_kind(node),
-            size: match node {
-                Node::File(data) => data.len() as u64,
-                Node::Dir(_) => 0,
-                Node::Symlink(target) => target.len() as u64,
-            },
+            kind: node_kind(&inode.node),
+            size,
+            ino: id,
+            mode: inode.meta.mode,
+            uid: inode.meta.uid,
+            gid: inode.meta.gid,
+            nlink: inode.links,
+            atime: inode.meta.atime,
+            mtime: inode.meta.mtime,
+            ctime: inode.meta.ctime,
         })
     }
 
@@ -346,28 +675,29 @@ impl MemFs {
         if path == "/" {
             return Err(FsError::NotSymlink);
         }
-        match self.resolve(path).ok_or(FsError::NotFound)? {
-            Node::Symlink(target) => Ok(target.clone()),
-            _ => Err(FsError::NotSymlink),
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        match self.inodes.get(&id).map(|inode| &inode.node) {
+            Some(Node::Symlink(target)) => Ok(target.clone()),
+            Some(_) => Err(FsError::NotSymlink),
+            None => Err(FsError::NotFound),
         }
     }
 
-    /// Length of a regular file, if it exists.
+    /// Length in bytes of a regular file.
     #[must_use]
     pub fn file_len(&self, path: &str) -> Option<u64> {
-        match self.resolve(path)? {
-            Node::File(data) => Some(data.len() as u64),
+        let id = self.resolve_ino_direct(path)?;
+        match self.inodes.get(&id).map(|inode| &inode.node) {
+            Some(Node::File(data)) => Some(data.len() as u64),
             _ => None,
         }
     }
 
-    /// Read up to `max` bytes from a regular file starting at `offset`.
-    ///
-    /// Returns `None` if the path is missing or is not a regular file. A read
-    /// at or past EOF returns an empty slice.
+    /// Read up to `max` bytes at `offset` from a regular file.
     #[must_use]
     pub fn read_at(&self, path: &str, offset: u64, max: usize) -> Option<&[u8]> {
-        let Node::File(data) = self.resolve(path)? else {
+        let id = self.resolve_ino_direct(path)?;
+        let Node::File(data) = self.inodes.get(&id).map(|inode| &inode.node)? else {
             return None;
         };
         let len = data.len() as u64;
@@ -380,81 +710,116 @@ impl MemFs {
         Some(&data[start..end])
     }
 
-    /// Create a new empty regular file. Fails if it already exists or if a
-    /// parent component is missing or not a directory.
+    /// Create a new empty regular file with default metadata. Fails if it
+    /// already exists or if a parent component is missing or not a directory.
     pub fn create_file(&mut self, path: &str) -> Result<(), FsError> {
-        let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
-        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            dir = match dir.get_mut(*part) {
-                Some(Node::Dir(children)) => children,
-                Some(_) => return Err(FsError::NotDir),
-                None => return Err(FsError::NotFound),
-            };
-        }
-        if dir.contains_key(*leaf) {
-            return Err(FsError::Exists);
-        }
-        dir.insert((*leaf).to_string(), Node::File(Vec::new()));
-        Ok(())
+        self.create_file_at(path, NodeMeta::file_default(), Timestamp::INITIAL)
     }
 
-    /// Create a new empty directory.
+    /// Create a new empty regular file with explicit metadata and timestamps.
+    pub fn create_file_at(
+        &mut self,
+        path: &str,
+        meta: NodeMeta,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
+        let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
+        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
+        let parent = self.resolve_dir_direct(parents)?;
+        if self.dir_child(parent, leaf)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let id = self.insert_inode(meta, Node::File(Vec::new()), 1)?;
+        self.insert_dir_entry(parent, leaf.to_string(), id, now)
+    }
+
+    /// Create a new empty directory with default metadata.
     pub fn create_dir(&mut self, path: &str) -> Result<(), FsError> {
+        self.create_dir_at(path, NodeMeta::dir_default(), Timestamp::INITIAL)
+    }
+
+    /// Create a new empty directory with explicit metadata and timestamps.
+    pub fn create_dir_at(
+        &mut self,
+        path: &str,
+        meta: NodeMeta,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
         let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
         if parts.is_empty() {
             return Err(FsError::Exists);
         }
         let (leaf, parents) = parts.split_last().ok_or(FsError::InvalidPath)?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            dir = match dir.get_mut(*part) {
-                Some(Node::Dir(children)) => children,
-                Some(_) => return Err(FsError::NotDir),
-                None => return Err(FsError::NotFound),
-            };
-        }
-        if dir.contains_key(*leaf) {
+        let parent = self.resolve_dir_direct(parents)?;
+        if self.dir_child(parent, leaf)?.is_some() {
             return Err(FsError::Exists);
         }
-        dir.insert((*leaf).to_string(), Node::Dir(BTreeMap::new()));
-        Ok(())
+        let id = self.insert_inode(meta, Node::Dir(BTreeMap::new()), 2)?;
+        self.insert_dir_entry(parent, leaf.to_string(), id, now)
     }
 
-    /// Create a new symbolic link at a canonical absolute path.
+    /// Create a new symbolic link with default metadata at a canonical path.
     pub fn create_symlink(&mut self, path: &str, target: &str) -> Result<(), FsError> {
+        self.create_symlink_at(
+            path,
+            target,
+            NodeMeta::symlink_default(),
+            Timestamp::INITIAL,
+        )
+    }
+
+    /// Create a new symbolic link with explicit metadata and timestamps.
+    pub fn create_symlink_at(
+        &mut self,
+        path: &str,
+        target: &str,
+        meta: NodeMeta,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
         if target.is_empty() || target.contains('\0') {
             return Err(FsError::InvalidPath);
         }
         let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
         let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            dir = match dir.get_mut(*part) {
-                Some(Node::Dir(children)) => children,
-                Some(_) => return Err(FsError::NotDir),
-                None => return Err(FsError::NotFound),
-            };
-        }
-        if dir.contains_key(*leaf) {
+        let parent = self.resolve_dir_direct(parents)?;
+        if self.dir_child(parent, leaf)?.is_some() {
             return Err(FsError::Exists);
         }
-        dir.insert((*leaf).to_string(), Node::Symlink(target.to_string()));
-        Ok(())
+        let id = self.insert_inode(meta, Node::Symlink(target.to_string()), 1)?;
+        self.insert_dir_entry(parent, leaf.to_string(), id, now)
+    }
+
+    /// Rename `old` to `new` (both canonical absolute paths) with the default
+    /// epoch timestamp.
+    pub fn rename(&mut self, old: &str, new: &str, noreplace: bool) -> Result<(), FsError> {
+        self.rename_at(old, new, noreplace, Timestamp::INITIAL)
     }
 
     /// Rename `old` to `new` (both canonical absolute paths). When `noreplace`
     /// is true an existing destination fails with [`FsError::Exists`];
     /// otherwise a file/symlink (or an empty directory) at `new` is replaced.
-    pub fn rename(&mut self, old: &str, new: &str, noreplace: bool) -> Result<(), FsError> {
+    pub fn rename_at(
+        &mut self,
+        old: &str,
+        new: &str,
+        noreplace: bool,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
         if old == new {
+            if self.resolve_ino_direct(old).is_none() {
+                return Err(FsError::NotFound);
+            }
+            if noreplace {
+                return Err(FsError::Exists);
+            }
             return Ok(());
         }
         if old == "/" || old == "/tmp" || new == "/" {
             return Err(FsError::InvalidPath);
         }
-        // The new path must not be inside the moved directory.
         let old_prefix = format!("{old}/");
         if new.starts_with(&old_prefix) {
             return Err(FsError::InvalidPath);
@@ -464,128 +829,194 @@ impl MemFs {
         let new_parts = split_absolute(new).ok_or(FsError::InvalidPath)?;
         let (new_leaf, new_parents) = new_parts.split_last().ok_or(FsError::IsDir)?;
 
-        // Validate the source and destination parents exist before mutating.
-        let old_is_dir = {
-            let node = self.resolve(old).ok_or(FsError::NotFound)?;
-            matches!(node, Node::Dir(_))
+        let old_parent_id = self.resolve_dir_direct(old_parents)?;
+        let old_id = self
+            .dir_child(old_parent_id, old_leaf)?
+            .ok_or(FsError::NotFound)?;
+        let old_is_dir = match self.inodes.get(&old_id).map(|inode| &inode.node) {
+            Some(Node::Dir(_)) => true,
+            Some(_) => false,
+            None => return Err(FsError::NotFound),
         };
-        {
-            let mut dir = &self.root;
-            for part in new_parents {
-                dir = match dir.get(*part) {
-                    Some(Node::Dir(children)) => children,
-                    Some(_) => return Err(FsError::NotDir),
-                    None => return Err(FsError::NotFound),
-                };
+        let new_parent_id = self.resolve_dir_direct(new_parents)?;
+        let existing_id = self.dir_child(new_parent_id, new_leaf)?;
+        let mut remove_existing = false;
+        if let Some(existing) = existing_id {
+            if noreplace {
+                return Err(FsError::Exists);
             }
-            if let Some(existing) = dir.get(*new_leaf) {
-                if noreplace {
-                    return Err(FsError::Exists);
-                }
-                match (old_is_dir, existing) {
-                    (true, Node::Dir(children)) if !children.is_empty() => {
-                        return Err(FsError::NotEmpty);
-                    }
-                    (true, Node::Dir(_)) => {}
-                    (true, _) => return Err(FsError::NotDir),
-                    (false, Node::Dir(_)) => return Err(FsError::IsDir),
-                    (false, _) => {}
-                }
+            if existing == old_id {
+                // Renaming one hard link over another link of the same inode is
+                // a successful no-op on Linux (without RENAME_NOREPLACE).
+                return Ok(());
             }
+            let Some(existing_inode) = self.inodes.get(&existing) else {
+                return Err(FsError::NotFound);
+            };
+            match (old_is_dir, &existing_inode.node) {
+                (true, Node::Dir(children)) if !children.is_empty() => {
+                    return Err(FsError::NotEmpty);
+                }
+                (true, Node::Dir(_)) => {}
+                (true, _) => return Err(FsError::NotDir),
+                (false, Node::Dir(_)) => return Err(FsError::IsDir),
+                (false, _) => {}
+            }
+            remove_existing = true;
         }
 
-        // Detach the source node.
-        let old_node = {
-            let mut dir = &mut self.root;
-            for part in old_parents {
-                dir = match dir.get_mut(*part) {
-                    Some(Node::Dir(children)) => children,
-                    _ => return Err(FsError::NotFound),
-                };
-            }
-            dir.remove(*old_leaf).ok_or(FsError::NotFound)?
-        };
-        // Attach it at the destination, replacing any existing entry.
-        let mut dir = &mut self.root;
-        for part in new_parents {
-            dir = match dir.get_mut(*part) {
-                Some(Node::Dir(children)) => children,
-                _ => return Err(FsError::NotFound),
-            };
+        // Detach the old directory entry without dropping its inode.
+        let removed_old = self.remove_dir_entry_raw(old_parent_id, old_leaf)?;
+        if removed_old != old_id {
+            return Err(FsError::NotFound);
         }
-        dir.insert((*new_leaf).to_string(), old_node);
+        if old_is_dir {
+            self.adjust_dir_links(old_parent_id, false)?;
+        }
+        if remove_existing {
+            if let Some(existing) = existing_id {
+                let _ = self.remove_dir_entry_raw(new_parent_id, new_leaf)?;
+                if old_is_dir {
+                    self.adjust_dir_links(new_parent_id, false)?;
+                    self.remove_inode(existing);
+                } else {
+                    self.drop_link(existing, Some(now))?;
+                }
+            }
+        }
+        self.insert_dir_entry_raw(new_parent_id, new_leaf.to_string(), old_id)?;
+        if old_is_dir {
+            self.adjust_dir_links(new_parent_id, true)?;
+        }
+        self.touch_inode_ctime(old_id, now);
+        self.touch_dir(old_parent_id, now);
+        if new_parent_id != old_parent_id {
+            self.touch_dir(new_parent_id, now);
+        }
         Ok(())
     }
 
     /// Remove a non-directory entry (regular file or symlink).
     pub fn unlink_file(&mut self, path: &str) -> Result<(), FsError> {
+        self.unlink_file_at(path, Timestamp::INITIAL)
+    }
+
+    /// Remove a non-directory entry with explicit timestamps.
+    pub fn unlink_file_at(&mut self, path: &str, now: Timestamp) -> Result<(), FsError> {
         let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
         let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            dir = match dir.get_mut(*part) {
-                Some(Node::Dir(children)) => children,
-                Some(_) => return Err(FsError::NotDir),
-                None => return Err(FsError::NotFound),
-            };
+        let parent = self.resolve_dir_direct(parents)?;
+        let Some(id) = self.dir_child(parent, leaf)? else {
+            return Err(FsError::NotFound);
+        };
+        let Some(inode) = self.inodes.get(&id) else {
+            return Err(FsError::NotFound);
+        };
+        if matches!(inode.node, Node::Dir(_)) {
+            return Err(FsError::IsDir);
         }
-        match dir.get(*leaf) {
-            None => Err(FsError::NotFound),
-            Some(Node::Dir(_)) => Err(FsError::IsDir),
-            Some(_) => {
-                dir.remove(*leaf);
-                Ok(())
-            }
-        }
+        let _ = self.remove_dir_entry_raw(parent, leaf)?;
+        self.drop_link(id, Some(now))?;
+        self.touch_dir(parent, now);
+        Ok(())
     }
 
     /// Remove an empty directory.
     pub fn remove_dir(&mut self, path: &str) -> Result<(), FsError> {
+        self.remove_dir_at(path, Timestamp::INITIAL)
+    }
+
+    /// Remove an empty directory with explicit timestamps.
+    pub fn remove_dir_at(&mut self, path: &str, now: Timestamp) -> Result<(), FsError> {
         let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
         let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            dir = match dir.get_mut(*part) {
-                Some(Node::Dir(children)) => children,
-                Some(_) => return Err(FsError::NotDir),
-                None => return Err(FsError::NotFound),
-            };
+        let parent = self.resolve_dir_direct(parents)?;
+        let Some(id) = self.dir_child(parent, leaf)? else {
+            return Err(FsError::NotFound);
+        };
+        let Some(inode) = self.inodes.get(&id) else {
+            return Err(FsError::NotFound);
+        };
+        match &inode.node {
+            Node::Dir(children) if children.is_empty() => {}
+            Node::Dir(_) => return Err(FsError::NotEmpty),
+            Node::File(_) | Node::Symlink(_) => return Err(FsError::NotDir),
         }
-        match dir.get(*leaf) {
-            None => Err(FsError::NotFound),
-            Some(Node::Dir(children)) if children.is_empty() => {
-                dir.remove(*leaf);
-                Ok(())
-            }
-            Some(Node::Dir(_)) => Err(FsError::NotEmpty),
-            Some(_) => Err(FsError::NotDir),
+        let _ = self.remove_dir_entry_raw(parent, leaf)?;
+        self.adjust_dir_links(parent, false)?;
+        self.remove_inode(id);
+        self.touch_dir(parent, now);
+        Ok(())
+    }
+
+    /// Create a hard link at canonical `new_path` to non-directory inode at
+    /// canonical `existing`. Parents of `new_path` must exist. Updates ctime of
+    /// the linked inode and mtime/ctime of the new parent directory.
+    pub fn link(&mut self, existing: &str, new_path: &str, now: Timestamp) -> Result<(), FsError> {
+        let source_id = self.resolve_ino_direct(existing).ok_or(FsError::NotFound)?;
+        let source = self.inodes.get(&source_id).ok_or(FsError::NotFound)?;
+        if matches!(source.node, Node::Dir(_)) {
+            return Err(FsError::Perm);
         }
+        let new_parts = split_absolute(new_path).ok_or(FsError::InvalidPath)?;
+        let (leaf, parents) = new_parts.split_last().ok_or(FsError::Exists)?;
+        let parent = self.resolve_dir_direct(parents)?;
+        if self.dir_child(parent, leaf)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let links = source.links.checked_add(1).ok_or(FsError::NoSpace)?;
+        if let Some(source) = self.inodes.get_mut(&source_id) {
+            source.links = links;
+            source.meta.ctime = now;
+        }
+        self.insert_dir_entry(parent, leaf.to_string(), source_id, now)
     }
 
     /// List a directory in sorted name order. Returns `None` if the path is
     /// missing or not a directory.
     #[must_use]
     pub fn list_dir(&self, path: &str) -> Option<Vec<(String, FileKind)>> {
-        let dir = if path == "/" {
-            &self.root
-        } else {
-            match self.resolve(path)? {
-                Node::Dir(children) => children,
-                _ => return None,
-            }
-        };
+        let entries = self.list_dir_with_ino(path)?;
         Some(
-            dir.iter()
-                .map(|(name, node)| (name.clone(), node_kind(node)))
+            entries
+                .into_iter()
+                .map(|(name, kind, _)| (name, kind))
                 .collect(),
         )
     }
 
+    /// List a directory with inode numbers, in sorted name order.
+    #[must_use]
+    pub fn list_dir_with_ino(&self, path: &str) -> Option<Vec<(String, FileKind, InodeId)>> {
+        let dir_id = self.resolve_ino_direct(path)?;
+        let inode = self.inodes.get(&dir_id)?;
+        let Node::Dir(children) = &inode.node else {
+            return None;
+        };
+        let mut out = Vec::with_capacity(children.len());
+        for (name, child_id) in children {
+            let child = self.inodes.get(child_id)?;
+            out.push((name.clone(), node_kind(&child.node), *child_id));
+        }
+        Some(out)
+    }
+
     /// Truncate a regular file to zero bytes.
     pub fn truncate(&mut self, path: &str) -> Result<(), FsError> {
-        match self.resolve_mut(path).ok_or(FsError::NotFound)? {
+        self.truncate_at(path, Timestamp::INITIAL)
+    }
+
+    /// Truncate a regular file to zero bytes with explicit timestamps.
+    pub fn truncate_at(&mut self, path: &str, now: Timestamp) -> Result<(), FsError> {
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        match &mut inode.node {
             Node::File(data) => {
                 data.clear();
+                inode.meta.mtime = now;
+                inode.meta.ctime = now;
                 Ok(())
             }
             Node::Dir(_) => Err(FsError::IsDir),
@@ -593,48 +1024,155 @@ impl MemFs {
         }
     }
 
-    /// Number of files and directories in the tree (the root itself is not
-    /// counted). Used to bound metadata memory against empty-file floods.
+    /// Replace the metadata of an existing inode with exact values without
+    /// touching parent directories or ctime. Used by image decoders/builders
+    /// after constructing the tree.
+    pub fn set_meta(&mut self, path: &str, meta: NodeMeta) -> Result<(), FsError> {
+        validate_meta(&meta)?;
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        inode.meta = meta;
+        Ok(())
+    }
+
+    /// Change mode bits (`mode & 07777`) and update ctime.
+    pub fn set_mode(&mut self, path: &str, mode: u32, now: Timestamp) -> Result<(), FsError> {
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        inode.meta.mode = mode & MODE_MASK;
+        inode.meta.ctime = now;
+        Ok(())
+    }
+
+    /// Change owner/group fields (`None` leaves a field unchanged) and update
+    /// ctime when a field changes.
+    pub fn set_owner(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        if let Some(uid) = uid {
+            inode.meta.uid = uid;
+        }
+        if let Some(gid) = gid {
+            inode.meta.gid = gid;
+        }
+        // Linux's chown_common marks ATTR_CTIME even when the IDs are unchanged
+        // (including fchown(fd, -1, -1)).
+        inode.meta.ctime = now;
+        Ok(())
+    }
+
+    /// Set atime and/or mtime (`None` leaves that stamp unchanged); updates
+    /// ctime when at least one stamp is set. Both `None` is a no-op.
+    pub fn set_times(
+        &mut self,
+        path: &str,
+        atime: Option<Timestamp>,
+        mtime: Option<Timestamp>,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        if atime.is_none() && mtime.is_none() {
+            return self.metadata(path).map(|_| ()).ok_or(FsError::NotFound);
+        }
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        if let Some(atime) = atime {
+            inode.meta.atime = atime;
+        }
+        if let Some(mtime) = mtime {
+            inode.meta.mtime = mtime;
+        }
+        inode.meta.ctime = now;
+        Ok(())
+    }
+
+    /// Number of directory entries reachable from the root (hard links count
+    /// once per directory entry; the root itself is not counted).
     #[must_use]
     pub fn entry_count(&self) -> usize {
-        fn count(node: &Node) -> usize {
-            match node {
-                Node::File(_) | Node::Symlink(_) => 1,
-                Node::Dir(children) => 1 + children.values().map(count).sum::<usize>(),
+        let mut total = 0usize;
+        let mut seen_dirs = BTreeSet::new();
+        let mut stack = vec![self.root];
+        while let Some(dir_id) = stack.pop() {
+            if !seen_dirs.insert(dir_id) {
+                continue;
+            }
+            let Some(inode) = self.inodes.get(&dir_id) else {
+                continue;
+            };
+            let Node::Dir(children) = &inode.node else {
+                continue;
+            };
+            total = total.saturating_add(children.len());
+            for child_id in children.values() {
+                if let Some(child) = self.inodes.get(child_id) {
+                    if matches!(child.node, Node::Dir(_)) {
+                        stack.push(*child_id);
+                    }
+                }
             }
         }
-        // Root entries count themselves plus their children; the root is not
-        // an entry in its own map.
-        self.root.values().map(count).sum()
+        total
     }
 
-    /// Total bytes stored in regular files across the tree.
+    /// Total bytes stored in reachable regular files (each inode counted once).
     #[must_use]
     pub fn total_bytes(&self) -> u64 {
-        fn sum(node: &Node) -> u64 {
-            match node {
-                Node::File(data) => data.len() as u64,
-                Node::Dir(children) => children.values().map(sum).sum(),
-                Node::Symlink(_) => 0,
+        let mut total = 0u64;
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(inode) = self.inodes.get(&id) else {
+                continue;
+            };
+            match &inode.node {
+                Node::File(data) => total = total.saturating_add(data.len() as u64),
+                Node::Dir(children) => stack.extend(children.values().copied()),
+                Node::Symlink(_) => {}
             }
         }
-        self.root.values().map(sum).sum()
+        total
     }
 
-    /// Size in bytes of the largest regular file in the tree.
+    /// Size in bytes of the largest reachable regular file.
     #[must_use]
     pub fn max_file_size(&self) -> u64 {
-        fn max(node: &Node) -> u64 {
-            match node {
-                Node::File(data) => data.len() as u64,
-                Node::Dir(children) => children.values().map(max).max().unwrap_or(0),
-                Node::Symlink(_) => 0,
+        let mut max = 0u64;
+        let mut seen = BTreeSet::new();
+        let mut stack = vec![self.root];
+        while let Some(id) = stack.pop() {
+            if !seen.insert(id) {
+                continue;
+            }
+            let Some(inode) = self.inodes.get(&id) else {
+                continue;
+            };
+            match &inode.node {
+                Node::File(data) => max = max.max(data.len() as u64),
+                Node::Dir(children) => stack.extend(children.values().copied()),
+                Node::Symlink(_) => {}
             }
         }
-        self.root.values().map(max).max().unwrap_or(0)
+        max
     }
 
-    /// Change the length of a regular file (``ftruncate``), zero-filling any
+    /// Change the length of a regular file (`ftruncate`), zero-filling any
     /// extension and enforcing the per-file and total filesystem limits.
     pub fn set_len(
         &mut self,
@@ -643,16 +1181,38 @@ impl MemFs {
         max_file_bytes: u64,
         max_total_bytes: u64,
     ) -> Result<(), FsError> {
+        self.set_len_at(
+            path,
+            len,
+            max_file_bytes,
+            max_total_bytes,
+            Timestamp::INITIAL,
+        )
+    }
+
+    /// Time-aware [`MemFs::set_len`] used by syscalls.
+    pub fn set_len_at(
+        &mut self,
+        path: &str,
+        len: u64,
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
         if len > max_file_bytes {
             return Err(FsError::TooBig);
         }
         let len = usize::try_from(len).map_err(|_| FsError::TooBig)?;
         let total_before = self.total_bytes();
-        let node = self.resolve_mut(path).ok_or(FsError::NotFound)?;
-        let file = match node {
-            Node::File(file) => file,
-            Node::Dir(_) => return Err(FsError::IsDir),
-            Node::Symlink(_) => return Err(FsError::NotSymlink),
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        let Node::File(file) = &mut inode.node else {
+            return Err(match &inode.node {
+                Node::Dir(_) => FsError::IsDir,
+                _ => FsError::NotSymlink,
+            });
         };
         if len > file.len() {
             let growth = (len - file.len()) as u64;
@@ -663,6 +1223,8 @@ impl MemFs {
         } else {
             file.truncate(len);
         }
+        inode.meta.mtime = now;
+        inode.meta.ctime = now;
         Ok(())
     }
 
@@ -677,12 +1239,36 @@ impl MemFs {
         max_file_bytes: u64,
         max_total_bytes: u64,
     ) -> Result<usize, FsError> {
+        self.write_at_time(
+            path,
+            offset,
+            data,
+            max_file_bytes,
+            max_total_bytes,
+            Timestamp::INITIAL,
+        )
+    }
+
+    /// Time-aware [`MemFs::write_at`] used by syscalls.
+    pub fn write_at_time(
+        &mut self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        max_file_bytes: u64,
+        max_total_bytes: u64,
+        now: Timestamp,
+    ) -> Result<usize, FsError> {
         let total_before = self.total_bytes();
-        let node = self.resolve_mut(path).ok_or(FsError::NotFound)?;
-        let file = match node {
-            Node::File(file) => file,
-            Node::Dir(_) => return Err(FsError::IsDir),
-            Node::Symlink(_) => return Err(FsError::NotSymlink),
+        let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        let Node::File(file) = &mut inode.node else {
+            return Err(match &inode.node {
+                Node::Dir(_) => FsError::IsDir,
+                _ => FsError::NotSymlink,
+            });
         };
         let offset_usize = usize::try_from(offset).map_err(|_| FsError::TooBig)?;
         let end = offset_usize
@@ -701,36 +1287,393 @@ impl MemFs {
             file.resize(new_len, 0);
         }
         file[offset_usize..offset_usize + data.len()].copy_from_slice(data);
+        if !data.is_empty() {
+            inode.meta.mtime = now;
+            inode.meta.ctime = now;
+        }
         Ok(data.len())
     }
 
-    fn resolve(&self, path: &str) -> Option<&Node> {
-        let parts = split_absolute(path)?;
-        let mut children = &self.root;
-        for (idx, part) in parts.iter().enumerate() {
-            let node = children.get(*part)?;
-            if idx + 1 == parts.len() {
-                return Some(node);
+    /// Validate the inode graph and metadata: root exists as a directory,
+    /// every directory entry references an existing inode, directories have a
+    /// single parent and no cycles, no unreachable inodes exist, names/paths are
+    /// valid, metadata is valid and stored link counts match the graph.
+    ///
+    /// # Errors
+    ///
+    /// Returns a description of the first corruption found.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.next_inode == 0 {
+            return Err("next inode id is zero".to_string());
+        }
+        if self.root != ROOT_INODE {
+            return Err("root inode id must be 1".to_string());
+        }
+        let root = self
+            .inodes
+            .get(&self.root)
+            .ok_or_else(|| "root inode is missing".to_string())?;
+        if !matches!(root.node, Node::Dir(_)) {
+            return Err("root inode is not a directory".to_string());
+        }
+        for (&id, inode) in &self.inodes {
+            if id == 0 {
+                return Err("inode id 0 is invalid".to_string());
             }
-            match node {
-                Node::Dir(next) => children = next,
-                Node::File(_) | Node::Symlink(_) => return None,
+            if id >= self.next_inode {
+                return Err(format!("inode {id} is not below next_inode"));
+            }
+            if !inode.meta.is_valid() {
+                return Err(format!("inode {id} has invalid metadata"));
+            }
+            if inode.links == 0 {
+                return Err(format!("inode {id} has invalid link count"));
+            }
+            if let Node::Symlink(target) = &inode.node {
+                if target.is_empty() || target.contains('\0') || target.len() > crate::PATH_MAX {
+                    return Err(format!("inode {id} has an invalid symlink target"));
+                }
             }
         }
-        None
+        let mut visited_dirs = BTreeSet::new();
+        let mut linked: BTreeMap<InodeId, u32> = BTreeMap::new();
+        // Stack entries are (directory inode id, path), processed iteratively.
+        let mut stack: Vec<(InodeId, String)> = vec![(self.root, "/".to_string())];
+        while let Some((dir_id, path)) = stack.pop() {
+            if !visited_dirs.insert(dir_id) {
+                return Err(format!(
+                    "directory inode {dir_id} is reachable more than once"
+                ));
+            }
+            let Some(inode) = self.inodes.get(&dir_id) else {
+                return Err(format!("directory inode {dir_id} is missing"));
+            };
+            let Node::Dir(children) = &inode.node else {
+                return Err(format!("inode {dir_id} is not a directory"));
+            };
+            let mut child_dirs = 0u32;
+            for (name, &child_id) in children {
+                if name.is_empty()
+                    || name == "."
+                    || name == ".."
+                    || name.contains('/')
+                    || name.contains('\0')
+                {
+                    return Err(format!(
+                        "directory inode {dir_id} has invalid entry {name:?}"
+                    ));
+                }
+                let child_path = if path == "/" {
+                    format!("/{name}")
+                } else {
+                    format!("{path}/{name}")
+                };
+                if child_path.len() > crate::PATH_MAX {
+                    return Err("filesystem path exceeds PATH_MAX".to_string());
+                }
+                let Some(child) = self.inodes.get(&child_id) else {
+                    return Err(format!("entry {child_path} references a missing inode"));
+                };
+                match &child.node {
+                    Node::Dir(_) => {
+                        child_dirs = child_dirs
+                            .checked_add(1)
+                            .ok_or_else(|| "directory link count overflow".to_string())?;
+                        stack.push((child_id, child_path));
+                    }
+                    Node::File(_) | Node::Symlink(_) => {
+                        let count = linked.entry(child_id).or_insert(0);
+                        *count = count
+                            .checked_add(1)
+                            .ok_or_else(|| "link count overflow".to_string())?;
+                    }
+                }
+            }
+            let expected = 2u32
+                .checked_add(child_dirs)
+                .ok_or_else(|| "directory link count overflow".to_string())?;
+            if inode.links != expected {
+                return Err(format!(
+                    "directory inode {dir_id} has link count {}, expected {expected}",
+                    inode.links
+                ));
+            }
+        }
+        for (&id, inode) in &self.inodes {
+            if matches!(inode.node, Node::Dir(_)) {
+                continue;
+            }
+            let count = linked.get(&id).copied().unwrap_or(0);
+            if count == 0 {
+                return Err(format!("non-directory inode {id} is unreachable"));
+            }
+            if inode.links != count {
+                return Err(format!(
+                    "inode {id} has link count {}, expected {count}",
+                    inode.links
+                ));
+            }
+        }
+        let reachable = visited_dirs.len() + linked.len();
+        if reachable != self.inodes.len() {
+            return Err("filesystem contains unreachable inodes".to_string());
+        }
+        Ok(())
     }
 
-    fn resolve_mut(&mut self, path: &str) -> Option<&mut Node> {
+    fn resolve_ino_direct(&self, path: &str) -> Option<InodeId> {
         let parts = split_absolute(path)?;
-        let (leaf, parents) = parts.split_last()?;
-        let mut dir = &mut self.root;
-        for part in parents {
-            dir = match dir.get_mut(*part)? {
-                Node::Dir(children) => children,
-                Node::File(_) | Node::Symlink(_) => return None,
+        let mut id = self.root;
+        for part in parts {
+            let inode = self.inodes.get(&id)?;
+            let Node::Dir(children) = &inode.node else {
+                return None;
             };
+            id = *children.get(part)?;
         }
-        dir.get_mut(*leaf)
+        Some(id)
+    }
+
+    fn resolve_dir_direct(&self, parents: &[&str]) -> Result<InodeId, FsError> {
+        let mut id = self.root;
+        for part in parents {
+            let inode = self.inodes.get(&id).ok_or(FsError::NotFound)?;
+            let Node::Dir(children) = &inode.node else {
+                return Err(FsError::NotDir);
+            };
+            id = *children.get(*part).ok_or(FsError::NotFound)?;
+            let child = self.inodes.get(&id).ok_or(FsError::NotFound)?;
+            if !matches!(child.node, Node::Dir(_)) {
+                return Err(FsError::NotDir);
+            }
+        }
+        Ok(id)
+    }
+
+    fn ensure_parent_dirs(&mut self, parents: &[&str], now: Timestamp) -> Result<InodeId, FsError> {
+        let mut id = self.root;
+        for part in parents {
+            let Some(inode) = self.inodes.get(&id) else {
+                return Err(FsError::NotFound);
+            };
+            let Node::Dir(children) = &inode.node else {
+                return Err(FsError::NotDir);
+            };
+            if let Some(&child_id) = children.get(*part) {
+                let Some(child) = self.inodes.get(&child_id) else {
+                    return Err(FsError::NotFound);
+                };
+                if !matches!(child.node, Node::Dir(_)) {
+                    return Err(FsError::NotDir);
+                }
+                id = child_id;
+            } else {
+                let child_id =
+                    self.insert_inode(NodeMeta::dir_default(), Node::Dir(BTreeMap::new()), 2)?;
+                self.insert_dir_entry(id, (*part).to_string(), child_id, now)?;
+                id = child_id;
+            }
+        }
+        Ok(id)
+    }
+
+    fn dir_child(&self, parent: InodeId, leaf: &str) -> Result<Option<InodeId>, FsError> {
+        let inode = self.inodes.get(&parent).ok_or(FsError::NotFound)?;
+        let Node::Dir(children) = &inode.node else {
+            return Err(FsError::NotDir);
+        };
+        Ok(children.get(leaf).copied())
+    }
+
+    fn insert_inode(&mut self, meta: NodeMeta, node: Node, links: u32) -> Result<InodeId, FsError> {
+        validate_meta(&meta)?;
+        let id = self.next_inode;
+        let next = id.checked_add(1).ok_or(FsError::NoSpace)?;
+        if id == 0 {
+            return Err(FsError::NoSpace);
+        }
+        self.next_inode = next;
+        self.inodes.insert(id, Inode { meta, node, links });
+        Ok(id)
+    }
+
+    fn insert_dir_entry(
+        &mut self,
+        parent: InodeId,
+        name: String,
+        child: InodeId,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        let child_is_dir = self
+            .inodes
+            .get(&child)
+            .map(|inode| matches!(inode.node, Node::Dir(_)))
+            .ok_or(FsError::NotFound)?;
+        self.insert_dir_entry_raw(parent, name, child)?;
+        if child_is_dir {
+            self.adjust_dir_links(parent, true)?;
+        }
+        self.touch_dir(parent, now);
+        Ok(())
+    }
+
+    fn insert_dir_entry_raw(
+        &mut self,
+        parent: InodeId,
+        name: String,
+        child: InodeId,
+    ) -> Result<(), FsError> {
+        let Some(inode) = self.inodes.get_mut(&parent) else {
+            return Err(FsError::NotFound);
+        };
+        let Node::Dir(children) = &mut inode.node else {
+            return Err(FsError::NotDir);
+        };
+        if children.contains_key(&name) {
+            return Err(FsError::Exists);
+        }
+        children.insert(name, child);
+        Ok(())
+    }
+
+    fn remove_dir_entry_raw(&mut self, parent: InodeId, name: &str) -> Result<InodeId, FsError> {
+        let Some(inode) = self.inodes.get_mut(&parent) else {
+            return Err(FsError::NotFound);
+        };
+        let Node::Dir(children) = &mut inode.node else {
+            return Err(FsError::NotDir);
+        };
+        children.remove(name).ok_or(FsError::NotFound)
+    }
+
+    fn detach_entry(
+        &mut self,
+        parent: InodeId,
+        name: &str,
+        child: InodeId,
+        is_dir: bool,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        let _ = self.remove_dir_entry_raw(parent, name)?;
+        if is_dir {
+            self.adjust_dir_links(parent, false)?;
+            self.remove_inode(child);
+        } else {
+            self.drop_link(child, None)?;
+        }
+        self.touch_dir(parent, now);
+        Ok(())
+    }
+
+    fn adjust_dir_links(&mut self, dir: InodeId, add: bool) -> Result<(), FsError> {
+        let Some(inode) = self.inodes.get_mut(&dir) else {
+            return Err(FsError::NotFound);
+        };
+        if add {
+            inode.links = inode.links.checked_add(1).ok_or(FsError::NoSpace)?;
+        } else {
+            let next = inode.links.checked_sub(1).ok_or(FsError::NotFound)?;
+            if next < 2 {
+                return Err(FsError::NotFound);
+            }
+            inode.links = next;
+        }
+        Ok(())
+    }
+
+    fn drop_link(&mut self, id: InodeId, now: Option<Timestamp>) -> Result<(), FsError> {
+        let next = {
+            let Some(inode) = self.inodes.get_mut(&id) else {
+                return Err(FsError::NotFound);
+            };
+            let next = inode.links.checked_sub(1).ok_or(FsError::NotFound)?;
+            inode.links = next;
+            if next > 0 {
+                if let Some(now) = now {
+                    inode.meta.ctime = now;
+                }
+            }
+            next
+        };
+        if next == 0 {
+            self.inodes.remove(&id);
+        }
+        Ok(())
+    }
+
+    fn remove_inode(&mut self, id: InodeId) {
+        self.inodes.remove(&id);
+    }
+
+    fn touch_dir(&mut self, id: InodeId, now: Timestamp) {
+        if let Some(inode) = self.inodes.get_mut(&id) {
+            inode.meta.mtime = now;
+            inode.meta.ctime = now;
+        }
+    }
+
+    fn touch_inode_ctime(&mut self, id: InodeId, now: Timestamp) {
+        if let Some(inode) = self.inodes.get_mut(&id) {
+            inode.meta.ctime = now;
+        }
+    }
+}
+
+impl PartialEq for MemFs {
+    fn eq(&self, other: &Self) -> bool {
+        // Semantic equality: same tree, metadata, hardlink grouping and link
+        // counts, independent of internal inode ids and allocation order.
+        let mut map: BTreeMap<InodeId, InodeId> = BTreeMap::new();
+        let mut reverse: BTreeMap<InodeId, InodeId> = BTreeMap::new();
+        fn walk(
+            a: &MemFs,
+            b: &MemFs,
+            a_id: InodeId,
+            b_id: InodeId,
+            map: &mut BTreeMap<InodeId, InodeId>,
+            reverse: &mut BTreeMap<InodeId, InodeId>,
+        ) -> bool {
+            if let Some(&mapped) = map.get(&a_id) {
+                return mapped == b_id;
+            }
+            if let Some(&mapped) = reverse.get(&b_id) {
+                return mapped == a_id;
+            }
+            map.insert(a_id, b_id);
+            reverse.insert(b_id, a_id);
+            let (Some(ai), Some(bi)) = (a.inodes.get(&a_id), b.inodes.get(&b_id)) else {
+                return false;
+            };
+            if ai.meta != bi.meta || ai.links != bi.links {
+                return false;
+            }
+            match (&ai.node, &bi.node) {
+                (Node::File(a_data), Node::File(b_data)) => a_data == b_data,
+                (Node::Symlink(a_target), Node::Symlink(b_target)) => a_target == b_target,
+                (Node::Dir(a_children), Node::Dir(b_children)) => {
+                    if a_children.len() != b_children.len() {
+                        return false;
+                    }
+                    a_children.iter().zip(b_children.iter()).all(
+                        |((a_name, &a_child), (b_name, &b_child))| {
+                            a_name == b_name && walk(a, b, a_child, b_child, map, reverse)
+                        },
+                    )
+                }
+                _ => false,
+            }
+        }
+        walk(self, other, self.root, other.root, &mut map, &mut reverse)
+    }
+}
+
+impl Eq for MemFs {}
+
+fn validate_meta(meta: &NodeMeta) -> Result<(), FsError> {
+    if meta.is_valid() {
+        Ok(())
+    } else {
+        Err(FsError::InvalidPath)
     }
 }
 
@@ -748,4 +1691,114 @@ fn split_absolute(path: &str) -> Option<Vec<&str>> {
     }
     let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
     Some(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn file_inode(data: &[u8], links: u32) -> Inode {
+        Inode {
+            meta: NodeMeta::file_default(),
+            node: Node::File(data.to_vec()),
+            links,
+        }
+    }
+
+    #[test]
+    fn validate_rejects_corrupt_inode_graphs() {
+        let mut fs = MemFs::new();
+        fs.add_file("/a", b"x").unwrap();
+        fs.add_hard_link("/a", "/b").unwrap();
+        fs.add_dir("/d").unwrap();
+        assert_eq!(fs.validate(), Ok(()));
+
+        // Directory cycle.
+        if let Node::Dir(children) = &mut fs.inodes.get_mut(&ROOT_INODE).unwrap().node {
+            children.insert("cycle".to_string(), ROOT_INODE);
+        }
+        fs.inodes.get_mut(&ROOT_INODE).unwrap().links = 5;
+        assert!(fs.validate().unwrap_err().contains("more than once"));
+        fs.inodes.get_mut(&ROOT_INODE).unwrap().links = 4;
+        // entry_count is cycle-safe.
+        assert!(fs.entry_count() >= 3);
+        if let Node::Dir(children) = &mut fs.inodes.get_mut(&ROOT_INODE).unwrap().node {
+            children.remove("cycle");
+        }
+        assert_eq!(fs.validate(), Ok(()));
+
+        // Missing child reference.
+        if let Node::Dir(children) = &mut fs.inodes.get_mut(&ROOT_INODE).unwrap().node {
+            children.insert("missing".to_string(), 99);
+        }
+        assert!(fs.validate().unwrap_err().contains("missing inode"));
+        if let Node::Dir(children) = &mut fs.inodes.get_mut(&ROOT_INODE).unwrap().node {
+            children.remove("missing");
+        }
+        assert_eq!(fs.validate(), Ok(()));
+
+        // Invalid metadata: mode bits, nanoseconds, bad symlink target.
+        fs.inodes.get_mut(&3).unwrap().meta.mode = 0o10000;
+        assert!(fs.validate().unwrap_err().contains("invalid metadata"));
+        fs.inodes.get_mut(&3).unwrap().meta.mode = 0o644;
+        fs.inodes.get_mut(&3).unwrap().meta.mtime.nsec = 1_000_000_000;
+        assert!(fs.validate().unwrap_err().contains("invalid metadata"));
+        fs.inodes.get_mut(&3).unwrap().meta.mtime.nsec = 0;
+        fs.inodes.insert(
+            50,
+            Inode {
+                meta: NodeMeta::symlink_default(),
+                node: Node::Symlink(String::new()),
+                links: 1,
+            },
+        );
+        fs.next_inode = 51;
+        assert!(fs.validate().unwrap_err().contains("symlink target"));
+        fs.inodes.remove(&50);
+        fs.next_inode = 5;
+        assert_eq!(fs.validate(), Ok(()));
+
+        // Invalid entry names.
+        if let Node::Dir(children) = &mut fs.inodes.get_mut(&ROOT_INODE).unwrap().node {
+            children.insert("bad/name".to_string(), 3);
+        }
+        assert!(fs.validate().unwrap_err().contains("invalid entry"));
+        if let Node::Dir(children) = &mut fs.inodes.get_mut(&ROOT_INODE).unwrap().node {
+            children.remove("bad/name");
+        }
+
+        // Wrong link count for a hard-linked file and for a directory.
+        fs.inodes.get_mut(&3).unwrap().links = 3;
+        assert!(fs.validate().unwrap_err().contains("link count"));
+        fs.inodes.get_mut(&3).unwrap().links = 2;
+        fs.inodes.get_mut(&4).unwrap().links = 3;
+        assert!(fs.validate().unwrap_err().contains("link count"));
+        fs.inodes.get_mut(&4).unwrap().links = 2;
+        assert_eq!(fs.validate(), Ok(()));
+
+        // Unreachable inode and unreachable directory.
+        fs.inodes.insert(60, file_inode(b"orphan", 1));
+        fs.next_inode = 61;
+        assert!(fs.validate().unwrap_err().contains("unreachable"));
+        fs.inodes.remove(&60);
+        fs.next_inode = 5;
+        let mut orphan_dir = Inode {
+            meta: NodeMeta::dir_default(),
+            node: Node::Dir(BTreeMap::new()),
+            links: 2,
+        };
+        assert_eq!(fs.validate(), Ok(()));
+        orphan_dir.links = 2;
+        fs.inodes.insert(70, orphan_dir);
+        fs.next_inode = 71;
+        assert!(fs.validate().unwrap_err().contains("unreachable"));
+        fs.inodes.remove(&70);
+        fs.next_inode = 5;
+
+        // Unreachable non-directory inode also breaks equality/validation.
+        fs.root = 2;
+        assert!(fs.validate().unwrap_err().contains("root inode"));
+        fs.root = ROOT_INODE;
+        assert_eq!(fs.validate(), Ok(()));
+    }
 }

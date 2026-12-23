@@ -5,16 +5,18 @@ use dinoe_abi::fcntl::{
 use dinoe_abi::sysno::Sysno;
 use dinoe_abi::time::{CLOCK_MONOTONIC, CLOCK_REALTIME, REALTIME_EPOCH_NS};
 use dinoe_abi::{
-    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, PAGE_SIZE, UTSNAME_LEN,
+    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, PAGE_SIZE,
+    UTIME_NOW, UTIME_OMIT, UTSNAME_LEN,
 };
 use dinoe_cpu::CpuState;
-use dinoe_kernel::vfs::{FileKind, FsError, MemFs};
+use dinoe_kernel::vfs::{FileKind, FsError, MemFs, NodeMeta, Timestamp};
 use dinoe_kernel::{Access, FdEntry, Kernel, Limits, MMAP_BASE, OpenFile};
 use dinoe_mem::{GuestMemory, Prot};
 
 const CODE: u64 = 0x1_0000;
 const DATA: u64 = 0x2_0000;
 const SCRATCH: u64 = DATA + 0x1000;
+const T_DATA: u64 = DATA + 0x3000;
 const HEAP: u64 = 0x4_0000;
 
 struct H {
@@ -73,10 +75,20 @@ impl H {
         addr
     }
     fn open(&mut self, path: &str, flags: u32) -> i64 {
+        self.open_with_mode(path, flags, 0o644)
+    }
+    fn open_with_mode(&mut self, path: &str, flags: u32, mode: u32) -> i64 {
         let ptr = self.cstr(path);
         self.sys(
             Sysno::Openat,
-            [AT_FDCWD as u64, ptr, u64::from(flags), 0, 0, 0],
+            [
+                AT_FDCWD as u64,
+                ptr,
+                u64::from(flags),
+                u64::from(mode),
+                0,
+                0,
+            ],
         )
     }
     fn write_fd(&mut self, fd: i64, buf: u64, len: u64) -> i64 {
@@ -1241,5 +1253,911 @@ fn file_backed_mmap_sendfile_limits_and_groups() {
     assert_eq!(
         neg(Errno::Inval),
         h.sys(Sysno::ClockNanosleep, [99, 0, req_addr, 0, 0, 0])
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Stat {
+    ino: u64,
+    mode: u32,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    size: i64,
+    atime_sec: i64,
+    atime_nsec: i64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+}
+
+fn read_stat(mem: &GuestMemory, addr: u64) -> Stat {
+    let st = mem.read(addr, 128).unwrap();
+    Stat {
+        ino: u64::from_le_bytes(st[8..16].try_into().unwrap()),
+        mode: u32::from_le_bytes(st[16..20].try_into().unwrap()),
+        nlink: u32::from_le_bytes(st[20..24].try_into().unwrap()),
+        uid: u32::from_le_bytes(st[24..28].try_into().unwrap()),
+        gid: u32::from_le_bytes(st[28..32].try_into().unwrap()),
+        size: i64::from_le_bytes(st[48..56].try_into().unwrap()),
+        atime_sec: i64::from_le_bytes(st[72..80].try_into().unwrap()),
+        atime_nsec: i64::from_le_bytes(st[80..88].try_into().unwrap()),
+        mtime_sec: i64::from_le_bytes(st[88..96].try_into().unwrap()),
+        mtime_nsec: i64::from_le_bytes(st[96..104].try_into().unwrap()),
+        ctime_sec: i64::from_le_bytes(st[104..112].try_into().unwrap()),
+        ctime_nsec: i64::from_le_bytes(st[112..120].try_into().unwrap()),
+    }
+}
+
+fn stat_path(h: &mut H, path: &str, flags: u64) -> Stat {
+    let ptr = h.cstr(path);
+    assert_eq!(
+        h.sys(
+            Sysno::Newfstatat,
+            [AT_FDCWD as u64, ptr, SCRATCH, flags, 0, 0]
+        ),
+        0
+    );
+    read_stat(&h.mem, SCRATCH)
+}
+
+fn stat_fd(h: &mut H, fd: i64) -> Stat {
+    assert_eq!(h.sys(Sysno::Fstat, [fd as u64, SCRATCH, 0, 0, 0, 0]), 0);
+    read_stat(&h.mem, SCRATCH)
+}
+
+fn sleep_seconds(h: &mut H, seconds: u64) {
+    let mut req = [0u8; 16];
+    req[0..8].copy_from_slice(&(seconds as i64).to_le_bytes());
+    h.mem.write(T_DATA, &req).unwrap();
+    assert_eq!(
+        h.sys(Sysno::ClockNanosleep, [CLOCK_MONOTONIC, 0, T_DATA, 0, 0, 0],),
+        0
+    );
+}
+
+fn write_timespec(h: &mut H, addr: u64, sec: i64, nsec: i64) {
+    let mut raw = [0u8; 16];
+    raw[0..8].copy_from_slice(&sec.to_le_bytes());
+    raw[8..16].copy_from_slice(&nsec.to_le_bytes());
+    h.mem.write(addr, &raw).unwrap();
+}
+
+#[test]
+fn memfs_metadata_hardlinks_and_semantic_equality() {
+    let meta = |mode, uid, gid, sec, nsec| NodeMeta::new(mode, uid, gid, Timestamp { sec, nsec });
+    let mut fs = MemFs::new();
+    let root = fs.node_info("/").unwrap();
+    assert_eq!(root.mode, 0o755);
+    assert_eq!(root.nlink, 3);
+    assert_eq!(fs.node_info("/tmp").unwrap().nlink, 2);
+    assert_eq!(fs.entry_count(), 1);
+
+    fs.add_file_with_meta("/a", b"hello", meta(0o600, 7, 8, 42, 3))
+        .unwrap();
+    fs.add_hard_link("/a", "/b").unwrap();
+    let a = fs.node_info("/a").unwrap();
+    let b = fs.node_info("/b").unwrap();
+    assert_eq!(a.ino, b.ino);
+    assert_eq!(a.nlink, 2);
+    assert_eq!(a.mode, 0o600);
+    assert_eq!((a.uid, a.gid), (7, 8));
+    assert_eq!(a.mtime, Timestamp { sec: 42, nsec: 3 });
+    assert_eq!(fs.read_at("/b", 0, 100), Some(&b"hello"[..]));
+
+    let t2 = Timestamp { sec: 100, nsec: 9 };
+    fs.write_at_time("/b", 5, b"!", 1000, 1000, t2).unwrap();
+    let a_after = fs.node_info("/a").unwrap();
+    assert_eq!((a_after.mode, a_after.uid, a_after.gid), (0o600, 7, 8));
+    assert_eq!(a_after.ino, a.ino);
+    assert_eq!(a_after.atime, a.atime);
+    assert_eq!((a_after.mtime, a_after.ctime), (t2, t2));
+    assert_eq!(fs.read_at("/a", 0, 100), Some(&b"hello!"[..]));
+    assert_eq!(fs.add_hard_link("/a", "/a"), Err(FsError::Exists));
+    fs.add_dir("/d").unwrap();
+    assert_eq!(fs.add_hard_link("/d", "/d2"), Err(FsError::Perm));
+    assert_eq!(fs.node_info("/").unwrap().nlink, 4);
+
+    // Replacing one hard-link name detaches a new inode; sibling keeps data/meta.
+    fs.add_file_with_meta("/a", b"new", meta(0o644, 1000, 1000, 50, 0))
+        .unwrap();
+    assert_eq!(fs.read_at("/a", 0, 100), Some(&b"new"[..]));
+    assert_eq!(fs.read_at("/b", 0, 100), Some(&b"hello!"[..]));
+    assert_ne!(
+        fs.node_info("/a").unwrap().ino,
+        fs.node_info("/b").unwrap().ino
+    );
+    assert_eq!(fs.node_info("/b").unwrap().nlink, 1);
+
+    // Hard links to symlink inodes.
+    fs.add_symlink_with_meta("/s", "b", meta(0o777, 3, 4, 10, 0))
+        .unwrap();
+    fs.add_hard_link("/s", "/t").unwrap();
+    assert_eq!(fs.read_link("/t").unwrap(), "b");
+    assert_eq!(
+        fs.node_info("/s").unwrap().ino,
+        fs.node_info("/t").unwrap().ino
+    );
+    assert_eq!(fs.resolve_path("/", "/t", true).unwrap(), "/b");
+
+    // Unlink one link, then the last link.
+    fs.unlink_file_at("/b", Timestamp { sec: 200, nsec: 0 })
+        .unwrap();
+    assert_eq!(fs.read_at("/s", 0, 100), None); // symlink target /b is gone
+    assert_eq!(fs.node_info("/t").unwrap().nlink, 2);
+    fs.unlink_file("/t").unwrap();
+    assert_eq!(fs.read_link("/s").unwrap(), "b");
+    assert_eq!(fs.node_info("/s").unwrap().nlink, 1);
+    fs.unlink_file("/s").unwrap();
+    assert!(fs.node_info("/s").is_none());
+    assert!(fs.node_info("/t").is_none());
+
+    // Directory rename updates parent link counts.
+    fs.add_dir("/d/sub").unwrap();
+    assert_eq!(fs.node_info("/d").unwrap().nlink, 3);
+    fs.rename_at("/d/sub", "/d2", false, Timestamp { sec: 300, nsec: 0 })
+        .unwrap();
+    assert_eq!(fs.node_info("/d").unwrap().nlink, 2);
+    assert_eq!(fs.node_info("/d2").unwrap().nlink, 2);
+    assert_eq!(fs.node_info("/").unwrap().nlink, 5);
+
+    // Same-inode rename is a no-op and preserves both names.
+    fs.add_file("/x", b"x").unwrap();
+    fs.add_hard_link("/x", "/y").unwrap();
+    fs.rename("/x", "/y", false).unwrap();
+    assert_eq!(fs.read_at("/x", 0, 10), Some(&b"x"[..]));
+    assert_eq!(fs.read_at("/y", 0, 10), Some(&b"x"[..]));
+    assert_eq!(fs.node_info("/x").unwrap().nlink, 2);
+    assert_eq!(
+        fs.rename("/missing", "/missing", false),
+        Err(FsError::NotFound)
+    );
+
+    assert_eq!(fs.validate(), Ok(()));
+
+    // Semantic equality ignores insertion order and internal inode ids.
+    let mut one = MemFs::new();
+    one.add_file_with_meta("/f", b"data", meta(0o640, 1, 2, 7, 0))
+        .unwrap();
+    one.add_hard_link("/f", "/g").unwrap();
+    one.add_symlink("/l", "f").unwrap();
+    one.add_hard_link("/l", "/l2").unwrap();
+    one.add_dir("/d/sub").unwrap();
+    let mut two = MemFs::new();
+    two.add_dir("/d/sub").unwrap();
+    two.add_symlink("/l", "f").unwrap();
+    two.add_hard_link("/l", "/l2").unwrap();
+    two.add_file_with_meta("/f", b"data", meta(0o640, 1, 2, 7, 0))
+        .unwrap();
+    two.add_hard_link("/f", "/g").unwrap();
+    assert_eq!(one, two);
+    assert_eq!(two.validate(), Ok(()));
+
+    // A single inode may have more hard links than the inode table has inodes
+    // (bounded by directory entries, not by inode count).
+    let mut many = MemFs::new();
+    many.add_file("/f", b"x").unwrap();
+    for i in 0..16 {
+        many.add_hard_link("/f", &format!("/l{i}")).unwrap();
+    }
+    assert_eq!(many.node_info("/f").unwrap().nlink, 17);
+    assert_eq!(many.validate(), Ok(()));
+}
+
+#[test]
+fn openat_mkdirat_modes_umask_and_timestamps() {
+    let mut fs = MemFs::new();
+    fs.add_file("/etc/motd", b"hello\n").unwrap();
+    let mut h = setup_fs(fs);
+    let motd = h.cstr("/etc/motd");
+    assert_eq!(
+        h.sys(Sysno::Newfstatat, [AT_FDCWD as u64, motd, SCRATCH, 0, 0, 0]),
+        0
+    );
+    let st = read_stat(&h.mem, SCRATCH);
+    assert_eq!(st.mode, 0o100644);
+    assert_eq!(st.nlink, 1);
+    assert_eq!((st.uid, st.gid), (1000, 1000));
+    assert_eq!((st.atime_sec, st.atime_nsec), (1_700_000_000, 0));
+    assert_eq!((st.mtime_sec, st.mtime_nsec), (1_700_000_000, 0));
+    assert_eq!((st.ctime_sec, st.ctime_nsec), (1_700_000_000, 0));
+    assert_eq!(st.size, 6);
+    assert_ne!(st.ino, 0);
+    let motd_ino = st.ino;
+
+    sleep_seconds(&mut h, 5);
+    let fd = h.open_with_mode("/new.txt", O_CREAT | O_WRONLY, 0o666);
+    assert!(fd >= 3);
+    let st = stat_path(&mut h, "/new.txt", 0);
+    assert_eq!(st.mode, 0o100644, "0666 masked by umask 022");
+    assert_eq!(st.nlink, 1);
+    assert_eq!((st.uid, st.gid), (1000, 1000));
+    assert_eq!(
+        (st.atime_sec, st.mtime_sec, st.ctime_sec),
+        (1_700_000_005, 1_700_000_005, 1_700_000_005)
+    );
+    assert_ne!(st.ino, motd_ino);
+
+    h.mem.write(T_DATA + 0x10, b"abc").unwrap();
+    assert_eq!(
+        h.sys(Sysno::Write, [fd as u64, T_DATA + 0x10, 3, 0, 0, 0]),
+        3
+    );
+    let st = stat_fd(&mut h, fd);
+    assert_eq!(st.size, 3);
+    assert_eq!(
+        (st.atime_sec, st.mtime_sec, st.ctime_sec),
+        (1_700_000_005, 1_700_000_005, 1_700_000_005)
+    );
+
+    // chmod updates ctime but not mtime.
+    sleep_seconds(&mut h, 1);
+    let target = h.cstr("/new.txt");
+    assert_eq!(
+        h.sys(Sysno::Fchmodat, [AT_FDCWD as u64, target, 0o600, 0, 0, 0]),
+        0
+    );
+    let st = stat_path(&mut h, "/new.txt", 0);
+    assert_eq!(st.mode, 0o100600);
+    assert_eq!((st.mtime_sec, st.ctime_sec), (1_700_000_005, 1_700_000_006));
+    assert_eq!((st.atime_sec, st.atime_nsec), (1_700_000_005, 0));
+
+    sleep_seconds(&mut h, 1);
+    assert_eq!(h.sys(Sysno::Fchmod, [fd as u64, 0o640, 0, 0, 0, 0]), 0);
+    let st = stat_path(&mut h, "/new.txt", 0);
+    assert_eq!(st.mode, 0o100640);
+    assert_eq!((st.mtime_sec, st.ctime_sec), (1_700_000_005, 1_700_000_007));
+
+    sleep_seconds(&mut h, 1);
+    assert_eq!(h.sys(Sysno::Ftruncate, [fd as u64, 2, 0, 0, 0, 0]), 0);
+    let st = stat_path(&mut h, "/new.txt", 0);
+    assert_eq!(st.size, 2);
+    assert_eq!((st.mtime_sec, st.ctime_sec), (1_700_000_008, 1_700_000_008));
+
+    // O_CREAT on an existing path ignores the mode argument.
+    let existing = h.open_with_mode("/new.txt", O_CREAT | O_RDONLY, 0o777);
+    assert!(existing >= 3);
+    assert_eq!(stat_path(&mut h, "/new.txt", 0).mode, 0o100640);
+
+    // mkdirat applies mode & ~umask and records real directory links.
+    let dir = h.cstr("/dir");
+    assert_eq!(
+        h.sys(Sysno::Mkdirat, [AT_FDCWD as u64, dir, 0o777, 0, 0, 0]),
+        0
+    );
+    let st = stat_path(&mut h, "/dir", 0);
+    assert_eq!(st.mode, 0o040755);
+    assert_eq!(st.nlink, 2);
+    assert_eq!(stat_path(&mut h, "/", 0).nlink, 5); // tmp, etc, dir
+
+    assert_eq!(h.sys(Sysno::Umask, [0o077, 0, 0, 0, 0, 0]), 0o022);
+    let dir2 = h.cstr("/dir2");
+    assert_eq!(
+        h.sys(Sysno::Mkdirat, [AT_FDCWD as u64, dir2, 0o777, 0, 0, 0]),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/dir2", 0).mode, 0o040700);
+    let fd2 = h.open_with_mode("/f2", O_CREAT | O_WRONLY, 0o777);
+    assert!(fd2 >= 3);
+    assert_eq!(stat_path(&mut h, "/f2", 0).mode, 0o100700);
+    // Sticky bit is honored on directories; setuid/setgid are stripped.
+    let dir3 = h.cstr("/dir3");
+    assert_eq!(
+        h.sys(Sysno::Mkdirat, [AT_FDCWD as u64, dir3, 0o3777, 0, 0, 0]),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/dir3", 0).mode, 0o041700);
+
+    let sym = h.cstr("/sym");
+    let sym_target = h.cstr("/new.txt");
+    assert_eq!(
+        h.sys(
+            Sysno::Symlinkat,
+            [sym_target, AT_FDCWD as u64, sym, 0, 0, 0]
+        ),
+        0
+    );
+    let st = stat_path(&mut h, "/sym", AT_SYMLINK_NOFOLLOW);
+    assert_eq!(st.mode, 0o120777);
+    assert_eq!(st.nlink, 1);
+    assert_eq!(st.size, 8);
+}
+
+#[test]
+fn metadata_syscalls_chmod_chown_utimensat_and_fchmodat2() {
+    let mut fs = MemFs::new();
+    fs.add_file("/file", b"data").unwrap();
+    fs.add_dir("/dir").unwrap();
+    fs.add_symlink("/sym", "file").unwrap();
+    let mut h = setup_fs(fs);
+    let file = h.open("/file", O_RDONLY);
+    assert!(file >= 3);
+
+    // fchmodat legacy follows a final symlink; flags register is ignored.
+    let sym = h.cstr("/sym");
+    assert_eq!(
+        h.sys(
+            Sysno::Fchmodat,
+            [AT_FDCWD as u64, sym, 0o600, AT_SYMLINK_NOFOLLOW, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/file", 0).mode, 0o100600);
+    assert_eq!(
+        stat_path(&mut h, "/sym", AT_SYMLINK_NOFOLLOW).mode,
+        0o120777
+    );
+
+    // fchmodat2 flags and symlink behavior.
+    let empty = h.cstr("");
+    assert_eq!(
+        h.sys(
+            Sysno::Fchmodat2,
+            [file as u64, empty, 0o640, AT_EMPTY_PATH, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/file", 0).mode, 0o100640);
+    assert_eq!(
+        neg(Errno::NotSup),
+        h.sys(
+            Sysno::Fchmodat2,
+            [AT_FDCWD as u64, sym, 0o600, AT_SYMLINK_NOFOLLOW, 0, 0]
+        )
+    );
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Fchmodat2, [AT_FDCWD as u64, sym, 0o600, 1, 0, 0])
+    );
+    let dir = h.cstr("/dir");
+    assert_eq!(
+        h.sys(
+            Sysno::Fchmodat2,
+            [AT_FDCWD as u64, dir, 0o700, AT_SYMLINK_NOFOLLOW, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/dir", 0).mode, 0o040700);
+    assert_eq!(
+        neg(Errno::BadF),
+        h.sys(Sysno::Fchmod, [99, 0o644, 0, 0, 0, 0])
+    );
+
+    // fchown / fchownat update ownership metadata with -1 meaning unchanged.
+    let path = h.cstr("/file");
+    assert_eq!(
+        h.sys(Sysno::Fchownat, [AT_FDCWD as u64, path, 1234, 42, 0, 0]),
+        0
+    );
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!((st.uid, st.gid), (1234, 42));
+    let path = h.cstr("/file");
+    assert_eq!(
+        h.sys(
+            Sysno::Fchownat,
+            [AT_FDCWD as u64, path, u64::from(u32::MAX), 7, 0, 0]
+        ),
+        0
+    );
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!((st.uid, st.gid), (1234, 7));
+    let path = h.cstr("/file");
+    assert_eq!(
+        h.sys(
+            Sysno::Fchownat,
+            [AT_FDCWD as u64, path, 0, u64::from(u32::MAX), 0, 0]
+        ),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/file", 0).uid, 0);
+    assert_eq!(h.sys(Sysno::Fchown, [file as u64, 55, 66, 0, 0, 0]), 0);
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!((st.uid, st.gid), (55, 66));
+    // AT_EMPTY_PATH operates on the descriptor; AT_SYMLINK_NOFOLLOW on the link.
+    let empty = h.cstr("");
+    assert_eq!(
+        h.sys(
+            Sysno::Fchownat,
+            [file as u64, empty, 77, 88, AT_EMPTY_PATH, 0]
+        ),
+        0
+    );
+    let sym = h.cstr("/sym");
+    assert_eq!(
+        h.sys(
+            Sysno::Fchownat,
+            [AT_FDCWD as u64, sym, 99, 100, AT_SYMLINK_NOFOLLOW, 0]
+        ),
+        0
+    );
+    let target = stat_path(&mut h, "/file", 0);
+    let link = stat_path(&mut h, "/sym", AT_SYMLINK_NOFOLLOW);
+    assert_eq!((target.uid, target.gid), (77, 88));
+    assert_eq!((link.uid, link.gid), (99, 100));
+    let path = h.cstr("/file");
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Fchownat, [AT_FDCWD as u64, path, 0, 0, 1, 0])
+    );
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(Sysno::Fchownat, [AT_FDCWD as u64, missing, 0, 0, 0, 0])
+    );
+    assert_eq!(neg(Errno::BadF), h.sys(Sysno::Fchown, [99, 0, 0, 0, 0, 0]));
+
+    // utimensat explicit values, UTIME_NOW / UTIME_OMIT, NULL times, futimens.
+    let path = h.cstr("/file");
+    sleep_seconds(&mut h, 3);
+    write_timespec(&mut h, T_DATA + 0x100, 100, 111);
+    write_timespec(&mut h, T_DATA + 0x110, 200, 222);
+    let times = T_DATA + 0x100;
+    assert_eq!(
+        h.sys(Sysno::Utimensat, [AT_FDCWD as u64, path, times, 0, 0, 0]),
+        0
+    );
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!(
+        (st.atime_sec, st.atime_nsec, st.mtime_sec, st.mtime_nsec),
+        (100, 111, 200, 222)
+    );
+    assert_eq!((st.ctime_sec, st.ctime_nsec), (1_700_000_003, 0));
+
+    sleep_seconds(&mut h, 1);
+    write_timespec(&mut h, T_DATA + 0x120, 0, UTIME_NOW);
+    write_timespec(&mut h, T_DATA + 0x130, 0, UTIME_OMIT);
+    let times = T_DATA + 0x120;
+    assert_eq!(
+        h.sys(Sysno::Utimensat, [AT_FDCWD as u64, path, times, 0, 0, 0]),
+        0
+    );
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!(
+        (st.atime_sec, st.atime_nsec, st.mtime_sec, st.mtime_nsec),
+        (1_700_000_004, 0, 200, 222)
+    );
+    assert_eq!((st.ctime_sec, st.ctime_nsec), (1_700_000_004, 0));
+
+    // Both UTIME_OMIT: no timestamp (including ctime) changes.
+    write_timespec(&mut h, T_DATA + 0x140, 0, UTIME_OMIT);
+    write_timespec(&mut h, T_DATA + 0x150, 0, UTIME_OMIT);
+    let times = T_DATA + 0x140;
+    assert_eq!(
+        h.sys(Sysno::Utimensat, [AT_FDCWD as u64, path, times, 0, 0, 0]),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/file", 0), st);
+
+    // NULL times sets both stamps to now; futimens uses a NULL pathname.
+    sleep_seconds(&mut h, 1);
+    assert_eq!(
+        h.sys(Sysno::Utimensat, [AT_FDCWD as u64, path, 0, 0, 0, 0]),
+        0
+    );
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!(
+        (st.atime_sec, st.mtime_sec, st.ctime_sec),
+        (1_700_000_005, 1_700_000_005, 1_700_000_005)
+    );
+    write_timespec(&mut h, T_DATA + 0x160, 400, 444);
+    write_timespec(&mut h, T_DATA + 0x170, 500, 555);
+    let times = T_DATA + 0x160;
+    assert_eq!(h.sys(Sysno::Utimensat, [file as u64, 0, times, 0, 0, 0]), 0);
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!(
+        (st.atime_sec, st.atime_nsec, st.mtime_sec, st.mtime_nsec),
+        (400, 444, 500, 555)
+    );
+    // Linux rejects any nonzero flags when pathname is NULL (including AT_EMPTY_PATH).
+    write_timespec(&mut h, T_DATA + 0x5e0, 410, 1);
+    write_timespec(&mut h, T_DATA + 0x5f0, 510, 2);
+    let times = T_DATA + 0x5e0;
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Utimensat,
+            [file as u64, 0, times, AT_EMPTY_PATH, 0, 0]
+        )
+    );
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Utimensat,
+            [file as u64, 0, times, AT_SYMLINK_NOFOLLOW, 0, 0]
+        )
+    );
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!(
+        (st.atime_sec, st.atime_nsec, st.mtime_sec, st.mtime_nsec),
+        (400, 444, 500, 555)
+    );
+    // AT_EMPTY_PATH works on the descriptor too.
+    write_timespec(&mut h, T_DATA + 0x180, 600, 666);
+    write_timespec(&mut h, T_DATA + 0x190, 600, 666);
+    let times = T_DATA + 0x180;
+    let empty = h.cstr("");
+    assert_eq!(
+        h.sys(
+            Sysno::Utimensat,
+            [file as u64, empty, times, AT_EMPTY_PATH, 0, 0]
+        ),
+        0
+    );
+    let st = stat_path(&mut h, "/file", 0);
+    assert_eq!((st.atime_sec, st.mtime_sec), (600, 600));
+    // Symlink timestamps with AT_SYMLINK_NOFOLLOW leave the target untouched.
+    write_timespec(&mut h, T_DATA + 0x190, 700, 1);
+    write_timespec(&mut h, T_DATA + 0x1a0, 800, 2);
+    let times = T_DATA + 0x190;
+    assert_eq!(
+        h.sys(
+            Sysno::Utimensat,
+            [AT_FDCWD as u64, sym, times, AT_SYMLINK_NOFOLLOW, 0, 0]
+        ),
+        0
+    );
+    let link = stat_path(&mut h, "/sym", AT_SYMLINK_NOFOLLOW);
+    assert_eq!((link.atime_sec, link.mtime_sec), (700, 800));
+    let target = stat_path(&mut h, "/file", 0);
+    assert_eq!((target.atime_sec, target.mtime_sec), (600, 600));
+
+    // Error validation.
+    write_timespec(&mut h, T_DATA + 0x1b0, 0, 1_000_000_000);
+    write_timespec(&mut h, T_DATA + 0x1c0, 0, 0);
+    let bad_times = T_DATA + 0x1b0;
+    let path = h.cstr("/file");
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Utimensat,
+            [AT_FDCWD as u64, path, bad_times, 0, 0, 0]
+        )
+    );
+    let path = h.cstr("/file");
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Utimensat,
+            [AT_FDCWD as u64, path, times, 0x400, 0, 0]
+        )
+    );
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Utimensat, [file as u64, 0, times, 1, 0, 0])
+    );
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(Sysno::Utimensat, [AT_FDCWD as u64, missing, times, 0, 0, 0])
+    );
+    assert_eq!(
+        neg(Errno::BadF),
+        h.sys(Sysno::Utimensat, [99, 0, times, 0, 0, 0])
+    );
+    let path = h.cstr("/file");
+    assert_eq!(
+        neg(Errno::Fault),
+        h.sys(
+            Sysno::Utimensat,
+            [AT_FDCWD as u64, path, 0xdead_0000, 0, 0, 0]
+        )
+    );
+    // Invalid flags with fchownat are reported before a bad path pointer.
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(Sysno::Fchownat, [AT_FDCWD as u64, 0xdead_0000, 0, 0, 1, 0])
+    );
+    // Both UTIME_OMIT returns success before flags/path validation; times are
+    // still copied/validated first.
+    write_timespec(&mut h, T_DATA + 0x600, 0, UTIME_OMIT);
+    write_timespec(&mut h, T_DATA + 0x610, 0, UTIME_OMIT);
+    let omit = T_DATA + 0x600;
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        h.sys(Sysno::Utimensat, [AT_FDCWD as u64, missing, omit, 0, 0, 0]),
+        0
+    );
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        h.sys(
+            Sysno::Utimensat,
+            [AT_FDCWD as u64, missing, omit, 0x400, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        h.sys(
+            Sysno::Utimensat,
+            [file as u64, 0, omit, AT_EMPTY_PATH, 0, 0]
+        ),
+        0
+    );
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        neg(Errno::Fault),
+        h.sys(
+            Sysno::Utimensat,
+            [AT_FDCWD as u64, missing, 0xdead_0000, 0, 0, 0]
+        )
+    );
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Utimensat,
+            [AT_FDCWD as u64, missing, T_DATA + 0x160, 0, 0, 0]
+        )
+    );
+
+    // A successful ownership call updates ctime even with both IDs unchanged.
+    let before = stat_path(&mut h, "/file", 0);
+    sleep_seconds(&mut h, 1);
+    assert_eq!(
+        h.sys(
+            Sysno::Fchown,
+            [
+                file as u64,
+                u64::from(u32::MAX),
+                u64::from(u32::MAX),
+                0,
+                0,
+                0
+            ]
+        ),
+        0
+    );
+    let after = stat_path(&mut h, "/file", 0);
+    assert_eq!((after.uid, after.gid), (before.uid, before.gid));
+    assert_eq!(after.ctime_sec, before.ctime_sec + 1);
+}
+
+#[test]
+fn linkat_hardlinks_getdents_and_rename_semantics() {
+    let mut fs = MemFs::new();
+    fs.add_file("/a", b"abc").unwrap();
+    fs.add_dir("/dir").unwrap();
+    fs.add_symlink("/sym", "a").unwrap();
+    let mut h = setup_fs(fs);
+    let a_stat = stat_path(&mut h, "/a", 0);
+
+    let old = h.cstr("/a");
+    let new = h.cstr("/b");
+    assert_eq!(
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, new, 0, 0]
+        ),
+        0
+    );
+    let b_stat = stat_path(&mut h, "/b", 0);
+    assert_eq!(b_stat.ino, a_stat.ino);
+    assert_eq!(b_stat.nlink, 2);
+    assert_eq!(b_stat.mode, a_stat.mode);
+    assert_eq!(b_stat.size, 3);
+    let fd = h.open("/b", O_RDWR);
+    assert_eq!(h.read_fd(fd, SCRATCH, 4), 3);
+    assert_eq!(h.mem.read(SCRATCH, 3).unwrap(), b"abc");
+    assert_eq!(h.sys(Sysno::Lseek, [fd as u64, 0, 0, 0, 0, 0]), 0);
+    h.mem.write(T_DATA + 0x10, b"Z").unwrap();
+    assert_eq!(h.write_fd(fd, T_DATA + 0x10, 1), 1);
+    assert_eq!(h.k.fs().read_at("/a", 0, 10), Some(&b"Zbc"[..]));
+    assert_eq!(stat_fd(&mut h, fd).ino, a_stat.ino);
+    assert_eq!(stat_fd(&mut h, fd).nlink, 2);
+
+    // getdents inode numbers agree with stat, including hard links and dot/dotdot.
+    let rootfd = h.open("/", O_RDONLY | O_DIRECTORY);
+    let n = h.sys(Sysno::Getdents64, [rootfd as u64, SCRATCH, 512, 0, 0, 0]);
+    assert!(n > 0);
+    let entries = parse_dirents(&h.mem.read(SCRATCH, n as usize).unwrap());
+    let by_name = |name: &str| -> (u8, u64) {
+        entries
+            .iter()
+            .find(|(entry, _, _)| entry == name)
+            .map(|(_, dtype, ino)| (*dtype, *ino))
+            .unwrap()
+    };
+    assert_eq!(by_name(".").1, stat_path(&mut h, "/", 0).ino);
+    assert_eq!(by_name("..").1, stat_path(&mut h, "/", 0).ino);
+    assert_eq!(by_name("a").1, a_stat.ino);
+    assert_eq!(by_name("b").1, a_stat.ino);
+    assert_eq!(by_name("a").0, 8);
+    assert_eq!(by_name("dir").0, 4);
+    assert_eq!(by_name("sym").0, 10);
+    let dirfd = h.open("/dir", O_RDONLY | O_DIRECTORY);
+    let n = h.sys(Sysno::Getdents64, [dirfd as u64, SCRATCH, 256, 0, 0, 0]);
+    let entries = parse_dirents(&h.mem.read(SCRATCH, n as usize).unwrap());
+    let dot = entries.iter().find(|(name, _, _)| name == ".").unwrap().2;
+    let dotdot = entries.iter().find(|(name, _, _)| name == "..").unwrap().2;
+    assert_eq!(dot, stat_path(&mut h, "/dir", 0).ino);
+    assert_eq!(dotdot, stat_path(&mut h, "/", 0).ino);
+
+    // Error cases.
+    let old = h.cstr("/a");
+    assert_eq!(
+        neg(Errno::Exists),
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, old, 0, 0]
+        )
+    );
+    let old = h.cstr("/a");
+    let new = h.cstr("/b");
+    assert_eq!(
+        neg(Errno::Inval),
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, new, 2, 0]
+        )
+    );
+    let missing = h.cstr("/missing");
+    let new = h.cstr("/b");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, missing, AT_FDCWD as u64, new, 0, 0]
+        )
+    );
+    // Existing destination wins over the directory-source EPERM, matching
+    // Linux's filename_create-before-may_linkat order.
+    let dir = h.cstr("/dir");
+    let new = h.cstr("/b");
+    assert_eq!(
+        neg(Errno::Exists),
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, dir, AT_FDCWD as u64, new, 0, 0]
+        )
+    );
+    let dir = h.cstr("/dir");
+    let new = h.cstr("/dirlink");
+    assert_eq!(
+        neg(Errno::Perm),
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, dir, AT_FDCWD as u64, new, 0, 0]
+        )
+    );
+    let old = h.cstr("/a");
+    let missing_new = h.cstr("/nope/x");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, missing_new, 0, 0]
+        )
+    );
+
+    // AT_EMPTY_PATH operates on the descriptor.
+    let afd = h.open("/a", O_RDONLY);
+    let empty = h.cstr("");
+    let c = h.cstr("/c");
+    assert_eq!(
+        h.sys(
+            Sysno::Linkat,
+            [afd as u64, empty, AT_FDCWD as u64, c, AT_EMPTY_PATH, 0]
+        ),
+        0
+    );
+    let c_stat = stat_path(&mut h, "/c", 0);
+    assert_eq!(c_stat.ino, a_stat.ino);
+    assert_eq!(c_stat.nlink, 3);
+    let empty = h.cstr("");
+    let new = h.cstr("/b");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Linkat,
+            [afd as u64, empty, AT_FDCWD as u64, new, 0, 0]
+        )
+    );
+    let dirfd2 = h.open("/dir", O_RDONLY | O_DIRECTORY);
+    let d2 = h.cstr("/d2");
+    assert_eq!(
+        neg(Errno::Perm),
+        h.sys(
+            Sysno::Linkat,
+            [dirfd2 as u64, empty, AT_FDCWD as u64, d2, AT_EMPTY_PATH, 0]
+        )
+    );
+
+    // Symlink hard links: default does not follow; AT_SYMLINK_FOLLOW follows.
+    let sym = h.cstr("/sym");
+    let sym2 = h.cstr("/sym2");
+    assert_eq!(
+        h.sys(
+            Sysno::Linkat,
+            [AT_FDCWD as u64, sym, AT_FDCWD as u64, sym2, 0, 0]
+        ),
+        0
+    );
+    let lstat = stat_path(&mut h, "/sym2", AT_SYMLINK_NOFOLLOW);
+    assert_eq!(lstat.mode & 0o170000, 0o120000);
+    assert_eq!(
+        lstat.ino,
+        stat_path(&mut h, "/sym", AT_SYMLINK_NOFOLLOW).ino
+    );
+    let sym = h.cstr("/sym");
+    let target = h.cstr("/target");
+    assert_eq!(
+        h.sys(
+            Sysno::Linkat,
+            [
+                AT_FDCWD as u64,
+                sym,
+                AT_FDCWD as u64,
+                target,
+                AT_SYMLINK_FOLLOW,
+                0
+            ]
+        ),
+        0
+    );
+    let target_stat = stat_path(&mut h, "/target", 0);
+    assert_eq!(target_stat.ino, a_stat.ino);
+    assert_eq!(target_stat.nlink, 4);
+
+    // Same-inode rename is a no-op; missing same-path rename fails.
+    let old = h.cstr("/a");
+    let b = h.cstr("/b");
+    assert_eq!(
+        h.sys(
+            Sysno::Renameat,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, b, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(stat_path(&mut h, "/a", 0).nlink, 4);
+    assert_eq!(stat_path(&mut h, "/b", 0).nlink, 4);
+    let missing = h.cstr("/missing");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Renameat,
+            [AT_FDCWD as u64, missing, AT_FDCWD as u64, missing, 0, 0]
+        )
+    );
+    // RENAME_NOREPLACE reports EEXIST whenever the destination exists, even for
+    // hard links to the same inode or renameat2(x, x).
+    let old = h.cstr("/a");
+    let b = h.cstr("/b");
+    assert_eq!(
+        neg(Errno::Exists),
+        h.sys(
+            Sysno::Renameat2,
+            [AT_FDCWD as u64, old, AT_FDCWD as u64, b, 1, 0]
+        )
+    );
+    let a = h.cstr("/a");
+    let a2 = h.cstr("/a");
+    assert_eq!(
+        neg(Errno::Exists),
+        h.sys(
+            Sysno::Renameat2,
+            [AT_FDCWD as u64, a, AT_FDCWD as u64, a2, 1, 0]
+        )
+    );
+    let missing = h.cstr("/missing");
+    let missing2 = h.cstr("/missing");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(
+            Sysno::Renameat2,
+            [AT_FDCWD as u64, missing, AT_FDCWD as u64, missing2, 1, 0]
+        )
+    );
+    assert_eq!(stat_path(&mut h, "/a", 0).nlink, 4);
+    assert_eq!(stat_path(&mut h, "/b", 0).nlink, 4);
+
+    // Unlinking one name leaves the other hard links intact.
+    let b = h.cstr("/b");
+    assert_eq!(h.sys(Sysno::Unlinkat, [AT_FDCWD as u64, b, 0, 0, 0, 0]), 0);
+    assert_eq!(stat_path(&mut h, "/a", 0).nlink, 3);
+    assert_eq!(h.k.fs().read_at("/a", 0, 10), Some(&b"Zbc"[..]));
+    let b = h.cstr("/b");
+    assert_eq!(
+        neg(Errno::NoEnt),
+        h.sys(Sysno::Newfstatat, [AT_FDCWD as u64, b, SCRATCH, 0, 0, 0])
     );
 }

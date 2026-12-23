@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1 and M2b2 implemented and verified (0.5.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum and §12 the authoritative M2b2 addendum and remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2 and M3a implemented and verified (0.6.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the authoritative M3a addendum and remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -160,9 +160,9 @@ Engine crates (`dinoe-abi`, `dinoe-mem`, `dinoe-elf`, `dinoe-cpu`, `dinoe-kernel
   SplitMix64 streams.
 - `Sandbox::fork()` returns an independent deep clone. `replace_stdin()` rewinds/replaces stdin
   so branches (or the WASM SDK) can feed different inputs.
-- Snapshot blob layout: magic `DINOESNP` (8 bytes) · version `u16` LE (`5` current; M0 used
-  `1`, M1 used `3`, M2a used `4`) · FNV-1a 64-bit checksum LE over payload · postcard payload of
-  `{ step_limit, state }`. The checksum detects accidental corruption; snapshots are trusted
+- Snapshot blob layout: magic `DINOESNP` (8 bytes) · version `u16` LE (`6` current; M0 used
+  `1`, M1 used `3`, M2a used `4`, M2b1/M2b2 used `5`) · FNV-1a 64-bit checksum LE over payload
+  · postcard payload of `{ step_limit, state }`. The checksum detects accidental corruption; snapshots are trusted
   embedder artifacts, not authenticated. Restore validates magic/version/checksum (plus
   M2a task/process/address-space/pipe/scheduler/status consistency; see §10.1) and the
   page-count limit before accepting a machine. Snapshot encoding is deterministic, so
@@ -362,9 +362,15 @@ Ordered after M0, each as its own design + plan:
    CLI `create/exec/fork/snap/ls/rm` plus `mcp`, SDK control-plane parity
    (`@mavec/dinoe/control`, WASM ABI v2), dual-era MCP stdio server, validated filesystem
    image format. Verified with CLI/SDK shared-store interop and MCP contract tests.
-5. **M3 — Capabilities & images (next):** OCI image pull/flatten into overlay MemFs, network
-   policy + sockets (WASM host-mediated; no raw host passthrough), shared/write-back mappings
-   and permission/ownership metadata, timers, `/proc` and device nodes.
+5. **M3 — Capabilities & images (in slices):**
+   - **M3a — Inode metadata and hard links (done; see §13):** inode-table `MemFs`, stored
+     mode/uid/gid/atime/mtime/ctime + `linkat`, `chmod`/`chown`/`utimensat`/`fchmodat2`,
+     creation modes + `umask`, real inode numbers/link counts, `DINOEFS` v2 with v1 decode,
+     snapshot v6. Verified with the metadata/hardlink guest fixture across CLI/store/MCP/SDK.
+   - **M3b — Capabilities & images (next):** OCI local image import/flatten into overlay
+     MemFs, DAC permission/credential/setuid enforcement, network policy + sockets (WASM
+     host-mediated; no raw host passthrough), shared/write-back mappings, timers, `/proc`
+     and device nodes; each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -993,3 +999,102 @@ extends earlier sections.
   CLI fixture/rootfs/control/MCP smoke; committed cross-language CLI↔SDK store interop
   test; real pthread/eventfd/epoll/BusyBox regression battery. CI runs fmt/clippy/tests/
   WASM/CLI/SDK gates on pushed `main`.
+
+## 13. M3a addendum — inode metadata and hard links (implemented, 0.6.0)
+
+M3a is the first slice of the M3 "Capabilities & images" item in §8. Research, candidate
+comparison and verified OCI/Linux ABI facts are in
+`docs/research/2026-12-24-m3a-filesystem-metadata-hardlinks.md`. M3a adds no DAC permission
+enforcement model; it makes the in-memory filesystem inode-based, stores real metadata, and adds
+hard links so that OCI layer import (M3b) can preserve layer attributes rather than ignore them.
+
+### 13.1 Delivered
+
+- **Inode-table `MemFs`** — `MemFs` is a root `InodeId` plus `BTreeMap<InodeId, Inode>` and a
+  monotonic `next_inode`; nodes are `File(Vec<u8>)`, `Dir(BTreeMap<String, InodeId>)` or
+  `Symlink(String)`. Every inode carries `NodeMeta { mode (07777), uid, gid, atime, mtime,
+  ctime }` with `Timestamp { sec: i64, nsec: u32 }`. Defaults are files `0644`, directories
+  `0755`, symlinks `0777`, uid/gid `1000`, and the fixed sandbox epoch timestamp. Hard links are
+  multiple directory entries to one non-directory inode; `nlink` is maintained per inode
+  (directories follow Linux `2 + child directories`; a file may have more links than the inode
+  table has inodes). Replacing a non-directory via `add_file` detaches the old inode instead of
+  mutating other links, and the surviving siblings keep their exact metadata including ctime.
+  `stat`/`fstat` report
+  real `ino`, `mode`, `nlink`, `uid`, `gid`, timestamps and sizes; `getdents64` reports real
+  inode numbers including dot/dotdot. `MemFs::validate` rejects cyclic/duplicate-parent/
+  unreachable inode graphs, invalid names/paths/modes/times and inconsistent link counts.
+- **Guest syscalls** — new `linkat(37)` and `fchmodat2(452)` plus `AT_SYMLINK_FOLLOW`,
+  `UTIME_NOW`, `UTIME_OMIT`. `fchmod`/`fchmodat` (legacy 3-arg kernel semantics)/`fchmodat2`
+  update mode and ctime (`fchmodat2` supports `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`, returning
+  `EOPNOTSUPP` for symlink mode changes); `fchown`/`fchownat` update uid/gid with `-1` meaning
+  unchanged, update ctime on every successful call, validate flags before path lookup, and
+  support `AT_SYMLINK_NOFOLLOW`/`AT_EMPTY_PATH`; `utimensat` validates/copies the
+  `[atime, mtime]` timespec array first, early-returns success for both `UTIME_OMIT` before
+  flags/path/fd checks, implements `UTIME_NOW`/`UTIME_OMIT`, NULL times, NULL-path futimens
+  (rejecting any nonzero flags) and flags; `linkat` implements non-following default source
+  (hard link to a symlink inode itself), `AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`, destination
+  checks before directory rejection, EEXIST/ENOENT/ENOTDIR/EINVAL and same-inode rename no-op
+  only without `RENAME_NOREPLACE`. `openat`/`mkdirat` apply their mode arguments masked by
+  the process umask (`0777` bits; mkdir preserves sticky, strips setuid/setgid per Linux
+  `mkdir(2)`); creation uses the current virtual realtime timestamp and uid/gid 1000. Writes/
+  truncation update mtime/ctime; metadata changes update ctime; directory mutations update
+  parent mtime/ctime. Reads do not update atime (noatime semantics).
+- **Filesystem image v2 with v1 decode** — magic `DINOEFS\0` stays; version `2` encodes root
+  metadata (48 bytes), directories (`path`, 48-byte meta), file inode groups (`meta`, sorted
+  paths sharing an inode, data once) and symlink inode groups (`meta`, sorted paths, target
+  once). Decode builds the tree then applies exact metadata so child-creation timestamp
+  updates cannot clobber layer attributes. Encoding is
+  canonical/deterministic: paths canonical absolute, dirs sorted, groups ordered by their
+  smallest path, paths sorted within groups. Decode validates before acceptance: 48-byte meta
+  (`mode <= 07777`, `nsec < 1e9`), canonical UTF-8 paths <= `PATH_MAX`, root not listed,
+  unique paths across all groups, group `path_count >= 1`, empty/oversized symlink targets,
+  required parent directories, combined structural entry cap, `MAX_ENCODED_FILESYSTEM_BYTES`
+  and trailing bytes. Version `1` blobs remain decodable (default metadata, independent inode
+  per entry); new encodes always use v2. `FilesystemImage` exposes `add_file_with_meta`,
+  `add_dir_with_meta`, `add_symlink_with_meta`, `add_hard_link`, `metadata` and
+  `symlink_metadata`; default wrappers keep deterministic metadata.
+- **Snapshot v6** — `MemFs` serialization changed, so `DINOESNP` version bumps 5 → 6 (older
+  snapshots rejected). Restore validation additionally calls `MemFs::validate` and enforces
+  configured filesystem entry/byte/file limits before accepting a snapshot.
+- **Compatibility** — store layout/manifest format stay unchanged; `fs.dinoefs`/snapshot files
+  are v2/v6. WASM ABI remains `2` (existing opaque `FilesystemImage`/builder symbols; no new
+  exports). TypeScript `FilesystemImage`/`LocalSandboxStore` round-trip v2 image bytes and
+  execute metadata/hardlink guest syscalls through the WASM engine. Host rootfs/`--file`/inline
+  preloads keep deterministic default metadata; MCP tool schemas are unchanged.
+
+### 13.2 M3a deviations and explicit limits
+
+- **Metadata without DAC enforcement:** mode/uid/gid are stored, reported, modifiable and
+  persisted, but read/write/exec/search/access checks and `chmod`/`chown` privilege/owner checks
+  remain permissive; guest credentials remain fixed uid/gid 1000 and `setuid`/`setgid` family
+  remain no-ops. Sticky-bit deletion rules, setgid directory inheritance, file capabilities,
+  ACLs and xattrs are not modeled (stored mode bits are not enforced). DAC enforcement,
+  credentials and setuid/setgid exec semantics are the next prerequisite before relying on
+  modes as isolation.
+- **Not in M3a:** `statx`, `mknodat`, device/FIFO/socket nodes, host rootfs metadata copying,
+  OCI/tar extraction (M3b), deterministic timers, `/proc`, shared/write-back mappings,
+  networking, and CLI live snapshots.
+- **Open file descriptions:** `dup`/`fork` still copy offsets and open fds still resolve by
+  path; unlinking or renaming the path a descriptor was opened through makes later fd I/O fail,
+  even when another hard link to the inode remains (pre-existing deviation amplified by hard
+  links). Hard links share inodes for path-based operations; fixing open-file references is
+  deferred.
+- **Timestamps:** stored atime is not auto-updated on read; ctime updates on metadata/data/dir
+  changes and ownership calls (even unchanged IDs); `utimensat` with both `UTIME_OMIT` returns
+  success before path/flags/fd validation, matching Linux. `fchmodat` (old syscall) ignores the
+  flags register like the Linux 3-argument syscall; use `fchmodat2` for flags.
+- **Version/format:** workspace and SDK version `0.6.0`; snapshot v6 intentionally rejects v5
+  and earlier; image v2 reads v1 but encodes v2 only.
+
+### 13.3 Verification
+
+- Local gates at M3a: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets
+  -- -D warnings`; `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D
+  warnings`; `cargo test --workspace` (**192 tests**); wasm32 release build (**664,539 bytes**,
+  zero imports); SDK `bun run build` embed, `bun run typecheck`, `bun test` (**23 tests**);
+  release CLI fixture/meta-fixture/rootfs/control/MCP smoke; committed cross-language
+  CLI↔SDK shared-store interop including v2 metadata/hardlink persistence; snapshot v6
+  roundtrip and v5 rejection; Alpine 3.22.8 minirootfs dynamic PIE BusyBox `--rootfs` check
+  including `ln`/`chmod`/`ls -li`/`stat` inode/link-count/mode output (plus earlier musl
+  pthread/eventfd/epoll/BusyBox regression battery). CI runs fmt/clippy/tests/WASM/CLI/SDK
+  gates on pushed `main`.

@@ -7,20 +7,26 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M2b2 (0.5.0) — named sandboxes, control plane and MCP.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands and adds a
-> daemonless named-sandbox control plane: CLI `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp`
-> verbs, a directory-backed local store, a matching TypeScript `LocalSandboxStore`, and a
-> dual-era MCP stdio server (legacy `initialize` + modern `2026-07-28` per-request metadata).
-> Named sandboxes persist a validated guest filesystem image; each `exec` boots a fresh
-> deterministic machine from that image, persists resulting guest writes (even after guest
-> faults/step-limit/deadlock), and `snap`/`fork` provide immutable filesystem checkpoints.
-> The engine still ships 98 AArch64 asm-generic syscalls, process/thread/futex/eventfd/epoll
-> semantics, file-backed private `mmap`, scalar FP, an AdvSIMD (NEON) subset, and atomics.
+> **Status: M3a (0.6.0) — inode metadata and hard links.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3a makes the
+> in-memory filesystem inode-based with stored mode/uid/gid/atime/mtime/ctime metadata and
+> hard links: `stat`/`getdents64` expose real inode numbers and link counts,
+> `chmod`/`chown`/`utimensat`/`linkat` mutate and persist metadata, `openat`/`mkdirat` apply
+> mode and `umask`, filesystem images use `DINOEFS\0` v2 (v1 still readable), and snapshots
+> are version 6. This builds on the M2b2 daemonless control plane: CLI
+> `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp`, a matching TypeScript
+> `LocalSandboxStore`, and a dual-era MCP stdio server (legacy `initialize` + modern
+> `2026-07-28` per-request metadata). Named sandboxes persist a validated guest filesystem
+> image; each `exec` boots a fresh deterministic machine from that image, persists resulting
+> guest writes (even after guest faults/step-limit/deadlock), and `snap`/`fork` provide
+> immutable filesystem checkpoints. The engine ships 100 AArch64 asm-generic syscalls,
+> process/thread/futex/eventfd/epoll semantics, file-backed private `mmap`, scalar FP, an
+> AdvSIMD (NEON) subset, and atomics.
 >
-> **Not yet implemented (M3+):** live machine snapshots as CLI artifacts, sockets/networking,
-> shared/write-back mappings, OCI images, `/proc` and real device nodes, file permission
-> ownership metadata, x86-64, KVM/HVF, and hosted/remote backends. Dinoe is not yet a drop-in
+> **Not yet implemented (M3b+/M4):** live machine snapshots as CLI artifacts,
+> sockets/networking, shared/write-back mappings, OCI images, timers, `/proc` and real device
+> nodes, DAC permission/credential/setuid enforcement (metadata is stored and reported but
+> not enforced), x86-64, KVM/HVF, and hosted/remote backends. Dinoe is not yet a drop-in
 > replacement for gVisor, nixvm, microsandbox, or unkernel; it is a clean-room Apache-2.0
 > engine built to get there.
 
@@ -83,13 +89,14 @@ bun test
   `.symlink()` entries into the guest root filesystem. A machine owns a task table and
   per-task address spaces, with a deterministic round-robin scheduler (`SCHED_QUANTUM=1024`)
   and explicit `RunStatus::Deadlock` detection.
-- **Linux ABI (98 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
+- **Linux ABI (100 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
   `chdir`, `fchdir`, `mkdirat`, `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
-  `symlinkat`, `readlinkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`, `stat`-layout
-  metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl` (`F_GETFD`/`F_SETFD`/
-  `F_GETFL`/`F_SETFL`/`F_DUPFD`/`F_DUPFD_CLOEXEC`), `lseek`, `read`, `write`, `readv`,
-  `writev`, `ftruncate`, `sendfile`, `utimensat`, `fchmod`, `fchmodat`, `fchown`,
-  `fchownat`, `ioctl` (returns `ENOTTY`), `exit`, `exit_group`, `set_tid_address`,
+  `symlinkat`, `readlinkat`, `linkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`,
+  `stat`-layout metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl`
+  (`F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`/`F_DUPFD`/`F_DUPFD_CLOEXEC`), `lseek`, `read`,
+  `write`, `readv`, `writev`, `ftruncate`, `sendfile`, `utimensat`, `fchmod`, `fchmodat`,
+  `fchmodat2`, `fchown`, `fchownat`, `ioctl` (returns `ENOTTY`), `exit`, `exit_group`,
+  `set_tid_address`,
   `set_robust_list`, `nanosleep`, `clock_gettime`, `clock_getres`, `clock_nanosleep`,
   `gettimeofday`, `uname`, `getpid`, `getppid`, `getuid`, `geteuid`, `getgid`, `getegid`,
   `gettid`, `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid`/`setfsuid`/
@@ -160,19 +167,25 @@ bun test
   Dynamic relocation is performed by the real guest dynamic linker (`ld-musl`), not by the
   kernel. `execve` additionally handles single-level `#!` scripts (optional argument kept
   as one trimmed string).
-- **In-memory VFS** — files, directories, and symlinks resolved entirely inside the tree
-  (40-link expansion limit, `ELOOP` on loops), directory descriptors, `getdents64`,
-  `newfstatat`/`fstat`/`lstat` with aarch64 `struct stat` layout, `readlinkat`, `symlinkat`,
-  `mkdirat`, `unlinkat`, `renameat`/`renameat2`, cwd-aware relative paths, and bounded file
-  entry/size/total budgets. File-backed private `mmap` copies the initial contents at map time.
+- **Inode-based in-memory VFS** — files, directories, symlinks and hard links resolved
+  entirely inside the tree (40-link expansion limit, `ELOOP` on loops), directory descriptors,
+  `getdents64`, `newfstatat`/`fstat`/`lstat` with aarch64 `struct stat` layout and real
+  inode/mode/nlink/uid/gid/timestamp fields, `readlinkat`, `symlinkat`, `linkat` (default
+  non-following source, `AT_SYMLINK_FOLLOW`, `AT_EMPTY_PATH`, same-inode rename no-op),
+  `mkdirat`/`openat` creation mode + `umask`, `fchmod`/`fchmodat`/`fchmodat2`,
+  `fchown`/`fchownat`, `utimensat` (`UTIME_NOW`/`UTIME_OMIT`, NULL-path futimens), `unlinkat`,
+  `renameat`/`renameat2`, cwd-aware relative paths, and bounded file entry/size/total budgets.
+  Every inode stores `mode` (`07777`), `uid`, `gid`, `atime`/`mtime`/`ctime` and a link count;
+  writes/truncation/metadata/directory mutations update timestamps per Linux rules. File-backed
+  private `mmap` copies the initial contents at map time.
 - **Deterministic sandbox** — virtual monotonic/realtime clock (including `ppoll` deadlines),
   seeded SplitMix64 guest entropy, in-memory filesystem, captured stdout/stderr, and plain
   serializable state. No host clock, RNG, threads, or filesystem are consulted at run time.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 5),
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 6),
   checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
   address spaces, process/thread tables, signals, futex waiters, pipes, eventfds, epoll
-  interests, round-robin cursors and all fd/object refcounts; resumable step budgets
-  (`StepLimit`).
+  interests, round-robin cursors, inode/metadata/link-count filesystem state and all
+  fd/object refcounts; resumable step budgets (`StepLimit`).
 - **Resource limits** — total guest pages across all address spaces, processes (64 default,
   zombies included until reaped), threads (256 default), live pipes (64 default, 64 KiB
   buffer each), eventfds (64 default), epolls (64 default, 1024 interests each), instruction
@@ -183,8 +196,9 @@ bun test
   `$HOME/.local/state/dinoe`). Layout: `sandboxes/<name>/{meta.json, fs.dinoefs,
   snapshots/<snap>.dinoefs}`; names are lowercase `[a-z0-9][a-z0-9_-]{0,63}`; manifests are
   exact JSON `{"format":1,"name":"...","seed":"<u64 decimal>"}`. `fs.dinoefs` is a validated,
-  checksummed (`DINOEFS\0`, version 1) image of guest files/dirs/symlinks bounded by the
-  default limits (`max_file_bytes`, `max_fs_bytes`, `max_files`, path/target length).
+  checksummed (`DINOEFS\0`, version 2; version 1 still decodes with default metadata) image of
+  guest inodes/dirs/symlinks with metadata and hard-link groups, bounded by the default limits
+  (`max_file_bytes`, `max_fs_bytes`, `max_files`, path/target length).
   `create` builds from bounded host rootfs/files/dirs/symlinks; `exec` resolves a guest ELF
   path inside the image (symlinks followed, argv[0] = lexical guest path), runs a fresh
   deterministic machine, and atomically persists guest filesystem writes for every terminal
@@ -202,7 +216,7 @@ bun test
   `--store` and `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp` control verbs. `exec` forwards
   streams and guest exit codes like `run`; mutations are silent in human mode and structured
   with `--json`.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~566 KiB (579,214 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~649 KiB (664,539 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v2); typed `Sandbox.builder()` with `program`/
   `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`symlink`/`filesystemImage`/`seed`/
   `maxSteps`/`maxOutputBytes`, `Sandbox.run()`, `fork()`, `replaceStdin()`,
@@ -217,17 +231,17 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **179 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
-  interpreter, 52 kernel (21 syscall/VFS + 18 process/signal/pipe + 13 thread/futex/event/
-  epoll), 42 core (18 M0/M1 integration + 4 filesystem-image + 6 process integration + 6
-  thread/event integration + 8 snapshot-validation unit), 16 CLI (11 run integration + 4
-  control/MCP integration + 1 unit), 6 control-plane store tests, and 9 MCP (6 contract +
+- `cargo test --workspace` — **192 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
+  interpreter, 57 kernel (26 syscall/VFS/inode-metadata + 18 process/signal/pipe + 13
+  thread/futex/event/epoll), 47 core (18 M0/M1 integration + 7 filesystem-image + 6 process
+  integration + 6 thread/event integration + 10 unit), 17 CLI (11 run integration + 5
+  control/MCP integration + 1 unit), 7 control-plane store tests, and 10 MCP (7 contract +
   3 unit).
-- `bun run typecheck` clean; `bun test` — **22 tests pass** against the real WASM module:
-  16 engine SDK tests (including ABI v2 `FilesystemImage`, builder image/env/programName/
-  seed/limits and export, 64-bit seed crossing into guest `getrandom`, browser-safe entry)
-  and 6 `LocalSandboxStore` control-plane tests (including a committed CLI↔SDK shared-store
-  interop test).
+- `bun run typecheck` clean; `bun test` — **23 tests pass** against the real WASM module:
+  17 engine SDK tests (including ABI v2 `FilesystemImage`, builder image/env/programName/
+  seed/limits and export, 64-bit seed crossing into guest `getrandom`, browser-safe entry,
+  and metadata/hardlink persistence across v2 export) and 6 `LocalSandboxStore` control-plane
+  tests (including a committed CLI↔SDK shared-store interop test with the metadata fixture).
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`).
 - **Control-plane verification:** CLI and `LocalSandboxStore` share the exact same store
   layout/manifest bytes; a committed Bun test runs cross-language CLI↔SDK create/exec/snap/
@@ -235,6 +249,9 @@ bun test
   MCP contract tests cover both protocol eras (including legacy `_meta.progressToken`),
   tool schemas, hard budget/create limits, tool execution errors, protocol errors, stdout
   discipline and EOF shutdown; CLI stdio smoke test runs `dinoe --store ... mcp` end to end.
+  Metadata/hardlink persistence is exercised through the new `meta.elf` fixture across
+  kernel/core/control/CLI/MCP and the TS WASM engine/store; legacy v1 store image decode is
+  covered in core and control tests.
 - **Real-userland check (not committed; third-party binaries are downloaded locally):** musl
   1.2.5 static and dynamic zig-built pthread programs, eventfd/epoll programs, the real
   Alpine `ld-musl-aarch64.so.1` dynamic linker, and Alpine 3.22 dynamic PIE BusyBox shells
@@ -246,11 +263,14 @@ bun test
   pipelines, background jobs and `wait`, `read` builtins, redirections, `&&`/`||`, loops,
   functions, command substitution, subshells, `exec`, `trap`/`SIGUSR1` handlers, killing
   children, and `/tmp` scripts. Static BusyBox shells also run the same basic
-  process/pipeline/trap paths with zero unsupported syscalls. Guest binaries are not stored
-  in this repository; committed `m2b1.elf`, `thread_exec.elf`, `retry_signal.elf`,
-  `mmap_budget.elf`, `close_blocked.elf`, `persist.elf`, `futex_deadlock.elf`,
-  `epoll_deadlock.elf`, `eventfd_deadlock.elf`, `m2a.elf`, `deadlock.elf`, `pid1_exit.elf`,
-  `shebang.elf` and `argv_dump.elf` fixtures exercise these paths with our own C source.
+  process/pipeline/trap paths with zero unsupported syscalls. For M3a, Alpine 3.22.8
+  minirootfs dynamic PIE BusyBox was re-run through `--rootfs` for shell pipelines plus
+  `mkdir`/`ln`/`chmod`/`ls -li`/`stat`; linked names reported the same inode, link count 2 and
+  mode 600 as expected. Guest binaries are not stored in this repository; committed
+  `m2b1.elf`, `thread_exec.elf`, `retry_signal.elf`, `mmap_budget.elf`, `close_blocked.elf`,
+  `persist.elf`, `meta.elf`, `futex_deadlock.elf`, `epoll_deadlock.elf`,
+  `eventfd_deadlock.elf`, `m2a.elf`, `deadlock.elf`, `pid1_exit.elf`, `shebang.elf` and
+  `argv_dump.elf` fixtures exercise these paths with our own C source.
 
 ## CLI
 
@@ -488,20 +508,21 @@ control store, and TS control module; the engine itself never performs a host sy
 - `fork()` deep-clones CPU (including FP/SIMD registers, FPCR/FPSR, TLS), memory, filesystem,
   all tasks/address spaces, process table, signals, pipe buffers/refcounts, outputs, clock,
   RNG and limits. A machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version 5 (`u16` LE) · FNV-1a 64 checksum LE ·
+- Snapshot format: `DINOESNP` magic · version 6 (`u16` LE) · FNV-1a 64 checksum LE ·
   postcard payload `{ step_limit, state }` where state includes tasks, shared address
   spaces, scheduler state, kernel processes/threads/signals, pipes, eventfds, epoll
-  instances/interests/cursors and stop status. Re-snapshotting an untouched restored machine
-  is byte-identical. Restore validates magic/version/checksum, page-table invariants and
-  total page limit, task/live-thread bijection (zombies own no thread/fds), address-space
-  references/non-emptiness/next-asid, process/thread limits, pipe/eventfd/epoll limits and
-  object refcounts (including epoll interest targets), descriptor/CLOEXEC bounds,
-  futex/blocked-wait state, scheduler tid/quantum, and terminal stop/exit-code consistency
-  before accepting the machine.
+  instances/interests/cursors, inode table/metadata/link counts and stop status.
+  Re-snapshotting an untouched restored machine is byte-identical. Restore validates
+  magic/version/checksum, page-table invariants and total page limit, task/live-thread
+  bijection (zombies own no thread/fds), address-space references/non-emptiness/next-asid,
+  process/thread limits, filesystem inode-graph/metadata/link-count invariants and
+  entry/byte/file limits, pipe/eventfd/epoll limits and object refcounts (including epoll
+  interest targets), descriptor/CLOEXEC bounds, futex/blocked-wait state, scheduler
+  tid/quantum, and terminal stop/exit-code consistency before accepting the machine.
 - The checksum detects corruption only; **snapshots are trusted host artifacts**, not
   authenticated messages. Do not feed untrusted snapshot blobs to `restore()`.
 
-## Security model (M2b2)
+## Security model (M3a)
 
 - **Threat model:** the host/embedder and snapshots are trusted; the guest program and its
   syscalls are not. Guests never name host paths, sockets, host processes, env vars, or host
@@ -526,26 +547,27 @@ control store, and TS control module; the engine itself never performs a host sy
   refcounts including blocked-wait pins and epoll interest targets, epoll interest
   masks/exclusive/armed state/cursor, futex keys, retry-flag consistency, blocked-syscall
   descriptors and all object limits are validated on snapshot restore.
-- Audit scope M2b2: deterministic cooperative execution on a single host thread (no host
+- Audit scope M3a: deterministic cooperative execution on a single host thread (no host
   concurrency/threads); no networking/sockets or host filesystem access from guests; guest
   threads and processes can block only through modeled kernel objects (pipes, eventfd,
   `wait4`, `ppoll`, `epoll`, `futex`, `rt_sigsuspend`), and all-blocked states terminate as
   `Deadlock`. The host-side control plane validates names, manifests, images, sizes, UTF-8,
   and symlink/metadata types before trusting stored data; store blobs are bounded and decoded
-  without panics. MCP tools never accept host paths and enforce a 32 MiB message-line limit.
-  The interpreter is not constant-time; deterministic RNG is not for secrets. This code has
-  not had an independent production security audit.
+  without panics. Filesystem mode/uid/gid metadata is stored and reported but **not
+  enforced** (guest credentials stay fixed uid/gid 1000 and all file access remains
+  permissive); it is not an isolation boundary. MCP tools never accept host paths and enforce
+  a 32 MiB message-line limit. The interpreter is not constant-time; deterministic RNG is not
+  for secrets. This code has not had an independent production security audit.
 
 ## Known gaps and deviations
 
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
-artifacts (M4), sockets/networking, shared or write-back file mappings,
-permission/ownership metadata (files synthesize 0644, dirs 0755, symlinks 0777;
-`chmod`/`chown` validate but do not change bits), hard links/`linkat`, `/proc` and real device
-nodes, `O_PATH`/`O_TMPFILE`, OCI images, x86-64, KVM/HVF, wall-clock cancellation, a browser
-demo page, daemon/remote backends, and hosted services. glibc dynamic binaries are untested
-and not claimed; dynamic userland support is verified for AArch64 musl (`ld-musl`, PIE and
-non-PIE) only.
+artifacts (M4), sockets/networking, shared or write-back file mappings, DAC permission /
+credential / setuid-gid enforcement, `statx`, `mknodat`, `/proc` and real device/FIFO/socket
+nodes, xattrs/ACLs, deterministic timers, `O_PATH`/`O_TMPFILE`, OCI images, x86-64, KVM/HVF,
+wall-clock cancellation, a browser demo page, daemon/remote backends, and hosted services.
+glibc dynamic binaries are untested and not claimed; dynamic userland support is verified for
+AArch64 musl (`ld-musl`, PIE and non-PIE) only.
 
 Intentional M2b2 deviations and limits:
 
@@ -561,11 +583,13 @@ Intentional M2b2 deviations and limits:
   concurrent operations cannot corrupt a store, but concurrent mutations of the same
   sandbox are last-writer-wins. Store names are lowercase `[a-z0-9][a-z0-9_-]{0,63}`.
   Manifests use exact JSON `{"format":1,"name":"...","seed":"<u64 decimal>"}`; filesystem
-  images are `DINOEFS\0` v1 with FNV-1a-64 checksum (corruption detection only, **not
-  authentication**). The store is trusted local state; symlinked sandbox/manifest/image/
-  snapshot entries and symlinked `sandboxes/` or `snapshots/` directories are rejected
-  rather than followed. Temp files/dirs are dot-prefixed and ignored by `ls`. Store root defaults to `$DINOE_STORE`, then `$XDG_STATE_HOME/dinoe`, then
-  `$HOME/.local/state/dinoe`; the TS `LocalSandboxStore` requires an explicit directory.
+  images are `DINOEFS\0` v2 (v1 blobs still decode with default metadata) with FNV-1a-64
+  checksum (corruption detection only, **not authentication**). The store is trusted local
+  state; symlinked sandbox/manifest/image/snapshot entries and symlinked `sandboxes/` or
+  `snapshots/` directories are rejected rather than followed. Temp files/dirs are
+  dot-prefixed and ignored by `ls`. Store root defaults to `$DINOE_STORE`, then
+  `$XDG_STATE_HOME/dinoe`, then `$HOME/.local/state/dinoe`; the TS `LocalSandboxStore`
+  requires an explicit directory.
 - **CLI/SDK semantics:** `exec` treats `PROGRAM` as a guest path resolved inside the stored
   image (symlinks expanded, regular file required; the lexical argument is argv[0]). Host
   rootfs/file preloading is bounded by default limits (regular files only, max file bytes,
@@ -594,6 +618,33 @@ Intentional M2b2 deviations and limits:
   host filesystem paths (`sandbox_create` accepts inline UTF-8/base64 files/dirs/symlinks
   only); host-rootfs creation remains a CLI/SDK operation sharing the same store. MCP does
   not expose file read/write/list tools or arbitrary host access.
+
+Intentional M3a deviations and limits:
+
+- **Metadata, not DAC enforcement:** mode/uid/gid/atime/mtime/ctime and link counts are
+  stored, reported, updated and persisted, but the guest identity remains fixed
+  uid/gid 1000 and `setuid`/`setgid` family stays no-op. Open/read/write/exec/search/access
+  checks and `chmod`/`chown` owner/privilege checks are not enforced; `chgrp`-style
+  semantics, sticky-bit deletion rules, setgid directory inheritance, file capabilities,
+  ACLs and xattrs are absent. Metadata exists for faithful tooling/OCI layers and is not a
+  security boundary. `execve` still does not check executable mode bits.
+- **Defaults and host preloads:** image/inline/host-rootfs/`--file` entries use deterministic
+  defaults (files `0644`, dirs `0755`, symlinks `0777`, uid/gid 1000, fixed sandbox epoch
+  timestamps); host ownership/modes are not copied. Guest-created files use `mode & ~umask`
+  from `openat`; `mkdirat` applies `mode & ~umask` on `0777` bits and preserves sticky while
+  stripping setuid/setgid; symlinks are `0777`.
+- **Timestamps/calls:** atime is stored and settable but reads do not auto-update it
+  (noatime semantics); writes/truncation and metadata/directory mutations update mtime/ctime;
+  `utimensat` with both `UTIME_OMIT` is a no-op; `fchmodat` (legacy 3-arg kernel syscall)
+  ignores the flags register and `fchmodat2` handles flags (`AT_SYMLINK_NOFOLLOW` on a
+  symlink returns `EOPNOTSUPP`). `linkat` allows hard links to symlink inodes, rejects
+  directory sources, and does not enforce `AT_EMPTY_PATH` capabilities or
+  `fs.protected_hardlinks`.
+- **Storage/version:** `fs.dinoefs` encodes v2 (root+directory/inode metadata, hard-link
+  groups) and decodes v1 with defaults; snapshot version is 6 (rejects v5 and earlier).
+  Open file descriptors still resolve by path and `dup`/`fork` still copy offsets
+  (pre-existing deviation); unlinking or renaming the path a descriptor was opened through
+  makes later fd I/O fail, even when another hard link to the inode remains.
 
 Intentional M2b1 / M2a deviations and limits:
 
@@ -651,9 +702,9 @@ Intentional M2b1 / M2a deviations and limits:
   `siginfo_t` carries only `si_signo` and `si_code=SI_USER`; `SA_NOCLDSTOP`/`SA_NOCLDWAIT`
   and `SS_AUTODISARM` are no-ops; handler return relies on `sa_restorer`; open-file offsets
   are copied rather than shared across fork/dup; shebang is single-level; device nodes,
-  `/proc`, permission metadata, shared/write-back mmap, networking and OCI images are
-  absent; `/dev/null` in `--rootfs` is a regular MemFs file. Snapshot version 5 is
-  intentionally incompatible with M2a (v4) and earlier blobs.
+  `/proc`, shared/write-back mmap, networking and OCI images are absent; `/dev/null` in
+  `--rootfs` is a regular MemFs file. Snapshot version 6 is intentionally incompatible with
+  M2b2 (v5) and earlier blobs.
 
 - W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private and
   read-only/private file mappings by eagerly copying initial bytes; `MAP_SHARED` is rejected,
@@ -691,12 +742,14 @@ Intentional M2b1 / M2a deviations and limits:
   `rt_sigqueueinfo` are not implemented.
 - Credential setters (`setuid`/`setgid` family, `setgroups`) are no-ops; `getgroups` reports
   no supplementary groups; `prlimit64`/`setrlimit` validate but limits stay at configured
-  synthetic values; `umask` is stored but modes are synthesized. Device nodes are not modeled:
+  synthetic values. `umask` is applied to newly created file/dir modes, which are stored as
+  inode metadata but not enforced (see M3a deviations). Device nodes are not modeled:
   `/dev/null` in a `--rootfs` tree is an ordinary empty regular file whose writes accumulate
   in the private MemFs and disappear with the sandbox; `/proc` is absent.
 - Opening a directory read-only returns a directory descriptor; `O_WRONLY`/`O_RDWR`/
-  `O_TRUNC` on a directory returns `EISDIR`. `getdents64` uses deterministic path-hash inode
-  numbers and synthetic `d_type`; all file modes/ownership/timestamps are synthesized.
+  `O_TRUNC` on a directory returns `EISDIR`. `getdents64` reports real inode numbers
+  (hard-linked names share `ino`; `.`/`..` report directory/parent inodes) and `d_type` from
+  inode kind.
 - `sendfile` is a bounded in-process copy (up to 1 MiB per call), not zero-copy.
 - Scalar FP uses host IEEE-754 arithmetic in round-to-nearest-even; `FPCR` rounding modes and
   `FPSR` exception flags are stored but not modeled, and fused multiply-add is evaluated as a
@@ -706,15 +759,16 @@ Intentional M2b1 / M2a deviations and limits:
   bits as observed by a Linux parent.
 - The ELF loader loads the main image and its `PT_INTERP` interpreter only; the guest dynamic
   linker resolves and maps `DT_NEEDED` libraries itself (through the normal `openat`/`mmap`
-  syscalls and the private rootfs). Snapshot version 5 is intentionally incompatible with
-  M2a (v4), M1 (v3), and M0 (v1) snapshots (restore rejects old versions).
+  syscalls and the private rootfs). Snapshot version 6 is intentionally incompatible with
+  M2b2 (v5), M2a (v4), M1 (v3), and M0 (v1) snapshots (restore rejects old versions).
 
 ## M3 and later (not implemented)
 
-Sockets/networking with network policy, shared/write-back mappings, permission/ownership
-metadata, OCI image pull/flatten into overlay MemFs, timers, `/proc`/devices, x86-64,
-KVM/HVF, CLI live-snapshot artifacts `.dinoesnap`, daemon/remote backends, browser demo,
-and differential/fuzz hardening remain M3/M4 work.
+Remaining M3 slices: OCI local image import/flatten into overlay MemFs, deterministic
+timers, `/proc` and device nodes, DAC permission/credential/setuid enforcement, shared/
+write-back mappings, and network policy + sockets. M4: x86-64, KVM/HVF, CLI live-snapshot
+artifacts `.dinoesnap`, daemon/remote backends, browser demo, and differential/fuzz
+hardening.
 
 ## Development
 
@@ -736,8 +790,8 @@ it needs no such prefix.
 Rebuilding guest fixtures (requires zig 0.17; output is committed). `m1.c` is compiled with FP,
 NEON, and `-mcpu=generic+lse` without `-mgeneral-regs-only`; the other fixtures (including
 `m2a.c`, `m2b1.c`, `thread_exec.c`, `retry_signal.c`, `mmap_budget.c`, `close_blocked.c`,
-`persist.c`, `deadlock.c`, `futex_deadlock.c`, `epoll_deadlock.c`, `eventfd_deadlock.c`,
-`pid1_exit.c`, `shebang.c`, `argv_dump.c`) stay general-registers-only:
+`persist.c`, `meta.c`, `deadlock.c`, `futex_deadlock.c`, `epoll_deadlock.c`,
+`eventfd_deadlock.c`, `pid1_exit.c`, `shebang.c`, `argv_dump.c`) stay general-registers-only:
 
 ```sh
 sh guest/build.sh
@@ -753,7 +807,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — Daytona vs microsandbox DX analysis and what Dinoe adopts now vs later.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
-  testing, roadmap, addenda for M1, §10 M2a, §11 M2b1 and §12 M2b2.
+  testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2 and §13 M3a.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)
@@ -766,6 +820,10 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — M2b2 store/control-plane/MCP research, approach comparison and verified protocol facts.
 - [`docs/superpowers/plans/2026-12-24-dinoe-m2b2-control-plane.md`](docs/superpowers/plans/2026-12-24-dinoe-m2b2-control-plane.md)
   — the M2b2 named-sandbox/control-plane/SDK/MCP implementation plan and verification record.
+- [`docs/research/2026-12-24-m3a-filesystem-metadata-hardlinks.md`](docs/research/2026-12-24-m3a-filesystem-metadata-hardlinks.md)
+  — M3 slice comparison and verified OCI/Linux ABI facts for inode metadata and hard links.
+- [`docs/superpowers/plans/2026-12-24-dinoe-m3a-filesystem-metadata-hardlinks.md`](docs/superpowers/plans/2026-12-24-dinoe-m3a-filesystem-metadata-hardlinks.md)
+  — the M3a inode-metadata/hardlink implementation plan and verification record.
 
 ## License
 

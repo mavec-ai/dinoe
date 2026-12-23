@@ -1,5 +1,6 @@
 use dinoe_core::{
-    Error, FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES, RunStatus, Sandbox,
+    Error, FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES, NodeMeta, RunStatus, Sandbox,
+    Timestamp,
 };
 
 const ABI: &[u8] = include_bytes!("../../../guest/fixtures/abi.elf");
@@ -257,7 +258,7 @@ fn decode_rejects_malformed_images() {
     bad_magic[0] = b'X';
     assert_invalid(&bad_magic, "magic");
     let mut bad_version = valid.clone();
-    bad_version[8] = 2;
+    bad_version[8] = 3;
     assert_invalid(&bad_version, "version");
     let mut bad_checksum = valid.clone();
     let last = bad_checksum.len() - 1;
@@ -338,4 +339,491 @@ fn decode_rejects_malformed_images() {
     let mut oversized = valid;
     oversized.resize(MAX_ENCODED_FILESYSTEM_BYTES + 1, 0);
     assert_invalid(&oversized, "oversized");
+}
+
+fn meta_bytes(meta: &NodeMeta) -> Vec<u8> {
+    let mut out = Vec::with_capacity(48);
+    out.extend_from_slice(&meta.mode.to_le_bytes());
+    out.extend_from_slice(&meta.uid.to_le_bytes());
+    out.extend_from_slice(&meta.gid.to_le_bytes());
+    for ts in [meta.atime, meta.mtime, meta.ctime] {
+        out.extend_from_slice(&ts.sec.to_le_bytes());
+        out.extend_from_slice(&ts.nsec.to_le_bytes());
+    }
+    out
+}
+
+fn push_u32(out: &mut Vec<u8>, value: usize) {
+    out.extend_from_slice(&(value as u32).to_le_bytes());
+}
+
+fn push_path(out: &mut Vec<u8>, path: &[u8]) {
+    push_u32(out, path.len());
+    out.extend_from_slice(path);
+}
+
+type WireGroup = (NodeMeta, Vec<Vec<u8>>, Vec<u8>);
+
+fn v2_payload(
+    root: &NodeMeta,
+    dirs: &[(Vec<u8>, NodeMeta)],
+    files: &[WireGroup],
+    links: &[WireGroup],
+) -> Vec<u8> {
+    let mut out = meta_bytes(root);
+    push_u32(&mut out, dirs.len());
+    for (path, meta) in dirs {
+        push_path(&mut out, path);
+        out.extend_from_slice(&meta_bytes(meta));
+    }
+    push_u32(&mut out, files.len());
+    for (meta, paths, data) in files {
+        out.extend_from_slice(&meta_bytes(meta));
+        push_u32(&mut out, paths.len());
+        for path in paths {
+            push_path(&mut out, path);
+        }
+        push_u32(&mut out, data.len());
+        out.extend_from_slice(data);
+    }
+    push_u32(&mut out, links.len());
+    for (meta, paths, target) in links {
+        out.extend_from_slice(&meta_bytes(meta));
+        push_u32(&mut out, paths.len());
+        for path in paths {
+            push_path(&mut out, path);
+        }
+        push_u32(&mut out, target.len());
+        out.extend_from_slice(target);
+    }
+    out
+}
+
+fn v2_blob(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"DINOEFS\0");
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&fnv1a64(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn v2_metadata_hardlinks_roundtrip_and_v1_compat() {
+    let ts = |sec, nsec| Timestamp { sec, nsec };
+    let root_meta =
+        NodeMeta::new(0o750, 1, 2, ts(10, 1)).with_times(ts(11, 2), ts(12, 3), ts(13, 4));
+    let dir_meta = NodeMeta::new(0o700, 3, 4, ts(20, 5));
+    let file_meta =
+        NodeMeta::new(0o640, 5, 6, ts(30, 7)).with_times(ts(31, 8), ts(32, 9), ts(33, 10));
+    let sym_meta = NodeMeta::new(0o777, 7, 8, ts(40, 11));
+
+    let mut image = FilesystemImage::new();
+    image.add_dir("/etc").unwrap();
+    image
+        .add_file_with_meta("/etc/a", b"shared", file_meta)
+        .unwrap();
+    image.add_hard_link("/etc/a", "/etc/b").unwrap();
+    for n in 2..=7 {
+        image
+            .add_hard_link("/etc/a", &format!("/etc/a{n}"))
+            .unwrap();
+    }
+    image
+        .add_symlink_with_meta("/etc/l", "a", sym_meta)
+        .unwrap();
+    image.add_hard_link("/etc/l", "/etc/l2").unwrap();
+    // Set directory metadata after adding children (mutations update parent
+    // mtime/ctime, matching filesystem behavior).
+    image.add_dir_with_meta("/etc", dir_meta).unwrap();
+    image.add_dir_with_meta("/", root_meta).unwrap();
+
+    assert_eq!(image.metadata("/"), Some(root_meta));
+    assert_eq!(image.metadata("/etc"), Some(dir_meta));
+    assert_eq!(image.metadata("/etc/a"), Some(file_meta));
+    assert_eq!(image.metadata("/etc/b"), Some(file_meta));
+    assert_eq!(image.metadata("/etc/a7"), Some(file_meta));
+    assert_eq!(image.read_file("/etc/a7"), Some(b"shared".to_vec()));
+    assert_eq!(image.metadata("/etc/l"), Some(file_meta));
+    assert_eq!(image.symlink_metadata("/etc/l"), Some(sym_meta));
+    assert_eq!(image.symlink_metadata("/etc/l2"), Some(sym_meta));
+    assert_eq!(image.metadata("/tmp"), Some(NodeMeta::dir_default()));
+    assert_eq!(image.read_file("/etc/b"), Some(b"shared".to_vec()));
+    assert_eq!(image.read_file("/etc/l2"), Some(b"shared".to_vec()));
+    assert_eq!(image.total_bytes(), 6);
+    // /tmp, /etc, 8 file links (a,b,a2..a7), 2 symlink links (l,l2)
+    assert_eq!(image.entry_count(), 12);
+    image.validate(&Limits::default()).unwrap();
+
+    let encoded = image.encode().unwrap();
+    assert_eq!(encoded[8..10], 2u16.to_le_bytes());
+    let decoded = FilesystemImage::decode(&encoded).unwrap();
+    assert_eq!(decoded, image);
+    assert_eq!(decoded.encode().unwrap(), encoded);
+    assert_eq!(decoded.metadata("/"), Some(root_meta));
+    assert_eq!(decoded.metadata("/etc/a"), Some(file_meta));
+    assert_eq!(decoded.symlink_metadata("/etc/l2"), Some(sym_meta));
+    assert_eq!(decoded.read_file("/etc/l2"), Some(b"shared".to_vec()));
+    decoded.validate(&Limits::default()).unwrap();
+
+    // Insertion order does not affect canonical bytes.
+    let mut other = FilesystemImage::new();
+    other.add_dir("/etc").unwrap();
+    other
+        .add_symlink_with_meta("/etc/l", "a", sym_meta)
+        .unwrap();
+    other.add_hard_link("/etc/l", "/etc/l2").unwrap();
+    other
+        .add_file_with_meta("/etc/a", b"shared", file_meta)
+        .unwrap();
+    for name in [
+        "/etc/b", "/etc/a2", "/etc/a3", "/etc/a4", "/etc/a5", "/etc/a6", "/etc/a7",
+    ] {
+        other.add_hard_link("/etc/a", name).unwrap();
+    }
+    other.add_dir_with_meta("/etc", dir_meta).unwrap();
+    other.add_dir_with_meta("/", root_meta).unwrap();
+    assert_eq!(other.encode().unwrap(), encoded);
+
+    // API-level metadata validation.
+    let bad_mode = NodeMeta::new(0o10000, 0, 0, ts(0, 0));
+    let bad_nsec = NodeMeta::new(0o644, 0, 0, ts(0, 1_000_000_000));
+    assert!(matches!(
+        image.add_file_with_meta("/bad", b"x", bad_mode),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_dir_with_meta("/bad", bad_nsec),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_symlink_with_meta("/bad", "a", bad_mode),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_hard_link("/etc", "/bad"),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_hard_link("/etc/a", "/etc/b"),
+        Err(Error::Filesystem(_))
+    ));
+
+    // Legacy v1 images decode with default metadata and re-encode as v2.
+    let v1 = wire_blob(&wire_payload(
+        &[b"/etc", b"/tmp"],
+        &[(&b"/etc/motd"[..], &b"hi"[..])],
+        &[(&b"/etc/l"[..], &b"motd"[..])],
+    ));
+    let from_v1 = FilesystemImage::decode(&v1).unwrap();
+    assert_eq!(from_v1.read_file("/etc/l"), Some(b"hi".to_vec()));
+    assert_eq!(
+        from_v1.metadata("/etc/motd"),
+        Some(NodeMeta::file_default())
+    );
+    assert_eq!(from_v1.metadata("/etc"), Some(NodeMeta::dir_default()));
+    assert_eq!(
+        from_v1.symlink_metadata("/etc/l"),
+        Some(NodeMeta::symlink_default())
+    );
+    assert_eq!(from_v1.metadata("/"), Some(NodeMeta::dir_default()));
+    let reencoded = from_v1.encode().unwrap();
+    assert_eq!(reencoded[8..10], 2u16.to_le_bytes());
+    assert_eq!(FilesystemImage::decode(&reencoded).unwrap(), from_v1);
+
+    // Replacing one hard-link name detaches a fresh inode while the sibling
+    // keeps its exact metadata (including ctime).
+    let mut replace = FilesystemImage::new();
+    replace.add_file_with_meta("/a", b"old", file_meta).unwrap();
+    replace.add_hard_link("/a", "/b").unwrap();
+    replace
+        .add_file_with_meta("/a", b"new", NodeMeta::file_default())
+        .unwrap();
+    assert_eq!(replace.symlink_metadata("/b"), Some(file_meta));
+    assert_eq!(replace.read_file("/b"), Some(b"old".to_vec()));
+    assert_eq!(replace.read_file("/a"), Some(b"new".to_vec()));
+    assert_ne!(replace.symlink_metadata("/a"), Some(file_meta));
+    replace.validate(&Limits::default()).unwrap();
+}
+
+#[test]
+fn decode_rejects_malformed_v2_images() {
+    let root = NodeMeta::dir_default();
+    let file = NodeMeta::file_default();
+    let link = NodeMeta::symlink_default();
+    let valid_payload = v2_payload(
+        &root,
+        &[(b"/d".to_vec(), NodeMeta::dir_default())],
+        &[(
+            file,
+            vec![b"/d/a".to_vec(), b"/d/b".to_vec()],
+            b"x".to_vec(),
+        )],
+        &[(link, vec![b"/d/l".to_vec()], b"a".to_vec())],
+    );
+    let valid = v2_blob(&valid_payload);
+    let image = FilesystemImage::decode(&valid).unwrap();
+    assert_eq!(image.read_file("/d/b"), Some(b"x".to_vec()));
+    assert_eq!(image.read_file("/d/l"), Some(b"x".to_vec()));
+
+    let assert_invalid = |bytes: &[u8], label: &str| {
+        let err = FilesystemImage::decode(bytes).unwrap_err();
+        assert!(
+            matches!(err, Error::FilesystemImage(_)),
+            "{label}: unexpected error {err:?}"
+        );
+    };
+
+    let mut bad_version = valid.clone();
+    bad_version[8] = 3;
+    assert_invalid(&bad_version, "version");
+    let mut bad_checksum = valid.clone();
+    let last = bad_checksum.len() - 1;
+    bad_checksum[last] ^= 0xff;
+    assert_invalid(&bad_checksum, "checksum");
+    let mut trailing = valid.clone();
+    trailing.push(0);
+    assert_invalid(&trailing, "trailing");
+    let truncated = &valid_payload[..valid_payload.len() - 1];
+    assert_invalid(&v2_blob(truncated), "truncated");
+
+    // Invalid metadata (mode bits and nanoseconds).
+    let mut bad_root = root;
+    bad_root.mode = 0o10000;
+    assert_invalid(&v2_blob(&v2_payload(&bad_root, &[], &[], &[])), "root mode");
+    let mut bad_nsec = file;
+    bad_nsec.mtime.nsec = 1_000_000_000;
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(bad_nsec, vec![b"/a".to_vec()], b"x".to_vec())],
+            &[],
+        )),
+        "file nsec",
+    );
+    let mut bad_uid_mode = link;
+    bad_uid_mode.mode = 0o77777;
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[],
+            &[(bad_uid_mode, vec![b"/l".to_vec()], b"a".to_vec())],
+        )),
+        "symlink mode",
+    );
+
+    // Root listed as a directory; duplicate paths across categories/groups.
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[(b"/".to_vec(), NodeMeta::dir_default())],
+            &[],
+            &[],
+        )),
+        "root dir listed",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[(b"/a".to_vec(), NodeMeta::dir_default())],
+            &[(file, vec![b"/a".to_vec()], b"x".to_vec())],
+            &[],
+        )),
+        "dir/file duplicate",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[
+                (file, vec![b"/a".to_vec()], b"x".to_vec()),
+                (file, vec![b"/a".to_vec()], b"y".to_vec()),
+            ],
+            &[],
+        )),
+        "group duplicate",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(file, vec![b"/a".to_vec(), b"/a".to_vec()], b"x".to_vec())],
+            &[],
+        )),
+        "intra-group duplicate",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(file, vec![b"/a".to_vec()], b"x".to_vec())],
+            &[(link, vec![b"/a".to_vec()], b"a".to_vec())],
+        )),
+        "file/symlink duplicate",
+    );
+
+    // Missing / non-directory parents.
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(file, vec![b"/missing/a".to_vec()], b"x".to_vec())],
+            &[],
+        )),
+        "missing parent",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[
+                (file, vec![b"/a".to_vec()], b"x".to_vec()),
+                (file, vec![b"/a/b".to_vec()], b"y".to_vec()),
+            ],
+            &[],
+        )),
+        "non-dir parent",
+    );
+
+    // Empty group paths; empty/oversized symlink target.
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(file, vec![], b"x".to_vec())],
+            &[],
+        )),
+        "zero file paths",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[],
+            &[(link, vec![], b"a".to_vec())],
+        )),
+        "zero symlink paths",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[],
+            &[(link, vec![b"/l".to_vec()], b"".to_vec())],
+        )),
+        "empty target",
+    );
+    let long_target = vec![b'a'; 4097];
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[],
+            &[(link, vec![b"/l".to_vec()], long_target)],
+        )),
+        "oversized target",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(file, vec![b"relative".to_vec()], b"x".to_vec())],
+            &[],
+        )),
+        "relative path",
+    );
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(file, vec![b"/\xff".to_vec()], b"x".to_vec())],
+            &[],
+        )),
+        "invalid UTF-8",
+    );
+    // Path length limit in the v2 path reader.
+    let mut long_path = b"/".to_vec();
+    long_path.extend(std::iter::repeat_n(b'a', 4096));
+    assert_invalid(
+        &v2_blob(&v2_payload(
+            &root,
+            &[],
+            &[(file, vec![long_path], b"x".to_vec())],
+            &[],
+        )),
+        "path too long",
+    );
+
+    // Combined structural entry cap across dirs and file paths (rejected while
+    // reading the file group's path count, before path parsing).
+    let mut over_cap = meta_bytes(&root);
+    push_u32(&mut over_cap, 2);
+    for path in [&b"/d1"[..], &b"/d2"[..]] {
+        push_path(&mut over_cap, path);
+        over_cap.extend_from_slice(&meta_bytes(&NodeMeta::dir_default()));
+    }
+    push_u32(&mut over_cap, 1);
+    over_cap.extend_from_slice(&meta_bytes(&file));
+    push_u32(&mut over_cap, 65_535);
+    over_cap.extend(std::iter::repeat_n(0u8, 65_535));
+    assert_invalid(&v2_blob(&over_cap), "combined entry cap");
+}
+
+const META: &[u8] = include_bytes!("../../../guest/fixtures/meta.elf");
+
+#[test]
+fn guest_metadata_hardlinks_and_snapshot_v6_survive_export_restore() {
+    let mut first = Sandbox::builder().program(META).build().unwrap();
+    let result = first.run();
+    assert_eq!(result.status, RunStatus::Exited(0));
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout),
+        "umask=18\n\
+open-ok=1 open mode=100644 nlink=1 uid=1000 gid=1000 size=5 mtime=1700000000\n\
+link-ok=1 data=hello read=5\n\
+rename-same-ok=1\n\
+chmod mode=100600 nlink=2 uid=1234 gid=42 size=6 fchmodat2-nofollow=-95\n\
+times=100.111:200.222:1700000005.0\n\
+utime-now=1700000006.0:200.222\n\
+symlink-link-ok=1 lstat-mode=120777\n\
+unlink=1 last=0 gone=-2\n\
+mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0\n"
+    );
+    let exported = first.filesystem_image();
+    assert_eq!(exported.metadata("/tmp/a").unwrap().mode, 0o644);
+    assert_eq!(exported.metadata("/tmp/d").unwrap().mode, 0o755);
+    assert_eq!(exported.symlink_metadata("/tmp/s").unwrap().mode, 0o777);
+    assert_eq!(exported.symlink_metadata("/tmp/s2").unwrap().mode, 0o777);
+    assert_eq!(exported.read_file("/tmp/t"), Some(Vec::new()));
+    let encoded = exported.encode().unwrap();
+    assert_eq!(encoded[8..10], 2u16.to_le_bytes());
+    let decoded = FilesystemImage::decode(&encoded).unwrap();
+
+    // The exported/decoded v2 image retains metadata and hardlink groups: the
+    // verify mode checks persisted inodes/nlink/modes through raw syscalls.
+    let mut second = Sandbox::builder()
+        .program(META)
+        .arg("verify")
+        .filesystem_image(decoded)
+        .build()
+        .unwrap();
+    let verified = second.run();
+    assert_eq!(verified.status, RunStatus::Exited(0));
+    assert_eq!(verified.stdout, b"verify-ok=1\n");
+
+    let snapshot = second.snapshot().unwrap();
+    assert_eq!(&snapshot[..8], b"DINOESNP");
+    assert_eq!(snapshot[8..10], 6u16.to_le_bytes());
+    let restored = Sandbox::restore(&snapshot).unwrap();
+    assert_eq!(restored.snapshot().unwrap(), snapshot);
+    assert_eq!(
+        restored.filesystem_image().encode().unwrap(),
+        exported.encode().unwrap()
+    );
+    let mut old = snapshot.clone();
+    old[8] = 5;
+    old[9] = 0;
+    assert!(matches!(Sandbox::restore(&old), Err(Error::Snapshot(_))));
 }

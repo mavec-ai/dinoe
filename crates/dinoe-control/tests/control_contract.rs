@@ -705,3 +705,111 @@ fn store_symlinked_directories_and_sandbox_entries_are_rejected() {
             .is_none()
     );
 }
+
+fn meta_image() -> FilesystemImage {
+    let mut image = FilesystemImage::new();
+    image.add_file("/bin/meta", &fixture("meta")).unwrap();
+    image
+}
+
+fn v1_echo_blob(echo: &[u8]) -> Vec<u8> {
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&4u32.to_le_bytes());
+    payload.extend_from_slice(b"/bin");
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&(b"/bin/echo".len() as u32).to_le_bytes());
+    payload.extend_from_slice(b"/bin/echo");
+    payload.extend_from_slice(&(echo.len() as u32).to_le_bytes());
+    payload.extend_from_slice(echo);
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    let mut blob = Vec::new();
+    blob.extend_from_slice(b"DINOEFS\0");
+    blob.extend_from_slice(&1u16.to_le_bytes());
+    blob.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
+    blob.extend_from_slice(&payload);
+    blob
+}
+
+#[test]
+fn store_persists_metadata_hardlinks_and_loads_v1_images() {
+    let temp = TempDir::new("meta");
+    let store = SandboxStore::new(temp.path.join("store"));
+    store.create("meta", meta_image(), 5).unwrap();
+    let first = store
+        .exec("meta", "/bin/meta", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(first.status, RunStatus::Exited(0));
+    let text = stdout(&first);
+    assert!(
+        text.contains("chmod mode=100600 nlink=2 uid=1234 gid=42 size=6"),
+        "{text}"
+    );
+    assert!(
+        text.contains("times=100.111:200.222:1700000005.0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("symlink-link-ok=1 lstat-mode=120777"),
+        "{text}"
+    );
+    assert!(text.contains("unlink=1 last=0 gone=-2"), "{text}");
+    assert!(
+        text.contains("mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0"),
+        "{text}"
+    );
+
+    let image_path = temp.path.join("store/sandboxes/meta/fs.dinoefs");
+    let raw = fs::read(&image_path).unwrap();
+    assert_eq!(raw[8..10], 2u16.to_le_bytes());
+    let image = FilesystemImage::decode(&raw).unwrap();
+    assert_eq!(image.metadata("/tmp/a").unwrap().mode, 0o644);
+    assert_eq!(image.metadata("/tmp/d").unwrap().mode, 0o755);
+    assert_eq!(image.symlink_metadata("/tmp/s").unwrap().mode, 0o777);
+    assert_eq!(image.read_file("/tmp/t"), Some(Vec::new()));
+
+    let verify_opts = ExecOptions {
+        args: vec!["verify".to_string()],
+        ..ExecOptions::default()
+    };
+    let verified = store.exec("meta", "/bin/meta", &verify_opts).unwrap();
+    assert_eq!(verified.status, RunStatus::Exited(0));
+    assert_eq!(verified.stdout, b"verify-ok=1\n");
+    store.snap("meta", "meta-snap").unwrap();
+    store.fork("meta", "copy", Some("meta-snap")).unwrap();
+    let copy_verified = store.exec("copy", "/bin/meta", &verify_opts).unwrap();
+    assert_eq!(copy_verified.stdout, b"verify-ok=1\n");
+
+    // A legacy v1 store image remains readable; exec re-encodes it as v2.
+    store.create("legacy", simple_image(), 7).unwrap();
+    let legacy_path = temp.path.join("store/sandboxes/legacy/fs.dinoefs");
+    fs::write(&legacy_path, v1_echo_blob(&fixture("echo"))).unwrap();
+    let legacy = store
+        .exec(
+            "legacy",
+            "/bin/echo",
+            &ExecOptions {
+                stdin: b"legacy\n".to_vec(),
+                ..ExecOptions::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(legacy.status, RunStatus::Exited(0));
+    assert_eq!(legacy.stdout, b"echo:legacy\n");
+    let upgraded = fs::read(&legacy_path).unwrap();
+    assert_eq!(upgraded[8..10], 2u16.to_le_bytes());
+    assert_eq!(
+        FilesystemImage::decode(&upgraded)
+            .unwrap()
+            .metadata("/bin/echo"),
+        Some(dinoe_core::NodeMeta::file_default())
+    );
+}

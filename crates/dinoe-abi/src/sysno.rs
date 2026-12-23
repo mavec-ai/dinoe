@@ -32,13 +32,13 @@ pub enum Sysno {
     Chdir = 49,
     /// `fchdir(2)`
     Fchdir = 50,
-    /// `fchmod(2)` (permission bits are not modelled; validates the fd)
+    /// `fchmod(2)` (mode bits are stored as inode metadata; no DAC enforcement)
     Fchmod = 52,
-    /// `fchmodat(2)` (permission bits are not modelled)
+    /// `fchmodat(2)` (legacy 3-argument syscall; mode metadata only)
     Fchmodat = 53,
-    /// `fchownat(2)` (ownership is fixed; validates the path)
+    /// `fchownat(2)` (ownership metadata; no capability enforcement)
     Fchownat = 54,
-    /// `fchown(2)` (ownership is fixed; validates the fd)
+    /// `fchown(2)` (ownership metadata; no capability enforcement)
     Fchown = 55,
     /// `openat(2)`
     Openat = 56,
@@ -62,7 +62,7 @@ pub enum Sysno {
     Newfstatat = 79,
     /// `fstat(2)`
     Fstat = 80,
-    /// `utimensat(2)` (timestamps are not stored; validates the path)
+    /// `utimensat(2)` (stores inode atime/mtime/ctime metadata)
     Utimensat = 88,
     /// `exit(2)`
     Exit = 93,
@@ -158,6 +158,8 @@ pub enum Sysno {
     Sendfile = 71,
     /// `symlinkat(2)`
     Symlinkat = 36,
+    /// `linkat(2)`
+    Linkat = 37,
     /// `renameat(2)`
     Renameat = 38,
     /// `getgroups(2)` (supplementary group list is empty)
@@ -206,6 +208,8 @@ pub enum Sysno {
     Futex = 98,
     /// `epoll_pwait2(2)`
     EpollPwait2 = 441,
+    /// `fchmodat2(2)` (flags-aware mode change)
+    Fchmodat2 = 452,
 }
 
 impl Sysno {
@@ -288,6 +292,7 @@ impl Sysno {
             439 => Some(Self::Faccessat2),
             71 => Some(Self::Sendfile),
             36 => Some(Self::Symlinkat),
+            37 => Some(Self::Linkat),
             38 => Some(Self::Renameat),
             158 => Some(Self::Getgroups),
             159 => Some(Self::Setgroups),
@@ -312,6 +317,7 @@ impl Sysno {
             22 => Some(Self::EpollPwait),
             98 => Some(Self::Futex),
             441 => Some(Self::EpollPwait2),
+            452 => Some(Self::Fchmodat2),
             _ => None,
         }
     }
@@ -400,6 +406,7 @@ impl Sysno {
             Self::Faccessat2 => "faccessat2",
             Self::Sendfile => "sendfile",
             Self::Symlinkat => "symlinkat",
+            Self::Linkat => "linkat",
             Self::Renameat => "renameat",
             Self::Getgroups => "getgroups",
             Self::Setgroups => "setgroups",
@@ -424,6 +431,7 @@ impl Sysno {
             Self::EpollPwait => "epoll_pwait",
             Self::EpollPwait2 => "epoll_pwait2",
             Self::Futex => "futex",
+            Self::Fchmodat2 => "fchmodat2",
         }
     }
 }

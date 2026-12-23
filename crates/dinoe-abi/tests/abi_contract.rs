@@ -54,19 +54,26 @@ fn syscall_numbers_match_linux_asm_generic() {
         (Sysno::Mmap, 222),
         (Sysno::Mprotect, 226),
         (Sysno::Getrandom, 278),
+        (Sysno::Linkat, 37),
+        (Sysno::Fchmodat2, 452),
     ];
     for (sysno, expected) in cases {
         assert_eq!(sysno.as_u64(), expected, "{sysno:?}");
         assert_eq!(Sysno::from_u64(expected), Some(sysno), "{expected}");
     }
     assert_eq!(Sysno::from_u64(0), None);
-    assert_eq!(Sysno::from_u64(435), None, "clone3 remains M2b2+");
+    assert_eq!(Sysno::from_u64(435), None, "clone3 remains unimplemented");
     assert_eq!(Sysno::Openat.name(), "openat");
     assert_eq!(Sysno::Clone.name(), "clone");
     assert_eq!(Sysno::Wait4.name(), "wait4");
     assert_eq!(Sysno::Eventfd2.name(), "eventfd2");
     assert_eq!(Sysno::EpollPwait2.name(), "epoll_pwait2");
     assert_eq!(Sysno::Futex.name(), "futex");
+    assert_eq!(Sysno::Linkat.name(), "linkat");
+    assert_eq!(Sysno::Fchmodat2.name(), "fchmodat2");
+    assert_eq!(dinoe_abi::AT_SYMLINK_FOLLOW, 0x400);
+    assert_eq!(dinoe_abi::UTIME_NOW, 0x3fff_ffff);
+    assert_eq!(dinoe_abi::UTIME_OMIT, 0x3fff_fffe);
 }
 
 #[test]

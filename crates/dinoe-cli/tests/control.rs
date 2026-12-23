@@ -71,6 +71,7 @@ fn make_rootfs(temp: &TempDir) -> PathBuf {
     fs::copy(fixture("abi"), root.join("bin/abi")).unwrap();
     fs::copy(fixture("exit_code"), root.join("bin/fail")).unwrap();
     fs::copy(fixture("fault"), root.join("bin/fault")).unwrap();
+    fs::copy(fixture("meta"), root.join("bin/meta")).unwrap();
     fs::write(root.join("etc/motd"), b"cli-motd\n").unwrap();
     #[cfg(unix)]
     std::os::unix::fs::symlink("echo", root.join("bin/echo-link")).unwrap();
@@ -493,4 +494,44 @@ fn mcp_stdio_server_smoke_via_cli() {
             .unwrap(),
         b"echo:mcp-cli\n"
     );
+}
+
+#[test]
+fn control_verbs_preserve_metadata_and_hardlinks() {
+    let temp = TempDir::new("meta");
+    let store = temp.path.join("store");
+    let root = make_rootfs(&temp);
+    let root_str = root.to_str().unwrap();
+
+    let out = dinoe_with_store(&store, &["create", "dev", "--rootfs", root_str]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/meta"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let text = stdout(&out);
+    assert!(
+        text.contains("symlink-link-ok=1 lstat-mode=120777"),
+        "{text}"
+    );
+    assert!(
+        text.contains("mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0"),
+        "{text}"
+    );
+
+    let out = dinoe_with_store(&store, &["exec", "dev", "/bin/meta", "verify"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "verify-ok=1\n");
+
+    let out = dinoe_with_store(&store, &["snap", "dev", "meta-snap", "--json"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = dinoe_with_store(
+        &store,
+        &["fork", "dev", "copy", "--snapshot", "meta-snap", "--json"],
+    );
+    assert!(out.status.success(), "{}", stderr(&out));
+    let out = dinoe_with_store(&store, &["exec", "copy", "/bin/meta", "verify"]);
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(stdout(&out), "verify-ok=1\n");
+
+    let image = fs::read(store.join("sandboxes/dev/fs.dinoefs")).unwrap();
+    assert_eq!(image[8..10], 2u16.to_le_bytes());
 }

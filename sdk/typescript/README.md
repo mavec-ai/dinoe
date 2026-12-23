@@ -4,18 +4,22 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 2). The e
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M2b2 scope (SDK/engine 0.5.0, WASM ABI v2): AArch64 Linux ELF64 guests (static
+> M3a scope (SDK/engine 0.6.0, WASM ABI v2): AArch64 Linux ELF64 guests (static
 > `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a preloaded `PT_INTERP`, and `#!`
 > scripts), guest processes and threads via `clone`/`fork`/`execve`/`wait4`/`exit`/
 > `exit_group`, blocking pipes, `futex`, `eventfd2`, `epoll_create1`/`epoll_ctl`/
 > `epoll_pwait`/`epoll_pwait2`, `ppoll`, thread-aware POSIX signals with AArch64
 > `rt_sigframe`/`rt_sigreturn`, a deterministic round-robin scheduler with `Deadlock`
 > detection, FP/NEON/LSE execution, preloaded files/dirs/symlinks, file-backed private
-> `mmap`, plus `FilesystemImage` export/preload and a host-side `LocalSandboxStore`
-> (`@mavec/dinoe/control`) for daemonless named sandboxes sharing the CLI store format
-> (create/exec/snap/fork/snapshots/ls/rm). The CLI also ships a dual-era MCP stdio server
-> (`dinoe mcp`). Networking/sockets, OCI images, and guest host-filesystem access are not
-> implemented (see the repository README and design doc §12).
+> `mmap`, inode-based filesystem metadata and hard links (`stat`/`getdents64` real inode
+> numbers and link counts, `chmod`/`chown`/`utimensat`/`linkat`, `openat`/`mkdirat` mode and
+> `umask`; metadata is stored/reported/persisted, DAC enforcement is not included), plus
+> `FilesystemImage` export/preload (v2 format, v1 decode compatible) and a host-side
+> `LocalSandboxStore` (`@mavec/dinoe/control`) for daemonless named sandboxes sharing the
+> CLI store format (create/exec/snap/fork/snapshots/ls/rm). The CLI also ships a dual-era MCP
+> stdio server (`dinoe mcp`). Networking/sockets, OCI images, DAC permission enforcement and
+> guest host-filesystem access are not implemented (see the repository README and design
+> doc §13).
 
 ## Build and test
 
@@ -90,8 +94,10 @@ clock, RNG state and limits. `replaceStdin()` rewinds the branch's input stream.
 
 ### Filesystem images and named sandboxes
 
-`FilesystemImage` (browser-safe) encodes guest files/dirs/symlinks for `sandbox.filesystemImage()`
-and builder preloading:
+`FilesystemImage` (browser-safe) encodes guest files/dirs/symlinks for
+`sandbox.filesystemImage()` and builder preloading. The encoded v2 image carries inode
+metadata and hard-link groups created by guest syscalls (the TypeScript builder API creates
+deterministic default metadata); existing v1 images decode with defaults:
 
 ```ts
 import { FilesystemImage, Sandbox } from "@mavec/dinoe";
@@ -100,7 +106,7 @@ const image = await FilesystemImage.create();
 image.addFile("/etc/motd", "hello\n");
 image.addDir("/var/empty");
 image.addSymlink("/etc/link", "motd");
-const bytes = image.toBytes();          // validated DINOEFS v1 image
+const bytes = image.toBytes();          // validated DINOEFS v2 image
 image.close();
 
 const loaded = await FilesystemImage.fromBytes(bytes);
@@ -180,7 +186,7 @@ and filesystem-image validation; all existing symbols remain.
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §12. Defaults: 64 MiB guest pages
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §13. Defaults: 64 MiB guest pages
 across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
 4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
 buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), and 10,000,000

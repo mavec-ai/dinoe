@@ -52,6 +52,7 @@ async function makeRootfs(temp: string): Promise<string> {
   await copyFile(resolve(fixtures, "persist.elf"), join(root, "bin/persist"));
   await copyFile(resolve(fixtures, "abi.elf"), join(root, "bin/abi"));
   await copyFile(resolve(fixtures, "exit_code.elf"), join(root, "bin/fail"));
+  await copyFile(resolve(fixtures, "meta.elf"), join(root, "bin/meta"));
   await writeFile(join(root, "etc/motd"), "sdk-motd\n");
   await symlink("echo", join(root, "bin/echo-link"));
   return root;
@@ -372,12 +373,32 @@ describe("LocalSandboxStore control plane", () => {
       runResult = await sdk.exec("cli-of-sdk", "/bin/persist");
       expect(outText(runResult)).toBe("count=2\n");
 
+      // Metadata and hardlink syscalls persist through the shared v2 image
+      // format in both CLI and SDK directions.
+      await sdk.create("meta-sdk", { rootfs: root, seed: "5" });
+      let metaOut = await sdk.exec("meta-sdk", "/bin/meta");
+      expect(outText(metaOut)).toContain("symlink-link-ok=1 lstat-mode=120777");
+      metaOut = await sdk.exec("meta-sdk", "/bin/meta", { args: ["verify"] });
+      expect(outText(metaOut)).toBe("verify-ok=1\n");
+      res = run(storeDir, ["exec", "meta-sdk", "/bin/meta", "verify"]);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toBe("verify-ok=1\n");
+      res = run(storeDir, ["create", "meta-cli", "--rootfs", root, "--seed", "5", "--json"]);
+      expect(res.status).toBe(0);
+      res = run(storeDir, ["exec", "meta-cli", "/bin/meta"]);
+      expect(res.status).toBe(0);
+      expect(res.stdout).toContain("symlink-link-ok=1 lstat-mode=120777");
+      metaOut = await sdk.exec("meta-cli", "/bin/meta", { args: ["verify"] });
+      expect(outText(metaOut)).toBe("verify-ok=1\n");
+
       res = run(storeDir, ["ls", "--json"]);
       expect(res.status).toBe(0);
       expect(JSON.parse(res.stdout).map((entry: { name: string }) => entry.name).sort()).toEqual([
         "cli-copy",
         "cli-dev",
         "cli-of-sdk",
+        "meta-cli",
+        "meta-sdk",
         "sdk-copy",
         "sdk-dev",
       ]);

@@ -50,6 +50,7 @@ fn test_image() -> FilesystemImage {
     image.add_file("/bin/persist", &fixture("persist")).unwrap();
     image.add_file("/bin/abi", &fixture("abi")).unwrap();
     image.add_file("/bin/fail", &fixture("exit_code")).unwrap();
+    image.add_file("/bin/meta", &fixture("meta")).unwrap();
     image.add_file("/etc/motd", b"host-motd\n").unwrap();
     image.add_symlink("/bin/echo-link", "echo").unwrap();
     image
@@ -148,7 +149,7 @@ fn legacy_handshake_tools_errors_and_notifications() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
     assert_eq!(init["result"]["serverInfo"]["name"], "dinoe");
-    assert_eq!(init["result"]["serverInfo"]["version"], "0.5.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "0.6.0");
     assert!(init["result"].get("resultType").is_none());
 
     // The previous initialize failed, then succeeded; tools now work.
@@ -318,7 +319,7 @@ fn modern_discover_tools_lifecycle_and_validation() {
     assert_eq!(list["result"]["cacheScope"], "public");
     assert_eq!(
         list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
-        "0.5.0"
+        "0.6.0"
     );
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -820,5 +821,81 @@ fn tool_exec_budgets_and_create_sizes_are_hard_bounded() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[test]
+fn tool_exec_persists_metadata_and_hardlinks() {
+    let (_temp, _store, mut server) = setup();
+    let first = request(
+        &mut server,
+        2,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "dev", "program": "/bin/meta"}
+        })),
+    );
+    let value = tool_result_structured(&first);
+    assert_eq!(value["status"], "exited");
+    assert_eq!(value["exitCode"], 0);
+    let out = String::from_utf8(BASE64.decode(value["stdout"].as_str().unwrap()).unwrap()).unwrap();
+    assert!(out.contains("symlink-link-ok=1 lstat-mode=120777"), "{out}");
+    assert!(
+        out.contains("mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0"),
+        "{out}"
+    );
+
+    let verify = request(
+        &mut server,
+        3,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "dev", "program": "/bin/meta", "args": ["verify"]}
+        })),
+    );
+    let value = tool_result_structured(&verify);
+    assert_eq!(value["status"], "exited");
+    assert_eq!(value["exitCode"], 0);
+    assert_eq!(
+        BASE64.decode(value["stdout"].as_str().unwrap()).unwrap(),
+        b"verify-ok=1\n"
+    );
+
+    let snap = request(
+        &mut server,
+        4,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_snap",
+            "arguments": {"name": "dev", "snapshot": "meta-snap"}
+        })),
+    );
+    let value = tool_result_structured(&snap);
+    assert_eq!(value["snapshots"], json!(["meta-snap"]));
+    let fork = request(
+        &mut server,
+        5,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_fork",
+            "arguments": {"name": "dev", "into": "copy", "snapshot": "meta-snap"}
+        })),
+    );
+    assert_eq!(tool_result_structured(&fork)["name"], "copy");
+    let verify_copy = request(
+        &mut server,
+        6,
+        "tools/call",
+        modern_params(json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "copy", "program": "/bin/meta", "args": ["verify"]}
+        })),
+    );
+    let value = tool_result_structured(&verify_copy);
+    assert_eq!(
+        BASE64.decode(value["stdout"].as_str().unwrap()).unwrap(),
+        b"verify-ok=1\n"
     );
 }

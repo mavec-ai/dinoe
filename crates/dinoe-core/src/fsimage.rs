@@ -1,22 +1,31 @@
-//! Versioned, checksummed guest filesystem images used by the M2b2 control
-//! plane and the WASM ABI.
+//! Versioned, checksummed guest filesystem images used by the control plane
+//! and the WASM ABI.
 //!
-//! The wire format is deliberately small and validated before allocation:
-//! magic `DINOEFS\0` (8 bytes), version `1` (`u16` LE), FNV-1a-64 checksum of
-//! the payload (`u64` LE), then length-prefixed counts and entries:
+//! Version 2 wire format:
 //!
-//! * directories: `u32 count`, then `u32 path_len + UTF-8 path` each
-//! * files: `u32 count`, then `u32 path_len + path + u32 data_len + bytes` each
-//! * symlinks: `u32 count`, then `u32 path_len + path + u32 target_len + target` each
+//! * magic `DINOEFS\0` (8 bytes), version `2` (`u16` LE), FNV-1a-64 checksum
+//!   of the payload (`u64` LE)
+//! * payload: 48-byte root metadata, then:
+//!   * `u32 dir_count`, each `u32 path_len + UTF-8 path + 48-byte metadata`
+//!   * `u32 file_group_count`, each `48-byte metadata + u32 path_count +
+//!     path_count * (u32 path_len + path) + u32 data_len + data`
+//!   * `u32 symlink_group_count`, each `48-byte metadata + u32 path_count +
+//!     path_count * (u32 path_len + path) + u32 target_len + target`
 //!
-//! Paths are canonical absolute guest paths, sorted deterministically, with no
-//! duplicates. The checksum detects corruption only; store data is trusted
-//! local state, not authenticated network input.
+//! A file/symlink group is one inode; multiple paths in a group are hard
+//! links. Paths are canonical absolute guest paths, sorted deterministically:
+//! directories by path, groups by their smallest path, and paths within a
+//! group sorted. Metadata is `mode u32, uid u32, gid u32`, then `(sec i64,
+//! nsec u32)` for atime, mtime and ctime (little-endian, no padding).
+//!
+//! Version 1 images (per-kind lists without metadata or inode groups) are
+//! still decoded with deterministic default metadata and one inode per entry;
+//! new images are always encoded as version 2.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dinoe_kernel::PATH_MAX;
-use dinoe_kernel::vfs::{FileKind, FsError, MemFs};
+use dinoe_kernel::vfs::{FileKind, FsError, InodeId, MemFs, NodeMeta, ROOT_INODE, Timestamp};
 
 use crate::{Error, Limits};
 
@@ -27,10 +36,13 @@ pub const MAX_ENCODED_FILESYSTEM_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_FILESYSTEM_IMAGE_ENTRIES: usize = 65_536;
 
 const MAGIC: &[u8; 8] = b"DINOEFS\0";
-const VERSION: u16 = 1;
+const VERSION_V1: u16 = 1;
+const VERSION: u16 = 2;
 const HEADER_LEN: usize = 8 + 2 + 8;
+const META_LEN: usize = 48;
 
-/// A persistent guest filesystem: files, directories and symlinks.
+/// A persistent guest filesystem: inodes, metadata, hard links, directories
+/// and symlinks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesystemImage {
     pub(crate) fs: MemFs,
@@ -57,22 +69,42 @@ impl FilesystemImage {
         self.fs
     }
 
-    /// Add or replace a regular file, creating parent directories as needed.
+    /// Add or replace a regular file with default metadata, creating parent
+    /// directories as needed.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Filesystem`] for an invalid path or conflicting entry.
     pub fn add_file(&mut self, path: &str, data: &[u8]) -> Result<(), Error> {
+        self.add_file_with_meta(path, data, NodeMeta::file_default())
+    }
+
+    /// Add or replace a regular file with explicit metadata. Replacing an
+    /// existing non-directory detaches its old inode (other hard links keep
+    /// their data and metadata).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for invalid metadata/path or a directory
+    /// conflict.
+    pub fn add_file_with_meta(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        meta: NodeMeta,
+    ) -> Result<(), Error> {
         let path = normalize_guest_path(path)?;
         if path == "/" {
             return Err(Error::Filesystem("cannot add a file at /".to_string()));
         }
+        validate_api_meta(&path, &meta)?;
         self.fs
-            .add_file(&path, data)
+            .add_file_with_meta(&path, data, meta)
             .map_err(|err| fs_error(&path, err))
     }
 
-    /// Create an empty directory (parents are created as needed).
+    /// Create an empty directory (parents are created as needed). Existing
+    /// directories are left untouched.
     ///
     /// # Errors
     ///
@@ -82,12 +114,43 @@ impl FilesystemImage {
         self.fs.add_dir(&path).map_err(|err| fs_error(&path, err))
     }
 
-    /// Add a symbolic link at `path` with `target`.
+    /// Create a directory or update the metadata of an existing directory.
+    /// Parents are created with default directory metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for invalid metadata/path or a
+    /// non-directory conflict.
+    pub fn add_dir_with_meta(&mut self, path: &str, meta: NodeMeta) -> Result<(), Error> {
+        let path = normalize_guest_path(path)?;
+        validate_api_meta(&path, &meta)?;
+        self.fs
+            .add_dir_with_meta(&path, meta)
+            .map_err(|err| fs_error(&path, err))
+    }
+
+    /// Add a symbolic link with default metadata, creating parent directories
+    /// as needed.
     ///
     /// # Errors
     ///
     /// Returns [`Error::Filesystem`] for an invalid path/target or conflict.
     pub fn add_symlink(&mut self, path: &str, target: &str) -> Result<(), Error> {
+        self.add_symlink_with_meta(path, target, NodeMeta::symlink_default())
+    }
+
+    /// Add a symbolic link with explicit metadata.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for invalid metadata/path/target or
+    /// conflict.
+    pub fn add_symlink_with_meta(
+        &mut self,
+        path: &str,
+        target: &str,
+        meta: NodeMeta,
+    ) -> Result<(), Error> {
         let path = normalize_guest_path(path)?;
         if target.is_empty() || target.contains('\0') || target.len() > PATH_MAX {
             return Err(Error::Filesystem(format!(
@@ -97,9 +160,31 @@ impl FilesystemImage {
         if path == "/" {
             return Err(Error::Filesystem("cannot add a symlink at /".to_string()));
         }
+        validate_api_meta(&path, &meta)?;
         self.fs
-            .add_symlink(&path, target)
+            .add_symlink_with_meta(&path, target, meta)
             .map_err(|err| fs_error(&path, err))
+    }
+
+    /// Add a hard link at `new_path` to the non-directory at `existing`,
+    /// creating parent directories as needed. The linked inode keeps its
+    /// metadata and data.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for invalid paths, a missing/directory
+    /// source or an existing destination.
+    pub fn add_hard_link(&mut self, existing: &str, new_path: &str) -> Result<(), Error> {
+        let existing = normalize_guest_path(existing)?;
+        let new_path = normalize_guest_path(new_path)?;
+        if existing == "/" || new_path == "/" {
+            return Err(Error::Filesystem(
+                "cannot hard-link the root directory".to_string(),
+            ));
+        }
+        self.fs
+            .add_hard_link(&existing, &new_path)
+            .map_err(|err| fs_error(&new_path, err))
     }
 
     /// Read a regular file, expanding symlinks and resolving relative paths
@@ -118,7 +203,29 @@ impl FilesystemImage {
         Some(self.fs.read_at(&canonical, 0, len)?.to_vec())
     }
 
-    /// Number of filesystem entries (excluding the root).
+    /// Metadata for `path`, following a final symbolic link (`stat` semantics).
+    #[must_use]
+    pub fn metadata(&self, path: &str) -> Option<NodeMeta> {
+        if path.is_empty() || path.contains('\0') || path.len() > PATH_MAX {
+            return None;
+        }
+        let canonical = self.fs.resolve_path("/", path, true).ok()?;
+        self.fs.metadata(&canonical)
+    }
+
+    /// Metadata for `path` without following a final symbolic link (`lstat`
+    /// semantics).
+    #[must_use]
+    pub fn symlink_metadata(&self, path: &str) -> Option<NodeMeta> {
+        if path.is_empty() || path.contains('\0') || path.len() > PATH_MAX {
+            return None;
+        }
+        let canonical = self.fs.resolve_path("/", path, false).ok()?;
+        self.fs.metadata(&canonical)
+    }
+
+    /// Number of filesystem entries (excluding the root; hard links count per
+    /// directory entry).
     #[must_use]
     pub fn entry_count(&self) -> usize {
         self.fs.entry_count()
@@ -135,8 +242,10 @@ impl FilesystemImage {
     /// # Errors
     ///
     /// Returns [`Error::LimitExceeded`] when entry count, total bytes, or the
-    /// largest file exceeds the corresponding limit.
+    /// largest file exceeds the corresponding limit, or
+    /// [`Error::FilesystemImage`] for an internally inconsistent inode graph.
     pub fn validate(&self, limits: &Limits) -> Result<(), Error> {
+        self.fs.validate().map_err(Error::FilesystemImage)?;
         if self.fs.total_bytes() > limits.max_fs_bytes {
             return Err(Error::LimitExceeded(
                 "preloaded files exceed max_fs_bytes".to_string(),
@@ -155,58 +264,101 @@ impl FilesystemImage {
         Ok(())
     }
 
-    /// Encode the image into the canonical, checksummed wire format.
+    /// Encode the image into the canonical, checksummed version-2 wire format.
     ///
     /// # Errors
     ///
     /// Returns [`Error::FilesystemImage`] if the image exceeds bounds or cannot
     /// be traversed consistently.
     pub fn encode(&self) -> Result<Vec<u8>, Error> {
-        let mut dirs = Vec::new();
-        let mut files = Vec::new();
-        let mut symlinks = Vec::new();
-        self.collect("/", &mut dirs, &mut files, &mut symlinks)?;
-        dirs.sort();
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        symlinks.sort_by(|a, b| a.0.cmp(&b.0));
-        let entry_count = dirs
-            .len()
-            .saturating_add(files.len())
-            .saturating_add(symlinks.len());
+        self.fs.validate().map_err(Error::FilesystemImage)?;
+        let root = self
+            .fs
+            .metadata("/")
+            .ok_or_else(|| Error::FilesystemImage("root inode is missing".to_string()))?;
+        validate_wire_meta(&root)?;
+        let mut dirs: Vec<(String, NodeMeta)> = Vec::new();
+        let mut files: BTreeMap<InodeId, FileGroup> = BTreeMap::new();
+        let mut symlinks: BTreeMap<InodeId, SymlinkGroup> = BTreeMap::new();
+        let mut visited_dirs = BTreeSet::new();
+        visited_dirs.insert(ROOT_INODE);
+        self.collect("/", &mut visited_dirs, &mut dirs, &mut files, &mut symlinks)?;
+
+        dirs.sort_by(|a, b| a.0.cmp(&b.0));
+        let mut file_groups: Vec<FileGroup> = files.into_values().collect();
+        for group in &mut file_groups {
+            group.paths.sort();
+        }
+        file_groups.sort_by(|a, b| a.paths[0].cmp(&b.paths[0]));
+        let mut symlink_groups: Vec<SymlinkGroup> = symlinks.into_values().collect();
+        for group in &mut symlink_groups {
+            group.paths.sort();
+        }
+        symlink_groups.sort_by(|a, b| a.paths[0].cmp(&b.paths[0]));
+
+        let mut entry_count = dirs.len();
+        for group in &file_groups {
+            entry_count = entry_count.saturating_add(group.paths.len());
+        }
+        for group in &symlink_groups {
+            entry_count = entry_count.saturating_add(group.paths.len());
+        }
         if entry_count > MAX_FILESYSTEM_IMAGE_ENTRIES {
             return Err(Error::FilesystemImage(format!(
                 "too many entries ({entry_count})"
             )));
         }
-        let mut payload_len = 12usize;
-        for dir in &dirs {
-            payload_len = checked_len(payload_len, 4 + dir.len())?;
+
+        let mut payload_len = META_LEN + 12usize;
+        for (path, _) in &dirs {
+            payload_len = checked_len(payload_len, 4 + path.len() + META_LEN)?;
         }
-        for (path, data) in &files {
-            payload_len = checked_len(payload_len, 4 + path.len() + 4 + data.len())?;
+        for group in &file_groups {
+            validate_wire_meta(&group.meta)?;
+            let mut size = META_LEN + 4 + 4 + group.data.len();
+            for path in &group.paths {
+                size = checked_len(size, 4 + path.len())?;
+            }
+            payload_len = checked_len(payload_len, size)?;
         }
-        for (path, target) in &symlinks {
-            payload_len = checked_len(payload_len, 4 + path.len() + 4 + target.len())?;
+        for group in &symlink_groups {
+            validate_wire_meta(&group.meta)?;
+            let mut size = META_LEN + 4 + 4 + group.target.len();
+            for path in &group.paths {
+                size = checked_len(size, 4 + path.len())?;
+            }
+            payload_len = checked_len(payload_len, size)?;
         }
         if payload_len.saturating_add(HEADER_LEN) > MAX_ENCODED_FILESYSTEM_BYTES {
             return Err(Error::FilesystemImage(
                 "encoded image exceeds size limit".to_string(),
             ));
         }
+
         let mut payload = Vec::with_capacity(payload_len);
+        write_meta(&mut payload, &root);
         write_count(&mut payload, dirs.len())?;
-        for dir in &dirs {
-            write_str(&mut payload, dir)?;
-        }
-        write_count(&mut payload, files.len())?;
-        for (path, data) in &files {
+        for (path, meta) in &dirs {
             write_str(&mut payload, path)?;
-            write_bytes(&mut payload, data)?;
+            write_meta(&mut payload, meta);
         }
-        write_count(&mut payload, symlinks.len())?;
-        for (path, target) in &symlinks {
-            write_str(&mut payload, path)?;
-            write_str(&mut payload, target)?;
+        write_count(&mut payload, file_groups.len())?;
+        for group in &file_groups {
+            write_meta(&mut payload, &group.meta);
+            write_count(&mut payload, group.paths.len())?;
+            for path in &group.paths {
+                write_str(&mut payload, path)?;
+            }
+            write_bytes(&mut payload, &group.data)?;
+        }
+        write_count(&mut payload, symlink_groups.len())?;
+        for group in &symlink_groups {
+            write_meta(&mut payload, &group.meta);
+            write_count(&mut payload, group.paths.len())?;
+            for path in &group.paths {
+                write_str(&mut payload, path)?;
+            }
+            write_bytes(&mut payload, group.target.as_bytes())?;
         }
         let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
         out.extend_from_slice(MAGIC);
@@ -216,13 +368,14 @@ impl FilesystemImage {
         Ok(out)
     }
 
-    /// Decode and validate an image from [`FilesystemImage::encode`] bytes.
+    /// Decode and validate an image from [`FilesystemImage::encode`] (v2) or
+    /// the legacy v1 format.
     ///
     /// # Errors
     ///
     /// Returns [`Error::FilesystemImage`] for bad magic/version/checksum,
-    /// truncation, oversized claims, invalid UTF-8/paths, duplicates, or entry
-    /// count beyond the structural cap.
+    /// truncation, oversized claims, invalid UTF-8/paths/metadata, duplicates,
+    /// missing parents, or entry count beyond the structural cap.
     pub fn decode(bytes: &[u8]) -> Result<Self, Error> {
         if bytes.len() > MAX_ENCODED_FILESYSTEM_BYTES {
             return Err(Error::FilesystemImage(
@@ -238,9 +391,9 @@ impl FilesystemImage {
             return Err(Error::FilesystemImage("bad image magic".to_string()));
         }
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != VERSION {
+        if version != VERSION_V1 && version != VERSION {
             return Err(Error::FilesystemImage(format!(
-                "unsupported image version {version}, expected {VERSION}"
+                "unsupported image version {version}, expected {VERSION_V1} or {VERSION}"
             )));
         }
         let expected = u64::from_le_bytes(
@@ -253,81 +406,15 @@ impl FilesystemImage {
             return Err(Error::FilesystemImage("checksum mismatch".to_string()));
         }
         let mut reader = Reader::new(payload);
-        let mut total_entries = 0usize;
-        let dir_count = reader.read_count("directories")?;
-        total_entries = add_decoded_count(total_entries, dir_count)?;
-        let mut dirs = Vec::with_capacity(dir_count);
-        for _ in 0..dir_count {
-            dirs.push(reader.read_guest_path()?);
-        }
-        let file_count = reader.read_count("files")?;
-        total_entries = add_decoded_count(total_entries, file_count)?;
-        let mut files = Vec::with_capacity(file_count);
-        for _ in 0..file_count {
-            let path = reader.read_guest_path()?;
-            let data = reader.read_blob()?;
-            files.push((path, data));
-        }
-        let link_count = reader.read_count("symlinks")?;
-        let _ = add_decoded_count(total_entries, link_count)?;
-        let mut symlinks = Vec::with_capacity(link_count);
-        for _ in 0..link_count {
-            let path = reader.read_guest_path()?;
-            let target = reader.read_str("symlink target")?;
-            if target.is_empty() {
-                return Err(Error::FilesystemImage("empty symlink target".to_string()));
-            }
-            symlinks.push((path, target));
-        }
+        let fs = if version == VERSION_V1 {
+            decode_v1(&mut reader)?
+        } else {
+            decode_v2(&mut reader)?
+        };
         if reader.remaining() != 0 {
             return Err(Error::FilesystemImage(
                 "trailing bytes after image payload".to_string(),
             ));
-        }
-
-        let mut seen = BTreeSet::new();
-        let mut fs = MemFs::new();
-        for path in dirs {
-            if path == "/" {
-                return Err(Error::FilesystemImage(
-                    "root directory must not be listed".to_string(),
-                ));
-            }
-            if !seen.insert(path.clone()) {
-                return Err(Error::FilesystemImage(format!(
-                    "duplicate image entry {path}"
-                )));
-            }
-            fs.add_dir(&path)
-                .map_err(|err| image_fs_error(&path, err))?;
-        }
-        for (path, data) in files {
-            if path == "/" {
-                return Err(Error::FilesystemImage(
-                    "file entry cannot be the root".to_string(),
-                ));
-            }
-            if !seen.insert(path.clone()) {
-                return Err(Error::FilesystemImage(format!(
-                    "duplicate image entry {path}"
-                )));
-            }
-            fs.add_file(&path, &data)
-                .map_err(|err| image_fs_error(&path, err))?;
-        }
-        for (path, target) in symlinks {
-            if path == "/" {
-                return Err(Error::FilesystemImage(
-                    "symlink entry cannot be the root".to_string(),
-                ));
-            }
-            if !seen.insert(path.clone()) {
-                return Err(Error::FilesystemImage(format!(
-                    "duplicate image entry {path}"
-                )));
-            }
-            fs.add_symlink(&path, &target)
-                .map_err(|err| image_fs_error(&path, err))?;
         }
         Ok(Self { fs })
     }
@@ -335,15 +422,16 @@ impl FilesystemImage {
     fn collect(
         &self,
         dir: &str,
-        dirs: &mut Vec<String>,
-        files: &mut Vec<(String, Vec<u8>)>,
-        symlinks: &mut Vec<(String, String)>,
+        visited_dirs: &mut BTreeSet<InodeId>,
+        dirs: &mut Vec<(String, NodeMeta)>,
+        files: &mut BTreeMap<InodeId, FileGroup>,
+        symlinks: &mut BTreeMap<InodeId, SymlinkGroup>,
     ) -> Result<(), Error> {
         let entries = self
             .fs
-            .list_dir(dir)
+            .list_dir_with_ino(dir)
             .ok_or_else(|| Error::FilesystemImage(format!("cannot read image directory {dir}")))?;
-        for (name, kind) in entries {
+        for (name, kind, ino) in entries {
             let child = if dir == "/" {
                 format!("/{name}")
             } else {
@@ -354,38 +442,321 @@ impl FilesystemImage {
                     "image path exceeds PATH_MAX: {child}"
                 )));
             }
+            let info = self
+                .fs
+                .node_info(&child)
+                .ok_or_else(|| Error::FilesystemImage(format!("missing inode for {child}")))?;
+            let meta = NodeMeta {
+                mode: info.mode,
+                uid: info.uid,
+                gid: info.gid,
+                atime: info.atime,
+                mtime: info.mtime,
+                ctime: info.ctime,
+            };
+            validate_wire_meta(&meta)?;
             match kind {
                 FileKind::Dir => {
-                    dirs.push(child.clone());
-                    self.collect(&child, dirs, files, symlinks)?;
-                }
-                FileKind::File => {
-                    let len = self
-                        .fs
-                        .file_len(&child)
-                        .ok_or_else(|| Error::FilesystemImage(format!("missing file {child}")))?;
-                    let len = usize::try_from(len)
-                        .map_err(|_| Error::FilesystemImage(format!("file too large: {child}")))?;
-                    let data = self.fs.read_at(&child, 0, len).ok_or_else(|| {
-                        Error::FilesystemImage(format!("cannot read file {child}"))
-                    })?;
-                    files.push((child, data.to_vec()));
-                }
-                FileKind::Symlink => {
-                    let target = self
-                        .fs
-                        .read_link(&child)
-                        .map_err(|err| fs_error(&child, err))?;
-                    if target.is_empty() || target.len() > PATH_MAX || target.contains('\0') {
+                    if !visited_dirs.insert(ino) {
                         return Err(Error::FilesystemImage(format!(
-                            "invalid symlink target for {child}"
+                            "directory inode {ino} is reachable more than once"
                         )));
                     }
-                    symlinks.push((child, target));
+                    dirs.push((child.clone(), meta));
+                    self.collect(&child, visited_dirs, dirs, files, symlinks)?;
+                }
+                FileKind::File => {
+                    if let Some(group) = files.get_mut(&ino) {
+                        group.paths.push(child);
+                    } else {
+                        let len = self.fs.file_len(&child).ok_or_else(|| {
+                            Error::FilesystemImage(format!("missing file {child}"))
+                        })?;
+                        let len = usize::try_from(len).map_err(|_| {
+                            Error::FilesystemImage(format!("file too large: {child}"))
+                        })?;
+                        let data = self
+                            .fs
+                            .read_at(&child, 0, len)
+                            .ok_or_else(|| {
+                                Error::FilesystemImage(format!("cannot read file {child}"))
+                            })?
+                            .to_vec();
+                        files.insert(
+                            ino,
+                            FileGroup {
+                                meta,
+                                paths: vec![child],
+                                data,
+                            },
+                        );
+                    }
+                }
+                FileKind::Symlink => {
+                    if let Some(group) = symlinks.get_mut(&ino) {
+                        group.paths.push(child);
+                    } else {
+                        let target = self
+                            .fs
+                            .read_link(&child)
+                            .map_err(|err| image_fs_error(&child, err))?;
+                        if target.is_empty() || target.len() > PATH_MAX || target.contains('\0') {
+                            return Err(Error::FilesystemImage(format!(
+                                "invalid symlink target for {child}"
+                            )));
+                        }
+                        symlinks.insert(
+                            ino,
+                            SymlinkGroup {
+                                meta,
+                                paths: vec![child],
+                                target,
+                            },
+                        );
+                    }
                 }
             }
         }
         Ok(())
+    }
+}
+
+struct FileGroup {
+    meta: NodeMeta,
+    paths: Vec<String>,
+    data: Vec<u8>,
+}
+
+struct SymlinkGroup {
+    meta: NodeMeta,
+    paths: Vec<String>,
+    target: String,
+}
+
+fn decode_v1(reader: &mut Reader<'_>) -> Result<MemFs, Error> {
+    let mut total_entries = 0usize;
+    let dir_count = reader.read_count("directories")?;
+    total_entries = add_decoded_count(total_entries, dir_count)?;
+    let mut dirs = Vec::with_capacity(dir_count);
+    for _ in 0..dir_count {
+        dirs.push(reader.read_guest_path()?);
+    }
+    let file_count = reader.read_count("files")?;
+    total_entries = add_decoded_count(total_entries, file_count)?;
+    let mut files = Vec::with_capacity(file_count);
+    for _ in 0..file_count {
+        let path = reader.read_guest_path()?;
+        let data = reader.read_blob()?;
+        files.push((path, data));
+    }
+    let link_count = reader.read_count("symlinks")?;
+    let _ = add_decoded_count(total_entries, link_count)?;
+    let mut symlinks = Vec::with_capacity(link_count);
+    for _ in 0..link_count {
+        let path = reader.read_guest_path()?;
+        let target = reader.read_str("symlink target")?;
+        if target.is_empty() {
+            return Err(Error::FilesystemImage("empty symlink target".to_string()));
+        }
+        symlinks.push((path, target));
+    }
+    let mut seen = BTreeSet::new();
+    let mut fs = MemFs::new();
+    for path in dirs {
+        if path == "/" {
+            return Err(Error::FilesystemImage(
+                "root directory must not be listed".to_string(),
+            ));
+        }
+        if !seen.insert(path.clone()) {
+            return Err(Error::FilesystemImage(format!(
+                "duplicate image entry {path}"
+            )));
+        }
+        require_parent_dir(&fs, &path)?;
+        fs.add_dir(&path)
+            .map_err(|err| image_fs_error(&path, err))?;
+    }
+    for (path, data) in files {
+        if path == "/" {
+            return Err(Error::FilesystemImage(
+                "file entry cannot be the root".to_string(),
+            ));
+        }
+        if !seen.insert(path.clone()) {
+            return Err(Error::FilesystemImage(format!(
+                "duplicate image entry {path}"
+            )));
+        }
+        require_parent_dir(&fs, &path)?;
+        fs.add_file(&path, &data)
+            .map_err(|err| image_fs_error(&path, err))?;
+    }
+    for (path, target) in symlinks {
+        if path == "/" {
+            return Err(Error::FilesystemImage(
+                "symlink entry cannot be the root".to_string(),
+            ));
+        }
+        if !seen.insert(path.clone()) {
+            return Err(Error::FilesystemImage(format!(
+                "duplicate image entry {path}"
+            )));
+        }
+        require_parent_dir(&fs, &path)?;
+        fs.add_symlink(&path, &target)
+            .map_err(|err| image_fs_error(&path, err))?;
+    }
+    Ok(fs)
+}
+
+fn decode_v2(reader: &mut Reader<'_>) -> Result<MemFs, Error> {
+    let root_meta = reader.read_meta("root metadata")?;
+    let mut total_entries = 0usize;
+    let dir_count = reader.read_count("directories")?;
+    total_entries = add_decoded_count(total_entries, dir_count)?;
+    let mut dirs = Vec::with_capacity(dir_count);
+    for _ in 0..dir_count {
+        let path = reader.read_guest_path()?;
+        let meta = reader.read_meta("directory metadata")?;
+        dirs.push((path, meta));
+    }
+    let file_group_count = reader.read_count("file groups")?;
+    let mut file_groups = Vec::with_capacity(file_group_count);
+    for _ in 0..file_group_count {
+        let meta = reader.read_meta("file metadata")?;
+        let path_count = reader.read_count("file paths")?;
+        if path_count == 0 {
+            return Err(Error::FilesystemImage(
+                "file group has no paths".to_string(),
+            ));
+        }
+        total_entries = add_decoded_count(total_entries, path_count)?;
+        let mut paths = Vec::with_capacity(path_count);
+        for _ in 0..path_count {
+            paths.push(reader.read_guest_path()?);
+        }
+        let data = reader.read_blob()?;
+        file_groups.push((meta, paths, data));
+    }
+    let symlink_group_count = reader.read_count("symlink groups")?;
+    let mut symlink_groups = Vec::with_capacity(symlink_group_count);
+    for _ in 0..symlink_group_count {
+        let meta = reader.read_meta("symlink metadata")?;
+        let path_count = reader.read_count("symlink paths")?;
+        if path_count == 0 {
+            return Err(Error::FilesystemImage(
+                "symlink group has no paths".to_string(),
+            ));
+        }
+        total_entries = add_decoded_count(total_entries, path_count)?;
+        let mut paths = Vec::with_capacity(path_count);
+        for _ in 0..path_count {
+            paths.push(reader.read_guest_path()?);
+        }
+        let target = reader.read_str("symlink target")?;
+        if target.is_empty() {
+            return Err(Error::FilesystemImage("empty symlink target".to_string()));
+        }
+        symlink_groups.push((meta, paths, target));
+    }
+    let _ = total_entries;
+
+    let mut seen = BTreeSet::new();
+    let mut fs = MemFs::new();
+    // Metadata is applied after the whole tree exists so parent mtime/ctime
+    // updates from adding children cannot overwrite layer attributes.
+    let mut exact_meta: Vec<(String, NodeMeta)> = Vec::new();
+    exact_meta.push(("/".to_string(), root_meta));
+    dirs.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, meta) in dirs {
+        if path == "/" {
+            return Err(Error::FilesystemImage(
+                "root directory must not be listed".to_string(),
+            ));
+        }
+        if !seen.insert(path.clone()) {
+            return Err(Error::FilesystemImage(format!(
+                "duplicate image entry {path}"
+            )));
+        }
+        require_parent_dir(&fs, &path)?;
+        fs.add_dir(&path)
+            .map_err(|err| image_fs_error(&path, err))?;
+        exact_meta.push((path, meta));
+    }
+    for (meta, paths, data) in file_groups {
+        let mut iter = paths.into_iter();
+        let first = iter
+            .next()
+            .ok_or_else(|| Error::FilesystemImage("file group has no paths".to_string()))?;
+        require_file_path(&mut seen, &first)?;
+        require_parent_dir(&fs, &first)?;
+        fs.add_file(&first, &data)
+            .map_err(|err| image_fs_error(&first, err))?;
+        exact_meta.push((first.clone(), meta));
+        for path in iter {
+            require_file_path(&mut seen, &path)?;
+            require_parent_dir(&fs, &path)?;
+            fs.add_hard_link(&first, &path)
+                .map_err(|err| image_fs_error(&path, err))?;
+        }
+    }
+    for (meta, paths, target) in symlink_groups {
+        let mut iter = paths.into_iter();
+        let first = iter
+            .next()
+            .ok_or_else(|| Error::FilesystemImage("symlink group has no paths".to_string()))?;
+        require_file_path(&mut seen, &first)?;
+        require_parent_dir(&fs, &first)?;
+        fs.add_symlink(&first, &target)
+            .map_err(|err| image_fs_error(&first, err))?;
+        exact_meta.push((first.clone(), meta));
+        for path in iter {
+            require_file_path(&mut seen, &path)?;
+            require_parent_dir(&fs, &path)?;
+            fs.add_hard_link(&first, &path)
+                .map_err(|err| image_fs_error(&path, err))?;
+        }
+    }
+    for (path, meta) in exact_meta {
+        fs.set_meta(&path, meta)
+            .map_err(|err| image_fs_error(&path, err))?;
+    }
+    Ok(fs)
+}
+
+fn require_file_path(seen: &mut BTreeSet<String>, path: &str) -> Result<(), Error> {
+    if path == "/" {
+        return Err(Error::FilesystemImage(
+            "inode entry cannot be the root".to_string(),
+        ));
+    }
+    if !seen.insert(path.to_string()) {
+        return Err(Error::FilesystemImage(format!(
+            "duplicate image entry {path}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_parent_dir(fs: &MemFs, path: &str) -> Result<(), Error> {
+    let parent = parent_guest_path(path);
+    match fs.kind_direct(parent) {
+        Some(FileKind::Dir) => Ok(()),
+        Some(_) => Err(Error::FilesystemImage(format!(
+            "parent of {path} is not a directory"
+        ))),
+        None => Err(Error::FilesystemImage(format!(
+            "missing parent directory for {path}"
+        ))),
+    }
+}
+
+fn parent_guest_path(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &path[..idx],
     }
 }
 
@@ -398,6 +769,27 @@ fn normalize_guest_path(path: &str) -> Result<String, Error> {
         return Err(Error::Filesystem(format!("guest path too long: {path:?}")));
     }
     Ok(normalized)
+}
+
+fn validate_api_meta(path: &str, meta: &NodeMeta) -> Result<(), Error> {
+    if meta.is_valid() {
+        Ok(())
+    } else {
+        Err(Error::Filesystem(format!(
+            "invalid metadata for {path} (mode {:#o}, nsec)",
+            meta.mode
+        )))
+    }
+}
+
+fn validate_wire_meta(meta: &NodeMeta) -> Result<(), Error> {
+    if meta.is_valid() {
+        Ok(())
+    } else {
+        Err(Error::FilesystemImage(
+            "invalid metadata (mode or timestamp out of range)".to_string(),
+        ))
+    }
 }
 
 fn fs_error(path: &str, err: FsError) -> Error {
@@ -446,6 +838,20 @@ fn write_bytes(out: &mut Vec<u8>, value: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+fn write_meta(out: &mut Vec<u8>, meta: &NodeMeta) {
+    out.extend_from_slice(&meta.mode.to_le_bytes());
+    out.extend_from_slice(&meta.uid.to_le_bytes());
+    out.extend_from_slice(&meta.gid.to_le_bytes());
+    write_timestamp(out, meta.atime);
+    write_timestamp(out, meta.mtime);
+    write_timestamp(out, meta.ctime);
+}
+
+fn write_timestamp(out: &mut Vec<u8>, ts: Timestamp) {
+    out.extend_from_slice(&ts.sec.to_le_bytes());
+    out.extend_from_slice(&ts.nsec.to_le_bytes());
+}
+
 struct Reader<'a> {
     data: &'a [u8],
     pos: usize,
@@ -478,6 +884,48 @@ impl<'a> Reader<'a> {
         Ok(u32::from_le_bytes(raw.try_into().map_err(|_| {
             Error::FilesystemImage("truncated image".to_string())
         })?))
+    }
+
+    fn read_i64(&mut self) -> Result<i64, Error> {
+        let raw = self.take(8)?;
+        Ok(i64::from_le_bytes(raw.try_into().map_err(|_| {
+            Error::FilesystemImage("truncated image".to_string())
+        })?))
+    }
+
+    fn read_timestamp(&mut self, what: &str) -> Result<Timestamp, Error> {
+        let sec = self.read_i64()?;
+        let nsec = self.read_u32()?;
+        if nsec >= 1_000_000_000 {
+            return Err(Error::FilesystemImage(format!(
+                "{what} has out-of-range nanoseconds"
+            )));
+        }
+        Ok(Timestamp { sec, nsec })
+    }
+
+    fn read_meta(&mut self, what: &str) -> Result<NodeMeta, Error> {
+        let mode = self.read_u32()?;
+        if mode > dinoe_kernel::vfs::MODE_MASK {
+            return Err(Error::FilesystemImage(format!(
+                "{what} has out-of-range mode {mode:#o}"
+            )));
+        }
+        let uid = self.read_u32()?;
+        let gid = self.read_u32()?;
+        let atime = self.read_timestamp(what)?;
+        let mtime = self.read_timestamp(what)?;
+        let ctime = self.read_timestamp(what)?;
+        let meta = NodeMeta {
+            mode,
+            uid,
+            gid,
+            atime,
+            mtime,
+            ctime,
+        };
+        validate_wire_meta(&meta)?;
+        Ok(meta)
     }
 
     fn read_count(&mut self, what: &str) -> Result<usize, Error> {
@@ -527,5 +975,18 @@ impl<'a> Reader<'a> {
             ));
         }
         Ok(self.take(len)?.to_vec())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn meta_shape_is_forty_eight_bytes() {
+        let mut out = Vec::new();
+        write_meta(&mut out, &NodeMeta::file_default());
+        assert_eq!(out.len(), META_LEN);
+        assert_eq!(out.len(), 4 + 4 + 4 + 3 * (8 + 4));
     }
 }

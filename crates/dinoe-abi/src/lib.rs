@@ -22,9 +22,15 @@ pub const UTSNAME_LEN: usize = 65;
 pub const AT_FDCWD: i64 = -100;
 /// `AT_SYMLINK_NOFOLLOW` flag for `newfstatat` / `faccessat` / `readlinkat`.
 pub const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+/// `AT_SYMLINK_FOLLOW` flag for `linkat`.
+pub const AT_SYMLINK_FOLLOW: u64 = 0x400;
 /// `AT_REMOVEDIR` flag for `unlinkat`.
 pub const AT_REMOVEDIR: u64 = 0x200;
 /// `AT_EMPTY_PATH` flag for `*at` syscalls.
 pub const AT_EMPTY_PATH: u64 = 0x1000;
+/// `tv_nsec` sentinel for `utimensat`: set the timestamp to the current time.
+pub const UTIME_NOW: i64 = 0x3fff_ffff;
+/// `tv_nsec` sentinel for `utimensat`: leave the timestamp unchanged.
+pub const UTIME_OMIT: i64 = 0x3fff_fffe;
 /// The most negative errno value the Linux ABI encodes in a return register.
 pub const ERRNO_MAX: i64 = 4095;

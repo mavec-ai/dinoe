@@ -36,6 +36,7 @@ use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{NSIG, UNBLOCKABLE_MASK};
 use dinoe_kernel::process::{SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP};
 use dinoe_kernel::vfs::{FileKind, FsError, MemFs};
+pub use dinoe_kernel::vfs::{NodeMeta, Timestamp};
 use dinoe_kernel::{
     BlockReason, CloneOutcome, ExecRequest, ExitStatus, FdEntry, Kernel, MAX_OPEN_FDS,
     MAX_POLL_FDS, ProcessStatus, SCHED_QUANTUM, SignalDelivery, SyscallOutcome,
@@ -64,7 +65,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 5;
+const SNAPSHOT_VERSION: u16 = 6;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -1299,6 +1300,30 @@ impl Sandbox {
 
 fn validate_machine(state: &MachineState) -> Result<(), Error> {
     let limits = state.kernel.limits();
+    let fs = state.kernel.fs();
+    fs.validate()
+        .map_err(|message| Error::Snapshot(format!("corrupt filesystem: {message}")))?;
+    if fs.total_bytes() > limits.max_fs_bytes {
+        return Err(Error::Snapshot(format!(
+            "filesystem stores {} bytes, limit is {}",
+            fs.total_bytes(),
+            limits.max_fs_bytes
+        )));
+    }
+    if fs.entry_count() > limits.max_files {
+        return Err(Error::Snapshot(format!(
+            "filesystem has {} entries, limit is {}",
+            fs.entry_count(),
+            limits.max_files
+        )));
+    }
+    if fs.max_file_size() > limits.max_file_bytes {
+        return Err(Error::Snapshot(format!(
+            "filesystem file size {} exceeds limit {}",
+            fs.max_file_size(),
+            limits.max_file_bytes
+        )));
+    }
     if state.scheduler.quantum_used > SCHED_QUANTUM {
         return Err(Error::Snapshot(
             "scheduler quantum exceeds SCHED_QUANTUM".to_string(),
@@ -1998,6 +2023,39 @@ mod validation_tests {
         assert_eq!(result.status, RunStatus::StepLimit);
         assert_eq!(sb.state.tasks.len(), 2, "step 20 has parent and child");
         sb.state
+    }
+
+    #[test]
+    fn snapshot_validation_rejects_filesystem_over_limits() {
+        let mut sb = Sandbox::builder()
+            .program(M2A)
+            .program_name("/bin/m2a")
+            .build()
+            .unwrap();
+        let mut image = FilesystemImage::new();
+        image.add_file("/f", b"x").unwrap(); // /tmp + /f = 2 entries
+        let limits = Limits {
+            max_files: 1,
+            ..Limits::default()
+        };
+        sb.state.kernel = Kernel::new(image.into_memfs(), Vec::new(), 0, limits, 7);
+        let err = validate_machine(&sb.state).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("filesystem has 2 entries")),
+            "unexpected error: {err:?}"
+        );
+
+        let envelope = SnapshotEnvelope {
+            step_limit: sb.step_limit,
+            state: sb.state.clone(),
+        };
+        let payload = postcard::to_stdvec(&envelope).unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(SNAPSHOT_MAGIC);
+        blob.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        blob.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
+        blob.extend_from_slice(&payload);
+        assert!(matches!(Sandbox::restore(&blob), Err(Error::Snapshot(_))));
     }
 
     #[test]

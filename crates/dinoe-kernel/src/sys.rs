@@ -17,13 +17,14 @@ use dinoe_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_REALTIME, NANOS_PER_SEC, REALTIME_EPOCH_NS,
 };
 use dinoe_abi::{
-    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_NOFOLLOW, PAGE_SIZE_U64, UTSNAME_LEN,
+    AT_EMPTY_PATH, AT_FDCWD, AT_REMOVEDIR, AT_SYMLINK_FOLLOW, AT_SYMLINK_NOFOLLOW, PAGE_SIZE_U64,
+    UTIME_NOW, UTIME_OMIT, UTSNAME_LEN,
 };
 use dinoe_cpu::CpuState;
 use dinoe_mem::{GuestMemory, MemError, Prot};
 
 use crate::process::{BlockReason, SIGPIPE};
-use crate::vfs::{FileKind, FsError, NodeInfo};
+use crate::vfs::{FileKind, FsError, MODE_MASK, NodeInfo, NodeMeta, Timestamp};
 use crate::{
     Access, FdEntry, GUEST_GID, GUEST_UID, Kernel, MAX_IO_CHUNK, MAX_IOVECS, MAX_OPEN_FDS,
     MAX_RANDOM_CHUNK, MMAP_BASE, MMAP_TOP, OpenDir, OpenFile, PATH_MAX, SyscallReply,
@@ -36,6 +37,7 @@ const S_IFREG: u32 = 0o100000;
 const S_IFLNK: u32 = 0o120000;
 const AT_EACCESS: u64 = 0x200;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
+const DIR_MODE_MASK: u32 = 0o1777;
 const RLIM_INFINITY: u64 = u64::MAX;
 
 enum IoOutcome {
@@ -103,6 +105,7 @@ impl Kernel {
             Sysno::Ioctl => self.sys_ioctl(args),
             Sysno::Sendfile => self.sys_sendfile(args, mem),
             Sysno::Symlinkat => self.sys_symlinkat(args, mem),
+            Sysno::Linkat => self.sys_linkat(args, mem),
             Sysno::Renameat => self.sys_renameat(args, mem, None),
             Sysno::Renameat2 => self.sys_renameat(args, mem, Some(args[4])),
             Sysno::Getgroups | Sysno::Setgroups => self.sys_groups(args, mem),
@@ -114,7 +117,8 @@ impl Kernel {
             Sysno::Chdir => self.sys_chdir(args, mem),
             Sysno::Fchdir => self.sys_fchdir(args),
             Sysno::Fchmod => self.sys_fchmod(args),
-            Sysno::Fchmodat => self.sys_fchmodat(args, mem),
+            Sysno::Fchmodat => self.sys_fchmodat(args, mem, false),
+            Sysno::Fchmodat2 => self.sys_fchmodat(args, mem, true),
             Sysno::Fchownat => self.sys_fchownat(args, mem),
             Sysno::Fchown => self.sys_fchown(args),
             Sysno::Openat => self.sys_openat(args, mem),
@@ -241,6 +245,39 @@ impl Kernel {
             | FdEntry::EventFd { .. }
             | FdEntry::Epoll { .. } => Err(Errno::NotDir),
         }
+    }
+
+    fn now_timestamp(&self) -> Result<Timestamp, Errno> {
+        let ns = self.clock_value(CLOCK_REALTIME)?;
+        Ok(Timestamp::from_unix_ns(ns))
+    }
+
+    /// Canonical path backing a regular-file or directory descriptor. Returns
+    /// `None` for descriptors without filesystem inode metadata (stdio, pipes,
+    /// eventfds, epoll instances).
+    fn fd_target_path(&self, fd: u32) -> Result<Option<String>, Errno> {
+        match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
+            FdEntry::File(file) => Ok(Some(file.path.clone())),
+            FdEntry::Dir(dir) => Ok(Some(dir.path.clone())),
+            FdEntry::Stdin
+            | FdEntry::Stdout
+            | FdEntry::Stderr
+            | FdEntry::PipeRead { .. }
+            | FdEntry::PipeWrite { .. }
+            | FdEntry::EventFd { .. }
+            | FdEntry::Epoll { .. } => Ok(None),
+        }
+    }
+
+    /// Resolve a `dirfd` operand for `AT_EMPTY_PATH`/futimens-style calls:
+    /// `AT_FDCWD` means the process cwd, otherwise the descriptor must reference
+    /// a regular file or directory.
+    fn fd_or_cwd_path(&self, dirfd: i32) -> Result<Option<String>, Errno> {
+        if i64::from(dirfd) == AT_FDCWD {
+            return Ok(Some(self.active_process().cwd.clone()));
+        }
+        let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
+        self.fd_target_path(fd)
     }
 
     pub(crate) fn alloc_fd_from(&self, start: u32) -> Result<u32, Errno> {
@@ -502,6 +539,9 @@ impl Kernel {
         };
         let follow = flags & O_NOFOLLOW == 0;
         let path = self.resolve_at(dirfd, &raw_path, follow)?;
+        let now = self.now_timestamp()?;
+        let umask = self.active_process().umask & 0o777;
+        let create_mode = ((args[3] as u32) & MODE_MASK) & !umask;
         let info = self.fs.node_info(&path);
         match info {
             Some(NodeInfo {
@@ -538,7 +578,7 @@ impl Kernel {
                     if !access.can_write() {
                         return Err(Errno::Acces);
                     }
-                    self.fs.truncate(&path).map_err(fs_errno)?;
+                    self.fs.truncate_at(&path, now).map_err(fs_errno)?;
                 }
                 let fd = self.open_file(path, access, flags & O_APPEND != 0)?;
                 if flags & O_CLOEXEC != 0 {
@@ -561,7 +601,8 @@ impl Kernel {
                 if self.fs.entry_count() >= self.limits.max_files {
                     return Err(Errno::NoSpc);
                 }
-                self.fs.create_file(&path).map_err(fs_errno)?;
+                let meta = NodeMeta::new(create_mode, GUEST_UID as u32, GUEST_GID as u32, now);
+                self.fs.create_file_at(&path, meta, now).map_err(fs_errno)?;
                 let fd = self.open_file(path, access, flags & O_APPEND != 0)?;
                 if flags & O_CLOEXEC != 0 {
                     self.active_process_mut().cloexec.insert(fd as u32);
@@ -609,7 +650,12 @@ impl Kernel {
         if self.fs.entry_count() >= self.limits.max_files {
             return Err(Errno::NoSpc);
         }
-        match self.fs.create_dir(&path) {
+        let now = self.now_timestamp()?;
+        let raw_mode = (args[2] as u32) & MODE_MASK;
+        let umask = self.active_process().umask & 0o777;
+        let mode = (raw_mode & DIR_MODE_MASK) & !umask;
+        let meta = NodeMeta::new(mode, GUEST_UID as u32, GUEST_GID as u32, now);
+        match self.fs.create_dir_at(&path, meta, now) {
             Ok(()) => Ok(0),
             Err(FsError::Exists) => Err(Errno::Exists),
             Err(err) => Err(fs_errno(err)),
@@ -635,10 +681,11 @@ impl Kernel {
                 Errno::IsDir
             });
         }
+        let now = self.now_timestamp()?;
         if flags & AT_REMOVEDIR != 0 {
-            self.fs.remove_dir(&path).map_err(fs_errno)?;
+            self.fs.remove_dir_at(&path, now).map_err(fs_errno)?;
         } else {
-            self.fs.unlink_file(&path).map_err(fs_errno)?;
+            self.fs.unlink_file_at(&path, now).map_err(fs_errno)?;
         }
         Ok(0)
     }
@@ -665,12 +712,14 @@ impl Kernel {
             | FdEntry::EventFd { .. }
             | FdEntry::Epoll { .. } => return Err(Errno::Inval),
         };
+        let now = self.now_timestamp()?;
         self.fs
-            .set_len(
+            .set_len_at(
                 &path,
                 length as u64,
                 self.limits.max_file_bytes,
                 self.limits.max_fs_bytes,
+                now,
             )
             .map_err(fs_errno)?;
         Ok(0)
@@ -740,49 +789,89 @@ impl Kernel {
 
     fn sys_fchmod(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        if !self.active_process().fds.contains_key(&fd) {
-            return Err(Errno::BadF);
-        }
-        // Permission bits are synthesised (files 0644, dirs 0755) and not
-        // stored per entry; accept the call so chmod-style setup scripts work.
+        let Some(path) = self.fd_target_path(fd)? else {
+            return Ok(0);
+        };
+        let now = self.now_timestamp()?;
+        self.fs
+            .set_mode(&path, (args[1] as u32) & MODE_MASK, now)
+            .map_err(fs_errno)?;
         Ok(0)
     }
 
-    fn sys_fchmodat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+    fn sys_fchmodat(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+        with_flags: bool,
+    ) -> Result<u64, Errno> {
         let dirfd = args[0] as u32 as i32;
-        let raw = read_path(mem, args[1])?;
-        let path = self.resolve_at(dirfd, &raw, true)?;
-        if self.fs.node_info(&path).is_some() {
-            Ok(0)
-        } else {
-            Err(Errno::NoEnt)
+        let flags = if with_flags { args[3] } else { 0 };
+        if with_flags && flags & !(AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH) != 0 {
+            return Err(Errno::Inval);
         }
+        let raw = read_path(mem, args[1])?;
+        let nofollow = with_flags && flags & AT_SYMLINK_NOFOLLOW != 0;
+        let path = if raw.is_empty() {
+            if with_flags && flags & AT_EMPTY_PATH != 0 {
+                let Some(path) = self.fd_or_cwd_path(dirfd)? else {
+                    return Ok(0);
+                };
+                path
+            } else {
+                return Err(Errno::NoEnt);
+            }
+        } else {
+            let path = self.resolve_at(dirfd, &raw, !nofollow)?;
+            if nofollow && matches!(self.fs.kind_direct(&path), Some(FileKind::Symlink)) {
+                // Linux filesystems do not support changing symlink modes.
+                return Err(Errno::NotSup);
+            }
+            path
+        };
+        let now = self.now_timestamp()?;
+        self.fs
+            .set_mode(&path, (args[2] as u32) & MODE_MASK, now)
+            .map_err(fs_errno)?;
+        Ok(0)
     }
 
     fn sys_fchownat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let dirfd = args[0] as u32 as i32;
-        let raw = read_path(mem, args[1])?;
         let flags = args[4];
         let allowed = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
         if flags & !allowed != 0 {
             return Err(Errno::Inval);
         }
-        if raw.is_empty() {
-            return Err(Errno::NoEnt);
-        }
-        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-        if self.fs.node_info(&path).is_some() {
-            Ok(0)
+        let raw = read_path(mem, args[1])?;
+        let path = if raw.is_empty() {
+            if flags & AT_EMPTY_PATH != 0 {
+                let Some(path) = self.fd_or_cwd_path(dirfd)? else {
+                    return Ok(0);
+                };
+                path
+            } else {
+                return Err(Errno::NoEnt);
+            }
         } else {
-            Err(Errno::NoEnt)
-        }
+            self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?
+        };
+        let uid = owner_from_arg(args[2]);
+        let gid = owner_from_arg(args[3]);
+        let now = self.now_timestamp()?;
+        self.fs.set_owner(&path, uid, gid, now).map_err(fs_errno)?;
+        Ok(0)
     }
 
     fn sys_fchown(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        if !self.active_process().fds.contains_key(&fd) {
-            return Err(Errno::BadF);
-        }
+        let Some(path) = self.fd_target_path(fd)? else {
+            return Ok(0);
+        };
+        let uid = owner_from_arg(args[1]);
+        let gid = owner_from_arg(args[2]);
+        let now = self.now_timestamp()?;
+        self.fs.set_owner(&path, uid, gid, now).map_err(fs_errno)?;
         Ok(0)
     }
 
@@ -997,14 +1086,16 @@ impl Kernel {
                 } else {
                     offset
                 };
+                let now = self.now_timestamp()?;
                 let written = self
                     .fs
-                    .write_at(
+                    .write_at_time(
                         &path,
                         write_offset,
                         &data,
                         self.limits.max_file_bytes,
                         self.limits.max_fs_bytes,
+                        now,
                     )
                     .map_err(fs_errno)?;
                 if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&fd) {
@@ -1237,23 +1328,23 @@ impl Kernel {
             }
         };
         let limit = args[2].min(MAX_IO_CHUNK as u64) as usize;
-        let children = self.fs.list_dir(&path).ok_or(Errno::NoEnt)?;
+        let dir_info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let parent_ino = self
+            .fs
+            .node_info(parent_of(&path))
+            .map_or(dir_info.ino, |info| info.ino);
+        let children = self.fs.list_dir_with_ino(&path).ok_or(Errno::NoEnt)?;
         // Virtual entries first, then sorted children.
         let total_entries = 2usize.saturating_add(children.len());
         let mut out: Vec<u8> = Vec::new();
         while (pos as usize) < total_entries {
             let idx = pos as usize;
             let (name, kind, ino) = match idx {
-                0 => (".".to_string(), FileKind::Dir, path_ino(&path)),
-                1 => ("..".to_string(), FileKind::Dir, path_ino(parent_of(&path))),
+                0 => (".".to_string(), FileKind::Dir, dir_info.ino),
+                1 => ("..".to_string(), FileKind::Dir, parent_ino),
                 n => {
-                    let (name, kind) = &children[n - 2];
-                    let full = if path == "/" {
-                        format!("/{name}")
-                    } else {
-                        format!("{path}/{name}")
-                    };
-                    (name.clone(), *kind, path_ino(&full))
+                    let (name, kind, ino) = &children[n - 2];
+                    (name.clone(), *kind, *ino)
                 }
             };
             let name_bytes = name.as_bytes();
@@ -1363,14 +1454,16 @@ impl Kernel {
                 } else {
                     offset
                 };
+                let now = self.now_timestamp()?;
                 let n = self
                     .fs
-                    .write_at(
+                    .write_at_time(
                         &path,
                         write_offset,
                         &data,
                         self.limits.max_file_bytes,
                         self.limits.max_fs_bytes,
+                        now,
                     )
                     .map_err(fs_errno)?;
                 if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&out_fd) {
@@ -1424,7 +1517,59 @@ impl Kernel {
         if self.fs.entry_count() >= self.limits.max_files {
             return Err(Errno::NoSpc);
         }
-        self.fs.create_symlink(&path, &target).map_err(fs_errno)?;
+        let now = self.now_timestamp()?;
+        let meta = NodeMeta::new(
+            crate::vfs::DEFAULT_SYMLINK_MODE,
+            GUEST_UID as u32,
+            GUEST_GID as u32,
+            now,
+        );
+        self.fs
+            .create_symlink_at(&path, &target, meta, now)
+            .map_err(fs_errno)?;
+        Ok(0)
+    }
+
+    fn sys_linkat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let olddirfd = args[0] as u32 as i32;
+        let old_raw = read_path(mem, args[1])?;
+        let newdirfd = args[2] as u32 as i32;
+        let new_raw = read_path(mem, args[3])?;
+        let flags = args[4];
+        let allowed = AT_SYMLINK_FOLLOW | AT_EMPTY_PATH;
+        if flags & !allowed != 0 {
+            return Err(Errno::Inval);
+        }
+        let old_path = if old_raw.is_empty() {
+            if flags & AT_EMPTY_PATH == 0 {
+                return Err(Errno::NoEnt);
+            }
+            let Some(path) = self.fd_or_cwd_path(olddirfd)? else {
+                return Err(Errno::NoEnt);
+            };
+            path
+        } else {
+            let follow = flags & AT_SYMLINK_FOLLOW != 0;
+            self.resolve_at(olddirfd, &old_raw, follow)?
+        };
+        if new_raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let new_path = self.resolve_at(newdirfd, &new_raw, false)?;
+        let info = self.fs.node_info(&old_path).ok_or(Errno::NoEnt)?;
+        // Linux's filename_create(new) runs before may_linkat(old): an existing
+        // destination is EEXIST even when the source is a directory.
+        if self.fs.node_info(&new_path).is_some() {
+            return Err(Errno::Exists);
+        }
+        if matches!(info.kind, FileKind::Dir) {
+            return Err(Errno::Perm);
+        }
+        if self.fs.entry_count() >= self.limits.max_files {
+            return Err(Errno::NoSpc);
+        }
+        let now = self.now_timestamp()?;
+        self.fs.link(&old_path, &new_path, now).map_err(fs_errno)?;
         Ok(0)
     }
 
@@ -1447,8 +1592,9 @@ impl Kernel {
         }
         let old = self.resolve_at(olddirfd, &old_raw, false)?;
         let new = self.resolve_at(newdirfd, &new_raw, false)?;
+        let now = self.now_timestamp()?;
         self.fs
-            .rename(&old, &new, flags & 1 != 0)
+            .rename_at(&old, &new, flags & 1 != 0, now)
             .map_err(fs_errno)?;
         Ok(0)
     }
@@ -1498,7 +1644,7 @@ impl Kernel {
         }
         let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
         let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
-        let stat = encode_stat(&path, &info, self.clock_value(CLOCK_REALTIME)?);
+        let stat = encode_stat(&info);
         mem.write(args[2], &stat).map_err(|_| Errno::Fault)?;
         Ok(0)
     }
@@ -1514,86 +1660,122 @@ impl Kernel {
             FdEntry::File(file) => file.path.as_str(),
             FdEntry::Dir(dir) => dir.path.as_str(),
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
-                let now = self.clock_value(CLOCK_REALTIME)?;
-                let mut stat = encode_stat(
-                    "/dev/console",
-                    &NodeInfo {
-                        kind: FileKind::File,
-                        size: 0,
-                    },
+                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
+                let stat = encode_stat_raw(
+                    S_IFCHR | 0o666,
+                    0x100u64 + u64::from(fd),
+                    1,
+                    GUEST_UID as u32,
+                    GUEST_GID as u32,
+                    0,
+                    now,
+                    now,
                     now,
                 );
-                // Present stdio as a character device (mode S_IFCHR|0666).
-                stat[16..20].copy_from_slice(&(S_IFCHR | 0o666).to_le_bytes());
-                stat[8..16].copy_from_slice(&(0x100u64 + u64::from(fd)).to_le_bytes());
                 mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
                 return Ok(0);
             }
             FdEntry::PipeRead { id, .. } | FdEntry::PipeWrite { id, .. } => {
-                let now = self.clock_value(CLOCK_REALTIME)?;
-                let mut stat = encode_stat(
-                    &format!("/pipe/{id}"),
-                    &NodeInfo {
-                        kind: FileKind::File,
-                        size: 0,
-                    },
+                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
+                let stat = encode_stat_raw(
+                    0o010000 | 0o600,
+                    path_ino(&format!("/pipe/{id}")),
+                    1,
+                    GUEST_UID as u32,
+                    GUEST_GID as u32,
+                    0,
+                    now,
+                    now,
                     now,
                 );
-                // FIFO mode with synthetic permissions.
-                stat[16..20].copy_from_slice(&(0o010000u32 | 0o600).to_le_bytes());
-                stat[20..24].copy_from_slice(&1u32.to_le_bytes());
                 mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
                 return Ok(0);
             }
             FdEntry::EventFd { id } | FdEntry::Epoll { id } => {
-                let now = self.clock_value(CLOCK_REALTIME)?;
-                let mut stat = encode_stat(
-                    &format!("/anon_inode/{id}"),
-                    &NodeInfo {
-                        kind: FileKind::File,
-                        size: 0,
-                    },
+                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
+                let stat = encode_stat_raw(
+                    S_IFREG | 0o600,
+                    0x200u64 + *id,
+                    1,
+                    GUEST_UID as u32,
+                    GUEST_GID as u32,
+                    0,
+                    now,
+                    now,
                     now,
                 );
-                // Synthetic anon-inode metadata (regular mode 0600, size 0).
-                stat[16..20].copy_from_slice(&(S_IFREG | 0o600).to_le_bytes());
-                stat[20..24].copy_from_slice(&1u32.to_le_bytes());
-                stat[8..16].copy_from_slice(&(0x200u64 + *id).to_le_bytes());
                 mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
                 return Ok(0);
             }
         };
         let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
-        let stat = encode_stat(path, &info, self.clock_value(CLOCK_REALTIME)?);
+        let stat = encode_stat(&info);
         mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
         Ok(0)
     }
 
     fn sys_utimensat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let path_ptr = args[1];
+        let times_ptr = args[2];
         let flags = args[3];
-        let allowed = AT_SYMLINK_NOFOLLOW;
+        let now = self.now_timestamp()?;
+        // Linux validates/copies the timespec pair first and returns immediately
+        // for both-UTIME_OMIT before checking flags, the path, or the fd.
+        let (atime_update, mtime_update) = if times_ptr == 0 {
+            (TimeUpdate::Set(now), TimeUpdate::Set(now))
+        } else {
+            let raw = mem.read(times_ptr, 32).map_err(|_| Errno::Fault)?;
+            (
+                parse_time_update(&raw[0..16], now)?,
+                parse_time_update(&raw[16..32], now)?,
+            )
+        };
+        if matches!(
+            (atime_update, mtime_update),
+            (TimeUpdate::Omit, TimeUpdate::Omit)
+        ) {
+            return Ok(0);
+        }
+        let allowed = AT_SYMLINK_NOFOLLOW | AT_EMPTY_PATH;
         if flags & !allowed != 0 {
             return Err(Errno::Inval);
         }
-        if args[1] == 0 {
-            // futimens-style call: operate on dirfd.
-            let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-            if !self.active_process().fds.contains_key(&fd) {
-                return Err(Errno::BadF);
+        let operand = if path_ptr == 0 {
+            // futimens(fd, times): Linux rejects any nonzero flags (including
+            // AT_EMPTY_PATH) when pathname is NULL.
+            if flags != 0 {
+                return Err(Errno::Inval);
             }
-            return Ok(0);
-        }
-        let raw = read_path(mem, args[1])?;
-        if raw.is_empty() {
-            return Err(Errno::NoEnt);
-        }
-        let dirfd = args[0] as u32 as i32;
-        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-        if self.fs.node_info(&path).is_some() {
-            Ok(0)
+            let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
+            self.fd_target_path(fd)?
         } else {
-            Err(Errno::NoEnt)
-        }
+            let raw = read_path(mem, path_ptr)?;
+            if raw.is_empty() {
+                if flags & AT_EMPTY_PATH != 0 {
+                    self.fd_or_cwd_path(dirfd)?
+                } else {
+                    return Err(Errno::NoEnt);
+                }
+            } else {
+                Some(self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?)
+            }
+        };
+        let Some(path) = operand else {
+            return Ok(0);
+        };
+        let atime = match atime_update {
+            TimeUpdate::Set(ts) => Some(ts),
+            TimeUpdate::Omit => None,
+        };
+        let mtime = match mtime_update {
+            TimeUpdate::Set(ts) => Some(ts),
+            TimeUpdate::Omit => None,
+        };
+        self.fs
+            .set_times(&path, atime, mtime, now)
+            .map_err(fs_errno)?;
+        Ok(0)
     }
 
     // -----------------------------------------------------------------
@@ -2005,32 +2187,57 @@ impl Kernel {
     }
 }
 
-fn encode_stat(path: &str, info: &NodeInfo, now_ns: u64) -> [u8; STAT_SIZE] {
-    let (mode_type, perm) = match info.kind {
-        FileKind::Dir => (S_IFDIR, 0o755u32),
-        FileKind::File => (S_IFREG, 0o644u32),
-        FileKind::Symlink => (S_IFLNK, 0o777u32),
+fn owner_from_arg(raw: u64) -> Option<u32> {
+    let value = raw as u32;
+    if value == u32::MAX { None } else { Some(value) }
+}
+
+fn encode_stat(info: &NodeInfo) -> [u8; STAT_SIZE] {
+    let mode_type = match info.kind {
+        FileKind::Dir => S_IFDIR,
+        FileKind::File => S_IFREG,
+        FileKind::Symlink => S_IFLNK,
     };
+    encode_stat_raw(
+        mode_type | (info.mode & MODE_MASK),
+        info.ino,
+        info.nlink,
+        info.uid,
+        info.gid,
+        info.size,
+        info.atime,
+        info.mtime,
+        info.ctime,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_stat_raw(
+    mode: u32,
+    ino: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    atime: Timestamp,
+    mtime: Timestamp,
+    ctime: Timestamp,
+) -> [u8; STAT_SIZE] {
     let mut out = [0u8; STAT_SIZE];
     out[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
-    out[8..16].copy_from_slice(&path_ino(path).to_le_bytes()); // st_ino
-    out[16..20].copy_from_slice(&(mode_type | perm).to_le_bytes());
-    let nlink: u32 = if matches!(info.kind, FileKind::Dir) {
-        2
-    } else {
-        1
-    };
+    out[8..16].copy_from_slice(&ino.to_le_bytes());
+    out[16..20].copy_from_slice(&mode.to_le_bytes());
     out[20..24].copy_from_slice(&nlink.to_le_bytes());
-    out[24..28].copy_from_slice(&(GUEST_UID as u32).to_le_bytes());
-    out[28..32].copy_from_slice(&(GUEST_GID as u32).to_le_bytes());
+    out[24..28].copy_from_slice(&uid.to_le_bytes());
+    out[28..32].copy_from_slice(&gid.to_le_bytes());
     // st_rdev (32..40) and pad (40..48) stay zero.
-    out[48..56].copy_from_slice(&(info.size as i64).to_le_bytes());
+    out[48..56].copy_from_slice(&(size as i64).to_le_bytes());
     out[56..60].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
-    let blocks = info.size.div_ceil(512) as i64;
+    let blocks = size.div_ceil(512) as i64;
     out[64..72].copy_from_slice(&blocks.to_le_bytes());
-    for base in [72usize, 88, 104] {
-        out[base..base + 8].copy_from_slice(&((now_ns / NANOS_PER_SEC) as i64).to_le_bytes());
-        out[base + 8..base + 16].copy_from_slice(&((now_ns % NANOS_PER_SEC) as i64).to_le_bytes());
+    for (base, ts) in [(72usize, atime), (88, mtime), (104, ctime)] {
+        out[base..base + 8].copy_from_slice(&ts.sec.to_le_bytes());
+        out[base + 8..base + 16].copy_from_slice(&i64::from(ts.nsec).to_le_bytes());
     }
     out
 }
@@ -2055,6 +2262,32 @@ fn align_up_page(value: u64) -> Option<u64> {
     value
         .checked_add(PAGE_SIZE_U64 - 1)
         .map(|v| v & !(PAGE_SIZE_U64 - 1))
+}
+
+#[derive(Clone, Copy)]
+enum TimeUpdate {
+    Set(Timestamp),
+    Omit,
+}
+
+fn parse_time_update(raw: &[u8], now: Timestamp) -> Result<TimeUpdate, Errno> {
+    if raw.len() != 16 {
+        return Err(Errno::Inval);
+    }
+    let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
+    let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
+    if nsec == UTIME_NOW {
+        Ok(TimeUpdate::Set(now))
+    } else if nsec == UTIME_OMIT {
+        Ok(TimeUpdate::Omit)
+    } else if (0..NANOS_PER_SEC as i64).contains(&nsec) {
+        Ok(TimeUpdate::Set(Timestamp {
+            sec,
+            nsec: nsec as u32,
+        }))
+    } else {
+        Err(Errno::Inval)
+    }
 }
 
 fn encode_timespec(ns: u64) -> [u8; 16] {
@@ -2087,6 +2320,7 @@ pub(crate) fn fs_errno(err: FsError) -> Errno {
         FsError::NotEmpty => Errno::NotEmpty,
         FsError::NotSymlink => Errno::Inval,
         FsError::NameTooLong => Errno::NameTooLong,
+        FsError::Perm => Errno::Perm,
     }
 }
 
