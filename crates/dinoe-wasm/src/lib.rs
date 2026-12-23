@@ -1058,6 +1058,33 @@ pub unsafe extern "C" fn dinoe_fsimage_file_copy(
     unsafe { copy_bytes_out(dst, cap, &bytes) }
 }
 
+/// Validate a filesystem-image handle against default sandbox limits.
+/// Returns 0 on success or a negative error code with details on the handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_fsimage_validate(handle: u32) -> i32 {
+    with_state(|state| {
+        let Some(slot) = state.get_mut(handle) else {
+            return ERR_INVALID_HANDLE;
+        };
+        let result = match &slot.phase {
+            Phase::Image(image) => image
+                .validate(&Limits::default())
+                .map_err(|err| err.to_string()),
+            _ => return ERR_WRONG_PHASE,
+        };
+        match result {
+            Ok(()) => {
+                slot.error = None;
+                OK
+            }
+            Err(message) => {
+                slot.error = Some(message);
+                ERR_INVALID_ARGUMENT
+            }
+        }
+    })
+}
+
 /// Length of the encoded bytes of a filesystem-image handle, or -1 on error.
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_fsimage_encoded_len(handle: u32) -> i32 {

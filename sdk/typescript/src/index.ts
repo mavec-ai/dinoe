@@ -10,6 +10,9 @@ import { WASM_BASE64 } from "./wasm.generated";
 /** ABI version expected from the embedded engine module. */
 const EXPECTED_ABI = 2;
 
+/** Default engine RNG seed mirrored from `dinoe_core::DEFAULT_SEED`. */
+export const DEFAULT_SEED = 15_105_088_951_066_558_465n;
+
 /** Default engine limits mirrored from `dinoe_core::Limits::default()`. */
 export const DEFAULT_LIMITS = Object.freeze({
   maxGuestPages: 16_384,
@@ -145,6 +148,7 @@ interface DinoeExports {
     dst: number,
     cap: number,
   ): number;
+  dinoe_fsimage_validate(handle: number): number;
   dinoe_fsimage_encoded_len(handle: number): number;
   dinoe_fsimage_encoded_copy(handle: number, dst: number, cap: number): number;
   dinoe_sandbox_steps(handle: number): number;
@@ -808,6 +812,15 @@ export class FilesystemImage {
       return new Uint8Array(ex.memory.buffer, ptr, copied).slice();
     } finally {
       this.#engine.freeBytes(ptr, cap);
+    }
+  }
+
+  /** Validate the image against default sandbox limits. */
+  validate(): void {
+    const handle = this.#requireOpen();
+    const code = this.#engine.exports.dinoe_fsimage_validate(handle);
+    if (code !== 0) {
+      throw new DinoeError(this.#errorMessage(`filesystem validation failed (code ${code})`));
     }
   }
 
