@@ -16,13 +16,18 @@ use std::path::PathBuf;
 use serde::Serialize;
 use thiserror::Error;
 
-pub use hostfs::{HostTree, apply_image_extras, build_image, collect_rootfs};
+pub use hostfs::{
+    HostTree, apply_image_extras, apply_image_extras_with_modes, build_image,
+    build_image_with_modes, collect_rootfs,
+};
 pub use store::SandboxStore;
 
 /// Maximum size of a sandbox manifest (`meta.json`).
 pub const MAX_MANIFEST_BYTES: usize = 64 * 1024;
 /// Current manifest format version.
-pub const MANIFEST_FORMAT: u32 = 1;
+pub const MANIFEST_FORMAT: u32 = 2;
+/// Maximum supplementary groups accepted by a configured sandbox identity.
+pub const MAX_SUPPLEMENTARY_GROUPS: usize = dinoe_core::MAX_SUPPLEMENTARY_GROUPS;
 /// Maximum length of sandbox and snapshot names.
 pub const MAX_NAME_LEN: usize = 64;
 /// Directory under the store root holding named sandboxes.
@@ -119,6 +124,9 @@ pub enum ControlError {
         /// Why the manifest is invalid.
         message: String,
     },
+    /// Configured sandbox identity is invalid (for example too many groups).
+    #[error("invalid identity: {0}")]
+    InvalidIdentity(String),
     /// Stored filesystem data is missing or malformed.
     #[error("invalid filesystem image in sandbox {sandbox:?}: {message}")]
     CorruptImage {
@@ -223,5 +231,96 @@ impl Default for ExecOptions {
             max_steps: dinoe_core::DEFAULT_STEP_LIMIT,
             max_output_bytes: None,
         }
+    }
+}
+
+/// Initial guest identity persisted in a sandbox manifest (format 2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SandboxIdentity {
+    /// Real/effective/saved/filesystem user ID applied to the initial task.
+    pub uid: u32,
+    /// Real/effective/saved/filesystem group ID applied to the initial task.
+    pub gid: u32,
+    /// Supplementary group IDs (bounded by [`MAX_SUPPLEMENTARY_GROUPS`]).
+    pub groups: Vec<u32>,
+}
+
+impl Default for SandboxIdentity {
+    fn default() -> Self {
+        Self {
+            uid: dinoe_core::GUEST_UID as u32,
+            gid: dinoe_core::GUEST_GID as u32,
+            groups: Vec::new(),
+        }
+    }
+}
+
+impl SandboxIdentity {
+    /// Construct an identity (validate with [`SandboxIdentity::validate`]).
+    #[must_use]
+    pub fn new(uid: u32, gid: u32, groups: Vec<u32>) -> Self {
+        Self { uid, gid, groups }
+    }
+
+    /// Validate the supplementary group bound.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidIdentity`] when too many groups are set.
+    pub fn validate(&self) -> Result<(), ControlError> {
+        if self.groups.len() > MAX_SUPPLEMENTARY_GROUPS {
+            return Err(ControlError::InvalidIdentity(format!(
+                "supplementary group count exceeds maximum of {MAX_SUPPLEMENTARY_GROUPS}"
+            )));
+        }
+        if self.groups.contains(&u32::MAX) {
+            return Err(ControlError::InvalidIdentity(
+                "supplementary group IDs must be between 0 and 4294967294".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Convert a validated identity into engine credentials.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidIdentity`] when the identity is invalid.
+    pub fn to_credentials(&self) -> Result<dinoe_core::Credentials, ControlError> {
+        self.validate()?;
+        Ok(dinoe_core::Credentials::new(
+            self.uid,
+            self.gid,
+            self.groups.clone(),
+        ))
+    }
+}
+
+/// Optional per-exec identity overrides; omitted fields use the stored
+/// manifest identity. Supplying `groups` replaces the stored list entirely.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IdentityOverrides {
+    /// Override user ID.
+    pub uid: Option<u32>,
+    /// Override group ID.
+    pub gid: Option<u32>,
+    /// Replace supplementary groups.
+    pub groups: Option<Vec<u32>>,
+}
+
+impl IdentityOverrides {
+    /// Apply overrides to a base identity and validate the result.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::InvalidIdentity`] when too many groups result.
+    pub fn apply(&self, base: &SandboxIdentity) -> Result<SandboxIdentity, ControlError> {
+        let identity = SandboxIdentity {
+            uid: self.uid.unwrap_or(base.uid),
+            gid: self.gid.unwrap_or(base.gid),
+            groups: self.groups.clone().unwrap_or_else(|| base.groups.clone()),
+        };
+        identity.validate()?;
+        Ok(identity)
     }
 }

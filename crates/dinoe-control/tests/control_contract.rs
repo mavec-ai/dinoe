@@ -3,8 +3,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use dinoe_control::{
-    ControlError, ExecOptions, HostTree, MANIFEST_FILE, NameKind, SANDBOXES_DIR, SNAPSHOTS_DIR,
-    SandboxStore, build_image, collect_rootfs, validate_name,
+    ControlError, ExecOptions, HostTree, IdentityOverrides, MANIFEST_FILE, NameKind, SANDBOXES_DIR,
+    SNAPSHOTS_DIR, SandboxIdentity, SandboxStore, apply_image_extras_with_modes, build_image,
+    build_image_with_modes, collect_rootfs, validate_name,
 };
 use dinoe_core::{FilesystemImage, Limits, RunStatus};
 
@@ -58,6 +59,12 @@ fn simple_image() -> FilesystemImage {
     let mut image = FilesystemImage::new();
     image.add_file("/bin/echo", &fixture("echo")).unwrap();
     image.add_file("/bin/persist", &fixture("persist")).unwrap();
+    image
+}
+
+fn cred_image() -> FilesystemImage {
+    let mut image = FilesystemImage::new();
+    image.add_file("/bin/cred", &fixture("cred")).unwrap();
     image
 }
 
@@ -128,7 +135,7 @@ fn create_exec_persistence_snapshots_forks_and_rm() {
     let dir = temp.path.join(SANDBOXES_DIR).join("dev");
     assert_eq!(
         fs::read(dir.join(MANIFEST_FILE)).unwrap(),
-        b"{\"format\":1,\"name\":\"dev\",\"seed\":\"7\"}"
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"7\",\"uid\":1000,\"gid\":1000,\"groups\":[]}"
     );
     assert!(dir.join("fs.dinoefs").is_file());
     assert!(dir.join(SNAPSHOTS_DIR).is_dir());
@@ -389,6 +396,14 @@ fn rootfs_collection_is_bounded_and_symlinks_are_not_followed() {
     fs::create_dir_all(root.join("var/empty")).unwrap();
     fs::write(root.join("bin/echo"), fixture("echo")).unwrap();
     fs::write(root.join("etc/motd"), b"host-motd\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o751)).unwrap();
+        fs::set_permissions(root.join("bin"), fs::Permissions::from_mode(0o750)).unwrap();
+        fs::set_permissions(root.join("bin/echo"), fs::Permissions::from_mode(0o4750)).unwrap();
+        fs::set_permissions(root.join("etc/motd"), fs::Permissions::from_mode(0o640)).unwrap();
+        fs::set_permissions(root.join("var/empty"), fs::Permissions::from_mode(0o700)).unwrap();
+    }
     std::os::unix::fs::symlink("motd", root.join("etc/link")).unwrap();
     std::os::unix::fs::symlink("/etc/motd", root.join("etc/abs-link")).unwrap();
     std::os::unix::fs::symlink("/etc", root.join("etc-dir-link")).unwrap();
@@ -411,6 +426,11 @@ fn rootfs_collection_is_bounded_and_symlinks_are_not_followed() {
         ]
     );
     assert!(tree.dirs.contains(&"/var/empty".to_string()));
+    assert_eq!(tree.root_mode, Some(0o751));
+    assert_eq!(tree.dir_modes.get("/bin"), Some(&0o750));
+    assert_eq!(tree.dir_modes.get("/var/empty"), Some(&0o700));
+    assert_eq!(tree.file_modes.get("/bin/echo"), Some(&0o4750));
+    assert_eq!(tree.file_modes.get("/etc/motd"), Some(&0o640));
 
     let image = build_image(
         Some(&tree),
@@ -426,6 +446,42 @@ fn rootfs_collection_is_bounded_and_symlinks_are_not_followed() {
         Some(b"host-motd\n".to_vec())
     );
     assert_eq!(image.read_file("/etc/override"), Some(b"extra".to_vec()));
+    assert_eq!(image.metadata("/").unwrap().mode, 0o751);
+    assert_eq!(image.metadata("/bin").unwrap().mode, 0o750);
+    assert_eq!(image.metadata("/bin/echo").unwrap().mode, 0o4750);
+    assert_eq!(image.metadata("/etc/motd").unwrap().mode, 0o640);
+    assert_eq!(image.metadata("/var/empty").unwrap().mode, 0o700);
+    assert_eq!(image.metadata("/etc/override").unwrap().mode, 0o644);
+    assert_eq!(image.metadata("/new-empty").unwrap().mode, 0o755);
+    assert_eq!(
+        image.symlink_metadata("/etc/extra-link").unwrap().mode,
+        0o777
+    );
+
+    // Explicit modes for extra preloads (CLI/--file and TS parity path).
+    let mut explicit = FilesystemImage::new();
+    apply_image_extras_with_modes(
+        &mut explicit,
+        &[("/bin/tool".to_string(), b"x".to_vec(), 0o751)],
+        &[("/private".to_string(), Some(0o700))],
+        &[("/link".to_string(), "bin/tool".to_string())],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(explicit.metadata("/bin/tool").unwrap().mode, 0o751);
+    assert_eq!(explicit.metadata("/private").unwrap().mode, 0o700);
+    assert_eq!(explicit.symlink_metadata("/link").unwrap().mode, 0o777);
+    let explicit_tree = build_image_with_modes(
+        Some(&tree),
+        &[("/etc/tool".to_string(), b"y".to_vec(), 0o600)],
+        &[("/mode-dir".to_string(), Some(0o711))],
+        &[],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(explicit_tree.metadata("/bin/echo").unwrap().mode, 0o4750);
+    assert_eq!(explicit_tree.metadata("/etc/tool").unwrap().mode, 0o600);
+    assert_eq!(explicit_tree.metadata("/mode-dir").unwrap().mode, 0o711);
 
     // Extra files replace rootfs files when the same path is provided.
     let mut root2 = root.clone();
@@ -523,7 +579,18 @@ fn corrupt_store_and_manifest_data_is_rejected_without_panics() {
         Err(ControlError::InvalidManifest { .. })
     ));
     let bad_cases: &[&[u8]] = &[
+        b"{\"format\":3,\"name\":\"dev\",\"seed\":\"42\"}",
         b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\"}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":1000,\"gid\":1000,\"groups\":[],\"extra\":1}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":-1,\"gid\":1000,\"groups\":[]}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":4294967296,\"gid\":1000,\"groups\":[]}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":\"1\",\"gid\":1000,\"groups\":[]}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":1000,\"gid\":1000,\"groups\":\"1\"}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":1000,\"gid\":1000,\"groups\":[-1]}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":1000,\"gid\":1000,\"groups\":[4294967295]}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":1000,\"gid\":1000,\"groups\":[1,1.5]}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":1000,\"gid\":1000,\"groups\":[1,2],\"uid\":1000}",
+        b"{\"format\":2,\"name\":\"dev\",\"seed\":\"42\",\"uid\":1000,\"gid\":1000,\"groups\":[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]}",
         b"{\"format\":1,\"name\":\"other\",\"seed\":\"42\"}",
         b"{\"format\":1,\"name\":\"dev\",\"seed\":\"042\"}",
         b"{\"format\":1,\"name\":\"dev\",\"seed\":\"-1\"}",
@@ -531,6 +598,8 @@ fn corrupt_store_and_manifest_data_is_rejected_without_panics() {
         b"{\"format\":1,\"name\":\"dev\",\"seed\":\"abc\"}",
         b"{\"format\":1,\"name\":\"dev\",\"seed\":\"42\",\"extra\":1}",
         b"{\"format\":1,\"name\":\"dev\"}",
+        b"\"str\"",
+        b"{",
         b"",
     ];
     for raw in bad_cases {
@@ -706,6 +775,188 @@ fn store_symlinked_directories_and_sandbox_entries_are_rejected() {
     );
 }
 
+#[test]
+fn manifest_v2_identity_roundtrip_overrides_and_v1_compat() {
+    let temp = TempDir::new("identity");
+    let store = SandboxStore::new(&temp.path);
+    let identity = SandboxIdentity::new(1234, 2345, vec![7, 8]);
+    let info = store
+        .create_with_identity("id", cred_image(), 9, &identity)
+        .unwrap();
+    assert_eq!(info.name, "id");
+    assert_eq!(info.seed, 9);
+    let meta_path = temp.path.join(SANDBOXES_DIR).join("id").join(MANIFEST_FILE);
+    let manifest =
+        b"{\"format\":2,\"name\":\"id\",\"seed\":\"9\",\"uid\":1234,\"gid\":2345,\"groups\":[7,8]}";
+    assert_eq!(fs::read(&meta_path).unwrap(), manifest);
+
+    let report = |result: &dinoe_core::RunResult| -> String {
+        assert_eq!(result.status, RunStatus::Exited(0), "{}", stdout(result));
+        stdout(result)
+    };
+    let first = store
+        .exec("id", "/bin/cred", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(
+        report(&first),
+        "uid=1234 euid=1234 gid=2345 egid=2345\n\
+resuid=1234.1234.1234 resgid=2345.2345.2345\n\
+groups=2 list=7,8\n\
+auxv=1234.1234.2345.2345.0\n"
+    );
+
+    // Overrides apply per call and do not modify the manifest or identity.
+    let all = store
+        .exec_with_identity(
+            "id",
+            "/bin/cred",
+            &ExecOptions::default(),
+            &IdentityOverrides {
+                uid: Some(0),
+                gid: Some(0),
+                groups: Some(vec![9]),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        report(&all),
+        "uid=0 euid=0 gid=0 egid=0\n\
+resuid=0.0.0 resgid=0.0.0\n\
+groups=1 list=9\n\
+auxv=0.0.0.0.0\n"
+    );
+    let partial = store
+        .exec_with_identity(
+            "id",
+            "/bin/cred",
+            &ExecOptions::default(),
+            &IdentityOverrides {
+                uid: Some(2000),
+                gid: None,
+                groups: Some(Vec::new()),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        report(&partial),
+        "uid=2000 euid=2000 gid=2345 egid=2345\n\
+resuid=2000.2000.2000 resgid=2345.2345.2345\n\
+groups=0 list=\n\
+auxv=2000.2000.2345.2345.0\n"
+    );
+    assert_eq!(fs::read(&meta_path).unwrap(), manifest);
+
+    // Fork copies the persisted identity into a new format-2 manifest.
+    store.fork("id", "copy", None).unwrap();
+    let copy_meta = fs::read(
+        temp.path
+            .join(SANDBOXES_DIR)
+            .join("copy")
+            .join(MANIFEST_FILE),
+    )
+    .unwrap();
+    assert_eq!(
+        copy_meta,
+        b"{\"format\":2,\"name\":\"copy\",\"seed\":\"9\",\"uid\":1234,\"gid\":2345,\"groups\":[7,8]}"
+    );
+    let copied = store
+        .exec("copy", "/bin/cred", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(report(&copied), report(&first));
+
+    // Invalid identities are rejected before creating state or running.
+    let too_many = vec![1; 65];
+    assert!(matches!(
+        store.create_with_identity(
+            "bad",
+            cred_image(),
+            0,
+            &SandboxIdentity::new(1000, 1000, too_many.clone())
+        ),
+        Err(ControlError::InvalidIdentity(_))
+    ));
+    assert!(!temp.path.join(SANDBOXES_DIR).join("bad").exists());
+    let before = fs::read(store_image_path(&temp, "id")).unwrap();
+    assert!(matches!(
+        store.exec_with_identity(
+            "id",
+            "/bin/cred",
+            &ExecOptions::default(),
+            &IdentityOverrides {
+                uid: None,
+                gid: None,
+                groups: Some(too_many),
+            },
+        ),
+        Err(ControlError::InvalidIdentity(_))
+    ));
+    assert_eq!(fs::read(store_image_path(&temp, "id")).unwrap(), before);
+
+    // Legacy format-1 manifests read with default identity.
+    store.create("legacyid", cred_image(), 7).unwrap();
+    let legacy_meta = temp
+        .path
+        .join(SANDBOXES_DIR)
+        .join("legacyid")
+        .join(MANIFEST_FILE);
+    fs::write(
+        &legacy_meta,
+        b"{\"format\":1,\"name\":\"legacyid\",\"seed\":\"7\"}",
+    )
+    .unwrap();
+    let listed = store.ls().unwrap();
+    assert_eq!(info_by_name(&listed, "legacyid").seed, 7);
+    let legacy = store
+        .exec("legacyid", "/bin/cred", &ExecOptions::default())
+        .unwrap();
+    assert_eq!(
+        report(&legacy),
+        "uid=1000 euid=1000 gid=1000 egid=1000\n\
+resuid=1000.1000.1000 resgid=1000.1000.1000\n\
+groups=0 list=\n\
+auxv=1000.1000.1000.1000.0\n"
+    );
+    store.fork("legacyid", "legacycopy", None).unwrap();
+    let legacy_copy_meta = fs::read(
+        temp.path
+            .join(SANDBOXES_DIR)
+            .join("legacycopy")
+            .join(MANIFEST_FILE),
+    )
+    .unwrap();
+    assert_eq!(
+        legacy_copy_meta,
+        b"{\"format\":2,\"name\":\"legacycopy\",\"seed\":\"7\",\"uid\":1000,\"gid\":1000,\"groups\":[]}"
+    );
+
+    // SandboxIdentity/Metadata conversion and validation.
+    assert_eq!(SandboxIdentity::default().uid, 1000);
+    assert_eq!(SandboxIdentity::default().gid, 1000);
+    assert!(SandboxIdentity::default().groups.is_empty());
+    assert_eq!(
+        SandboxIdentity::default().to_credentials().unwrap(),
+        dinoe_core::Credentials::new(1000, 1000, Vec::new())
+    );
+    assert!(SandboxIdentity::new(1, 2, vec![3; 65]).validate().is_err());
+    assert!(
+        SandboxIdentity::new(1, 2, vec![u32::MAX])
+            .validate()
+            .is_err()
+    );
+    let applied = IdentityOverrides {
+        uid: Some(4),
+        gid: Some(5),
+        groups: Some(vec![6]),
+    }
+    .apply(&SandboxIdentity::default())
+    .unwrap();
+    assert_eq!(applied, SandboxIdentity::new(4, 5, vec![6]));
+}
+
+fn store_image_path(temp: &TempDir, name: &str) -> PathBuf {
+    temp.path.join(SANDBOXES_DIR).join(name).join("fs.dinoefs")
+}
+
 fn meta_image() -> FilesystemImage {
     let mut image = FilesystemImage::new();
     image.add_file("/bin/meta", &fixture("meta")).unwrap();
@@ -743,7 +994,18 @@ fn v1_echo_blob(echo: &[u8]) -> Vec<u8> {
 fn store_persists_metadata_hardlinks_and_loads_v1_images() {
     let temp = TempDir::new("meta");
     let store = SandboxStore::new(temp.path.join("store"));
-    store.create("meta", meta_image(), 5).unwrap();
+    store
+        .create_with_identity(
+            "meta",
+            meta_image(),
+            5,
+            &SandboxIdentity {
+                uid: 0,
+                gid: 0,
+                groups: Vec::new(),
+            },
+        )
+        .unwrap();
     let first = store
         .exec("meta", "/bin/meta", &ExecOptions::default())
         .unwrap();
@@ -763,7 +1025,7 @@ fn store_persists_metadata_hardlinks_and_loads_v1_images() {
     );
     assert!(text.contains("unlink=1 last=0 gone=-2"), "{text}");
     assert!(
-        text.contains("mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0"),
+        text.contains("mkdir mode=040755 nlink=2 uid=0 gid=0 size=0"),
         "{text}"
     );
 

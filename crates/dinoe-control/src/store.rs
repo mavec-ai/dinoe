@@ -9,18 +9,43 @@ use dinoe_core::{FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES, RunResul
 use serde::Deserialize;
 
 use crate::{
-    ControlError, ExecOptions, IMAGE_FILE, MANIFEST_FILE, MANIFEST_FORMAT, MAX_MANIFEST_BYTES,
-    NameKind, SANDBOXES_DIR, SNAPSHOTS_DIR, SandboxInfo, validate_name,
+    ControlError, ExecOptions, IMAGE_FILE, IdentityOverrides, MANIFEST_FILE, MANIFEST_FORMAT,
+    MAX_MANIFEST_BYTES, NameKind, SANDBOXES_DIR, SNAPSHOTS_DIR, SandboxIdentity, SandboxInfo,
+    validate_name,
 };
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ManifestData {
+    seed: u64,
+    identity: SandboxIdentity,
+}
+
+#[derive(Debug, Deserialize)]
+struct FormatProbe {
+    format: u32,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Manifest {
-    format: u32,
+struct ManifestV1 {
+    #[serde(rename = "format")]
+    _format: u32,
     name: String,
     seed: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ManifestV2 {
+    #[serde(rename = "format")]
+    _format: u32,
+    name: String,
+    seed: String,
+    uid: u32,
+    gid: u32,
+    groups: Vec<u32>,
 }
 
 enum BoundedReadError {
@@ -90,7 +115,7 @@ impl SandboxStore {
         Ok(self.sandbox_dir(name)?.join(SNAPSHOTS_DIR))
     }
 
-    fn read_manifest(&self, name: &str) -> Result<u64, ControlError> {
+    fn read_manifest(&self, name: &str) -> Result<ManifestData, ControlError> {
         if !real_dir_state(&self.sandboxes_dir(), "sandboxes directory")? {
             return Err(ControlError::NotFound(name.to_string()));
         }
@@ -138,40 +163,11 @@ impl SandboxStore {
                 });
             }
         };
-        let manifest: Manifest =
-            serde_json::from_slice(&bytes).map_err(|err| ControlError::InvalidManifest {
-                sandbox: name.to_string(),
-                message: format!("malformed JSON: {err}"),
-            })?;
-        if manifest.format != MANIFEST_FORMAT {
-            return Err(ControlError::InvalidManifest {
-                sandbox: name.to_string(),
-                message: format!(
-                    "unsupported format {}, expected {MANIFEST_FORMAT}",
-                    manifest.format
-                ),
-            });
-        }
-        if manifest.name != name {
-            return Err(ControlError::InvalidManifest {
-                sandbox: name.to_string(),
-                message: format!("manifest name mismatch ({:?})", manifest.name),
-            });
-        }
-        validate_name(NameKind::Sandbox, &manifest.name).map_err(|err| {
-            ControlError::InvalidManifest {
-                sandbox: name.to_string(),
-                message: err.to_string(),
-            }
-        })?;
-        parse_manifest_seed(&manifest.seed).ok_or_else(|| ControlError::InvalidManifest {
-            sandbox: name.to_string(),
-            message: format!("invalid seed {:?}", manifest.seed),
-        })
+        parse_manifest(name, &bytes)
     }
 
-    fn load_image(&self, name: &str) -> Result<(u64, FilesystemImage), ControlError> {
-        let seed = self.read_manifest(name)?;
+    fn load_image(&self, name: &str) -> Result<(ManifestData, FilesystemImage), ControlError> {
+        let manifest = self.read_manifest(name)?;
         let path = self.image_path(name)?;
         let bytes = match read_bounded(&path, MAX_ENCODED_FILESYSTEM_BYTES) {
             Ok(bytes) => bytes,
@@ -207,7 +203,7 @@ impl SandboxStore {
                 sandbox: name.to_string(),
                 message: err.to_string(),
             })?;
-        Ok((seed, image))
+        Ok((manifest, image))
     }
 
     fn load_snapshot_image(
@@ -329,7 +325,24 @@ impl SandboxStore {
         image: FilesystemImage,
         seed: u64,
     ) -> Result<SandboxInfo, ControlError> {
+        self.create_with_identity(name, image, seed, &SandboxIdentity::default())
+    }
+
+    /// Create a new named sandbox with an explicit persisted initial identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns name/identity/limit/manifest/image errors or
+    /// [`ControlError::AlreadyExists`].
+    pub fn create_with_identity(
+        &self,
+        name: &str,
+        image: FilesystemImage,
+        seed: u64,
+        identity: &SandboxIdentity,
+    ) -> Result<SandboxInfo, ControlError> {
         validate_name(NameKind::Sandbox, name)?;
+        identity.validate()?;
         image.validate(&Limits::default()).map_err(map_core)?;
         let bytes = image.encode().map_err(map_core)?;
         let sandboxes = self.sandboxes_dir();
@@ -362,7 +375,7 @@ impl SandboxStore {
             source,
         })?;
         let result = (|| -> Result<(), ControlError> {
-            let manifest = manifest_bytes(name, seed);
+            let manifest = manifest_bytes(name, seed, identity);
             write_new_file(&temp.join(MANIFEST_FILE), &manifest)?;
             write_new_file(&temp.join(IMAGE_FILE), &bytes)?;
             fs::create_dir(temp.join(SNAPSHOTS_DIR)).map_err(|source| ControlError::StoreIo {
@@ -407,7 +420,27 @@ impl SandboxStore {
         program: &str,
         options: &ExecOptions,
     ) -> Result<RunResult, ControlError> {
-        let (seed, image) = self.load_image(name)?;
+        self.exec_with_identity(name, program, options, &IdentityOverrides::default())
+    }
+
+    /// Run a guest program with optional per-call identity overrides. Overrides
+    /// are applied for this invocation only and are not persisted.
+    ///
+    /// # Errors
+    ///
+    /// Returns identity/store/image/program/engine errors. Host/config failures
+    /// before execution leave the stored image unchanged.
+    pub fn exec_with_identity(
+        &self,
+        name: &str,
+        program: &str,
+        options: &ExecOptions,
+        overrides: &IdentityOverrides,
+    ) -> Result<RunResult, ControlError> {
+        let (manifest, image) = self.load_image(name)?;
+        let identity = overrides.apply(&manifest.identity)?;
+        let credentials = identity.to_credentials()?;
+        let seed = manifest.seed;
         let program_bytes =
             image
                 .read_file(program)
@@ -426,7 +459,8 @@ impl SandboxStore {
             .seed(options.seed.unwrap_or(seed))
             .limits(limits)
             .max_steps(options.max_steps)
-            .filesystem_image(image);
+            .filesystem_image(image)
+            .credentials(credentials);
         for arg in &options.args {
             builder = builder.arg(arg.clone());
         }
@@ -452,7 +486,8 @@ impl SandboxStore {
     pub fn snap(&self, name: &str, snapshot: &str) -> Result<SandboxInfo, ControlError> {
         validate_name(NameKind::Sandbox, name)?;
         validate_name(NameKind::Snapshot, snapshot)?;
-        let (seed, image) = self.load_image(name)?;
+        let (manifest, image) = self.load_image(name)?;
+        let seed = manifest.seed;
         let bytes = image.encode().map_err(map_core)?;
         let dir = self.snapshots_dir(name)?;
         if !real_dir_state(&dir, &format!("snapshots directory for sandbox {name:?}"))? {
@@ -498,15 +533,18 @@ impl SandboxStore {
     ) -> Result<SandboxInfo, ControlError> {
         validate_name(NameKind::Sandbox, source)?;
         validate_name(NameKind::Sandbox, dest)?;
-        let (seed, image) = match snapshot {
+        let (seed, identity, image) = match snapshot {
             Some(snapshot) => {
-                let seed = self.read_manifest(source)?;
+                let manifest = self.read_manifest(source)?;
                 let image = self.load_snapshot_image(source, snapshot)?;
-                (seed, image)
+                (manifest.seed, manifest.identity, image)
             }
-            None => self.load_image(source)?,
+            None => {
+                let (manifest, image) = self.load_image(source)?;
+                (manifest.seed, manifest.identity, image)
+            }
         };
-        self.create(dest, image, seed)
+        self.create_with_identity(dest, image, seed, &identity)
     }
 
     /// List snapshots for a sandbox in sorted order.
@@ -525,7 +563,7 @@ impl SandboxStore {
     ///
     /// Returns missing/manifest/store errors.
     pub fn info(&self, name: &str) -> Result<SandboxInfo, ControlError> {
-        let seed = self.read_manifest(name)?;
+        let seed = self.read_manifest(name)?.seed;
         let snapshots = self.read_snapshot_names(name)?;
         Ok(SandboxInfo {
             name: name.to_string(),
@@ -569,7 +607,7 @@ impl SandboxStore {
                     dir.display()
                 ))
             })?;
-            let seed = self.read_manifest(&name)?;
+            let seed = self.read_manifest(&name)?.seed;
             let snapshots = self.read_snapshot_names(&name)?;
             infos.push(SandboxInfo {
                 name,
@@ -610,8 +648,76 @@ impl SandboxStore {
     }
 }
 
-fn manifest_bytes(name: &str, seed: u64) -> Vec<u8> {
-    format!("{{\"format\":{MANIFEST_FORMAT},\"name\":\"{name}\",\"seed\":\"{seed}\"}}").into_bytes()
+fn invalid_manifest(name: &str, message: impl Into<String>) -> ControlError {
+    ControlError::InvalidManifest {
+        sandbox: name.to_string(),
+        message: message.into(),
+    }
+}
+
+fn manifest_bytes(name: &str, seed: u64, identity: &SandboxIdentity) -> Vec<u8> {
+    let groups = identity
+        .groups
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        "{{\"format\":{MANIFEST_FORMAT},\"name\":\"{name}\",\"seed\":\"{seed}\",\"uid\":{},\"gid\":{},\"groups\":[{groups}]}}",
+        identity.uid, identity.gid
+    )
+    .into_bytes()
+}
+
+fn parse_manifest(name: &str, bytes: &[u8]) -> Result<ManifestData, ControlError> {
+    let probe: FormatProbe = serde_json::from_slice(bytes)
+        .map_err(|err| invalid_manifest(name, format!("malformed JSON: {err}")))?;
+    match probe.format {
+        MANIFEST_FORMAT => {
+            let manifest: ManifestV2 = serde_json::from_slice(bytes)
+                .map_err(|err| invalid_manifest(name, format!("malformed JSON: {err}")))?;
+            validate_manifest_name(name, &manifest.name)?;
+            let seed = parse_manifest_seed(&manifest.seed).ok_or_else(|| {
+                invalid_manifest(name, format!("invalid seed {:?}", manifest.seed))
+            })?;
+            let identity = SandboxIdentity {
+                uid: manifest.uid,
+                gid: manifest.gid,
+                groups: manifest.groups,
+            };
+            identity
+                .validate()
+                .map_err(|err| invalid_manifest(name, err.to_string()))?;
+            Ok(ManifestData { seed, identity })
+        }
+        1 => {
+            let manifest: ManifestV1 = serde_json::from_slice(bytes)
+                .map_err(|err| invalid_manifest(name, format!("malformed JSON: {err}")))?;
+            validate_manifest_name(name, &manifest.name)?;
+            let seed = parse_manifest_seed(&manifest.seed).ok_or_else(|| {
+                invalid_manifest(name, format!("invalid seed {:?}", manifest.seed))
+            })?;
+            Ok(ManifestData {
+                seed,
+                identity: SandboxIdentity::default(),
+            })
+        }
+        other => Err(invalid_manifest(
+            name,
+            format!("unsupported format {other}, expected {MANIFEST_FORMAT} (or legacy 1)"),
+        )),
+    }
+}
+
+fn validate_manifest_name(name: &str, manifest_name: &str) -> Result<(), ControlError> {
+    if manifest_name != name {
+        return Err(invalid_manifest(
+            name,
+            format!("manifest name mismatch ({manifest_name:?})"),
+        ));
+    }
+    validate_name(NameKind::Sandbox, manifest_name)
+        .map_err(|err| invalid_manifest(name, err.to_string()))
 }
 
 fn parse_manifest_seed(raw: &str) -> Option<u64> {

@@ -15,7 +15,7 @@ fn m2a_sandbox() -> Sandbox {
     Sandbox::builder()
         .program(M2A)
         .program_name("/bin/m2a")
-        .file("/bin/exec_child", EXIT_CODE.to_vec())
+        .file_with_mode("/bin/exec_child", EXIT_CODE.to_vec(), 0o755)
         .max_steps(1_000_000)
         .build()
         .unwrap()
@@ -157,8 +157,8 @@ fn execve_shebang_splits_the_optional_argument_like_linux_and_reports_errors() {
     let mut sb = Sandbox::builder()
         .program(SHEBANG)
         .program_name("/bin/shebang")
-        .file("/bin/script", script.to_vec())
-        .file("/bin/argv_dump", ARGV_DUMP.to_vec())
+        .file_with_mode("/bin/script", script.to_vec(), 0o755)
+        .file_with_mode("/bin/argv_dump", ARGV_DUMP.to_vec(), 0o755)
         .max_steps(10_000)
         .build()
         .unwrap();
@@ -186,7 +186,7 @@ fn execve_shebang_splits_the_optional_argument_like_linux_and_reports_errors() {
     // Missing shebang interpreter -> ENOENT.
     let mut sb = Sandbox::builder()
         .program(SHEBANG)
-        .file("/bin/script", b"#!/bin/missing\n".to_vec())
+        .file_with_mode("/bin/script", b"#!/bin/missing\n".to_vec(), 0o755)
         .build()
         .unwrap();
     let result = sb.run();
@@ -195,7 +195,7 @@ fn execve_shebang_splits_the_optional_argument_like_linux_and_reports_errors() {
     // Non-ELF, non-script target -> ENOEXEC.
     let mut sb = Sandbox::builder()
         .program(SHEBANG)
-        .file("/bin/script", b"not an elf or script".to_vec())
+        .file_with_mode("/bin/script", b"not an elf or script".to_vec(), 0o755)
         .build()
         .unwrap();
     let result = sb.run();

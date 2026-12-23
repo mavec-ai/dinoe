@@ -252,6 +252,9 @@ pub enum FsError {
     /// to a directory).
     #[error("operation not permitted")]
     Perm,
+    /// Access was denied by filesystem permissions.
+    #[error("permission denied")]
+    Access,
 }
 
 /// Metadata for one filesystem node (used to build `struct stat`).
@@ -367,6 +370,24 @@ impl MemFs {
         raw: &str,
         follow_final: bool,
     ) -> Result<String, FsError> {
+        self.resolve_path_with(cwd, raw, follow_final, |_| Ok(()))
+    }
+
+    /// Resolve a path like [`MemFs::resolve_path`], invoking `check_dir` for
+    /// every directory whose entries are consulted (including root and the
+    /// current directory for `.`/`..`). Used by the kernel to enforce
+    /// directory search/execute permission without teaching VFS about
+    /// credentials.
+    pub fn resolve_path_with<F>(
+        &self,
+        cwd: &str,
+        raw: &str,
+        follow_final: bool,
+        mut check_dir: F,
+    ) -> Result<String, FsError>
+    where
+        F: FnMut(&NodeInfo) -> Result<(), FsError>,
+    {
         if raw.is_empty() || raw.contains('\0') {
             return Err(FsError::InvalidPath);
         }
@@ -388,14 +409,6 @@ impl MemFs {
         }
         let mut links = 0usize;
         while let Some(part) = pending.pop_front() {
-            match part.as_str() {
-                "." => continue,
-                ".." => {
-                    stack.pop();
-                    continue;
-                }
-                _ => {}
-            }
             let mut cursor = self.root;
             for comp in &stack {
                 let Some(inode) = self.inodes.get(&cursor) else {
@@ -404,12 +417,27 @@ impl MemFs {
                 let Node::Dir(children) = &inode.node else {
                     return Err(FsError::NotDir);
                 };
+                let info = self.node_info_by_id(cursor).ok_or(FsError::NotFound)?;
+                check_dir(&info)?;
                 cursor = *children.get(comp).ok_or(FsError::NotFound)?;
             }
-            let Some(dir_inode) = self.inodes.get(&cursor) else {
+            let info = self.node_info_by_id(cursor).ok_or(FsError::NotFound)?;
+            if info.kind != FileKind::Dir {
+                return Err(FsError::NotDir);
+            }
+            check_dir(&info)?;
+            match part.as_str() {
+                "." => continue,
+                ".." => {
+                    stack.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            let Some(inode) = self.inodes.get(&cursor) else {
                 return Err(FsError::NotFound);
             };
-            let Node::Dir(children) = &dir_inode.node else {
+            let Node::Dir(children) = &inode.node else {
                 return Err(FsError::NotDir);
             };
             let is_last = pending.is_empty();
@@ -795,6 +823,10 @@ impl MemFs {
     #[must_use]
     pub fn node_info(&self, path: &str) -> Option<NodeInfo> {
         let id = self.resolve_ino_direct(path)?;
+        self.node_info_by_id(id)
+    }
+
+    fn node_info_by_id(&self, id: InodeId) -> Option<NodeInfo> {
         let inode = self.inodes.get(&id)?;
         let size = match &inode.node {
             Node::File(data) => data.len() as u64,

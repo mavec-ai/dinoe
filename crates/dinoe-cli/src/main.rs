@@ -12,7 +12,10 @@ use std::process::ExitCode;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand};
-use dinoe_control::{ExecOptions, SandboxStore, apply_image_extras, build_image, collect_rootfs};
+use dinoe_control::{
+    ExecOptions, HostTree, IdentityOverrides, SandboxIdentity, SandboxStore,
+    apply_image_extras_with_modes, build_image_with_modes, collect_rootfs,
+};
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, Limits, RunResult, RunStatus, Sandbox,
 };
@@ -76,6 +79,15 @@ struct RunArgs {
     /// Preload a host directory tree as the guest root filesystem (files, directories, symlinks)
     #[arg(long = "rootfs", value_name = "DIR")]
     rootfs: Option<PathBuf>,
+    /// Initial guest user ID (real/effective/saved/filesystem)
+    #[arg(long, value_name = "U32", default_value_t = 1000)]
+    uid: u32,
+    /// Initial guest group ID (real/effective/saved/filesystem)
+    #[arg(long, value_name = "U32", default_value_t = 1000)]
+    gid: u32,
+    /// Initial supplementary group ID (repeatable, at most 64)
+    #[arg(long = "group", value_name = "U32")]
+    groups: Vec<u32>,
     /// Set a guest environment variable, e.g. --env KEY=VALUE (repeatable)
     #[arg(long = "env", value_name = "KEY=VALUE")]
     env: Vec<String>,
@@ -123,6 +135,15 @@ struct CreateArgs {
     /// Create a guest symlink GUEST=TARGET (repeatable)
     #[arg(long = "symlink", value_name = "GUEST=TARGET")]
     symlinks: Vec<String>,
+    /// Initial guest user ID persisted in the manifest (default 1000)
+    #[arg(long, value_name = "U32", default_value_t = 1000)]
+    uid: u32,
+    /// Initial guest group ID persisted in the manifest (default 1000)
+    #[arg(long, value_name = "U32", default_value_t = 1000)]
+    gid: u32,
+    /// Initial supplementary group ID persisted in the manifest (repeatable, at most 64)
+    #[arg(long = "group", value_name = "U32")]
+    groups: Vec<u32>,
     /// Deterministic RNG seed stored in the sandbox manifest
     #[arg(long, value_name = "U64", default_value_t = DEFAULT_SEED, value_parser = parse_u64)]
     seed: u64,
@@ -148,6 +169,15 @@ struct ExecArgs {
     /// Override the stored RNG seed for this exec only
     #[arg(long, value_name = "U64", value_parser = parse_u64)]
     seed: Option<u64>,
+    /// Override the stored guest user ID for this exec only
+    #[arg(long, value_name = "U32")]
+    uid: Option<u32>,
+    /// Override the stored guest group ID for this exec only
+    #[arg(long, value_name = "U32")]
+    gid: Option<u32>,
+    /// Replace supplementary groups for this exec only (repeatable, at most 64)
+    #[arg(long = "group", value_name = "U32")]
+    groups: Vec<u32>,
     /// Maximum guest instructions before stopping with exit code 124
     #[arg(long, value_name = "N", default_value_t = DEFAULT_STEP_LIMIT)]
     max_steps: u64,
@@ -304,21 +334,42 @@ fn run(args: RunArgs) -> Result<u8, String> {
         limits.max_output_bytes = limit;
     }
     let program_name = program_name_for(&args.program, args.rootfs.as_deref());
+    let identity = SandboxIdentity {
+        uid: args.uid,
+        gid: args.gid,
+        groups: args.groups,
+    };
+    identity.validate().map_err(|err| err.to_string())?;
+    let credentials = identity.to_credentials().map_err(|err| err.to_string())?;
     let mut builder = Sandbox::builder()
         .program(program)
         .program_name(program_name)
         .seed(args.seed)
         .limits(limits.clone())
-        .max_steps(args.max_steps);
+        .max_steps(args.max_steps)
+        .credentials(credentials);
     if let Some(rootfs) = &args.rootfs {
         let tree = collect_rootfs(rootfs, &limits).map_err(|err| err.to_string())?;
-        for dir in tree.dirs {
-            builder = builder.dir(dir);
+        let HostTree {
+            dirs,
+            files,
+            symlinks,
+            dir_modes,
+            file_modes,
+            root_mode,
+        } = tree;
+        if let Some(mode) = root_mode {
+            builder = builder.dir_with_mode("/", mode);
         }
-        for (path, data) in tree.files {
-            builder = builder.file(path, data);
+        for dir in dirs {
+            let mode = dir_modes.get(&dir).copied().unwrap_or(0o755);
+            builder = builder.dir_with_mode(dir, mode);
         }
-        for (path, target) in tree.symlinks {
+        for (path, data) in files {
+            let mode = file_modes.get(&path).copied().unwrap_or(0o644);
+            builder = builder.file_with_mode(path, data, mode);
+        }
+        for (path, target) in symlinks {
             builder = builder.symlink(path, target);
         }
     }
@@ -329,8 +380,8 @@ fn run(args: RunArgs) -> Result<u8, String> {
         builder = builder.env(key, value);
     }
     for spec in &args.files {
-        let (guest, data) = load_host_file(spec, "--file")?;
-        builder = builder.file(guest, data);
+        let (guest, data, mode) = load_host_file(spec, "--file")?;
+        builder = builder.file_with_mode(guest, data, mode);
     }
     let stdin = read_stdin(args.stdin, args.stdin_file)?;
     builder = builder.stdin(stdin);
@@ -347,11 +398,19 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
         Some(root) => Some(collect_rootfs(root, &limits).map_err(|err| err.to_string())?),
         None => None,
     };
+    let identity = SandboxIdentity {
+        uid: args.uid,
+        gid: args.gid,
+        groups: args.groups,
+    };
+    identity.validate().map_err(|err| err.to_string())?;
     let mut files = Vec::with_capacity(args.files.len());
     for spec in &args.files {
-        let (guest, data) = load_host_file(spec, "--file")?;
-        files.push((guest, data));
+        let (guest, data, mode) = load_host_file(spec, "--file")?;
+        files.push((guest, data, mode));
     }
+    let dirs: Vec<(String, Option<u32>)> =
+        args.dirs.iter().map(|dir| (dir.clone(), None)).collect();
     let mut symlinks = Vec::with_capacity(args.symlinks.len());
     for spec in &args.symlinks {
         let (path, target) = spec
@@ -367,16 +426,16 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
             reference: args.oci_ref.clone(),
         };
         let mut image = import_layout(oci, &options, &limits).map_err(|err| err.to_string())?;
-        apply_image_extras(&mut image, &files, &args.dirs, &symlinks, &limits)
+        apply_image_extras_with_modes(&mut image, &files, &dirs, &symlinks, &limits)
             .map_err(|err| err.to_string())?;
         image
     } else {
-        build_image(tree.as_ref(), &files, &args.dirs, &symlinks, &limits)
+        build_image_with_modes(tree.as_ref(), &files, &dirs, &symlinks, &limits)
             .map_err(|err| err.to_string())?
     };
     let store = open_store(cli_store)?;
     let info = store
-        .create(&args.name, image, args.seed)
+        .create_with_identity(&args.name, image, args.seed, &identity)
         .map_err(|err| err.to_string())?;
     if args.json {
         emit_json_line(&info)?;
@@ -396,8 +455,17 @@ fn exec(args: ExecArgs, cli_store: Option<&Path>) -> Result<u8, String> {
         max_steps: args.max_steps,
         max_output_bytes: args.max_output_bytes,
     };
+    let overrides = IdentityOverrides {
+        uid: args.uid,
+        gid: args.gid,
+        groups: if args.groups.is_empty() {
+            None
+        } else {
+            Some(args.groups)
+        },
+    };
     let result = store
-        .exec(&args.name, &args.program, &options)
+        .exec_with_identity(&args.name, &args.program, &options, &overrides)
         .map_err(|err| err.to_string())?;
     emit_result(&result, args.json)?;
     Ok(exit_code_for(&result))
@@ -493,7 +561,18 @@ fn parse_env_entries(entries: &[String]) -> Result<Vec<(String, String)>, String
     Ok(out)
 }
 
-fn load_host_file(spec: &str, flag: &str) -> Result<(String, Vec<u8>), String> {
+#[cfg(unix)]
+fn host_file_mode(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn host_file_mode(_meta: &fs::Metadata) -> u32 {
+    0o644
+}
+
+fn load_host_file(spec: &str, flag: &str) -> Result<(String, Vec<u8>, u32), String> {
     let (guest, host) = spec
         .split_once('=')
         .ok_or_else(|| format!("invalid {flag} {spec:?}: expected GUEST=HOST"))?;
@@ -527,7 +606,7 @@ fn load_host_file(spec: &str, flag: &str) -> Result<(String, Vec<u8>), String> {
             limits.max_file_bytes
         ));
     }
-    Ok((guest.to_string(), data))
+    Ok((guest.to_string(), data, host_file_mode(&meta)))
 }
 
 /// If the host program lives inside the rootfs, expose it under its guest

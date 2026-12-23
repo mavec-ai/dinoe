@@ -122,7 +122,11 @@ impl Kernel {
         let mut outcome_tgid = parent_tgid;
         let mut shared_vm = has_vm;
         if has_thread {
-            let mut child_thread = Thread::new(child_tid, parent_tgid);
+            let mut child_thread = Thread::new_with_credentials(
+                child_tid,
+                parent_tgid,
+                parent_thread.credentials.clone(),
+            );
             child_thread.signal.blocked = parent_thread.signal.blocked;
             // Linux clears the alternate signal stack for CLONE_VM without
             // CLONE_VFORK (and CLONE_VFORK is unsupported here).
@@ -159,9 +163,11 @@ impl Kernel {
                 shared_pending: 0,
                 status: ProcessStatus::Running,
                 leader_exit_status: None,
+                exit_credentials: None,
             };
             self.processes.insert(tgid, child_process);
-            let mut child_thread = Thread::new(child_tid, tgid);
+            let mut child_thread =
+                Thread::new_with_credentials(child_tid, tgid, parent_thread.credentials.clone());
             child_thread.signal.blocked = parent_thread.signal.blocked;
             child_thread.signal.altstack_sp = parent_thread.signal.altstack_sp;
             child_thread.signal.altstack_flags = parent_thread.signal.altstack_flags;
@@ -207,12 +213,16 @@ impl Kernel {
             return Err(Errno::NoEnt);
         }
         let path = self.resolve_at(AT_FDCWD as i32, &raw_path, true)?;
-        match self.fs.node_info(&path).map(|info| info.kind) {
-            Some(FileKind::File) => {}
-            Some(FileKind::Dir) => return Err(Errno::Acces),
-            Some(FileKind::Symlink) => return Err(Errno::NoEnt),
+        let info = match self.fs.node_info(&path) {
+            Some(info) => info,
             None => return Err(Errno::NoEnt),
+        };
+        match info.kind {
+            FileKind::File => {}
+            FileKind::Dir => return Err(Errno::Acces),
+            FileKind::Symlink => return Err(Errno::NoEnt),
         }
+        self.require_access_info(&info, crate::credentials::MAY_EXEC)?;
         let argv = read_string_array(mem, args[1])?;
         let envp = read_string_array(mem, args[2])?;
         let total: usize = argv.iter().chain(envp.iter()).map(Vec::len).sum();

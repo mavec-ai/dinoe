@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import {
+  chmod,
   copyFile,
   mkdir,
   mkdtemp,
@@ -18,7 +19,7 @@ import { gzipSync } from "node:zlib";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_SEED, DinoeError } from "../src/index";
+import { DEFAULT_SEED, DinoeError, FilesystemImage } from "../src/index";
 import { LocalSandboxStore } from "../src/control";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -57,6 +58,12 @@ async function makeRootfs(temp: string): Promise<string> {
   await copyFile(resolve(fixtures, "meta.elf"), join(root, "bin/meta"));
   await writeFile(join(root, "etc/motd"), "sdk-motd\n");
   await symlink("echo", join(root, "bin/echo-link"));
+  for (const tool of ["echo", "persist", "abi", "fail", "meta"]) {
+    await chmod(join(root, "bin", tool), 0o755);
+  }
+  await chmod(join(root, "etc/motd"), 0o644);
+  await chmod(join(root, "etc"), 0o755);
+  await chmod(join(root, "var/empty"), 0o755);
   return root;
 }
 
@@ -232,7 +239,7 @@ describe("LocalSandboxStore control plane", () => {
       expect(info).toEqual({ name: "dev", seed: "7", snapshots: [] });
       const dir = join(temp, "store", "sandboxes", "dev");
       expect(decoder.decode(await readFile(join(dir, "meta.json")))).toBe(
-        '{"format":1,"name":"dev","seed":"7"}',
+        '{"format":2,"name":"dev","seed":"7","uid":1000,"gid":1000,"groups":[]}',
       );
       expect((await stat(join(dir, "fs.dinoefs"))).isFile()).toBe(true);
       expect((await stat(join(dir, "snapshots"))).isDirectory()).toBe(true);
@@ -411,9 +418,24 @@ describe("LocalSandboxStore control plane", () => {
       const originalMeta = await readFile(metaPath);
       const originalImage = await readFile(imagePath);
 
+      const tooManyGroups = Array.from({ length: 65 }, () => 1).join(",");
       for (const bad of [
         "not json",
+        '{"format":3,"name":"dev","seed":"42"}',
         '{"format":2,"name":"dev","seed":"42"}',
+        '{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":[],"extra":1}',
+        '{"format":2,"name":"dev","seed":"42","uid":-1,"gid":1000,"groups":[]}',
+        '{"format":2,"name":"dev","seed":"42","uid":4294967296,"gid":1000,"groups":[]}',
+        '{"format":2,"name":"dev","seed":"42","uid":1000.0,"gid":1000,"groups":[]}',
+        '{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":[1e2]}',
+        '{"format":1.0,"name":"dev","seed":"42"}',
+        '{"format":2,"name":"dev","seed":"42","uid":"1","gid":1000,"groups":[]}',
+        '{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":"1"}',
+        '{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":[-1]}',
+        '{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":[4294967295]}',
+        '{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":[1,1.5]}',
+        `{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":[${tooManyGroups}]}`,
+        '{"format":2,"name":"dev","seed":"42","uid":1000,"gid":1000,"groups":[1,2],"uid":1000}',
         '{"format":1,"name":"other","seed":"42"}',
         '{"format":1,"name":"dev","seed":"042"}',
         '{"format":1,"name":"dev","seed":"-1"}',
@@ -421,6 +443,8 @@ describe("LocalSandboxStore control plane", () => {
         '{"format":1,"name":"dev","seed":"abc"}',
         '{"format":1,"name":"dev","seed":"42","extra":1}',
         '{"format":1,"name":"dev"}',
+        '"str"',
+        "{",
         "",
       ]) {
         await writeFile(metaPath, bad);
@@ -665,7 +689,9 @@ describe("LocalSandboxStore control plane", () => {
       // SDK create -> CLI exec/fork -> SDK exec, with exact shared manifest bytes.
       await sdk.create("sdk-dev", { rootfs: root, seed: "1234605616436508552" });
       const meta = await readFile(join(storeDir, "sandboxes", "sdk-dev", "meta.json"), "utf8");
-      expect(meta).toBe('{"format":1,"name":"sdk-dev","seed":"1234605616436508552"}');
+      expect(meta).toBe(
+        '{"format":2,"name":"sdk-dev","seed":"1234605616436508552","uid":1000,"gid":1000,"groups":[]}',
+      );
       res = run(storeDir, ["exec", "sdk-dev", "/bin/persist"]);
       expect(res.status).toBe(0);
       expect(res.stdout).toBe("count=0\n");
@@ -681,20 +707,34 @@ describe("LocalSandboxStore control plane", () => {
       expect(outText(runResult)).toBe("count=2\n");
 
       // Metadata and hardlink syscalls persist through the shared v2 image
-      // format in both CLI and SDK directions.
-      await sdk.create("meta-sdk", { rootfs: root, seed: "5" });
+      // format in both CLI and SDK directions (root identity for chown).
+      await sdk.create("meta-sdk", { rootfs: root, seed: "5", uid: 0, gid: 0 });
       let metaOut = await sdk.exec("meta-sdk", "/bin/meta");
-      expect(outText(metaOut)).toContain("symlink-link-ok=1 lstat-mode=120777");
+      expect(outText(metaOut)).toContain("chmod mode=100600 nlink=2 uid=1234 gid=42 size=6");
+      expect(outText(metaOut)).toContain("mkdir mode=040755 nlink=2 uid=0 gid=0 size=0");
       metaOut = await sdk.exec("meta-sdk", "/bin/meta", { args: ["verify"] });
       expect(outText(metaOut)).toBe("verify-ok=1\n");
       res = run(storeDir, ["exec", "meta-sdk", "/bin/meta", "verify"]);
       expect(res.status).toBe(0);
       expect(res.stdout).toBe("verify-ok=1\n");
-      res = run(storeDir, ["create", "meta-cli", "--rootfs", root, "--seed", "5", "--json"]);
+      res = run(storeDir, [
+        "create",
+        "meta-cli",
+        "--rootfs",
+        root,
+        "--seed",
+        "5",
+        "--uid",
+        "0",
+        "--gid",
+        "0",
+        "--json",
+      ]);
       expect(res.status).toBe(0);
       res = run(storeDir, ["exec", "meta-cli", "/bin/meta"]);
       expect(res.status).toBe(0);
-      expect(res.stdout).toContain("symlink-link-ok=1 lstat-mode=120777");
+      expect(res.stdout).toContain("chmod mode=100600 nlink=2 uid=1234 gid=42 size=6");
+      expect(res.stdout).toContain("mkdir mode=040755 nlink=2 uid=0 gid=0 size=0");
       metaOut = await sdk.exec("meta-cli", "/bin/meta", { args: ["verify"] });
       expect(outText(metaOut)).toBe("verify-ok=1\n");
 
@@ -709,6 +749,73 @@ describe("LocalSandboxStore control plane", () => {
         "sdk-copy",
         "sdk-dev",
       ]);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("CLI and SDK create byte-identical rootfs images and identity manifests", async () => {
+    const cli = findCli();
+    expect(cli).toBeDefined();
+    const temp = await tempDir("identity-parity");
+    try {
+      const root = await makeRootfs(temp);
+      await chmod(join(root, "etc"), 0o701);
+      const cliStoreDir = join(temp, "cli-store");
+      const sdkStoreDir = join(temp, "sdk-store");
+      const res = spawnSync(
+        cli as string,
+        [
+          "--store",
+          cliStoreDir,
+          "create",
+          "parity",
+          "--rootfs",
+          root,
+          "--seed",
+          "9",
+          "--uid",
+          "1234",
+          "--gid",
+          "2345",
+          "--group",
+          "7",
+          "--group",
+          "8",
+          "--dir",
+          "/etc",
+          "--dir",
+          "/var/extra",
+          "--json",
+        ],
+        { encoding: "utf8" },
+      );
+      if (res.error) throw res.error;
+      expect(res.status, res.stderr).toBe(0);
+      const sdk = new LocalSandboxStore(sdkStoreDir);
+      await sdk.create("parity", {
+        rootfs: root,
+        seed: "9",
+        uid: 1234,
+        gid: 2345,
+        groups: [7, 8],
+        dirs: ["/etc", "/var/extra"],
+      });
+      const cliFs = await readFile(join(cliStoreDir, "sandboxes/parity/fs.dinoefs"));
+      const sdkFs = await readFile(join(sdkStoreDir, "sandboxes/parity/fs.dinoefs"));
+      expect(Buffer.compare(sdkFs, cliFs)).toBe(0);
+      const expectedMeta =
+        '{"format":2,"name":"parity","seed":"9","uid":1234,"gid":2345,"groups":[7,8]}';
+      expect(
+        decoder.decode(
+          await readFile(join(cliStoreDir, "sandboxes/parity/meta.json")),
+        ),
+      ).toBe(expectedMeta);
+      expect(
+        decoder.decode(
+          await readFile(join(sdkStoreDir, "sandboxes/parity/meta.json")),
+        ),
+      ).toBe(expectedMeta);
     } finally {
       await rm(temp, { recursive: true, force: true });
     }
@@ -753,6 +860,146 @@ describe("LocalSandboxStore control plane", () => {
         expect(await readdir(outsideSandboxes)).toEqual([]);
       } finally {
         await rm(temp2, { recursive: true, force: true });
+      }
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("identities persist in manifest v2, override per exec, and host modes are preserved", async () => {
+    const temp = await tempDir("identity");
+    try {
+      const storeDir = join(temp, "store");
+      const store = new LocalSandboxStore(storeDir);
+      const cred = await guest("cred");
+      const info = await store.create("ident", {
+        files: { "/bin/cred": cred },
+        uid: 1234,
+        gid: 2345,
+        groups: [7, 8],
+        seed: "5",
+      });
+      expect(info).toEqual({ name: "ident", seed: "5", snapshots: [] });
+      const metaPath = join(storeDir, "sandboxes", "ident", "meta.json");
+      const manifest =
+        '{"format":2,"name":"ident","seed":"5","uid":1234,"gid":2345,"groups":[7,8]}';
+      expect(decoder.decode(await readFile(metaPath))).toBe(manifest);
+
+      const first = await store.exec("ident", "/bin/cred");
+      expect(outText(first)).toBe(
+        "uid=1234 euid=1234 gid=2345 egid=2345\n" +
+          "resuid=1234.1234.1234 resgid=2345.2345.2345\n" +
+          "groups=2 list=7,8\n" +
+          "auxv=1234.1234.2345.2345.0\n",
+      );
+      const all = await store.exec("ident", "/bin/cred", {
+        uid: 0,
+        gid: 0,
+        groups: [9],
+      });
+      expect(outText(all)).toBe(
+        "uid=0 euid=0 gid=0 egid=0\n" +
+          "resuid=0.0.0 resgid=0.0.0\n" +
+          "groups=1 list=9\n" +
+          "auxv=0.0.0.0.0\n",
+      );
+      const partial = await store.exec("ident", "/bin/cred", { gid: 99, groups: [] });
+      expect(outText(partial)).toBe(
+        "uid=1234 euid=1234 gid=99 egid=99\n" +
+          "resuid=1234.1234.1234 resgid=99.99.99\n" +
+          "groups=0 list=\n" +
+          "auxv=1234.1234.99.99.0\n",
+      );
+      expect(decoder.decode(await readFile(metaPath))).toBe(manifest);
+
+      // Fork copies identity.
+      await store.fork("ident", "copy");
+      expect(
+        decoder.decode(
+          await readFile(join(storeDir, "sandboxes", "copy", "meta.json")),
+        ),
+      ).toBe(
+        '{"format":2,"name":"copy","seed":"5","uid":1234,"gid":2345,"groups":[7,8]}',
+      );
+      expect(outText(await store.exec("copy", "/bin/cred"))).toBe(
+        outText(first),
+      );
+
+      // Invalid identity values and group bounds reject without creating state.
+      const tooMany = Array.from({ length: 65 }, (_, i) => i);
+      await expect(
+        store.create("bad", { uid: -1 }),
+      ).rejects.toThrow("invalid identity");
+      await expect(
+        store.create("bad", { groups: tooMany }),
+      ).rejects.toThrow("supplementary group");
+      await expect(store.create("bad", { uid: 4294967296 })).rejects.toThrow(
+        "invalid identity",
+      );
+      await expect(
+        store.create("bad", { groups: [0xffff_ffff] }),
+      ).rejects.toThrow("supplementary group IDs");
+      expect(existsSync(join(storeDir, "sandboxes", "bad"))).toBe(false);
+      const before = await readFile(join(storeDir, "sandboxes", "ident", "fs.dinoefs"));
+      await expect(
+        store.exec("ident", "/bin/cred", { groups: tooMany }),
+      ).rejects.toThrow("supplementary group");
+      await expect(
+        store.exec("ident", "/bin/cred", { groups: [0xffff_ffff] }),
+      ).rejects.toThrow("supplementary group IDs");
+      expect(
+        Buffer.compare(
+          await readFile(join(storeDir, "sandboxes", "ident", "fs.dinoefs")),
+          before,
+        ),
+      ).toBe(0);
+
+      // Legacy format-1 manifest reads with default identity and forks as v2.
+      await store.create("legacyid", { files: { "/bin/cred": cred }, seed: "7" });
+      const legacyMeta = join(storeDir, "sandboxes", "legacyid", "meta.json");
+      await writeFile(
+        legacyMeta,
+        '{"format":1,"name":"legacyid","seed":"7"}',
+      );
+      expect((await store.ls()).find((entry) => entry.name === "legacyid")?.seed).toBe("7");
+      expect(outText(await store.exec("legacyid", "/bin/cred"))).toBe(
+        "uid=1000 euid=1000 gid=1000 egid=1000\n" +
+          "resuid=1000.1000.1000 resgid=1000.1000.1000\n" +
+          "groups=0 list=\n" +
+          "auxv=1000.1000.1000.1000.0\n",
+      );
+      await store.fork("legacyid", "legacycopy");
+      expect(
+        decoder.decode(
+          await readFile(join(storeDir, "sandboxes", "legacycopy", "meta.json")),
+        ),
+      ).toBe(
+        '{"format":2,"name":"legacycopy","seed":"7","uid":1000,"gid":1000,"groups":[]}',
+      );
+
+      // Host rootfs modes are preserved from collection to the image.
+      const root = join(temp, "modes-root");
+      await mkdir(join(root, "bin"), { recursive: true });
+      await mkdir(join(root, "private"), { recursive: true });
+      await writeFile(join(root, "bin/tool"), "x");
+      await chmod(root, 0o751);
+      await chmod(join(root, "bin"), 0o750);
+      await chmod(join(root, "bin/tool"), 0o751);
+      await chmod(join(root, "private"), 0o700);
+      const modeStore = new LocalSandboxStore(join(temp, "modes-store"));
+      await modeStore.create("modes", { rootfs: root });
+      const imageBytes = await readFile(
+        join(temp, "modes-store", "sandboxes", "modes", "fs.dinoefs"),
+      );
+      const expected = await FilesystemImage.create();
+      try {
+        expected.addDir("/", 0o751);
+        expected.addDir("/bin", 0o750);
+        expected.addFile("/bin/tool", "x", 0o751);
+        expected.addDir("/private", 0o700);
+        expect(Buffer.compare(Buffer.from(imageBytes), Buffer.from(expected.toBytes()))).toBe(0);
+      } finally {
+        expected.close();
       }
     } finally {
       await rm(temp, { recursive: true, force: true });

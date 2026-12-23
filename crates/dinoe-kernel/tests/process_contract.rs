@@ -4,7 +4,7 @@ use dinoe_abi::fcntl::{O_CLOEXEC, O_NONBLOCK};
 use dinoe_abi::sysno::Sysno;
 use dinoe_cpu::CpuState;
 use dinoe_kernel::process::{BlockReason, ExitStatus, ProcessStatus, SignalDelivery};
-use dinoe_kernel::vfs::MemFs;
+use dinoe_kernel::vfs::{MemFs, NodeMeta};
 use dinoe_kernel::{FdEntry, Kernel, Limits, SyscallOutcome};
 use dinoe_mem::{GuestMemory, Prot};
 
@@ -23,7 +23,10 @@ struct H {
 fn setup_limits(limits: Limits) -> H {
     let mut fs = MemFs::new();
     fs.add_file("/etc/motd", b"welcome\n").unwrap();
-    fs.add_file("/bin/x", b"not-an-elf").unwrap();
+    let mut exec_meta = NodeMeta::file_default();
+    exec_meta.mode = 0o755;
+    fs.add_file_with_meta("/bin/x", b"not-an-elf", exec_meta)
+        .unwrap();
     let mut mem = GuestMemory::new();
     mem.map(DATA, 4 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
     H {

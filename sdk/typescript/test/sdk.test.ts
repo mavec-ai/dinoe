@@ -132,7 +132,7 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     const exitCode = await guest("exit_code");
     const sandbox = await Sandbox.builder()
       .program(m2a)
-      .file("/bin/exec_child", exitCode)
+      .file("/bin/exec_child", exitCode, 0o755)
       .create();
     try {
       const result = await sandbox.run();
@@ -178,7 +178,7 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     const threadExec = await guest("thread_exec");
     const execSandbox = await Sandbox.builder()
       .program(threadExec)
-      .file("/bin/exec_child", exitCode)
+      .file("/bin/exec_child", exitCode, 0o755)
       .create();
     try {
       const result = await execSandbox.run();
@@ -518,7 +518,7 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
 
   test("metadata and hardlink guest syscalls persist through v2 image export", async () => {
     const meta = await guest("meta");
-    const sandbox = await Sandbox.builder().program(meta).create();
+    const sandbox = await Sandbox.builder().program(meta).uid(0).gid(0).create();
     let exported: Uint8Array;
     try {
       const result = await sandbox.run();
@@ -528,7 +528,7 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
       expect(out).toContain("chmod mode=100600 nlink=2 uid=1234 gid=42 size=6");
       expect(out).toContain("times=100.111:200.222:1700000005.0");
       expect(out).toContain("symlink-link-ok=1 lstat-mode=120777");
-      expect(out).toContain("mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0");
+      expect(out).toContain("mkdir mode=040755 nlink=2 uid=0 gid=0 size=0");
       exported = sandbox.filesystemImage();
       expect(exported[8]).toBe(2);
     } finally {
@@ -544,6 +544,8 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
       .program(meta)
       .arg("verify")
       .filesystemImage(exported)
+      .uid(0)
+      .gid(0)
       .create();
     try {
       const result = await verify.run();
@@ -552,6 +554,141 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
       expect(decoder.decode(result.stdout)).toBe("verify-ok=1\n");
     } finally {
       verify.close();
+    }
+  });
+
+  test("credentials, auxv identity, and preload modes cross the WASM ABI", async () => {
+    const cred = await guest("cred");
+    const sandbox = await Sandbox.builder()
+      .program(cred)
+      .uid(1234)
+      .gid(2345)
+      .groups(8, 7)
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe(
+        "uid=1234 euid=1234 gid=2345 egid=2345\n" +
+          "resuid=1234.1234.1234 resgid=2345.2345.2345\n" +
+          "groups=2 list=7,8\n" +
+          "auxv=1234.1234.2345.2345.0\n",
+      );
+      expect(result.stderr.length).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+    } finally {
+      sandbox.close();
+    }
+
+    const oneShot = await Sandbox.run({
+      program: cred,
+      uid: 0,
+      gid: 0,
+      groups: [9],
+    });
+    expect(decoder.decode(oneShot.stdout)).toBe(
+      "uid=0 euid=0 gid=0 egid=0\n" +
+        "resuid=0.0.0 resgid=0.0.0\n" +
+        "groups=1 list=9\n" +
+        "auxv=0.0.0.0.0\n",
+    );
+
+    // Guest exec requires an execute bit from the builder preload mode.
+    const nonexec = await Sandbox.builder()
+      .program(cred)
+      .programName("/bin/cred")
+      .file("/bin/cred", cred)
+      .arg("exec")
+      .arg("/bin/cred")
+      .create();
+    try {
+      expect(decoder.decode((await nonexec.run()).stdout)).toBe("exec-err=-13\n");
+    } finally {
+      nonexec.close();
+    }
+    const executable = await Sandbox.builder()
+      .program(cred)
+      .programName("/bin/cred")
+      .file("/bin/cred", cred, 0o755)
+      .arg("exec")
+      .arg("/bin/cred")
+      .create();
+    try {
+      const result = await executable.run();
+      expect(decoder.decode(result.stdout)).toBe(
+        "uid=1000 euid=1000 gid=1000 egid=1000\n" +
+          "resuid=1000.1000.1000 resgid=1000.1000.1000\n" +
+          "groups=0 list=\n" +
+          "auxv=1000.1000.1000.1000.0\n",
+      );
+    } finally {
+      executable.close();
+    }
+
+    // Setuid/setgid exec uses stored image metadata; shebang interpreter bits apply.
+    const image = await FilesystemImage.create();
+    image.addFile("/interp", cred, 0o6755);
+    image.addDir("/scripts", 0o700);
+    image.addFile("/scripts/run", "#!/interp --flag\n", 0o755);
+    const imageBytes = image.toBytes();
+    image.close();
+    const viaImage = await Sandbox.builder()
+      .program(cred)
+      .programName("/bin/cred")
+      .filesystemImage(imageBytes)
+      .arg("exec")
+      .arg("/scripts/run")
+      .create();
+    try {
+      const result = await viaImage.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe(
+        "uid=1000 euid=1000 gid=1000 egid=1000\n" +
+          "resuid=1000.1000.1000 resgid=1000.1000.1000\n" +
+          "groups=0 list=\n" +
+          "auxv=1000.1000.1000.1000.0\n",
+      );
+    } finally {
+      viaImage.close();
+    }
+
+    // Builder dir_with_mode reaches the stored filesystem image.
+    const dirSandbox = await Sandbox.builder()
+      .program(cred)
+      .dir("/private", 0o500)
+      .create();
+    try {
+      const exportedDirs = dirSandbox.filesystemImage();
+      const expectedDirs = await FilesystemImage.create();
+      try {
+        expectedDirs.addDir("/private", 0o500);
+        expect(
+          Buffer.compare(Buffer.from(exportedDirs), Buffer.from(expectedDirs.toBytes())),
+        ).toBe(0);
+      } finally {
+        expectedDirs.close();
+      }
+    } finally {
+      dirSandbox.close();
+    }
+
+    // Builder and image validation errors stay typed.
+    expect(() => Sandbox.builder().uid(-1)).toThrow("uid");
+    expect(() => Sandbox.builder().gid(1.5)).toThrow("gid");
+    expect(() => Sandbox.builder().groups(Array.from({ length: 65 }, () => 1))).toThrow(
+      "supplementary group",
+    );
+    expect(() => Sandbox.builder().groups(0xffff_ffff)).toThrow("group IDs");
+    expect(() => Sandbox.builder().file("/x", "x", 0o10000)).toThrow("file mode");
+    expect(() => Sandbox.builder().dir("/d", 0o10000)).toThrow("directory mode");
+    const badImage = await FilesystemImage.create();
+    try {
+      expect(() => badImage.addFile("/x", "x", 0o10000)).toThrow("file mode");
+      expect(() => badImage.addDir("/d", 0o10000)).toThrow("directory mode");
+    } finally {
+      badImage.close();
     }
   });
 

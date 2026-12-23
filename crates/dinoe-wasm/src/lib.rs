@@ -27,10 +27,13 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use dinoe_core::{FaultKind, FilesystemImage, Limits, RunStatus, Sandbox, SandboxBuilder};
+use dinoe_core::{
+    Credentials, FaultKind, FilesystemImage, Limits, MAX_SUPPLEMENTARY_GROUPS, RunStatus, Sandbox,
+    SandboxBuilder,
+};
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 3;
+pub const DINOE_WASM_ABI_VERSION: u32 = 4;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -50,10 +53,11 @@ struct BuildSpec {
     args: Vec<String>,
     env: Vec<(String, String)>,
     stdin: Vec<u8>,
-    files: Vec<(String, Vec<u8>)>,
-    dirs: Vec<String>,
+    files: Vec<(String, Vec<u8>, Option<u32>)>,
+    dirs: Vec<(String, Option<u32>)>,
     symlinks: Vec<(String, String)>,
     filesystem: Option<FilesystemImage>,
+    credentials: Credentials,
     seed: Option<u64>,
     max_steps: Option<u32>,
     max_output_bytes: Option<usize>,
@@ -166,7 +170,7 @@ pub unsafe extern "C" fn dinoe_free(ptr: *mut u8, len: u32) {
     drop(unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) });
 }
 
-/// ABI version of this module (currently 3).
+/// ABI version of this module (currently 4).
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_abi_version() -> u32 {
     DINOE_WASM_ABI_VERSION
@@ -273,6 +277,76 @@ pub unsafe extern "C" fn dinoe_sandbox_set_stdin(handle: u32, ptr: *const u8, le
     })
 }
 
+/// Set the initial guest user ID (real/effective/saved/filesystem).
+/// Only valid while building.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_set_uid(handle: u32, uid: u32) -> i32 {
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.credentials.uid = uid;
+                spec.credentials.euid = uid;
+                spec.credentials.suid = uid;
+                spec.credentials.fsuid = uid;
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Set the initial guest group ID (real/effective/saved/filesystem).
+/// Only valid while building.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_set_gid(handle: u32, gid: u32) -> i32 {
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.credentials.gid = gid;
+                spec.credentials.egid = gid;
+                spec.credentials.sgid = gid;
+                spec.credentials.fsgid = gid;
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Append one supplementary group ID (bounded by `MAX_SUPPLEMENTARY_GROUPS`).
+/// Only valid while building.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_add_group(handle: u32, gid: u32) -> i32 {
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                if gid == u32::MAX {
+                    slot.error = Some(
+                        "supplementary group IDs must be between 0 and 4294967294".to_string(),
+                    );
+                    return ERR_INVALID_ARGUMENT;
+                }
+                if spec.credentials.groups.len() >= MAX_SUPPLEMENTARY_GROUPS {
+                    slot.error = Some(format!(
+                        "supplementary group count exceeds maximum of {MAX_SUPPLEMENTARY_GROUPS}"
+                    ));
+                    return ERR_INVALID_ARGUMENT;
+                }
+                spec.credentials.groups.push(gid);
+                spec.credentials.groups.sort_unstable();
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
 /// Preload a file at `path` with `data` bytes. Only valid while building.
 ///
 /// # Safety
@@ -300,7 +374,49 @@ pub unsafe extern "C" fn dinoe_sandbox_add_file(
         None => ERR_INVALID_HANDLE,
         Some(slot) => match &mut slot.phase {
             Phase::Building(spec) => {
-                spec.files.push((path, data));
+                spec.files.push((path, data, None));
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Preload a file with explicit permission/special bits (`mode <= 07777`).
+/// Only valid while building.
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable regions of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_file_with_mode(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    data_ptr: *const u8,
+    data_len: u32,
+    mode: u32,
+) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    // SAFETY: caller upholds the pointer contract.
+    let data = match unsafe { bytes_from_raw(data_ptr, data_len) } {
+        Ok(data) => data.to_vec(),
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                if mode > 0o7777 {
+                    slot.error = Some(format!("file mode for {path} must be at most 07777"));
+                    return ERR_INVALID_ARGUMENT;
+                }
+                spec.files.push((path, data, Some(mode)));
                 slot.error = None;
                 OK
             }
@@ -328,7 +444,41 @@ pub unsafe extern "C" fn dinoe_sandbox_add_dir(
         None => ERR_INVALID_HANDLE,
         Some(slot) => match &mut slot.phase {
             Phase::Building(spec) => {
-                spec.dirs.push(path);
+                spec.dirs.push((path, None));
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Preload a directory with explicit permission/special bits
+/// (`mode <= 07777`). Only valid while building.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_dir_with_mode(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    mode: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                if mode > 0o7777 {
+                    slot.error = Some(format!("directory mode for {path} must be at most 07777"));
+                    return ERR_INVALID_ARGUMENT;
+                }
+                spec.dirs.push((path, Some(mode)));
                 slot.error = None;
                 OK
             }
@@ -558,7 +708,8 @@ fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
     let mut builder = SandboxBuilder::new()
         .program(program)
         .stdin(spec.stdin)
-        .limits(limits);
+        .limits(limits)
+        .credentials(spec.credentials);
     if let Some(name) = spec.program_name {
         builder = builder.program_name(name);
     }
@@ -574,11 +725,17 @@ fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
     for arg in spec.args {
         builder = builder.arg(arg);
     }
-    for (path, data) in spec.files {
-        builder = builder.file(path, data);
+    for (path, data, mode) in spec.files {
+        builder = match mode {
+            Some(mode) => builder.file_with_mode(path, data, mode),
+            None => builder.file(path, data),
+        };
     }
-    for dir in spec.dirs {
-        builder = builder.dir(dir);
+    for (dir, mode) in spec.dirs {
+        builder = match mode {
+            Some(mode) => builder.dir_with_mode(dir, mode),
+            None => builder.dir(dir),
+        };
     }
     for (path, target) in spec.symlinks {
         builder = builder.symlink(path, target);
@@ -958,6 +1115,37 @@ pub unsafe extern "C" fn dinoe_fsimage_add_file(
     })
 }
 
+/// Add or replace a file in a filesystem-image handle with explicit permission
+/// bits (`mode <= 07777`).
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable regions of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_add_file_with_mode(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    data_ptr: *const u8,
+    data_len: u32,
+    mode: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    // SAFETY: caller upholds the pointer contract.
+    let data = match unsafe { bytes_from_raw(data_ptr, data_len) } {
+        Ok(data) => data.to_vec(),
+        Err(code) => return code,
+    };
+    with_image_mut(handle, |image| {
+        image
+            .add_file_with_mode(&path, &data, mode)
+            .map_err(|err| err.to_string())
+    })
+}
+
 /// Add an empty directory to a filesystem-image handle.
 ///
 /// # Safety
@@ -975,6 +1163,30 @@ pub unsafe extern "C" fn dinoe_fsimage_add_dir(
     };
     with_image_mut(handle, |image| {
         image.add_dir(&path).map_err(|err| err.to_string())
+    })
+}
+
+/// Add or update a directory in a filesystem-image handle with explicit
+/// permission bits (`mode <= 07777`).
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_add_dir_with_mode(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    mode: u32,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    with_image_mut(handle, |image| {
+        image
+            .add_dir_with_mode(&path, mode)
+            .map_err(|err| err.to_string())
     })
 }
 
@@ -1182,4 +1394,129 @@ unsafe fn copy_bytes_out(dst: *mut u8, cap: u32, bytes: &[u8]) -> i32 {
         }
     }
     i32::try_from(take).unwrap_or(i32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add_file_mode(handle: u32, path: &[u8], data: &[u8], mode: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe {
+            dinoe_sandbox_add_file_with_mode(
+                handle,
+                path.as_ptr(),
+                path.len() as u32,
+                data.as_ptr(),
+                data.len() as u32,
+                mode,
+            )
+        }
+    }
+
+    fn add_dir_mode(handle: u32, path: &[u8], mode: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe { dinoe_sandbox_add_dir_with_mode(handle, path.as_ptr(), path.len() as u32, mode) }
+    }
+
+    fn image_file_mode(handle: u32, path: &[u8], data: &[u8], mode: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe {
+            dinoe_fsimage_add_file_with_mode(
+                handle,
+                path.as_ptr(),
+                path.len() as u32,
+                data.as_ptr(),
+                data.len() as u32,
+                mode,
+            )
+        }
+    }
+
+    fn image_dir_mode(handle: u32, path: &[u8], mode: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe { dinoe_fsimage_add_dir_with_mode(handle, path.as_ptr(), path.len() as u32, mode) }
+    }
+
+    fn slot_error(handle: u32) -> Option<String> {
+        with_state(|state| state.get(handle).and_then(|slot| slot.error.clone()))
+    }
+
+    const HELLO: &[u8] = include_bytes!("../../../guest/fixtures/hello.elf");
+
+    #[test]
+    fn abi_v4_credential_and_mode_exports_validate_errors_and_phases() {
+        assert_eq!(dinoe_abi_version(), 4);
+
+        let builder = dinoe_sandbox_new();
+        assert_ne!(builder, 0);
+        assert_eq!(dinoe_sandbox_set_uid(builder, 1234), OK);
+        assert_eq!(dinoe_sandbox_set_gid(builder, 2345), OK);
+        for gid in 0..MAX_SUPPLEMENTARY_GROUPS as u32 {
+            assert_eq!(dinoe_sandbox_add_group(builder, gid), OK);
+        }
+        assert_eq!(dinoe_sandbox_add_group(builder, 999), ERR_INVALID_ARGUMENT);
+        assert!(slot_error(builder).unwrap().contains("supplementary group"));
+        // Ignore the failed add; valid mode preloads build successfully.
+        assert_eq!(add_file_mode(builder, b"/bin/x", b"x", 0o755), OK);
+        assert_eq!(add_dir_mode(builder, b"/private", 0o700), OK);
+        assert_eq!(
+            add_file_mode(builder, b"/bad", b"x", 0o10000),
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("mode"));
+        assert_eq!(
+            add_dir_mode(builder, b"/bad", 0o10000),
+            ERR_INVALID_ARGUMENT
+        );
+        // SAFETY: HELLO is a valid readable native slice for the call.
+        assert_eq!(
+            unsafe { dinoe_sandbox_set_program(builder, HELLO.as_ptr(), HELLO.len() as u32) },
+            OK
+        );
+        let build = dinoe_sandbox_build(builder);
+        assert_eq!(build, OK);
+        // New builder-only exports reject built and image phases likewise.
+        assert_eq!(dinoe_sandbox_set_uid(builder, 1), ERR_WRONG_PHASE);
+        assert_eq!(dinoe_sandbox_set_gid(builder, 1), ERR_WRONG_PHASE);
+        assert_eq!(dinoe_sandbox_add_group(builder, 1), ERR_WRONG_PHASE);
+        assert_eq!(add_file_mode(builder, b"/x", b"x", 0o644), ERR_WRONG_PHASE);
+        assert_eq!(add_dir_mode(builder, b"/d", 0o755), ERR_WRONG_PHASE);
+        assert_eq!(dinoe_sandbox_close(builder), OK);
+        assert_eq!(dinoe_sandbox_set_uid(builder, 1), ERR_INVALID_HANDLE);
+
+        let image = dinoe_fsimage_new();
+        assert_eq!(dinoe_sandbox_set_uid(image, 1), ERR_WRONG_PHASE);
+        assert_eq!(dinoe_sandbox_set_gid(image, 1), ERR_WRONG_PHASE);
+        assert_eq!(dinoe_sandbox_add_group(image, 1), ERR_WRONG_PHASE);
+        assert_eq!(
+            image_file_mode(image, b"/x", b"x", 0o10000),
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(image).unwrap().contains("mode"));
+        assert_eq!(image_dir_mode(image, b"/d", 0o10000), ERR_INVALID_ARGUMENT);
+        assert_eq!(image_file_mode(image, b"/bin/x", b"x", 0o750), OK);
+        assert_eq!(image_dir_mode(image, b"/d", 0o700), OK);
+        assert_eq!(dinoe_fsimage_validate(image), OK);
+        assert_eq!(dinoe_sandbox_close(image), OK);
+        assert_eq!(
+            image_file_mode(image, b"/x", b"x", 0o644),
+            ERR_INVALID_HANDLE
+        );
+        assert_eq!(image_dir_mode(image, b"/d", 0o755), ERR_INVALID_HANDLE);
+
+        // Null pointers with nonzero lengths are rejected.
+        let fresh = dinoe_sandbox_new();
+        assert_eq!(
+            dinoe_sandbox_add_group(fresh, u32::MAX),
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(fresh).unwrap().contains("group IDs"));
+        // SAFETY: passing a null pointer with len>0 must return an error.
+        let null_file = unsafe {
+            dinoe_sandbox_add_file_with_mode(fresh, std::ptr::null(), 2, b"x".as_ptr(), 1, 0o644)
+        };
+        assert_eq!(null_file, ERR_NULL_POINTER);
+        assert_eq!(dinoe_sandbox_close(fresh), OK);
+    }
 }

@@ -10,9 +10,10 @@ use dinoe_abi::errno::Errno;
 use dinoe_cpu::CpuState;
 use dinoe_mem::GuestMemory;
 
+use crate::credentials::Credentials;
 use crate::process::{
-    BlockReason, ExitStatus, NSIG, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SIG_DFL, SIG_IGN, SIGKILL,
-    SIGSEGV, SIGSTOP, SignalAction, SignalDelivery, UNBLOCKABLE_MASK, default_fatal,
+    BlockReason, ExitStatus, NSIG, SA_NODEFER, SA_ONSTACK, SA_RESETHAND, SIG_DFL, SIG_IGN, SIGCONT,
+    SIGKILL, SIGSEGV, SIGSTOP, SignalAction, SignalDelivery, UNBLOCKABLE_MASK, default_fatal,
     default_ignored,
 };
 use crate::{Kernel, SyscallReply};
@@ -224,7 +225,25 @@ impl Kernel {
         if targets.is_empty() {
             return Err(Errno::Srch);
         }
+        let sender = self.active_credentials().clone();
+        let sender_sid = self.active_process().sid;
+        let is_cont = sig8 == SIGCONT;
+        let mut permitted = Vec::new();
         for tgid in targets {
+            let Some(target) = self.process_credentials(tgid) else {
+                continue;
+            };
+            let same_session = self
+                .process(tgid)
+                .is_some_and(|process| process.sid == sender_sid);
+            if sender.may_signal(&target, same_session, is_cont) {
+                permitted.push(tgid);
+            }
+        }
+        if permitted.is_empty() {
+            return Err(Errno::Perm);
+        }
+        for tgid in permitted {
             let _ = self.raise_signal(tgid, sig8);
         }
         Ok(0)
@@ -239,7 +258,14 @@ impl Kernel {
         if sig > u64::from(NSIG) {
             return Err(Errno::Inval);
         }
-        self.raise_thread_signal(raw_tid as u64, sig as u8)?;
+        let target_tid = raw_tid as u64;
+        let Some(target) = self.thread(target_tid) else {
+            return Err(Errno::Srch);
+        };
+        let target_creds = target.credentials.clone();
+        let target_tgid = target.tgid;
+        self.check_signal_permission(&target_creds, target_tgid, sig as u8)?;
+        self.raise_thread_signal(target_tid, sig as u8)?;
         Ok(0)
     }
 
@@ -259,8 +285,29 @@ impl Kernel {
         if thread.tgid != raw_tgid as u64 {
             return Err(Errno::Srch);
         }
+        let target_creds = thread.credentials.clone();
+        let target_tgid = thread.tgid;
+        self.check_signal_permission(&target_creds, target_tgid, sig as u8)?;
         self.raise_thread_signal(raw_tid as u64, sig as u8)?;
         Ok(0)
+    }
+
+    fn check_signal_permission(
+        &self,
+        target: &Credentials,
+        target_tgid: u64,
+        sig: u8,
+    ) -> Result<(), Errno> {
+        let sender = self.active_credentials();
+        let sender_sid = self.active_process().sid;
+        let same_session = self
+            .process(target_tgid)
+            .is_some_and(|process| process.sid == sender_sid);
+        if sender.may_signal(target, same_session, sig == SIGCONT) {
+            Ok(())
+        } else {
+            Err(Errno::Perm)
+        }
     }
 
     pub(crate) fn sys_rt_sigreturn(

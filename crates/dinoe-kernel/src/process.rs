@@ -2,9 +2,9 @@
 //!
 //! A [`Process`] is a Linux thread group (TGID) owning descriptors, cwd/umask,
 //! heap bounds, process-wide signal actions/shared-pending set and exit status.
-//! Each chunk of execution is a [`Thread`] (TID) with its own signal mask,
-//! private pending set, altstack, TLS/CPU state (in core), blocked syscall and
-//! clear-child-tid address. All types are plain serializable data so snapshots
+//! Each chunk of execution is a [`Thread`] (TID) with its own credentials,
+//! signal mask, private pending set, altstack, TLS/CPU state (in core), blocked
+//! syscall and clear-child-tid address. All types are plain serializable data so snapshots
 //! remain deterministic.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::FdEntry;
+use crate::credentials::Credentials;
 
 /// Signal numbers used by the kernel and libc (Linux asm-generic).
 pub const SIGHUP: u8 = 1;
@@ -507,6 +508,9 @@ pub struct Process {
     /// Exit status recorded when the group leader thread exits before other
     /// threads; used as the group's wait status when the last thread dies.
     pub leader_exit_status: Option<ExitStatus>,
+    /// Credentials of the thread-group leader retained when its thread exits.
+    /// Used for TGID-directed signal permission checks, including zombies.
+    pub exit_credentials: Option<Credentials>,
 }
 
 impl Process {
@@ -534,6 +538,7 @@ impl Process {
             shared_pending: 0,
             status: ProcessStatus::Running,
             leader_exit_status: None,
+            exit_credentials: None,
         }
     }
 
@@ -582,12 +587,22 @@ pub struct Thread {
     /// Address cleared (and futex-woken) when this thread exits
     /// (`CLONE_CHILD_CLEARTID` or `set_tid_address`); 0 means none.
     pub clear_child_tid: u64,
+    /// Per-task Linux credentials (real/effective/saved/filesystem IDs and
+    /// supplementary groups).
+    pub credentials: Credentials,
 }
 
 impl Thread {
-    /// Create a thread with default signal state and no blocked syscall.
+    /// Create a thread with default credentials, default signal state and no
+    /// blocked syscall.
     #[must_use]
     pub fn new(tid: u64, tgid: u64) -> Self {
+        Self::new_with_credentials(tid, tgid, Credentials::default())
+    }
+
+    /// Create a thread with explicit initial credentials.
+    #[must_use]
+    pub fn new_with_credentials(tid: u64, tgid: u64, credentials: Credentials) -> Self {
         Self {
             tid,
             tgid,
@@ -597,6 +612,7 @@ impl Thread {
             retry_timed_out: false,
             futex_woken: false,
             clear_child_tid: 0,
+            credentials,
         }
     }
 }

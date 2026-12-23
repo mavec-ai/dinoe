@@ -9,6 +9,7 @@ use dinoe_abi::{
     UTIME_NOW, UTIME_OMIT, UTSNAME_LEN,
 };
 use dinoe_cpu::CpuState;
+use dinoe_kernel::credentials::Credentials;
 use dinoe_kernel::vfs::{FileKind, FsError, MemFs, NodeMeta, Timestamp};
 use dinoe_kernel::{Access, FdEntry, Kernel, Limits, MMAP_BASE, OpenFile};
 use dinoe_mem::{GuestMemory, Prot};
@@ -37,10 +38,20 @@ fn setup_fs(fs: MemFs) -> H {
 }
 
 fn setup_fs_with(fs: MemFs, limits: Limits, stdin: &[u8], seed: u64) -> H {
+    setup_fs_with_credentials(fs, limits, stdin, seed, Credentials::default())
+}
+
+fn setup_fs_with_credentials(
+    fs: MemFs,
+    limits: Limits,
+    stdin: &[u8],
+    seed: u64,
+    credentials: Credentials,
+) -> H {
     let mut mem = GuestMemory::new();
     mem.map(DATA, 4 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
     H {
-        k: Kernel::new(fs, stdin.to_vec(), HEAP, limits, seed),
+        k: Kernel::new_with_credentials(fs, stdin.to_vec(), HEAP, limits, seed, credentials),
         cpu: CpuState::new(CODE, DATA + 0x3000),
         mem,
         cstr_next: 0,
@@ -182,7 +193,10 @@ fn open_flags_permissions_and_errors() {
         neg(Errno::Exists),
         h.open("/etc/motd", O_CREAT | O_EXCL | O_RDONLY)
     );
-    assert_eq!(neg(Errno::Acces), h.open("/etc/motd", O_RDONLY | O_TRUNC));
+    let trunc_fd = h.open("/etc/motd", O_RDONLY | O_TRUNC);
+    assert!(trunc_fd >= 3);
+    assert_eq!(h.sys(Sysno::Close, [trunc_fd as u64, 0, 0, 0, 0, 0]), 0);
+    assert_eq!(h.k.fs().file_len("/etc/motd"), Some(0));
     assert_eq!(neg(Errno::NoEnt), h.open("/etc/../nope", O_RDONLY));
     assert_eq!(h.open("/etc/../etc/./motd", O_RDONLY), 4);
 
@@ -1095,7 +1109,11 @@ fn mkdir_symlink_rename_unlink_faccessat_dup_and_ftruncate() {
         0
     );
     assert_eq!(
-        h.sys(Sysno::Faccessat2, [AT_FDCWD as u64, path, 7, 0, 0, 0]),
+        neg(Errno::Acces),
+        h.sys(Sysno::Faccessat2, [AT_FDCWD as u64, path, 7, 0, 0, 0])
+    );
+    assert_eq!(
+        h.sys(Sysno::Faccessat2, [AT_FDCWD as u64, path, 6, 0, 0, 0]),
         0
     );
     let missing = h.cstr("/missing");
@@ -1570,7 +1588,13 @@ fn metadata_syscalls_chmod_chown_utimensat_and_fchmodat2() {
     fs.add_file("/file", b"data").unwrap();
     fs.add_dir("/dir").unwrap();
     fs.add_symlink("/sym", "file").unwrap();
-    let mut h = setup_fs(fs);
+    let mut h = setup_fs_with_credentials(
+        fs,
+        Limits::default(),
+        b"",
+        7,
+        Credentials::new(0, 0, Vec::new()),
+    );
     let file = h.open("/file", O_RDONLY);
     assert!(file >= 3);
 

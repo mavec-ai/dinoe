@@ -13,7 +13,7 @@ use std::io::{BufRead, Write};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
-use dinoe_control::{ExecOptions, SandboxInfo, SandboxStore};
+use dinoe_control::{ExecOptions, IdentityOverrides, SandboxIdentity, SandboxInfo, SandboxStore};
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, FilesystemImage, Limits, RunResult, RunStatus,
 };
@@ -382,9 +382,15 @@ impl McpServer {
             Some(seed) => seed.parse()?,
             None => DEFAULT_SEED,
         };
+        let identity = SandboxIdentity {
+            uid: args.uid.unwrap_or(dinoe_core::GUEST_UID as u32),
+            gid: args.gid.unwrap_or(dinoe_core::GUEST_GID as u32),
+            groups: args.groups.unwrap_or_default(),
+        };
+        identity.validate().map_err(|err| err.to_string())?;
         let info = self
             .store
-            .create(&args.name, image, seed)
+            .create_with_identity(&args.name, image, seed, &identity)
             .map_err(|err| err.to_string())?;
         to_tool_value(&info)
     }
@@ -419,9 +425,14 @@ impl McpServer {
             max_steps: args.max_steps.unwrap_or(DEFAULT_STEP_LIMIT),
             max_output_bytes,
         };
+        let overrides = IdentityOverrides {
+            uid: args.uid,
+            gid: args.gid,
+            groups: args.groups,
+        };
         let result = self
             .store
-            .exec(&args.name, &args.program, &options)
+            .exec_with_identity(&args.name, &args.program, &options, &overrides)
             .map_err(|err| err.to_string())?;
         Ok(run_result_to_value(&args.name, &result))
     }
@@ -560,6 +571,9 @@ fn tool_definitions() -> Vec<Value> {
             "properties": {
                 "name": {"type": "string", "description": "Sandbox name (lowercase ASCII letters, digits, '-' or '_', max 64)."},
                 "seed": seed_schema,
+                "uid": {"type": "integer", "minimum": 0, "maximum": 4294967295u32, "description": "Initial guest user ID (default 1000)."},
+                "gid": {"type": "integer", "minimum": 0, "maximum": 4294967295u32, "description": "Initial guest group ID (default 1000)."},
+                "groups": {"type": "array", "maxItems": 64, "items": {"type": "integer", "minimum": 0, "maximum": 4294967294u32}, "description": "Initial supplementary group IDs."},
                 "files": {
                     "type": "array",
                     "maxItems": 4096,
@@ -605,6 +619,9 @@ fn tool_definitions() -> Vec<Value> {
                 "env": {"type": "object", "additionalProperties": {"type": "string"}},
                 "stdin": {"type": "string"},
                 "seed": seed_schema,
+                "uid": {"type": "integer", "minimum": 0, "maximum": 4294967295u32, "description": "Per-call guest user ID override."},
+                "gid": {"type": "integer", "minimum": 0, "maximum": 4294967295u32, "description": "Per-call guest group ID override."},
+                "groups": {"type": "array", "maxItems": 64, "items": {"type": "integer", "minimum": 0, "maximum": 4294967294u32}, "description": "Per-call replacement supplementary group IDs."},
                 "maxSteps": {"type": "integer", "minimum": 0, "maximum": MAX_TOOL_STEPS},
                 "maxOutputBytes": {"type": "integer", "minimum": 0, "maximum": MAX_TOOL_OUTPUT_BYTES}
             },
@@ -833,6 +850,12 @@ struct CreateArgs {
     #[serde(default)]
     seed: Option<SeedInput>,
     #[serde(default)]
+    uid: Option<u32>,
+    #[serde(default)]
+    gid: Option<u32>,
+    #[serde(default)]
+    groups: Option<Vec<u32>>,
+    #[serde(default)]
     files: Vec<InlineFile>,
     #[serde(default)]
     dirs: Vec<String>,
@@ -853,6 +876,12 @@ struct ExecArgs {
     stdin: Option<String>,
     #[serde(default)]
     seed: Option<SeedInput>,
+    #[serde(default)]
+    uid: Option<u32>,
+    #[serde(default)]
+    gid: Option<u32>,
+    #[serde(default)]
+    groups: Option<Vec<u32>>,
     #[serde(default)]
     max_steps: Option<u64>,
     #[serde(default)]
@@ -1053,6 +1082,9 @@ mod tests {
         let base = CreateArgs {
             name: "x".to_string(),
             seed: None,
+            uid: None,
+            gid: None,
+            groups: None,
             files: Vec::new(),
             dirs: Vec::new(),
             symlinks: Vec::new(),
@@ -1096,6 +1128,9 @@ mod tests {
         let ok = CreateArgs {
             name: "ok".to_string(),
             seed: None,
+            uid: None,
+            gid: None,
+            groups: None,
             files: vec![InlineFile {
                 path: "/a".to_string(),
                 content: "abcd".to_string(),

@@ -8,8 +8,10 @@
 import { WASM_BASE64 } from "./wasm.generated";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 3;
+const EXPECTED_ABI = 4;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
+const MAX_SUPPLEMENTARY_GROUPS = 64;
+const MAX_MODE = 0o7777;
 
 /** Default engine RNG seed mirrored from `dinoe_core::DEFAULT_SEED`. */
 export const DEFAULT_SEED = 15_105_088_951_066_558_465n;
@@ -69,6 +71,12 @@ export interface SandboxRunOptions {
   dirs?: readonly string[];
   symlinks?: Record<string, string>;
   filesystemImage?: Uint8Array | ArrayBuffer;
+  /** Initial guest user ID (real/effective/saved/filesystem, default 1000). */
+  uid?: number;
+  /** Initial guest group ID (real/effective/saved/filesystem, default 1000). */
+  gid?: number;
+  /** Initial supplementary group IDs (at most 64). */
+  groups?: readonly number[];
   seed?: bigint | number | string;
   maxSteps?: number;
   maxOutputBytes?: number;
@@ -91,6 +99,9 @@ interface DinoeExports {
   dinoe_sandbox_close(handle: number): number;
   dinoe_sandbox_set_program(handle: number, ptr: number, len: number): number;
   dinoe_sandbox_set_program_name(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_set_uid(handle: number, uid: number): number;
+  dinoe_sandbox_set_gid(handle: number, gid: number): number;
+  dinoe_sandbox_add_group(handle: number, gid: number): number;
   dinoe_sandbox_add_arg(handle: number, ptr: number, len: number): number;
   dinoe_sandbox_add_env(
     handle: number,
@@ -107,7 +118,21 @@ interface DinoeExports {
     dataPtr: number,
     dataLen: number,
   ): number;
+  dinoe_sandbox_add_file_with_mode(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    dataPtr: number,
+    dataLen: number,
+    mode: number,
+  ): number;
   dinoe_sandbox_add_dir(handle: number, pathPtr: number, pathLen: number): number;
+  dinoe_sandbox_add_dir_with_mode(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    mode: number,
+  ): number;
   dinoe_sandbox_add_symlink(
     handle: number,
     pathPtr: number,
@@ -133,7 +158,21 @@ interface DinoeExports {
     dataPtr: number,
     dataLen: number,
   ): number;
+  dinoe_fsimage_add_file_with_mode(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    dataPtr: number,
+    dataLen: number,
+    mode: number,
+  ): number;
   dinoe_fsimage_add_dir(handle: number, pathPtr: number, pathLen: number): number;
+  dinoe_fsimage_add_dir_with_mode(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    mode: number,
+  ): number;
   dinoe_fsimage_add_symlink(
     handle: number,
     pathPtr: number,
@@ -207,6 +246,20 @@ function parseU64(value: bigint | number | string, label: string): bigint {
     throw new DinoeError(`${label} must be between 0 and 2^64-1`);
   }
   return parsed;
+}
+
+function validateU32(value: number, label: string): number {
+  if (!Number.isInteger(value) || value < 0 || value > MAX_U32) {
+    throw new DinoeError(`${label} must be an integer between 0 and 2^32-1`);
+  }
+  return value;
+}
+
+function validateMode(value: number, label: string): number {
+  if (!Number.isInteger(value) || value < 0 || value > MAX_MODE) {
+    throw new DinoeError(`${label} must be an integer between 0 and 07777`);
+  }
+  return value;
 }
 
 function decodeBase64(base64: string): Uint8Array {
@@ -336,10 +389,13 @@ export class SandboxBuilder {
   readonly #args: string[] = [];
   readonly #env: Array<[string, string]> = [];
   #stdin: Uint8Array | undefined;
-  readonly #files: Array<{ path: string; data: Uint8Array }> = [];
-  readonly #dirs: string[] = [];
+  readonly #files: Array<{ path: string; data: Uint8Array; mode: number | undefined }> = [];
+  readonly #dirs: Array<{ path: string; mode: number | undefined }> = [];
   readonly #symlinks: Array<{ path: string; target: string }> = [];
   #filesystem: Uint8Array | undefined;
+  #uid: number | undefined;
+  #gid: number | undefined;
+  #groups: number[] = [];
   #seed: bigint | undefined;
   #maxSteps: number | undefined;
   #maxOutputBytes: number | undefined;
@@ -394,15 +450,57 @@ export class SandboxBuilder {
     return this;
   }
 
-  /** Preload a file at an absolute guest path. */
-  file(path: string, data: Uint8Array | ArrayBuffer | string): this {
-    this.#files.push({ path, data: toBytes(data).slice() });
+  /** Preload a file at an absolute guest path (default mode 0644). */
+  file(path: string, data: Uint8Array | ArrayBuffer | string, mode?: number): this {
+    if (mode !== undefined) validateMode(mode, "file mode");
+    this.#files.push({ path, data: toBytes(data).slice(), mode });
     return this;
   }
 
-  /** Preload an empty directory at an absolute guest path. */
-  dir(path: string): this {
-    this.#dirs.push(path);
+  /** Preload an empty directory at an absolute guest path (default mode 0755). */
+  dir(path: string, mode?: number): this {
+    if (mode !== undefined) validateMode(mode, "directory mode");
+    this.#dirs.push({ path, mode });
+    return this;
+  }
+
+  /** Set the initial guest user ID (real/effective/saved/filesystem). */
+  uid(uid: number): this {
+    this.#uid = validateU32(uid, "uid");
+    return this;
+  }
+
+  /** Set the initial guest group ID (real/effective/saved/filesystem). */
+  gid(gid: number): this {
+    this.#gid = validateU32(gid, "gid");
+    return this;
+  }
+
+  private validateGroup(gid: number): number {
+    const value = validateU32(gid, "group");
+    if (value === MAX_U32) {
+      throw new DinoeError("group IDs must be between 0 and 4294967294");
+    }
+    return value;
+  }
+
+  /** Set the initial supplementary groups, replacing any previous list. */
+  groups(...groups: Array<number | readonly number[]>): this {
+    const flattened: number[] = [];
+    for (const group of groups) {
+      if (Array.isArray(group)) {
+        for (const gid of group) flattened.push(this.validateGroup(gid as number));
+      } else {
+        flattened.push(this.validateGroup(group as number));
+      }
+    }
+    if (flattened.length > MAX_SUPPLEMENTARY_GROUPS) {
+      throw new DinoeError(
+        `supplementary group count exceeds maximum of ${MAX_SUPPLEMENTARY_GROUPS}`,
+      );
+    }
+    flattened.sort((a, b) => a - b);
+    this.#groups = flattened;
     return this;
   }
 
@@ -499,6 +597,15 @@ export class SandboxBuilder {
           throw new DinoeError(message === "" ? "invalid filesystem image" : message);
         }
       }
+      if (this.#uid !== undefined) {
+        ok = ex.dinoe_sandbox_set_uid(handle, this.#uid) === 0 && ok;
+      }
+      if (this.#gid !== undefined) {
+        ok = ex.dinoe_sandbox_set_gid(handle, this.#gid) === 0 && ok;
+      }
+      for (const group of this.#groups) {
+        ok = ex.dinoe_sandbox_add_group(handle, group) === 0 && ok;
+      }
       if (this.#seed !== undefined) {
         const lo = Number(this.#seed & 0xffff_ffffn);
         const hi = Number((this.#seed >> 32n) & 0xffff_ffffn);
@@ -508,19 +615,31 @@ export class SandboxBuilder {
         ok =
           ex.dinoe_sandbox_set_max_output_bytes(handle, this.#maxOutputBytes) === 0 && ok;
       }
-      for (const { path, data } of this.#files) {
+      for (const { path, data, mode } of this.#files) {
         const pathBytes = encoder.encode(path);
         engine.withBytes(pathBytes, (pathPtr, pathLen) => {
           engine.withBytes(data, (dataPtr, dataLen) => {
             ok =
-              ex.dinoe_sandbox_add_file(handle, pathPtr, pathLen, dataPtr, dataLen) === 0 && ok;
+              (mode === undefined
+                ? ex.dinoe_sandbox_add_file(handle, pathPtr, pathLen, dataPtr, dataLen)
+                : ex.dinoe_sandbox_add_file_with_mode(
+                    handle,
+                    pathPtr,
+                    pathLen,
+                    dataPtr,
+                    dataLen,
+                    mode,
+                  )) === 0 && ok;
           });
         });
       }
-      for (const dir of this.#dirs) {
-        const pathBytes = encoder.encode(dir);
+      for (const { path, mode } of this.#dirs) {
+        const pathBytes = encoder.encode(path);
         engine.withBytes(pathBytes, (pathPtr, pathLen) => {
-          ok = ex.dinoe_sandbox_add_dir(handle, pathPtr, pathLen) === 0 && ok;
+          ok =
+            (mode === undefined
+              ? ex.dinoe_sandbox_add_dir(handle, pathPtr, pathLen)
+              : ex.dinoe_sandbox_add_dir_with_mode(handle, pathPtr, pathLen, mode)) === 0 && ok;
         });
       }
       for (const { path, target } of this.#symlinks) {
@@ -542,7 +661,14 @@ export class SandboxBuilder {
       if (this.#maxSteps !== undefined) {
         ok = ex.dinoe_sandbox_set_max_steps(handle, this.#maxSteps) === 0 && ok;
       }
-      if (!ok) throw new DinoeError("engine rejected the sandbox configuration");
+      if (!ok) {
+        const message = readError(engine, handle);
+        throw new DinoeError(
+          message === ""
+            ? "engine rejected the sandbox configuration"
+            : `engine rejected the sandbox configuration: ${message}`,
+        );
+      }
       if (ex.dinoe_sandbox_build(handle) !== 0) {
         const message = readError(engine, handle);
         throw new DinoeError(message === "" ? "sandbox build failed" : `sandbox build failed: ${message}`);
@@ -592,6 +718,9 @@ export class Sandbox {
     if (options.filesystemImage !== undefined) {
       builder = builder.filesystemImage(options.filesystemImage);
     }
+    if (options.uid !== undefined) builder = builder.uid(options.uid);
+    if (options.gid !== undefined) builder = builder.gid(options.gid);
+    if (options.groups !== undefined) builder = builder.groups(options.groups);
     if (options.seed !== undefined) builder = builder.seed(options.seed);
     if (options.maxSteps !== undefined) builder = builder.maxSteps(options.maxSteps);
     if (options.maxOutputBytes !== undefined) {
@@ -746,20 +875,30 @@ export class FilesystemImage {
     }
   }
 
-  /** Add or replace a regular file at `path`. */
-  addFile(path: string, data: Uint8Array | ArrayBuffer | string): void {
+  /** Add or replace a regular file at `path` (default mode 0644). */
+  addFile(path: string, data: Uint8Array | ArrayBuffer | string, mode?: number): void {
+    if (mode !== undefined) validateMode(mode, "file mode");
     const handle = this.#requireOpen();
     const pathBytes = encoder.encode(path);
     const dataBytes = toBytes(data);
     const code = this.#engine.withBytes(pathBytes, (pathPtr, pathLen) =>
       this.#engine.withBytes(dataBytes, (dataPtr, dataLen) =>
-        this.#engine.exports.dinoe_fsimage_add_file(
-          handle,
-          pathPtr,
-          pathLen,
-          dataPtr,
-          dataLen,
-        ),
+        mode === undefined
+          ? this.#engine.exports.dinoe_fsimage_add_file(
+              handle,
+              pathPtr,
+              pathLen,
+              dataPtr,
+              dataLen,
+            )
+          : this.#engine.exports.dinoe_fsimage_add_file_with_mode(
+              handle,
+              pathPtr,
+              pathLen,
+              dataPtr,
+              dataLen,
+              mode,
+            ),
       ),
     );
     if (code !== 0) {
@@ -767,12 +906,15 @@ export class FilesystemImage {
     }
   }
 
-  /** Create an empty directory at `path`. */
-  addDir(path: string): void {
+  /** Create a directory at `path` (default mode 0755). */
+  addDir(path: string, mode?: number): void {
+    if (mode !== undefined) validateMode(mode, "directory mode");
     const handle = this.#requireOpen();
     const pathBytes = encoder.encode(path);
     const code = this.#engine.withBytes(pathBytes, (ptr, len) =>
-      this.#engine.exports.dinoe_fsimage_add_dir(handle, ptr, len),
+      mode === undefined
+        ? this.#engine.exports.dinoe_fsimage_add_dir(handle, ptr, len)
+        : this.#engine.exports.dinoe_fsimage_add_dir_with_mode(handle, ptr, len, mode),
     );
     if (code !== 0) {
       throw new DinoeError(this.#errorMessage(`filesystem addDir failed (code ${code})`));

@@ -149,7 +149,7 @@ fn legacy_handshake_tools_errors_and_notifications() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
     assert_eq!(init["result"]["serverInfo"]["name"], "dinoe");
-    assert_eq!(init["result"]["serverInfo"]["version"], "0.7.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "0.8.0");
     assert!(init["result"].get("resultType").is_none());
 
     // The previous initialize failed, then succeeded; tools now work.
@@ -319,7 +319,7 @@ fn modern_discover_tools_lifecycle_and_validation() {
     assert_eq!(list["result"]["cacheScope"], "public");
     assert_eq!(
         list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
-        "0.7.0"
+        "0.8.0"
     );
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -898,4 +898,167 @@ fn tool_exec_persists_metadata_and_hardlinks() {
         BASE64.decode(value["stdout"].as_str().unwrap()).unwrap(),
         b"verify-ok=1\n"
     );
+}
+
+#[test]
+fn tool_identity_arguments_persist_override_and_validate() {
+    let (temp, _store, mut server) = setup();
+    let cred_b64 = BASE64.encode(fixture("cred"));
+    let create = modern_request(
+        &mut server,
+        2,
+        "tools/call",
+        json!({
+            "name": "sandbox_create",
+            "arguments": {
+                "name": "ident",
+                "seed": "11",
+                "uid": 1234,
+                "gid": 2345,
+                "groups": [7, 8],
+                "files": [
+                    {"path": "/bin/cred", "content": cred_b64, "encoding": "base64"}
+                ]
+            }
+        }),
+    );
+    let created = tool_result_structured(&create);
+    assert_eq!(created["name"], "ident");
+    assert_eq!(
+        fs::read(temp.path.join("store/sandboxes/ident/meta.json")).unwrap(),
+        b"{\"format\":2,\"name\":\"ident\",\"seed\":\"11\",\"uid\":1234,\"gid\":2345,\"groups\":[7,8]}"
+    );
+
+    let exec = modern_request(
+        &mut server,
+        3,
+        "tools/call",
+        json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "ident", "program": "/bin/cred"}
+        }),
+    );
+    let value = tool_result_structured(&exec);
+    assert_eq!(
+        BASE64.decode(value["stdout"].as_str().unwrap()).unwrap(),
+        b"uid=1234 euid=1234 gid=2345 egid=2345\n\
+resuid=1234.1234.1234 resgid=2345.2345.2345\n\
+groups=2 list=7,8\n\
+auxv=1234.1234.2345.2345.0\n"
+    );
+
+    let override_exec = modern_request(
+        &mut server,
+        4,
+        "tools/call",
+        json!({
+            "name": "sandbox_exec",
+            "arguments": {
+                "name": "ident",
+                "program": "/bin/cred",
+                "uid": 0,
+                "gid": 0,
+                "groups": [9]
+            }
+        }),
+    );
+    let value = tool_result_structured(&override_exec);
+    assert_eq!(
+        BASE64.decode(value["stdout"].as_str().unwrap()).unwrap(),
+        b"uid=0 euid=0 gid=0 egid=0\n\
+resuid=0.0.0 resgid=0.0.0\n\
+groups=1 list=9\n\
+auxv=0.0.0.0.0\n"
+    );
+    assert_eq!(
+        fs::read(temp.path.join("store/sandboxes/ident/meta.json")).unwrap(),
+        b"{\"format\":2,\"name\":\"ident\",\"seed\":\"11\",\"uid\":1234,\"gid\":2345,\"groups\":[7,8]}"
+    );
+
+    // Invalid group counts are tool errors and create no state.
+    let too_many: Vec<u32> = vec![1; 65];
+    let bad_create = modern_request(
+        &mut server,
+        5,
+        "tools/call",
+        json!({
+            "name": "sandbox_create",
+            "arguments": {"name": "bad", "groups": too_many}
+        }),
+    );
+    assert_eq!(bad_create["result"]["isError"], true);
+    assert!(
+        bad_create["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("supplementary group")
+    );
+    assert!(!temp.path.join("store/sandboxes/bad").exists());
+    let bad_exec = modern_request(
+        &mut server,
+        6,
+        "tools/call",
+        json!({
+            "name": "sandbox_exec",
+            "arguments": {"name": "ident", "program": "/bin/cred", "groups": too_many}
+        }),
+    );
+    assert_eq!(bad_exec["result"]["isError"], true);
+    assert!(
+        bad_exec["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("supplementary group")
+    );
+    let bad_type = modern_request(
+        &mut server,
+        7,
+        "tools/call",
+        json!({
+            "name": "sandbox_create",
+            "arguments": {"name": "bad2", "uid": -1}
+        }),
+    );
+    assert_eq!(bad_type["result"]["isError"], true);
+    assert!(!temp.path.join("store/sandboxes/bad2").exists());
+    let bad_gid = modern_request(
+        &mut server,
+        9,
+        "tools/call",
+        json!({
+            "name": "sandbox_create",
+            "arguments": {"name": "bad3", "groups": [4294967295u32]}
+        }),
+    );
+    assert_eq!(bad_gid["result"]["isError"], true);
+    assert!(
+        bad_gid["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("supplementary group IDs")
+    );
+    assert!(!temp.path.join("store/sandboxes/bad3").exists());
+
+    // Schema exposes the new optional fields with correct bounds.
+    let list = modern_request(&mut server, 8, "tools/list", json!({}));
+    let tools = list["result"]["tools"].as_array().unwrap();
+    let create_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "sandbox_create")
+        .unwrap();
+    let create_props = &create_tool["inputSchema"]["properties"];
+    assert_eq!(create_props["uid"]["maximum"], json!(4_294_967_295u32));
+    assert_eq!(create_props["gid"]["maximum"], json!(4_294_967_295u32));
+    assert_eq!(create_props["groups"]["maxItems"], json!(64));
+    assert_eq!(
+        create_props["groups"]["items"]["maximum"],
+        json!(4_294_967_294u32)
+    );
+    let exec_tool = tools
+        .iter()
+        .find(|tool| tool["name"] == "sandbox_exec")
+        .unwrap();
+    let exec_props = &exec_tool["inputSchema"]["properties"];
+    assert_eq!(exec_props["uid"]["maximum"], json!(4_294_967_295u32));
+    assert_eq!(exec_props["groups"]["maxItems"], json!(64));
 }

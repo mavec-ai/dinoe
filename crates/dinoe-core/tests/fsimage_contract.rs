@@ -774,14 +774,18 @@ fn decode_rejects_malformed_v2_images() {
 const META: &[u8] = include_bytes!("../../../guest/fixtures/meta.elf");
 
 #[test]
-fn guest_metadata_hardlinks_and_snapshot_v6_survive_export_restore() {
-    let mut first = Sandbox::builder().program(META).build().unwrap();
+fn guest_metadata_hardlinks_and_snapshot_v7_survive_export_restore() {
+    let mut first = Sandbox::builder()
+        .program(META)
+        .credentials(dinoe_core::Credentials::new(0, 0, Vec::new()))
+        .build()
+        .unwrap();
     let result = first.run();
     assert_eq!(result.status, RunStatus::Exited(0));
     assert_eq!(
         String::from_utf8_lossy(&result.stdout),
         "umask=18\n\
-open-ok=1 open mode=100644 nlink=1 uid=1000 gid=1000 size=5 mtime=1700000000\n\
+open-ok=1 open mode=100644 nlink=1 uid=0 gid=0 size=5 mtime=1700000000\n\
 link-ok=1 data=hello read=5\n\
 rename-same-ok=1\n\
 chmod mode=100600 nlink=2 uid=1234 gid=42 size=6 fchmodat2-nofollow=-95\n\
@@ -789,7 +793,7 @@ times=100.111:200.222:1700000005.0\n\
 utime-now=1700000006.0:200.222\n\
 symlink-link-ok=1 lstat-mode=120777\n\
 unlink=1 last=0 gone=-2\n\
-mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0\n"
+mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
     );
     let exported = first.filesystem_image();
     assert_eq!(exported.metadata("/tmp/a").unwrap().mode, 0o644);
@@ -815,7 +819,7 @@ mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0\n"
 
     let snapshot = second.snapshot().unwrap();
     assert_eq!(&snapshot[..8], b"DINOESNP");
-    assert_eq!(snapshot[8..10], 6u16.to_le_bytes());
+    assert_eq!(snapshot[8..10], 7u16.to_le_bytes());
     let restored = Sandbox::restore(&snapshot).unwrap();
     assert_eq!(restored.snapshot().unwrap(), snapshot);
     assert_eq!(
@@ -823,7 +827,7 @@ mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0\n"
         exported.encode().unwrap()
     );
     let mut old = snapshot.clone();
-    old[8] = 5;
+    old[8] = 6;
     old[9] = 0;
     assert!(matches!(Sandbox::restore(&old), Err(Error::Snapshot(_))));
 }

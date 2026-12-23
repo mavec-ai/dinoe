@@ -503,7 +503,12 @@ fn control_verbs_preserve_metadata_and_hardlinks() {
     let root = make_rootfs(&temp);
     let root_str = root.to_str().unwrap();
 
-    let out = dinoe_with_store(&store, &["create", "dev", "--rootfs", root_str]);
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "create", "dev", "--rootfs", root_str, "--uid", "0", "--gid", "0",
+        ],
+    );
     assert!(out.status.success(), "{}", stderr(&out));
     let out = dinoe_with_store(&store, &["exec", "dev", "/bin/meta"]);
     assert!(out.status.success(), "{}", stderr(&out));
@@ -513,7 +518,11 @@ fn control_verbs_preserve_metadata_and_hardlinks() {
         "{text}"
     );
     assert!(
-        text.contains("mkdir mode=040755 nlink=2 uid=1000 gid=1000 size=0"),
+        text.contains("mkdir mode=040755 nlink=2 uid=0 gid=0 size=0"),
+        "{text}"
+    );
+    assert!(
+        text.contains("chmod mode=100600 nlink=2 uid=1234 gid=42 size=6"),
         "{text}"
     );
 
@@ -534,4 +543,181 @@ fn control_verbs_preserve_metadata_and_hardlinks() {
 
     let image = fs::read(store.join("sandboxes/dev/fs.dinoefs")).unwrap();
     assert_eq!(image[8..10], 2u16.to_le_bytes());
+}
+
+#[test]
+fn identity_flags_persist_override_and_validate() {
+    let temp = TempDir::new("identity");
+    let store = temp.path.join("store");
+    let cred = fixture("cred");
+    let mapping = format!("/bin/cred={}", cred.display());
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "create", "ident", "--file", &mapping, "--uid", "1234", "--gid", "2345", "--group",
+            "7", "--group", "8", "--seed", "5", "--json",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let info = json_stdout(&out);
+    assert_eq!(info["name"], "ident");
+    assert_eq!(info["seed"], "5");
+    assert_eq!(info["snapshots"], serde_json::json!([]));
+    let meta_path = store.join("sandboxes/ident/meta.json");
+    assert_eq!(
+        fs::read(&meta_path).unwrap(),
+        b"{\"format\":2,\"name\":\"ident\",\"seed\":\"5\",\"uid\":1234,\"gid\":2345,\"groups\":[7,8]}"
+    );
+
+    let out = dinoe_with_store(&store, &["exec", "ident", "/bin/cred"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "uid=1234 euid=1234 gid=2345 egid=2345\n\
+resuid=1234.1234.1234 resgid=2345.2345.2345\n\
+groups=2 list=7,8\n\
+auxv=1234.1234.2345.2345.0\n"
+    );
+
+    // Per-call overrides do not modify the stored manifest.
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "exec",
+            "ident",
+            "/bin/cred",
+            "--uid",
+            "0",
+            "--gid",
+            "0",
+            "--group",
+            "9",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "uid=0 euid=0 gid=0 egid=0\n\
+resuid=0.0.0 resgid=0.0.0\n\
+groups=1 list=9\n\
+auxv=0.0.0.0.0\n"
+    );
+    let out = dinoe_with_store(&store, &["exec", "ident", "/bin/cred", "--gid", "99"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "uid=1234 euid=1234 gid=99 egid=99\n\
+resuid=1234.1234.1234 resgid=99.99.99\n\
+groups=2 list=7,8\n\
+auxv=1234.1234.99.99.0\n"
+    );
+    assert_eq!(
+        fs::read(&meta_path).unwrap(),
+        b"{\"format\":2,\"name\":\"ident\",\"seed\":\"5\",\"uid\":1234,\"gid\":2345,\"groups\":[7,8]}"
+    );
+
+    // Fork copies the manifest identity.
+    let out = dinoe_with_store(&store, &["fork", "ident", "copy"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        fs::read(store.join("sandboxes/copy/meta.json")).unwrap(),
+        b"{\"format\":2,\"name\":\"copy\",\"seed\":\"5\",\"uid\":1234,\"gid\":2345,\"groups\":[7,8]}"
+    );
+    let out = dinoe_with_store(&store, &["exec", "copy", "/bin/cred"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert!(stdout(&out).contains("uid=1234 euid=1234 gid=2345 egid=2345\n"));
+
+    // Invalid group bound is rejected for create and exec without state changes.
+    let mut args = vec!["create", "bad", "--uid", "1"];
+    for _ in 0..65 {
+        args.push("--group");
+        args.push("7");
+    }
+    let out = dinoe_with_store(&store, &args);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("supplementary group"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!store.join("sandboxes/bad").exists());
+    let mut args = vec!["exec", "ident", "/bin/cred"];
+    for _ in 0..65 {
+        args.push("--group");
+        args.push("7");
+    }
+    let out = dinoe_with_store(&store, &args);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("supplementary group"),
+        "{}",
+        stderr(&out)
+    );
+
+    // Run flags configure the initial identity directly.
+    let out = dinoe(&[
+        "run",
+        cred.to_str().unwrap(),
+        "--uid",
+        "321",
+        "--gid",
+        "654",
+        "--group",
+        "11",
+        "--group",
+        "12",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stdout(&out),
+        "uid=321 euid=321 gid=654 egid=654\n\
+resuid=321.321.321 resgid=654.654.654\n\
+groups=2 list=11,12\n\
+auxv=321.321.654.654.0\n"
+    );
+
+    // --file preserves host mode bits for guest exec permission checks.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let host_copy = temp.path.join("host-cred");
+        fs::copy(&cred, &host_copy).unwrap();
+        fs::set_permissions(&host_copy, fs::Permissions::from_mode(0o644)).unwrap();
+        let spec = format!("/target={}", host_copy.display());
+        let out = dinoe(&[
+            "run",
+            cred.to_str().unwrap(),
+            "--file",
+            &spec,
+            "--",
+            "exec",
+            "/target",
+        ]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert_eq!(stdout(&out), "exec-err=-13\n");
+        fs::set_permissions(&host_copy, fs::Permissions::from_mode(0o700)).unwrap();
+        let out = dinoe(&[
+            "run",
+            cred.to_str().unwrap(),
+            "--file",
+            &spec,
+            "--",
+            "exec",
+            "/target",
+        ]);
+        assert!(out.status.success(), "stderr: {}", stderr(&out));
+        assert!(stdout(&out).contains("uid=1000 euid=1000 gid=1000 egid=1000\n"));
+    }
+
+    for verb in ["run", "create", "exec"] {
+        let out = dinoe(&[verb, "--help"]);
+        assert!(out.status.success());
+        let help = stdout(&out);
+        assert!(help.contains("--uid"), "{verb} help missing --uid: {help}");
+        assert!(help.contains("--gid"), "{verb} help missing --gid: {help}");
+        assert!(
+            help.contains("--group"),
+            "{verb} help missing --group: {help}"
+        );
+    }
 }

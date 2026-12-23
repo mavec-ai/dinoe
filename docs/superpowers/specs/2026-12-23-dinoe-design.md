@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a and M3b implemented and verified (0.7.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, and §14 the authoritative M3b addendum and remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b and M3c implemented and verified (0.8.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, and §15 the authoritative M3c addendum, which supersedes the earlier metadata-only DAC limits and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -373,10 +373,14 @@ Ordered after M0, each as its own design + plan:
      `create --oci [--oci-ref]`, WASM ABI v3 `FilesystemImage.applyOciLayer` and
      `LocalSandboxStore` OCI parity. Verified with synthetic layouts, CLI↔SDK byte-identical
      images and an Alpine 3.22 `docker save` OCI layout smoke.
-   - **M3 — remaining capabilities (next):** DAC permission/credential/setuid enforcement,
-     registry/network pull and policy + sockets (WASM host-mediated; no raw host passthrough),
-     shared/write-back mappings, deterministic timers, `/proc` and device nodes; each
-     remaining slice gets its own design/plan.
+   - **M3c — DAC permissions, credentials and setuid/setgid (done; see §15):** enforced
+     inode mode/owner DAC, per-thread Linux credentials and `set/get*uid/gid/groups/
+     setfs*id`, setuid/setgid exec with transactional credential commit, configurable
+     identities across core/CLI/SDK/MCP/store manifest v2, host preload mode preservation,
+     snapshot v7 and WASM ABI v4.
+   - **M3 — remaining capabilities (next):** registry/network pull and policy + sockets
+     (WASM host-mediated; no raw host passthrough), shared/write-back mappings, deterministic
+     timers, `/proc` and device nodes; each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -1264,3 +1268,192 @@ network access and does not apply OCI runtime configuration.
   target and metadata. `python:3.11-slim`'s 103 MiB base layer is rejected at the documented
   64 MiB decompressed-layer bound. CI runs the same fmt/clippy/test/WASM/CLI/SDK gates on
   pushed `main`.
+
+## 15. M3c addendum — DAC permissions, credentials and setuid/setgid (implemented, 0.8.0)
+
+M3c is the permission-and-identity slice of the M3 "Capabilities & images" item in §8. It
+turns M3a's stored inode metadata into an enforced Linux DAC boundary and adds Linux
+per-thread credentials and setuid/setgid execution. Research, candidate comparison, verified
+Linux probe facts and final scope decisions are in
+`docs/research/2026-12-24-m3c-dac-credentials-setuid.md`; the implementation plan is
+`docs/superpowers/plans/2026-12-24-dinoe-m3c-dac-credentials-setuid.md`.
+
+### 15.1 Delivered
+
+- **Kernel credentials (`dinoe-kernel::credentials`, `#![forbid(unsafe_code)]`)** —
+  `Credentials { uid, euid, suid, fsuid, gid, egid, sgid, fsgid, groups }` with default
+  uid/gid 1000 and empty groups, `MAX_SUPPLEMENTARY_GROUPS = 64`, `Credentials::new`
+  setting all real/effective/saved/filesystem IDs, `is_valid`, `is_secure`, effective/real
+  access contexts, group-membership/ownership helpers, and verified Linux transition rules
+  for `setuid`/`setgid`/`setreuid`/`setregid`/`setresuid`/`setresgid`/`setfsuid`/
+  `setfsgid`/`setgroups`. Effective uid 0 is treated as holding the required effective
+  capabilities (`CAP_CHOWN`, `CAP_DAC_OVERRIDE`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SETUID`,
+  `CAP_SETGID`, `CAP_KILL`); non-root holds none. `Thread` owns per-task credentials and
+  `Kernel` gains explicit-credential construction, read-only accessors, clone inheritance
+  and atomic `execve` credential commit. Added syscalls `getresuid` (148) and `getresgid`
+  (150), bringing the implemented Linux ABI surface to **102 AArch64 asm-generic syscalls**;
+  the set/get uid/gid/fsid and groups syscalls now implement real state and raw Linux
+  semantics (`setfsuid`/`setfsgid` silent failure with previous-ID return; `getgroups`
+  size/EFAULT/EINVAL handling; bounded `setgroups`).
+- **DAC enforcement** — `MemFs::resolve_path_with` invokes a kernel search-permission
+  callback for every traversed directory (including `.`/`..` and symlink targets) and
+  `FsError::Access` maps to `EACCES`. `may_access` implements owner/group/supplementary/other
+  bits using `fsuid`/`fsgid` plus groups, with root able to read/write/search anything but
+  regular-file execute requiring at least one `0111` bit. Enforced across `openat` existing
+  files/dirs and creation, `O_TRUNC`, `mkdirat`, `unlinkat`, `renameat`/`renameat2` (both
+  parents and sticky rules), `linkat` (destination parent + protected-hardlink source rule),
+  `symlinkat`, `fchmod`/`fchmodat`/`fchmodat2` (owner/root; non-member `S_ISGID` silently
+  cleared), `fchown`/`fchownat` (root arbitrary; unprivileged owner group-membership/same-uid
+  rules; on every successful non-directory chown including `(-1,-1)`, clear `S_ISUID` and
+  clear `S_ISGID` when `S_IXGRP` is set or the caller is not in the inode group and lacks
+  `CAP_FSETID`; directories keep their mode bits), `utimensat`/`futimens` (explicit times
+  require owner/root `EPERM`; current-time updates allow write access else `EACCES`; both
+  `UTIME_OMIT` stays an early success), `faccessat`/`faccessat2` (real credentials by
+  default, `AT_EACCESS` effective/filesystem credentials, `AT_SYMLINK_NOFOLLOW`,
+  `AT_EMPTY_PATH`), `chdir`/`fchdir` search checks, guest `execve` execute checks, and
+  cross-parent directory moves requiring write permission on the source directory.
+  Creation uses `fsuid`/`fsgid`, setgid parents supply gid to new files/dirs/symlinks and
+  inherit `S_ISGID` only to subdirectories, non-directory creation applies Linux
+  `mode_strip_sgid` before umask (a requested `S_ISGID|S_IXGRP` file in a setgid parent
+  loses `S_ISGID` for callers not in the parent group and without `CAP_FSETID`), umask masks
+  only `0777` bits (special bits preserved on files, sticky preserved on dirs), and writes/
+  `ftruncate`/`O_TRUNC`/`sendfile` clear `S_ISUID` and `S_ISGID` (executable, or mandatory
+  non-executable for non-members) for non-root writers while root retains them.
+  `open(O_RDONLY|O_TRUNC)` performs the write-permission check and truncates writable regular
+  files. `kill`/`tkill`/`tgkill` enforce sender real/effective uid against target
+  real/saved uid or root, with the same-session `SIGCONT` exception; zombie processes retain
+  their leader credentials for TGID signal permission checks.
+- **Core execution and identity** — `SandboxBuilder` gains `.credentials(Credentials)`,
+  `.uid()`, `.gid()`, `.groups()`, `.file_with_mode()` and `.dir_with_mode()`, validating the
+  group bound and modes `<= 07777`, applying explicit metadata to preloads, and deriving
+  initial auxv `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`/`AT_SECURE` from the configured
+  credentials. Guest `execve` enforces execute permission on the program and shebang
+  interpreter, checks traversal/execute permission for ELF `PT_INTERP` loaders, ignores
+  script setuid/setgid bits while honoring interpreter bits, computes executable setgid only
+  when `S_IXGRP` is set, copies effective IDs to saved IDs, syncs fsuid/fsgid, passes the
+  post-transition auxv, and commits credentials only on successful image load (failed exec
+  leaves credentials and RNG unchanged). Host-side initial program launch remains trusted
+  host preload. `FilesystemImage` gains `add_file_with_mode`/`add_dir_with_mode`. Snapshot
+  `DINOESNP` bumps to **version 7**, serializing per-thread credentials and leader exit
+  credentials and validating credential validity/consistency on restore (v6 and earlier
+  rejected).
+- **Control plane, store and preload modes** — store manifests use **format 2**, canonical
+  JSON `{"format":2,"name":"...","seed":"<u64>","uid":u32,"gid":u32,"groups":[...]}`;
+  format 1 remains readable with default identity 1000/1000/empty. The parser enforces exact
+  keys/types/ranges/group bound and rejects corrupt/duplicate/unknown forms; new writes are
+  always format 2 while `SandboxInfo` keeps its `{name,seed,snapshots}` shape.
+  `SandboxIdentity { uid, gid, groups }` (default 1000/1000/empty, validation,
+  `to_credentials`), `IdentityOverrides { uid?, gid?, groups? }::apply`, and
+  `ControlError::InvalidIdentity` are added; `SandboxStore::create_with_identity` persists an
+  identity, `exec_with_identity` applies per-call overrides without persisting them, and
+  `fork` copies the manifest identity (including forks from snapshots). Host rootfs
+  collection records modes (`mode & 07777`), including the rootfs root directory, in
+  `HostTree`; `build_image` preserves rootfs modes and
+  `apply_image_extras_with_modes`/`build_image_with_modes` apply explicit extra modes
+  (`Option<u32>` for dirs, where `None` creates missing dirs with `0755` and preserves
+  existing metadata) while inline extras without modes stay 0644/0755, owner/group/timestamps
+  deterministic and symlinks 0777.
+- **CLI, MCP and WASM ABI v4** — `run`/`create` accept `--uid`, `--gid`, repeated
+  `--group`; `exec` accepts optional `--uid`/`--gid`/`--group` overrides; `run`/`create`
+  preserve host rootfs and `--file` mode bits (OCI layers unchanged). MCP `sandbox_create`
+  and `sandbox_exec` accept optional bounded `uid`/`gid`/`groups` arguments with updated
+  schemas and validation. WASM ABI bumps **3 -> 4** with additive exports
+  `dinoe_sandbox_set_uid`, `dinoe_sandbox_set_gid`, `dinoe_sandbox_add_group`,
+  `dinoe_sandbox_add_file_with_mode`, `dinoe_sandbox_add_dir_with_mode`,
+  `dinoe_fsimage_add_file_with_mode` and `dinoe_fsimage_add_dir_with_mode`. TypeScript
+  `SandboxBuilder` gains `.uid()`, `.gid()`, `.groups()` and optional file/dir modes;
+  `SandboxRunOptions` gains `uid`/`gid`/`groups`; `FilesystemImage.addFile`/`addDir` gain
+  optional modes; `LocalSandboxStore.create` accepts `uid`/`gid`/`groups` (persisted) and
+  `exec` accepts overrides; TS manifest v2 parsing/writing and Node rootfs mode collection
+  mirror Rust byte-for-byte (main SDK entry remains Node-free and WASM zero-import).
+- **Fixture/tests** — new freestanding `guest/programs/cred.c` + committed
+  `guest/fixtures/cred.elf` (`report`/`exec`/`try-exec`/`dac` modes: credentials, auxv,
+  permission denials, creation/setgid inheritance, privilege clearing, sticky, exec denial)
+  and new kernel/core credential contract suites, control identity/manifest tests, CLI/MCP
+  identity tests and SDK credential/mode/control tests. Existing metadata/exec tests were
+  updated for DAC/root identities/executable preloads and snapshot v7/manifest v2/ABI 4.
+- **Compatibility/versioning** — workspace and SDK version `0.8.0`; snapshot v7; `DINOEFS`
+  v2 unchanged; manifest format 2 (reads format 1); WASM ABI 4; store layout unchanged.
+
+### 15.2 M3c deviations and explicit limits
+
+- **Simplified capabilities:** effective uid 0 has the listed DAC/set/chown/fsetid/kill
+  capabilities; non-root has none. No `capget`/`capset`, file capabilities, ambient
+  capabilities, securebits, user namespaces, LSM/SELinux, ACLs or xattrs; no
+  `no_new_privs`/`MS_NOSUID`/ptrace suppression (all guest filesystems are suid-enabled; no
+  ptrace). Root can read/write despite mode bits but executing a regular file still requires
+  at least one `0111` bit; `access(2)` with real uid 0 follows the same execute rule.
+- **Credentials model:** per-thread Linux credentials with raw syscall semantics; libc
+  multi-thread setxid broadcast helpers may rely on signals/syscalls outside Dinoe's surface
+  and are not claimed. Numeric IDs/groups only; at most 64 supplementary groups; `setgroups`
+  is root-only, rejects reserved `(gid_t)-1` (`u32::MAX`) group IDs, and stores the list
+  sorted (duplicates preserved); zero-group `getgroups` with a NULL buffer returns 0;
+  `getresuid`/`getresgid` write outputs sequentially like Linux; `setresuid`/`setresgid` use
+  the exact Linux no-op test (including the filesystem ID for a supplied effective ID) and
+  otherwise resynchronize `fsuid`/`fsgid`; `setreuid`/`setregid` retain saved IDs when the
+  effective argument is `-1` and the real argument is absent. `access` uses real IDs/groups
+  while `AT_EACCESS` uses effective/filesystem credentials. `setfsuid` can change
+  ownership/access checks without granting root capabilities.
+- **Filesystem limits:** no `statx`, xattrs/ACLs, file capabilities, `mknodat`, device/FIFO/
+  socket nodes or `/proc`; only regular files/dirs/symlinks in MemFs. Protected hardlinks
+  use root/owner or read+write-accessible non-suidexec regular-file source checks. Open file
+  descriptors remain path-based: permissions are checked at open/create; later chmod/chown
+  does not revoke an existing descriptor, and fd I/O follows the path if replaced. atime is
+  not auto-updated (noatime).
+- **Host-side launch distinction:** initial program launch (`dinoe run`, store `exec`,
+  builder program bytes, and initial dynamic-loader resolution) is trusted host preload that
+  runs as the configured identity without guest file execute/setuid checks; guest `execve(2)`
+  enforces all DAC/setuid rules. Host preloads preserve permission bits but not host
+  uid/gid/timestamps: owner/group remain 1000/1000 and timestamps deterministic (rootfs files
+  with setuid bits keep the bit, but owner stays 1000 unless configured; the rootfs root
+  directory mode is preserved too). Inline preloads without explicit modes stay 0644/0755;
+  extra directories without an explicit mode create missing dirs with `0755` while leaving
+  existing directory metadata untouched; symlinks stay 0777.
+- **OCI runtime config:** `User`, `Entrypoint`, `Cmd`, `Env`, `WorkingDir`, etc. remain
+  unapplied; layer file modes/owners are enforced by guest syscalls, and numeric
+  `--uid`/`--gid`/`--group` or manifest identity configures execution. Store `exec` is a
+  host-side launch as above.
+- **Format/version:** snapshot v7 rejects v6 and earlier; manifest format 1 remains readable
+  with default identity; `DINOEFS` v2 unchanged; WASM ABI 4; version `0.8.0`.
+
+### 15.3 Verification
+
+- Local gates: `cargo fmt --all --check`; native and wasm32 `cargo clippy ... -- -D warnings`
+  clean; `cargo test --workspace` **237 tests pass** (4 ABI, 10 memory, 12 ELF, 28 CPU,
+  72 kernel including 11 credential/DAC contract tests + 5 unit, 57 core including 7
+  credential/exec/snapshot contract tests + 11 unit, 20 CLI including identity/OCI/MCP
+  integration, 8 control, 11 MCP, 14 `dinoe-oci`, 1 WASM ABI v4 export/error-code unit);
+  WASM release **1,019,751 bytes**, zero imports, ABI 4; SDK embed, `bun run typecheck`,
+  `bun test` **28 tests pass** (19 engine SDK including credentials/auxv/modes/setuid-shebang
+  exec/export, 9 control including manifest v2/overrides/v1 compat/host-mode parity/CLI
+  interop and byte-identical CLI/SDK rootfs+identity creation); release CLI `0.8.0`
+  `--version`, 102 syscalls.
+- Kernel contract coverage: set*/getres*/fsid/groups transitions, bounds/EFAULT/EINVAL,
+  clone per-thread copy, exec commit; owner/group/supplementary/other/root access; directory
+  search including `.`/`..`/symlinks; open/create/mkdir/truncate/unlink/rename/link/sticky/
+  protected hardlinks/chmod/chown/utimensat/access/faccessat/AT_EACCESS/AT_EMPTY_PATH/
+  chdir/fchdir/sendfile/write/fchmod/fchown; setgid inheritance, privilege bit clearing,
+  root execute rule, kill/tkill/tgkill/session SIGCONT; snapshot validation unit test rejects
+  invalid supplementary groups on validate and restore.
+- Core contract coverage: builder credentials/groups/mode validation and auxv/AT_SECURE,
+  `cred.elf` DAC fixture (permission denial, creation/umask/special bits, setgid file/dir/
+  symlink, sticky, exec denial, unprivileged credential denials), guest exec execute-mode,
+  setuid/setgid/saved/fs update, setgid-without-xgrp ignored, script bits ignored vs
+  interpreter bits, interpreter/PT_INTERP execute denial, failed-exec credential/RNG
+  rollback, snapshot v7 credentials roundtrip/rejection; control manifest v2 canonical bytes,
+  v1 read/fork migration, override non-persistence, fork identity copy, invalid identity
+  leaves state unchanged, host rootfs (including root directory mode)/`--file` mode
+  preservation with deterministic owners. Independent review against Linux 6.12 source
+  caught and fixed `mode_strip_sgid` file creation in setgid parents, chown non-directory
+  privilege-bit rules (directories preserved, `(-1,-1)` clearing, non-member mandatory SGID),
+  exact `setresuid`/`setresgid` no-op/fsync and `setreuid`/`setregid` saved-ID rules, zombie
+  kill permission retention, CLI `--dir` preserving existing directory metadata, cross-parent
+  directory rename source write check, sorted/validated groups, sequential `getresuid`
+  writes, `O_RDONLY|O_TRUNC` write-permission handling, host rootfs root mode, and stale ABI
+  comments; regression tests were added for each.
+- **Real-world smoke:** release CLI imported Alpine 3.22 OCI layout (`alpine-layout`) twice
+  with `--uid 0 --gid 0` and default identity; root identity read/wrote `/etc` and `/tmp`,
+  non-root BusyBox `id` reported `uid=1000 gid=1000`, writes to `/etc` and reads of
+  `/etc/shadow` failed with permission denied, `/tmp` write succeeded, exec `--uid 0 --gid 0`
+  overrides worked, and manifests wrote canonical format 2 identity JSON. CI runs
+  fmt/clippy/tests/WASM/CLI/SDK gates on pushed `main`.

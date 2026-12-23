@@ -23,6 +23,10 @@ use dinoe_abi::{
 use dinoe_cpu::CpuState;
 use dinoe_mem::{GuestMemory, MemError, Prot};
 
+use crate::credentials::{
+    MAX_SUPPLEMENTARY_GROUPS, MAY_EXEC, MAY_READ, MAY_WRITE, S_ISGID, S_ISUID, S_ISVTX, S_IXGRP,
+    may_access,
+};
 use crate::process::{BlockReason, SIGPIPE};
 use crate::vfs::{FileKind, FsError, MODE_MASK, NodeInfo, NodeMeta, Timestamp};
 use crate::{
@@ -108,7 +112,8 @@ impl Kernel {
             Sysno::Linkat => self.sys_linkat(args, mem),
             Sysno::Renameat => self.sys_renameat(args, mem, None),
             Sysno::Renameat2 => self.sys_renameat(args, mem, Some(args[4])),
-            Sysno::Getgroups | Sysno::Setgroups => self.sys_groups(args, mem),
+            Sysno::Getgroups => self.sys_getgroups(args, mem),
+            Sysno::Setgroups => self.sys_setgroups(args, mem),
             Sysno::Mkdirat => self.sys_mkdirat(args, mem),
             Sysno::Unlinkat => self.sys_unlinkat(args, mem),
             Sysno::Ftruncate => self.sys_ftruncate(args),
@@ -147,8 +152,9 @@ impl Kernel {
             | Sysno::Setuid
             | Sysno::Setresuid
             | Sysno::Setresgid
-            | Sysno::Setfsgid => Ok(0),
-            Sysno::Setfsuid => Ok(GUEST_UID),
+            | Sysno::Setfsuid
+            | Sysno::Setfsgid => self.sys_set_identity(sysno, args),
+            Sysno::Getresuid | Sysno::Getresgid => self.sys_getres(sysno, args, mem),
             Sysno::Uname => self.sys_uname(args, mem),
             Sysno::Getrlimit => self.sys_getrlimit(args, mem),
             Sysno::Setrlimit => self.sys_setrlimit(args, mem),
@@ -162,8 +168,10 @@ impl Kernel {
             Sysno::Getpid => Ok(self.active_tgid()),
             Sysno::Gettid => Ok(self.active_tid),
             Sysno::Getppid => Ok(self.active_process().ppid),
-            Sysno::Getuid | Sysno::Geteuid => Ok(GUEST_UID),
-            Sysno::Getgid | Sysno::Getegid => Ok(GUEST_GID),
+            Sysno::Getuid => Ok(u64::from(self.active_credentials().uid)),
+            Sysno::Geteuid => Ok(u64::from(self.active_credentials().euid)),
+            Sysno::Getgid => Ok(u64::from(self.active_credentials().gid)),
+            Sysno::Getegid => Ok(u64::from(self.active_credentials().egid)),
             Sysno::Brk => self.sys_brk(args, mem, total_pages),
             Sysno::Munmap => self.sys_munmap(args, mem),
             Sysno::Mmap => self.sys_mmap(args, mem, total_pages),
@@ -215,26 +223,49 @@ impl Kernel {
         raw: &str,
         follow_final: bool,
     ) -> Result<String, Errno> {
+        self.resolve_at_with_context(dirfd, raw, follow_final, false)
+    }
+
+    pub(crate) fn resolve_at_with_context(
+        &self,
+        dirfd: i32,
+        raw: &str,
+        follow_final: bool,
+        real_access: bool,
+    ) -> Result<String, Errno> {
         if raw.is_empty() {
             return Err(Errno::NoEnt);
         }
+        let credentials = self.active_credentials();
+        let context = if real_access {
+            credentials.real_access()
+        } else {
+            credentials.effective_access()
+        };
+        let check_dir = |info: &NodeInfo| {
+            if may_access(info, &context, MAY_EXEC) {
+                Ok(())
+            } else {
+                Err(FsError::Access)
+            }
+        };
         if raw.starts_with('/') {
             return self
                 .fs
-                .resolve_path("/", raw, follow_final)
+                .resolve_path_with("/", raw, follow_final, check_dir)
                 .map_err(fs_errno);
         }
         if i64::from(dirfd) == AT_FDCWD {
             return self
                 .fs
-                .resolve_path(&self.active_process().cwd, raw, follow_final)
+                .resolve_path_with(&self.active_process().cwd, raw, follow_final, check_dir)
                 .map_err(fs_errno);
         }
         let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
         match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Dir(dir) => self
                 .fs
-                .resolve_path(&dir.path, raw, follow_final)
+                .resolve_path_with(&dir.path, raw, follow_final, check_dir)
                 .map_err(fs_errno),
             FdEntry::File(_)
             | FdEntry::Stdin
@@ -245,6 +276,98 @@ impl Kernel {
             | FdEntry::EventFd { .. }
             | FdEntry::Epoll { .. } => Err(Errno::NotDir),
         }
+    }
+
+    fn may_access_info(&self, info: &NodeInfo, mask: u8) -> bool {
+        may_access(info, &self.active_credentials().effective_access(), mask)
+    }
+
+    pub(crate) fn require_access_info(&self, info: &NodeInfo, mask: u8) -> Result<(), Errno> {
+        if self.may_access_info(info, mask) {
+            Ok(())
+        } else {
+            Err(Errno::Acces)
+        }
+    }
+
+    /// Check write+execute permission on an existing directory path.
+    fn require_dir_modify(&self, dir: &str) -> Result<NodeInfo, Errno> {
+        let info = self.fs.node_info(dir).ok_or(Errno::NoEnt)?;
+        if info.kind != FileKind::Dir {
+            return Err(Errno::NotDir);
+        }
+        self.require_access_info(&info, MAY_WRITE | MAY_EXEC)?;
+        Ok(info)
+    }
+
+    fn sticky_forbids(&self, parent: &NodeInfo, victim: Option<&NodeInfo>) -> bool {
+        if parent.mode & S_ISVTX == 0 {
+            return false;
+        }
+        let credentials = self.active_credentials();
+        if credentials.is_privileged() || credentials.fsuid == parent.uid {
+            return false;
+        }
+        if let Some(victim) = victim {
+            if credentials.fsuid == victim.uid {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Protected-hardlink source check: privileged users and the inode owner
+    /// may link any non-directory source; other callers need a regular file
+    /// without setuid or executable-setgid bits that they can read and write.
+    fn link_source_allowed(&self, info: &NodeInfo) -> bool {
+        let credentials = self.active_credentials();
+        if credentials.owns_inode(info.uid) {
+            return true;
+        }
+        if info.kind != FileKind::File {
+            return false;
+        }
+        if info.mode & S_ISUID != 0 || (info.mode & S_ISGID != 0 && info.mode & S_IXGRP != 0) {
+            return false;
+        }
+        self.may_access_info(info, MAY_READ | MAY_WRITE)
+    }
+
+    fn new_child_meta(
+        &self,
+        parent: &NodeInfo,
+        requested_mode: u32,
+        is_dir: bool,
+        now: Timestamp,
+    ) -> NodeMeta {
+        let credentials = self.active_credentials();
+        let mut mode = requested_mode & MODE_MASK;
+        let gid = if parent.mode & S_ISGID != 0 {
+            if is_dir {
+                mode |= S_ISGID;
+            }
+            parent.gid
+        } else {
+            credentials.fsgid
+        };
+        NodeMeta::new(mode, credentials.fsuid, gid, now)
+    }
+
+    fn clear_privileged_bits_after_write(
+        &mut self,
+        path: &str,
+        now: Timestamp,
+    ) -> Result<(), Errno> {
+        let Some(info) = self.fs.node_info(path) else {
+            return Ok(());
+        };
+        let mode = self
+            .active_credentials()
+            .strip_write_privilege_bits(info.mode, info.gid);
+        if mode != info.mode {
+            self.fs.set_mode(path, mode, now).map_err(fs_errno)?;
+        }
+        Ok(())
     }
 
     fn now_timestamp(&self) -> Result<Timestamp, Errno> {
@@ -541,19 +664,17 @@ impl Kernel {
         let path = self.resolve_at(dirfd, &raw_path, follow)?;
         let now = self.now_timestamp()?;
         let umask = self.active_process().umask & 0o777;
-        let create_mode = ((args[3] as u32) & MODE_MASK) & !umask;
+        let requested_mode = (args[3] as u32) & MODE_MASK;
         let info = self.fs.node_info(&path);
         match info {
-            Some(NodeInfo {
-                kind: FileKind::Dir,
-                ..
-            }) => {
+            Some(info) if info.kind == FileKind::Dir => {
                 if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                     return Err(Errno::Exists);
                 }
                 if flags & O_TRUNC != 0 || access != Access::ReadOnly {
                     return Err(Errno::IsDir);
                 }
+                self.require_access_info(&info, MAY_READ)?;
                 let fd = self.alloc_fd_from(0)?;
                 let process = self.active_process_mut();
                 process
@@ -564,21 +685,24 @@ impl Kernel {
                 }
                 Ok(u64::from(fd))
             }
-            Some(NodeInfo {
-                kind: FileKind::File,
-                ..
-            }) => {
+            Some(info) if info.kind == FileKind::File => {
                 if flags & O_DIRECTORY != 0 {
                     return Err(Errno::NotDir);
                 }
                 if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
                     return Err(Errno::Exists);
                 }
+                let mut mask = 0u8;
+                if access.can_read() {
+                    mask |= MAY_READ;
+                }
+                if access.can_write() || flags & O_TRUNC != 0 {
+                    mask |= MAY_WRITE;
+                }
+                self.require_access_info(&info, mask)?;
                 if flags & O_TRUNC != 0 {
-                    if !access.can_write() {
-                        return Err(Errno::Acces);
-                    }
                     self.fs.truncate_at(&path, now).map_err(fs_errno)?;
+                    self.clear_privileged_bits_after_write(&path, now)?;
                 }
                 let fd = self.open_file(path, access, flags & O_APPEND != 0)?;
                 if flags & O_CLOEXEC != 0 {
@@ -586,10 +710,7 @@ impl Kernel {
                 }
                 Ok(fd)
             }
-            Some(NodeInfo {
-                kind: FileKind::Symlink,
-                ..
-            }) => {
+            Some(_) => {
                 // Only reachable with O_NOFOLLOW: opening a symlink without
                 // following it is ELOOP on Linux (O_PATH is unsupported).
                 Err(Errno::Loop)
@@ -598,10 +719,16 @@ impl Kernel {
                 if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 {
                     return Err(Errno::NoEnt);
                 }
+                let parent = self.require_dir_modify(parent_of(&path))?;
                 if self.fs.entry_count() >= self.limits.max_files {
                     return Err(Errno::NoSpc);
                 }
-                let meta = NodeMeta::new(create_mode, GUEST_UID as u32, GUEST_GID as u32, now);
+                let create_mode = self.active_credentials().strip_create_sgid(
+                    requested_mode,
+                    parent.mode,
+                    parent.gid,
+                ) & !umask;
+                let meta = self.new_child_meta(&parent, create_mode, false, now);
                 self.fs.create_file_at(&path, meta, now).map_err(fs_errno)?;
                 let fd = self.open_file(path, access, flags & O_APPEND != 0)?;
                 if flags & O_CLOEXEC != 0 {
@@ -647,6 +774,7 @@ impl Kernel {
         if self.fs.node_info(&path).is_some() {
             return Err(Errno::Exists);
         }
+        let parent = self.require_dir_modify(parent_of(&path))?;
         if self.fs.entry_count() >= self.limits.max_files {
             return Err(Errno::NoSpc);
         }
@@ -654,7 +782,7 @@ impl Kernel {
         let raw_mode = (args[2] as u32) & MODE_MASK;
         let umask = self.active_process().umask & 0o777;
         let mode = (raw_mode & DIR_MODE_MASK) & !umask;
-        let meta = NodeMeta::new(mode, GUEST_UID as u32, GUEST_GID as u32, now);
+        let meta = self.new_child_meta(&parent, mode, true, now);
         match self.fs.create_dir_at(&path, meta, now) {
             Ok(()) => Ok(0),
             Err(FsError::Exists) => Err(Errno::Exists),
@@ -680,6 +808,11 @@ impl Kernel {
             } else {
                 Errno::IsDir
             });
+        }
+        let victim = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let parent = self.require_dir_modify(parent_of(&path))?;
+        if self.sticky_forbids(&parent, Some(&victim)) {
+            return Err(Errno::Perm);
         }
         let now = self.now_timestamp()?;
         if flags & AT_REMOVEDIR != 0 {
@@ -722,6 +855,7 @@ impl Kernel {
                 now,
             )
             .map_err(fs_errno)?;
+        self.clear_privileged_bits_after_write(&path, now)?;
         Ok(0)
     }
 
@@ -742,14 +876,34 @@ impl Kernel {
         if flags & !allowed != 0 {
             return Err(Errno::Inval);
         }
-        if raw.is_empty() {
-            return Err(Errno::NoEnt);
-        }
-        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-        if self.fs.node_info(&path).is_some() {
+        let path = if raw.is_empty() {
+            if flags & AT_EMPTY_PATH != 0 {
+                let Some(path) = self.fd_or_cwd_path(dirfd)? else {
+                    return Err(Errno::NoEnt);
+                };
+                path
+            } else {
+                return Err(Errno::NoEnt);
+            }
+        } else {
+            self.resolve_at_with_context(
+                dirfd,
+                &raw,
+                flags & AT_SYMLINK_NOFOLLOW == 0,
+                flags & AT_EACCESS == 0,
+            )?
+        };
+        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let credentials = self.active_credentials();
+        let context = if flags & AT_EACCESS != 0 {
+            credentials.effective_access()
+        } else {
+            credentials.real_access()
+        };
+        if may_access(&info, &context, mode as u8) {
             Ok(0)
         } else {
-            Err(Errno::NoEnt)
+            Err(Errno::Acces)
         }
     }
 
@@ -759,17 +913,13 @@ impl Kernel {
             return Err(Errno::NoEnt);
         }
         let path = self.resolve_at(AT_FDCWD as i32, &raw, true)?;
-        match self.fs.node_info(&path) {
-            Some(NodeInfo {
-                kind: FileKind::Dir,
-                ..
-            }) => {
-                self.active_process_mut().cwd = path;
-                Ok(0)
-            }
-            Some(_) => Err(Errno::NotDir),
-            None => Err(Errno::NoEnt),
+        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        if info.kind != FileKind::Dir {
+            return Err(Errno::NotDir);
         }
+        self.require_access_info(&info, MAY_EXEC)?;
+        self.active_process_mut().cwd = path;
+        Ok(0)
     }
 
     fn sys_fchdir(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
@@ -783,8 +933,24 @@ impl Kernel {
             | FdEntry::Epoll { .. } => return Err(Errno::NotDir),
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::BadF),
         };
+        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        if info.kind != FileKind::Dir {
+            return Err(Errno::NotDir);
+        }
+        self.require_access_info(&info, MAY_EXEC)?;
         self.active_process_mut().cwd = path;
         Ok(0)
+    }
+
+    fn apply_chmod(&mut self, path: &str, requested: u32, now: Timestamp) -> Result<(), Errno> {
+        let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
+        let credentials = self.active_credentials();
+        if !credentials.owns_inode(info.uid) {
+            return Err(Errno::Perm);
+        }
+        let mode = credentials.chmod_mode(requested, info.gid);
+        self.fs.set_mode(path, mode, now).map_err(fs_errno)?;
+        Ok(())
     }
 
     fn sys_fchmod(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
@@ -793,9 +959,7 @@ impl Kernel {
             return Ok(0);
         };
         let now = self.now_timestamp()?;
-        self.fs
-            .set_mode(&path, (args[1] as u32) & MODE_MASK, now)
-            .map_err(fs_errno)?;
+        self.apply_chmod(&path, (args[1] as u32) & MODE_MASK, now)?;
         Ok(0)
     }
 
@@ -830,9 +994,7 @@ impl Kernel {
             path
         };
         let now = self.now_timestamp()?;
-        self.fs
-            .set_mode(&path, (args[2] as u32) & MODE_MASK, now)
-            .map_err(fs_errno)?;
+        self.apply_chmod(&path, (args[2] as u32) & MODE_MASK, now)?;
         Ok(0)
     }
 
@@ -859,8 +1021,45 @@ impl Kernel {
         let uid = owner_from_arg(args[2]);
         let gid = owner_from_arg(args[3]);
         let now = self.now_timestamp()?;
-        self.fs.set_owner(&path, uid, gid, now).map_err(fs_errno)?;
+        self.apply_chown(&path, uid, gid, now)?;
         Ok(0)
+    }
+
+    fn apply_chown(
+        &mut self,
+        path: &str,
+        uid: Option<u32>,
+        gid: Option<u32>,
+        now: Timestamp,
+    ) -> Result<(), Errno> {
+        let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
+        let credentials = self.active_credentials();
+        let privileged = credentials.is_privileged();
+        if !privileged {
+            if !credentials.owns_inode(info.uid) {
+                return Err(Errno::Perm);
+            }
+            if let Some(new_uid) = uid {
+                if new_uid != info.uid {
+                    return Err(Errno::Perm);
+                }
+            }
+            if let Some(new_gid) = gid {
+                if new_gid != info.gid && !credentials.in_group_fs(new_gid) {
+                    return Err(Errno::Perm);
+                }
+            }
+        }
+        let new_mode = if info.kind == FileKind::Dir {
+            info.mode
+        } else {
+            credentials.strip_chown_privilege_bits(info.mode, info.gid)
+        };
+        self.fs.set_owner(path, uid, gid, now).map_err(fs_errno)?;
+        if new_mode != info.mode {
+            self.fs.set_mode(path, new_mode, now).map_err(fs_errno)?;
+        }
+        Ok(())
     }
 
     fn sys_fchown(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
@@ -871,7 +1070,7 @@ impl Kernel {
         let uid = owner_from_arg(args[1]);
         let gid = owner_from_arg(args[2]);
         let now = self.now_timestamp()?;
-        self.fs.set_owner(&path, uid, gid, now).map_err(fs_errno)?;
+        self.apply_chown(&path, uid, gid, now)?;
         Ok(0)
     }
 
@@ -1100,6 +1299,9 @@ impl Kernel {
                     .map_err(fs_errno)?;
                 if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&fd) {
                     file.offset = write_offset + written as u64;
+                }
+                if written > 0 {
+                    self.clear_privileged_bits_after_write(&path, now)?;
                 }
                 Ok(IoOutcome::Done(written as u64))
             }
@@ -1469,6 +1671,9 @@ impl Kernel {
                 if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&out_fd) {
                     file.offset = write_offset + n as u64;
                 }
+                if n > 0 {
+                    self.clear_privileged_bits_after_write(&path, now)?;
+                }
                 n
             }
         };
@@ -1514,16 +1719,12 @@ impl Kernel {
         if self.fs.node_info(&path).is_some() {
             return Err(Errno::Exists);
         }
+        let parent = self.require_dir_modify(parent_of(&path))?;
         if self.fs.entry_count() >= self.limits.max_files {
             return Err(Errno::NoSpc);
         }
         let now = self.now_timestamp()?;
-        let meta = NodeMeta::new(
-            crate::vfs::DEFAULT_SYMLINK_MODE,
-            GUEST_UID as u32,
-            GUEST_GID as u32,
-            now,
-        );
+        let meta = self.new_child_meta(&parent, crate::vfs::DEFAULT_SYMLINK_MODE, false, now);
         self.fs
             .create_symlink_at(&path, &target, meta, now)
             .map_err(fs_errno)?;
@@ -1562,7 +1763,11 @@ impl Kernel {
         if self.fs.node_info(&new_path).is_some() {
             return Err(Errno::Exists);
         }
+        self.require_dir_modify(parent_of(&new_path))?;
         if matches!(info.kind, FileKind::Dir) {
+            return Err(Errno::Perm);
+        }
+        if !self.link_source_allowed(&info) {
             return Err(Errno::Perm);
         }
         if self.fs.entry_count() >= self.limits.max_files {
@@ -1592,19 +1797,124 @@ impl Kernel {
         }
         let old = self.resolve_at(olddirfd, &old_raw, false)?;
         let new = self.resolve_at(newdirfd, &new_raw, false)?;
+        let noreplace = flags & 1 != 0;
+        let old_victim = self.fs.node_info(&old).ok_or(Errno::NoEnt)?;
+        let old_parent = self.require_dir_modify(parent_of(&old))?;
+        if self.sticky_forbids(&old_parent, Some(&old_victim)) {
+            return Err(Errno::Perm);
+        }
+        let new_parent = self.require_dir_modify(parent_of(&new))?;
+        if old_victim.kind == FileKind::Dir && parent_of(&old) != parent_of(&new) {
+            self.require_access_info(&old_victim, MAY_WRITE)?;
+        }
+        if let Some(new_victim) = self.fs.node_info(&new) {
+            if !noreplace && self.sticky_forbids(&new_parent, Some(&new_victim)) {
+                return Err(Errno::Perm);
+            }
+        }
         let now = self.now_timestamp()?;
         self.fs
-            .rename_at(&old, &new, flags & 1 != 0, now)
+            .rename_at(&old, &new, noreplace, now)
             .map_err(fs_errno)?;
         Ok(0)
     }
 
-    fn sys_groups(&mut self, args: [u64; 6], _mem: &mut GuestMemory) -> Result<u64, Errno> {
-        // Supplementary groups are empty: every guest credential reports gid 1000.
+    fn sys_getres(
+        &mut self,
+        sysno: Sysno,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<u64, Errno> {
+        let (first, second, third) = match sysno {
+            Sysno::Getresuid => {
+                let creds = self.active_credentials();
+                (creds.uid, creds.euid, creds.suid)
+            }
+            Sysno::Getresgid => {
+                let creds = self.active_credentials();
+                (creds.gid, creds.egid, creds.sgid)
+            }
+            _ => return Err(Errno::Inval),
+        };
+        let values = [first, second, third];
+        for (pointer, value) in args[0..3].iter().zip(values.iter()) {
+            mem.write(*pointer, &value.to_le_bytes())
+                .map_err(|_| Errno::Fault)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_set_identity(&mut self, sysno: Sysno, args: [u64; 6]) -> Result<u64, Errno> {
+        let credentials = &mut self.active_thread_mut().credentials;
+        let result = match sysno {
+            Sysno::Setuid => credentials.set_uid(args[0] as u32),
+            Sysno::Setgid => credentials.set_gid(args[0] as u32),
+            Sysno::Setreuid => credentials.setreuid(args[0] as u32, args[1] as u32),
+            Sysno::Setregid => credentials.setregid(args[0] as u32, args[1] as u32),
+            Sysno::Setresuid => {
+                credentials.setresuid(args[0] as u32, args[1] as u32, args[2] as u32)
+            }
+            Sysno::Setresgid => {
+                credentials.setresgid(args[0] as u32, args[1] as u32, args[2] as u32)
+            }
+            Sysno::Setfsuid => return Ok(u64::from(credentials.setfsuid(args[0] as u32))),
+            Sysno::Setfsgid => return Ok(u64::from(credentials.setfsgid(args[0] as u32))),
+            _ => return Err(Errno::Inval),
+        };
+        result.map(|()| 0)
+    }
+
+    fn sys_getgroups(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let size = args[0] as u32 as i32;
         if size < 0 {
             return Err(Errno::Inval);
         }
+        let mut groups = self.active_credentials().groups.clone();
+        groups.sort_unstable();
+        if size == 0 {
+            return Ok(groups.len() as u64);
+        }
+        if (size as usize) < groups.len() {
+            return Err(Errno::Inval);
+        }
+        if groups.is_empty() {
+            return Ok(0);
+        }
+        if args[1] == 0 {
+            return Err(Errno::Fault);
+        }
+        let mut bytes = Vec::with_capacity(groups.len().saturating_mul(4));
+        for gid in groups {
+            bytes.extend_from_slice(&gid.to_le_bytes());
+        }
+        mem.write(args[1], &bytes).map_err(|_| Errno::Fault)?;
+        Ok((bytes.len() / 4) as u64)
+    }
+
+    fn sys_setgroups(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        if !self.active_credentials().is_privileged() {
+            return Err(Errno::Perm);
+        }
+        if args[0] > MAX_SUPPLEMENTARY_GROUPS as u64 {
+            return Err(Errno::Inval);
+        }
+        let count = args[0] as usize;
+        let groups = if count == 0 {
+            Vec::new()
+        } else {
+            if args[1] == 0 {
+                return Err(Errno::Fault);
+            }
+            let raw = mem
+                .read(args[1], count.saturating_mul(4))
+                .map_err(|_| Errno::Fault)?;
+            let mut groups = Vec::with_capacity(count);
+            for chunk in raw.chunks_exact(4) {
+                groups.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+            }
+            groups
+        };
+        self.active_thread_mut().credentials.set_groups(groups)?;
         Ok(0)
     }
 
@@ -1723,7 +2033,16 @@ impl Kernel {
         // Linux validates/copies the timespec pair first and returns immediately
         // for both-UTIME_OMIT before checking flags, the path, or the fd.
         let (atime_update, mtime_update) = if times_ptr == 0 {
-            (TimeUpdate::Set(now), TimeUpdate::Set(now))
+            (
+                TimeUpdate::Set {
+                    ts: now,
+                    explicit: false,
+                },
+                TimeUpdate::Set {
+                    ts: now,
+                    explicit: false,
+                },
+            )
         } else {
             let raw = mem.read(times_ptr, 32).map_err(|_| Errno::Fault)?;
             (
@@ -1764,12 +2083,24 @@ impl Kernel {
         let Some(path) = operand else {
             return Ok(0);
         };
+        let any_explicit = matches!(atime_update, TimeUpdate::Set { explicit: true, .. })
+            || matches!(mtime_update, TimeUpdate::Set { explicit: true, .. });
+        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let credentials = self.active_credentials();
+        let owner = credentials.owns_inode(info.uid);
+        if any_explicit {
+            if !owner {
+                return Err(Errno::Perm);
+            }
+        } else if !owner && !self.may_access_info(&info, MAY_WRITE) {
+            return Err(Errno::Acces);
+        }
         let atime = match atime_update {
-            TimeUpdate::Set(ts) => Some(ts),
+            TimeUpdate::Set { ts, .. } => Some(ts),
             TimeUpdate::Omit => None,
         };
         let mtime = match mtime_update {
-            TimeUpdate::Set(ts) => Some(ts),
+            TimeUpdate::Set { ts, .. } => Some(ts),
             TimeUpdate::Omit => None,
         };
         self.fs
@@ -2266,7 +2597,7 @@ fn align_up_page(value: u64) -> Option<u64> {
 
 #[derive(Clone, Copy)]
 enum TimeUpdate {
-    Set(Timestamp),
+    Set { ts: Timestamp, explicit: bool },
     Omit,
 }
 
@@ -2277,14 +2608,20 @@ fn parse_time_update(raw: &[u8], now: Timestamp) -> Result<TimeUpdate, Errno> {
     let sec = i64::from_le_bytes(raw[0..8].try_into().unwrap_or([0; 8]));
     let nsec = i64::from_le_bytes(raw[8..16].try_into().unwrap_or([0; 8]));
     if nsec == UTIME_NOW {
-        Ok(TimeUpdate::Set(now))
+        Ok(TimeUpdate::Set {
+            ts: now,
+            explicit: false,
+        })
     } else if nsec == UTIME_OMIT {
         Ok(TimeUpdate::Omit)
     } else if (0..NANOS_PER_SEC as i64).contains(&nsec) {
-        Ok(TimeUpdate::Set(Timestamp {
-            sec,
-            nsec: nsec as u32,
-        }))
+        Ok(TimeUpdate::Set {
+            ts: Timestamp {
+                sec,
+                nsec: nsec as u32,
+            },
+            explicit: true,
+        })
     } else {
         Err(Errno::Inval)
     }
@@ -2321,6 +2658,7 @@ pub(crate) fn fs_errno(err: FsError) -> Errno {
         FsError::NotSymlink => Errno::Inval,
         FsError::NameTooLong => Errno::NameTooLong,
         FsError::Perm => Errno::Perm,
+        FsError::Access => Errno::Acces,
     }
 }
 

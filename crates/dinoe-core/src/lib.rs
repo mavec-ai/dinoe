@@ -28,6 +28,8 @@ use dinoe_elf::{
     ElfError, StackSpec, load_elf_bounded, load_elf_dyn_bounded, setup_stack,
 };
 pub use dinoe_kernel::Limits;
+pub use dinoe_kernel::credentials::{Credentials, MAX_SUPPLEMENTARY_GROUPS};
+use dinoe_kernel::credentials::{MAY_EXEC, may_access};
 use dinoe_kernel::epoll::{
     EPOLL_EVENT_BITS, EPOLLEXCLUSIVE, EPOLLEXCLUSIVE_ALLOWED, EPOLLONESHOT, MAX_EPOLL_INTERESTS,
 };
@@ -36,7 +38,7 @@ use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{NSIG, UNBLOCKABLE_MASK};
 use dinoe_kernel::process::{SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP};
 pub use dinoe_kernel::vfs::{FileKind, NodeMeta, Timestamp};
-use dinoe_kernel::vfs::{FsError, MemFs};
+use dinoe_kernel::vfs::{FsError, MemFs, NodeInfo};
 use dinoe_kernel::{
     BlockReason, CloneOutcome, ExecRequest, ExitStatus, FdEntry, Kernel, MAX_OPEN_FDS,
     MAX_POLL_FDS, ProcessStatus, SCHED_QUANTUM, SignalDelivery, SyscallOutcome,
@@ -65,7 +67,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 6;
+const SNAPSHOT_VERSION: u16 = 7;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -221,10 +223,11 @@ pub struct SandboxBuilder {
     args: Vec<String>,
     env: Vec<(String, String)>,
     stdin: Vec<u8>,
-    files: Vec<(String, Vec<u8>)>,
-    dirs: Vec<String>,
+    files: Vec<(String, Vec<u8>, Option<u32>)>,
+    dirs: Vec<(String, Option<u32>)>,
     symlinks: Vec<(String, String)>,
     filesystem_image: Option<FilesystemImage>,
+    credentials: Credentials,
     seed: u64,
     limits: Limits,
     step_limit: u64,
@@ -242,6 +245,7 @@ impl Default for SandboxBuilder {
             dirs: Vec::new(),
             symlinks: Vec::new(),
             filesystem_image: None,
+            credentials: Credentials::default(),
             seed: DEFAULT_SEED,
             limits: Limits::default(),
             step_limit: DEFAULT_STEP_LIMIT,
@@ -291,18 +295,76 @@ impl SandboxBuilder {
         self
     }
 
-    /// Preload a file into the sandbox filesystem (parents are created).
+    /// Preload a file into the sandbox filesystem with default mode `0644`
+    /// (parents are created).
     #[must_use]
     pub fn file(mut self, path: impl Into<String>, data: impl Into<Vec<u8>>) -> Self {
-        self.files.push((path.into(), data.into()));
+        self.files.push((path.into(), data.into(), None));
         self
     }
 
-    /// Preload an empty directory into the sandbox filesystem (parents are
-    /// created). Existing directories are left untouched.
+    /// Preload a file with explicit permission/special bits (`mode <= 07777`).
+    #[must_use]
+    pub fn file_with_mode(
+        mut self,
+        path: impl Into<String>,
+        data: impl Into<Vec<u8>>,
+        mode: u32,
+    ) -> Self {
+        self.files.push((path.into(), data.into(), Some(mode)));
+        self
+    }
+
+    /// Preload an empty directory into the sandbox filesystem with default
+    /// mode `0755` (parents are created). Existing directories are left
+    /// untouched.
     #[must_use]
     pub fn dir(mut self, path: impl Into<String>) -> Self {
-        self.dirs.push(path.into());
+        self.dirs.push((path.into(), None));
+        self
+    }
+
+    /// Preload a directory with explicit permission/special bits
+    /// (`mode <= 07777`).
+    #[must_use]
+    pub fn dir_with_mode(mut self, path: impl Into<String>, mode: u32) -> Self {
+        self.dirs.push((path.into(), Some(mode)));
+        self
+    }
+
+    /// Set the initial guest credentials. All real/effective/saved/filesystem
+    /// IDs come from `credentials`; supplementary groups are bounded by
+    /// [`MAX_SUPPLEMENTARY_GROUPS`].
+    #[must_use]
+    pub fn credentials(mut self, credentials: Credentials) -> Self {
+        self.credentials = credentials;
+        self
+    }
+
+    /// Set the initial guest user ID (real, effective, saved and filesystem).
+    #[must_use]
+    pub fn uid(mut self, uid: u32) -> Self {
+        self.credentials.uid = uid;
+        self.credentials.euid = uid;
+        self.credentials.suid = uid;
+        self.credentials.fsuid = uid;
+        self
+    }
+
+    /// Set the initial guest group ID (real, effective, saved and filesystem).
+    #[must_use]
+    pub fn gid(mut self, gid: u32) -> Self {
+        self.credentials.gid = gid;
+        self.credentials.egid = gid;
+        self.credentials.sgid = gid;
+        self.credentials.fsgid = gid;
+        self
+    }
+
+    /// Set the initial supplementary group list.
+    #[must_use]
+    pub fn groups(mut self, groups: impl IntoIterator<Item = u32>) -> Self {
+        self.credentials.groups = groups.into_iter().collect();
         self
     }
 
@@ -352,6 +414,8 @@ impl SandboxBuilder {
     /// is malformed, the ELF is invalid, or initial memory/files exceed limits.
     pub fn build(self) -> Result<Sandbox, Error> {
         let program = self.program.ok_or(Error::MissingProgram)?;
+        let mut credentials = self.credentials;
+        credentials.groups.sort_unstable();
 
         if self.program_name.is_empty() || self.program_name.contains('\0') {
             return Err(Error::InvalidArgument(
@@ -382,17 +446,63 @@ impl SandboxBuilder {
             env_bytes.push(entry);
         }
 
+        if credentials.groups.len() > MAX_SUPPLEMENTARY_GROUPS {
+            return Err(Error::InvalidArgument(format!(
+                "supplementary group count exceeds maximum of {MAX_SUPPLEMENTARY_GROUPS}"
+            )));
+        }
+        if credentials.groups.contains(&u32::MAX) {
+            return Err(Error::InvalidArgument(
+                "supplementary group IDs must be between 0 and 4294967294".to_string(),
+            ));
+        }
+        for (path, _, mode) in &self.files {
+            if let Some(mode) = mode {
+                if *mode > 0o7777 {
+                    return Err(Error::InvalidArgument(format!(
+                        "file mode for {path} must be at most 07777"
+                    )));
+                }
+            }
+        }
+        for (path, mode) in &self.dirs {
+            if let Some(mode) = mode {
+                if *mode > 0o7777 {
+                    return Err(Error::InvalidArgument(format!(
+                        "directory mode for {path} must be at most 07777"
+                    )));
+                }
+            }
+        }
         let mut fs = match self.filesystem_image {
             Some(image) => image.into_memfs(),
             None => MemFs::new(),
         };
-        for (path, data) in &self.files {
-            fs.add_file(path, data)
-                .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+        for (path, data, mode) in &self.files {
+            match mode {
+                Some(mode) => {
+                    let mut meta = NodeMeta::file_default();
+                    meta.mode = *mode;
+                    fs.add_file_with_meta(path, data, meta)
+                        .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+                }
+                None => fs
+                    .add_file(path, data)
+                    .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?,
+            }
         }
-        for path in &self.dirs {
-            fs.add_dir(path)
-                .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+        for (path, mode) in &self.dirs {
+            match mode {
+                Some(mode) => {
+                    let mut meta = NodeMeta::dir_default();
+                    meta.mode = *mode;
+                    fs.add_dir_with_meta(path, meta)
+                        .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+                }
+                None => fs
+                    .add_dir(path)
+                    .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?,
+            }
         }
         for (path, target) in &self.symlinks {
             fs.add_symlink(path, target)
@@ -429,10 +539,14 @@ impl SandboxBuilder {
         let image = load_image(
             &fs,
             &program,
-            &argv_bytes,
-            &env_bytes,
-            random,
-            self.limits.max_guest_pages,
+            &LoadSpec {
+                argv: &argv_bytes,
+                envp: &env_bytes,
+                random,
+                max_pages: self.limits.max_guest_pages,
+                auxv_credentials: &credentials,
+                interp_permissions: None,
+            },
         )
         .map_err(|failure| failure.error)?;
         if image.memory.page_count() > self.limits.max_guest_pages {
@@ -454,7 +568,14 @@ impl SandboxBuilder {
         );
         let mut address_spaces = BTreeMap::new();
         address_spaces.insert(1, image.memory);
-        let kernel = Kernel::new(fs, self.stdin, image.brk_floor, self.limits, self.seed);
+        let kernel = Kernel::new_with_credentials(
+            fs,
+            self.stdin,
+            image.brk_floor,
+            self.limits,
+            self.seed,
+            credentials,
+        );
         Ok(Sandbox {
             state: MachineState {
                 tasks,
@@ -514,14 +635,22 @@ impl LoadFailure {
 /// Load an executable image (static, PIE, or dynamic via `PT_INTERP`) and its
 /// initial Linux stack into a fresh address space. Used by both the builder
 /// and transactional `execve`.
-fn load_image(
-    fs: &MemFs,
-    program: &[u8],
-    argv: &[Vec<u8>],
-    envp: &[Vec<u8>],
+struct LoadSpec<'a> {
+    argv: &'a [Vec<u8>],
+    envp: &'a [Vec<u8>],
     random: [u8; 16],
     max_pages: usize,
-) -> Result<LoadedImage, LoadFailure> {
+    auxv_credentials: &'a Credentials,
+    interp_permissions: Option<&'a Credentials>,
+}
+
+fn load_image(fs: &MemFs, program: &[u8], spec: &LoadSpec<'_>) -> Result<LoadedImage, LoadFailure> {
+    let argv = spec.argv;
+    let envp = spec.envp;
+    let random = spec.random;
+    let max_pages = spec.max_pages;
+    let auxv_credentials = spec.auxv_credentials;
+    let interp_permissions = spec.interp_permissions;
     let mut memory = GuestMemory::new();
     let loaded = match load_elf_bounded(&mut memory, program, max_pages) {
         Ok(loaded) => loaded,
@@ -550,14 +679,29 @@ fn load_image(
         let interp_path = std::str::from_utf8(interp_bytes).map_err(|_| {
             LoadFailure::interpreter("interpreter path is not UTF-8".to_string(), Errno::NoExec)
         })?;
-        let canonical = fs.resolve_path("/", interp_path, true).map_err(|err| {
-            let exec_errno = match err {
-                FsError::SymlinkLoop => Errno::Loop,
-                FsError::NotDir => Errno::NotDir,
-                _ => Errno::NoEnt,
-            };
-            LoadFailure::interpreter(format!("{interp_path}: {err}"), exec_errno)
-        })?;
+        let canonical = if let Some(permissions) = interp_permissions {
+            let (canonical, info) =
+                resolve_executable_path(fs, interp_path, permissions).map_err(|errno| {
+                    LoadFailure::interpreter(format!("{interp_path}: {errno}"), errno)
+                })?;
+            if info.kind != FileKind::File {
+                return Err(LoadFailure::interpreter(
+                    format!("{interp_path}: not a regular file"),
+                    Errno::Acces,
+                ));
+            }
+            canonical
+        } else {
+            fs.resolve_path("/", interp_path, true).map_err(|err| {
+                let exec_errno = match err {
+                    FsError::SymlinkLoop => Errno::Loop,
+                    FsError::NotDir => Errno::NotDir,
+                    FsError::Access => Errno::Acces,
+                    _ => Errno::NoEnt,
+                };
+                LoadFailure::interpreter(format!("{interp_path}: {err}"), exec_errno)
+            })?
+        };
         let size = fs.file_len(&canonical).ok_or_else(|| {
             LoadFailure::interpreter(format!("{interp_path}: not a regular file"), Errno::NoEnt)
         })?;
@@ -601,13 +745,13 @@ fn load_image(
         (AT_PAGESZ, PAGE_SIZE_U64),
         (AT_BASE, interpreter_base),
         (AT_ENTRY, loaded.entry),
-        (AT_UID, GUEST_UID),
-        (AT_EUID, GUEST_UID),
-        (AT_GID, GUEST_GID),
-        (AT_EGID, GUEST_GID),
+        (AT_UID, u64::from(auxv_credentials.uid)),
+        (AT_EUID, u64::from(auxv_credentials.euid)),
+        (AT_GID, u64::from(auxv_credentials.gid)),
+        (AT_EGID, u64::from(auxv_credentials.egid)),
         (AT_HWCAP, 0),
         (AT_CLKTCK, 100),
-        (AT_SECURE, 0),
+        (AT_SECURE, u64::from(auxv_credentials.is_secure())),
         (AT_PLATFORM, 0),
         (AT_RANDOM, 0),
         (AT_EXECFN, 0),
@@ -652,25 +796,66 @@ fn read_guest_file(fs: &MemFs, path: &str) -> Result<Vec<u8>, Errno> {
         .ok_or(Errno::NoEnt)
 }
 
-fn read_interp_file(fs: &MemFs, path: &str) -> Result<Vec<u8>, Errno> {
-    let canonical = fs.resolve_path("/", path, true).map_err(|err| match err {
+fn exec_fs_errno(err: FsError) -> Errno {
+    match err {
+        FsError::Access => Errno::Acces,
         FsError::SymlinkLoop => Errno::Loop,
         FsError::NotDir => Errno::NotDir,
+        FsError::NameTooLong => Errno::NameTooLong,
         _ => Errno::NoEnt,
-    })?;
-    match fs.node_info(&canonical).map(|info| info.kind) {
-        Some(FileKind::File) => {}
-        _ => return Err(Errno::NoEnt),
     }
-    read_guest_file(fs, &canonical)
+}
+
+/// Resolve an interpreter/program path from the guest root with traversal
+/// search-permission checks and verify execute permission on the final inode.
+fn resolve_executable_path(
+    fs: &MemFs,
+    path: &str,
+    credentials: &Credentials,
+) -> Result<(String, NodeInfo), Errno> {
+    let context = credentials.effective_access();
+    let canonical = fs
+        .resolve_path_with("/", path, true, |info| {
+            if may_access(info, &context, MAY_EXEC) {
+                Ok(())
+            } else {
+                Err(FsError::Access)
+            }
+        })
+        .map_err(exec_fs_errno)?;
+    let info = fs.node_info(&canonical).ok_or(Errno::NoEnt)?;
+    if info.kind != FileKind::File {
+        return Err(Errno::Acces);
+    }
+    if !may_access(&info, &context, MAY_EXEC) {
+        return Err(Errno::Acces);
+    }
+    Ok((canonical, info))
 }
 
 /// Prepare an `execve` program: read the file, handle a `#!` interpreter line
-/// if present, and return the ELF bytes plus adjusted argv.
-fn prepare_exec_program(fs: &MemFs, req: &ExecRequest) -> Result<(Vec<u8>, Vec<Vec<u8>>), Errno> {
+/// if present, enforce execute permission on the shebang interpreter, and
+/// return the ELF bytes, adjusted argv, and the final executed inode metadata
+/// (script bits are ignored; the interpreter's bits apply).
+struct PreparedProgram {
+    program: Vec<u8>,
+    argv: Vec<Vec<u8>>,
+    target: NodeInfo,
+}
+
+fn prepare_exec_program(
+    fs: &MemFs,
+    req: &ExecRequest,
+    credentials: &Credentials,
+) -> Result<PreparedProgram, Errno> {
     let bytes = read_guest_file(fs, &req.path)?;
     if !bytes.starts_with(b"#!") {
-        return Ok((bytes, req.argv.clone()));
+        let info = fs.node_info(&req.path).ok_or(Errno::NoEnt)?;
+        return Ok(PreparedProgram {
+            program: bytes,
+            argv: req.argv.clone(),
+            target: info,
+        });
     }
     let line_end = bytes[2..]
         .iter()
@@ -691,7 +876,8 @@ fn prepare_exec_program(fs: &MemFs, req: &ExecRequest) -> Result<(Vec<u8>, Vec<V
         .unwrap_or(line.len());
     let interp = std::str::from_utf8(&line[..split_at]).map_err(|_| Errno::NoExec)?;
     let optional_arg = line[split_at..].trim_ascii();
-    let interp_bytes = read_interp_file(fs, interp)?;
+    let (interp_path, interp_info) = resolve_executable_path(fs, interp, credentials)?;
+    let interp_bytes = read_guest_file(fs, &interp_path)?;
     let mut new_argv: Vec<Vec<u8>> = Vec::new();
     new_argv.push(interp.as_bytes().to_vec());
     if !optional_arg.is_empty() {
@@ -703,7 +889,11 @@ fn prepare_exec_program(fs: &MemFs, req: &ExecRequest) -> Result<(Vec<u8>, Vec<V
     for arg in req.argv.iter().skip(1) {
         new_argv.push(arg.clone());
     }
-    Ok((interp_bytes, new_argv))
+    Ok(PreparedProgram {
+        program: interp_bytes,
+        argv: new_argv,
+        target: interp_info,
+    })
 }
 
 fn total_mapped_pages(address_spaces: &BTreeMap<u64, GuestMemory>) -> usize {
@@ -1058,17 +1248,26 @@ impl Sandbox {
 
     fn handle_execve(&mut self, tid: u64, req: ExecRequest) {
         let max_pages = self.state.kernel.limits().max_guest_pages;
+        let Some(current_credentials) = self.state.kernel.thread_credentials(tid).cloned() else {
+            self.fail_execve(tid, Errno::Srch);
+            return;
+        };
         let prepared = {
             let fs = self.state.kernel.fs();
-            prepare_exec_program(fs, &req)
+            prepare_exec_program(fs, &req, &current_credentials)
         };
-        let (program, argv) = match prepared {
+        let PreparedProgram {
+            program,
+            argv,
+            target,
+        } = match prepared {
             Ok(prepared) => prepared,
             Err(errno) => {
                 self.fail_execve(tid, errno);
                 return;
             }
         };
+        let next_credentials = current_credentials.exec_transition(&target);
         let Some(old_asid) = self.state.tasks.get(&tid).map(|task| task.asid) else {
             return;
         };
@@ -1084,7 +1283,18 @@ impl Sandbox {
         let random = self.state.kernel.next_random_16();
         let load_result = {
             let fs = self.state.kernel.fs();
-            load_image(fs, &program, &argv, &req.envp, random, page_budget)
+            load_image(
+                fs,
+                &program,
+                &LoadSpec {
+                    argv: &argv,
+                    envp: &req.envp,
+                    random,
+                    max_pages: page_budget,
+                    auxv_credentials: &next_credentials,
+                    interp_permissions: Some(&current_credentials),
+                },
+            )
         };
         let loaded = match load_result {
             Ok(loaded) => loaded,
@@ -1106,7 +1316,12 @@ impl Sandbox {
                 ..
             } = &mut self.state;
             match address_spaces.get_mut(&old_asid) {
-                Some(mem) => kernel.on_exec_success(tid, loaded.brk_floor, mem),
+                Some(mem) => kernel.on_exec_success_with_credentials(
+                    tid,
+                    loaded.brk_floor,
+                    mem,
+                    Some(next_credentials),
+                ),
                 None => Err(Errno::Srch),
             }
         };
@@ -1428,6 +1643,18 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             limits.max_threads
         )));
     }
+    for tid in state.kernel.tids() {
+        let Some(thread) = state.kernel.thread(tid) else {
+            return Err(Error::Snapshot(format!(
+                "kernel thread {tid} is missing during credential validation"
+            )));
+        };
+        if !thread.credentials.is_valid() {
+            return Err(Error::Snapshot(format!(
+                "thread {tid} has invalid credentials (supplementary groups exceed limit)"
+            )));
+        }
+    }
     let pids = state.kernel.pids();
     if pids.len() != state.kernel.process_count() {
         return Err(Error::Snapshot(
@@ -1700,6 +1927,13 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 "process {pid} has invalid exit signal"
             )));
         }
+        if let Some(credentials) = &proc.exit_credentials {
+            if !credentials.is_valid() {
+                return Err(Error::Snapshot(format!(
+                    "process {pid} has invalid exit credentials"
+                )));
+            }
+        }
         if proc.ppid != 0
             && (proc.ppid == proc.pid
                 || state
@@ -1792,6 +2026,11 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         "live process {pid} has inconsistent leader exit state"
                     )));
                 }
+                if proc.exit_credentials.is_some() == leader_alive {
+                    return Err(Error::Snapshot(format!(
+                        "live process {pid} has inconsistent leader credentials"
+                    )));
+                }
             }
             ProcessStatus::Zombie { status } => {
                 if thread_refs_by_tgid.get(&pid).copied().unwrap_or(0) != 0 {
@@ -1802,6 +2041,11 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 if proc.shared_pending != 0 || proc.leader_exit_status.is_some() {
                     return Err(Error::Snapshot(format!(
                         "zombie process {pid} still has live signal state"
+                    )));
+                }
+                if proc.exit_credentials.is_none() {
+                    return Err(Error::Snapshot(format!(
+                        "zombie process {pid} is missing exit credentials"
                     )));
                 }
                 if !proc.fds.is_empty() || !proc.cloexec.is_empty() {
@@ -2056,6 +2300,56 @@ mod validation_tests {
         blob.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
         blob.extend_from_slice(&payload);
         assert!(matches!(Sandbox::restore(&blob), Err(Error::Snapshot(_))));
+    }
+
+    #[test]
+    fn snapshot_validation_and_restore_reject_invalid_credentials() {
+        let credentials = Credentials::new(1234, 5678, vec![4, 5]);
+        let sb = Sandbox::builder()
+            .program(M2A)
+            .program_name("/bin/m2a")
+            .credentials(credentials.clone())
+            .build()
+            .unwrap();
+        assert_eq!(sb.state.kernel.thread_credentials(1), Some(&credentials));
+        assert!(validate_machine(&sb.state).is_ok());
+        let blob = sb.snapshot().unwrap();
+        let restored = Sandbox::restore(&blob).unwrap();
+        assert_eq!(
+            restored.state.kernel.thread_credentials(1),
+            Some(&credentials)
+        );
+
+        let mut state = sb.state.clone();
+        let heap = state.kernel.process(1).unwrap().heap_start;
+        let asid = state.tasks.get(&1).unwrap().asid;
+        let mut mem = state.address_spaces.get(&asid).unwrap().clone();
+        let bad = Credentials::new(1000, 1000, vec![1; MAX_SUPPLEMENTARY_GROUPS + 1]);
+        let tid = state
+            .kernel
+            .on_exec_success_with_credentials(1, heap, &mut mem, Some(bad))
+            .unwrap();
+        assert_eq!(tid, 1);
+        let err = validate_machine(&state).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("credentials")),
+            "unexpected error: {err:?}"
+        );
+        let envelope = SnapshotEnvelope {
+            step_limit: sb.step_limit,
+            state,
+        };
+        let payload = postcard::to_stdvec(&envelope).unwrap();
+        let mut bad_blob = Vec::new();
+        bad_blob.extend_from_slice(SNAPSHOT_MAGIC);
+        bad_blob.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        bad_blob.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
+        bad_blob.extend_from_slice(&payload);
+        let err = Sandbox::restore(&bad_blob).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("credentials")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]

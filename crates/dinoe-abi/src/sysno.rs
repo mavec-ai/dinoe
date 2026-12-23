@@ -84,13 +84,13 @@ pub enum Sysno {
     SchedGetaffinity = 123,
     /// `sched_yield(2)`
     SchedYield = 124,
-    /// `sigaltstack(2)` (bookkeeping stub, no signal delivery)
+    /// `sigaltstack(2)`
     Sigaltstack = 132,
-    /// `rt_sigaction(2)` (bookkeeping stub, no delivery)
+    /// `rt_sigaction(2)`
     RtSigaction = 134,
-    /// `rt_sigprocmask(2)` (reports an empty mask)
+    /// `rt_sigprocmask(2)`
     RtSigprocmask = 135,
-    /// `setregid(2)` (fixed single uid/gid model)
+    /// `setregid(2)` (per-thread Linux credentials)
     Setregid = 143,
     /// `setgid(2)`
     Setgid = 144,
@@ -100,8 +100,12 @@ pub enum Sysno {
     Setuid = 146,
     /// `setresuid(2)`
     Setresuid = 147,
+    /// `getresuid(2)`
+    Getresuid = 148,
     /// `setresgid(2)`
     Setresgid = 149,
+    /// `getresgid(2)`
+    Getresgid = 150,
     /// `setfsuid(2)`
     Setfsuid = 151,
     /// `setfsgid(2)`
@@ -162,9 +166,9 @@ pub enum Sysno {
     Linkat = 37,
     /// `renameat(2)`
     Renameat = 38,
-    /// `getgroups(2)` (supplementary group list is empty)
+    /// `getgroups(2)` (per-thread sorted supplementary groups)
     Getgroups = 158,
-    /// `setgroups(2)` (fixed single gid model)
+    /// `setgroups(2)` (root-only, bounded sorted supplementary groups)
     Setgroups = 159,
     /// `renameat2(2)` (`RENAME_NOREPLACE` only)
     Renameat2 = 276,
@@ -263,7 +267,9 @@ impl Sysno {
             145 => Some(Self::Setreuid),
             146 => Some(Self::Setuid),
             147 => Some(Self::Setresuid),
+            148 => Some(Self::Getresuid),
             149 => Some(Self::Setresgid),
+            150 => Some(Self::Getresgid),
             151 => Some(Self::Setfsuid),
             152 => Some(Self::Setfsgid),
             160 => Some(Self::Uname),
@@ -377,7 +383,9 @@ impl Sysno {
             Self::Setreuid => "setreuid",
             Self::Setuid => "setuid",
             Self::Setresuid => "setresuid",
+            Self::Getresuid => "getresuid",
             Self::Setresgid => "setresgid",
+            Self::Getresgid => "getresgid",
             Self::Setfsuid => "setfsuid",
             Self::Setfsgid => "setfsgid",
             Self::Uname => "uname",

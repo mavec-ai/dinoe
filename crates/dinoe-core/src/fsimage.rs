@@ -103,6 +103,23 @@ impl FilesystemImage {
             .map_err(|err| fs_error(&path, err))
     }
 
+    /// Add or replace a regular file with an explicit permission mode
+    /// (`mode <= 07777`) and default owner/group/timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for an invalid mode/path or conflict.
+    pub fn add_file_with_mode(&mut self, path: &str, data: &[u8], mode: u32) -> Result<(), Error> {
+        if mode > 0o7777 {
+            return Err(Error::Filesystem(format!(
+                "{path}: file mode must be at most 07777"
+            )));
+        }
+        let mut meta = NodeMeta::file_default();
+        meta.mode = mode;
+        self.add_file_with_meta(path, data, meta)
+    }
+
     /// Create an empty directory (parents are created as needed). Existing
     /// directories are left untouched.
     ///
@@ -112,6 +129,23 @@ impl FilesystemImage {
     pub fn add_dir(&mut self, path: &str) -> Result<(), Error> {
         let path = normalize_guest_path(path)?;
         self.fs.add_dir(&path).map_err(|err| fs_error(&path, err))
+    }
+
+    /// Create a directory or update an existing directory with an explicit
+    /// permission mode (`mode <= 07777`) and default owner/group/timestamps.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for an invalid mode/path or conflict.
+    pub fn add_dir_with_mode(&mut self, path: &str, mode: u32) -> Result<(), Error> {
+        if mode > 0o7777 {
+            return Err(Error::Filesystem(format!(
+                "{path}: directory mode must be at most 07777"
+            )));
+        }
+        let mut meta = NodeMeta::dir_default();
+        meta.mode = mode;
+        self.add_dir_with_meta(path, meta)
     }
 
     /// Create a directory or update the metadata of an existing directory.

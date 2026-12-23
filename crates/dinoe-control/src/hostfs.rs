@@ -1,10 +1,22 @@
 //! Bounded host-rootfs collection and filesystem-image construction.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use dinoe_core::{Error as CoreError, FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES};
+
+#[cfg(unix)]
+fn host_permission_bits(meta: &fs::Metadata) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o7777
+}
+
+#[cfg(not(unix))]
+fn host_permission_bits(meta: &fs::Metadata) -> u32 {
+    if meta.is_dir() { 0o755 } else { 0o644 }
+}
 
 use crate::ControlError;
 
@@ -20,6 +32,12 @@ pub struct HostTree {
     pub files: Vec<(String, Vec<u8>)>,
     /// Guest symlinks and their verbatim targets.
     pub symlinks: Vec<(String, String)>,
+    /// Host permission bits (`mode & 07777`) for each guest directory.
+    pub dir_modes: BTreeMap<String, u32>,
+    /// Host permission bits (`mode & 07777`) for each guest file.
+    pub file_modes: BTreeMap<String, u32>,
+    /// Host permission bits (`mode & 07777`) for the rootfs root directory.
+    pub root_mode: Option<u32>,
 }
 
 /// Recursively collect a host rootfs directory into a [`HostTree`] bounded by
@@ -43,7 +61,10 @@ pub fn collect_rootfs(root: &Path, limits: &Limits) -> Result<HostTree, ControlE
             message: "rootfs is not a directory".to_string(),
         });
     }
-    let mut tree = HostTree::default();
+    let mut tree = HostTree {
+        root_mode: Some(host_permission_bits(&meta)),
+        ..HostTree::default()
+    };
     let mut total_bytes = 0u64;
     walk_rootfs(root, "", &mut tree, limits, &mut total_bytes, 0)?;
     Ok(tree)
@@ -137,6 +158,8 @@ fn walk_rootfs(
             tree.symlinks.push((guest_path, target));
         } else if file_type.is_dir() {
             tree.dirs.push(guest_path.clone());
+            tree.dir_modes
+                .insert(guest_path.clone(), host_permission_bits(&meta));
             walk_rootfs(
                 &host_path,
                 &guest_path,
@@ -202,6 +225,8 @@ fn walk_rootfs(
                 ));
             }
             *total_bytes = total_bytes.saturating_add(actual);
+            tree.file_modes
+                .insert(guest_path.clone(), host_permission_bits(&meta));
             tree.files.push((guest_path, data));
         } else {
             return Err(ControlError::HostEntry {
@@ -214,7 +239,8 @@ fn walk_rootfs(
 }
 
 /// Apply explicit extra preloads to an existing image in `dirs`, `files`,
-/// `symlinks` order and validate the result against `limits`.
+/// `symlinks` order and validate the result against `limits`. Inline extras
+/// without explicit modes use default modes (`0755` dirs, `0644` files).
 ///
 /// # Errors
 ///
@@ -239,9 +265,42 @@ pub fn apply_image_extras(
     Ok(())
 }
 
+/// Apply explicit extra preloads with explicit permission modes in `dirs`,
+/// `files`, `symlinks` order and validate the result against `limits`.
+///
+/// # Errors
+///
+/// Returns a core/host validation or limit error.
+pub fn apply_image_extras_with_modes(
+    image: &mut FilesystemImage,
+    extra_files: &[(String, Vec<u8>, u32)],
+    extra_dirs: &[(String, Option<u32>)],
+    extra_symlinks: &[(String, String)],
+    limits: &Limits,
+) -> Result<(), ControlError> {
+    for (dir, mode) in extra_dirs {
+        match mode {
+            Some(mode) => image.add_dir_with_mode(dir, *mode),
+            None => image.add_dir(dir),
+        }
+        .map_err(map_core)?;
+    }
+    for (path, data, mode) in extra_files {
+        image
+            .add_file_with_mode(path, data, *mode)
+            .map_err(map_core)?;
+    }
+    for (path, target) in extra_symlinks {
+        image.add_symlink(path, target).map_err(map_core)?;
+    }
+    image.validate(limits).map_err(map_core)?;
+    Ok(())
+}
+
 /// Build a validated [`FilesystemImage`] from an optional host rootfs tree
-/// plus explicit extra preloads. Rootfs entries are applied first; extras are
-/// applied in `dirs`, `files`, `symlinks` order (extra files can replace
+/// plus explicit extra preloads. Rootfs entries keep their collected host
+/// permission bits; extras use default modes (`0755` dirs, `0644` files) and
+/// are applied in `dirs`, `files`, `symlinks` order (extra files can replace
 /// rootfs files; extra symlinks reject an existing entry).
 ///
 /// # Errors
@@ -256,14 +315,21 @@ pub fn build_image(
 ) -> Result<FilesystemImage, ControlError> {
     let mut image = FilesystemImage::new();
     if let Some(tree) = tree {
-        for dir in &tree.dirs {
+        if let Some(mode) = tree.root_mode {
             image
-                .add_dir(dir)
+                .add_dir_with_mode("/", mode)
+                .map_err(|err| host_to_control("/", err))?;
+        }
+        for dir in &tree.dirs {
+            let mode = tree.dir_modes.get(dir).copied().unwrap_or(0o755);
+            image
+                .add_dir_with_mode(dir, mode)
                 .map_err(|err| host_to_control(dir, err))?;
         }
         for (path, data) in &tree.files {
+            let mode = tree.file_modes.get(path).copied().unwrap_or(0o644);
             image
-                .add_file(path, data)
+                .add_file_with_mode(path, data, mode)
                 .map_err(|err| host_to_control(path, err))?;
         }
         for (path, target) in &tree.symlinks {
@@ -273,6 +339,50 @@ pub fn build_image(
         }
     }
     apply_image_extras(&mut image, extra_files, extra_dirs, extra_symlinks, limits)?;
+    Ok(image)
+}
+
+/// Build a validated [`FilesystemImage`] from an optional host rootfs tree
+/// plus explicit extra preloads carrying permission modes. Rootfs host bits
+/// are preserved; extra files/dirs are applied with the supplied modes in
+/// `dirs`, `files`, `symlinks` order and validated against `limits`.
+///
+/// # Errors
+///
+/// Returns a core/host validation or limit error.
+pub fn build_image_with_modes(
+    tree: Option<&HostTree>,
+    extra_files: &[(String, Vec<u8>, u32)],
+    extra_dirs: &[(String, Option<u32>)],
+    extra_symlinks: &[(String, String)],
+    limits: &Limits,
+) -> Result<FilesystemImage, ControlError> {
+    let mut image = FilesystemImage::new();
+    if let Some(tree) = tree {
+        if let Some(mode) = tree.root_mode {
+            image
+                .add_dir_with_mode("/", mode)
+                .map_err(|err| host_to_control("/", err))?;
+        }
+        for dir in &tree.dirs {
+            let mode = tree.dir_modes.get(dir).copied().unwrap_or(0o755);
+            image
+                .add_dir_with_mode(dir, mode)
+                .map_err(|err| host_to_control(dir, err))?;
+        }
+        for (path, data) in &tree.files {
+            let mode = tree.file_modes.get(path).copied().unwrap_or(0o644);
+            image
+                .add_file_with_mode(path, data, mode)
+                .map_err(|err| host_to_control(path, err))?;
+        }
+        for (path, target) in &tree.symlinks {
+            image
+                .add_symlink(path, target)
+                .map_err(|err| host_to_control(path, err))?;
+        }
+    }
+    apply_image_extras_with_modes(&mut image, extra_files, extra_dirs, extra_symlinks, limits)?;
     Ok(image)
 }
 

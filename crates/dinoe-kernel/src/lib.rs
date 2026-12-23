@@ -12,6 +12,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod credentials;
 pub mod epoll;
 pub mod eventfd;
 pub mod pipe;
@@ -32,6 +33,7 @@ use dinoe_cpu::CpuState;
 use dinoe_mem::GuestMemory;
 use serde::{Deserialize, Serialize};
 
+use crate::credentials::Credentials;
 use crate::epoll::EpollInstance;
 use crate::eventfd::EventFd;
 use crate::pipe::Pipe;
@@ -64,9 +66,9 @@ pub const PATH_MAX: usize = 4096;
 pub const MAX_ARG_STRINGS: usize = 4096;
 /// Maximum combined bytes of argv/envp strings accepted by `execve`.
 pub const MAX_ARG_BYTES: usize = 1 << 20;
-/// Guest uid/gid reported by the credential syscalls.
+/// Default guest uid used for fresh credentials and preloaded inodes.
 pub const GUEST_UID: u64 = 1000;
-/// Guest gid reported by the credential syscalls.
+/// Default guest gid used for fresh credentials and preloaded inodes.
 pub const GUEST_GID: u64 = 1000;
 /// Default scheduling quantum in retired guest instructions per task.
 pub const SCHED_QUANTUM: u32 = 1024;
@@ -248,10 +250,24 @@ impl Kernel {
     /// starts at `heap_start` (page aligned).
     #[must_use]
     pub fn new(fs: MemFs, stdin: Vec<u8>, heap_start: u64, limits: Limits, seed: u64) -> Self {
+        Self::new_with_credentials(fs, stdin, heap_start, limits, seed, Credentials::default())
+    }
+
+    /// Create a fresh single-thread kernel with explicit initial credentials.
+    /// Callers must provide credentials passing [`Credentials::is_valid`].
+    #[must_use]
+    pub fn new_with_credentials(
+        fs: MemFs,
+        stdin: Vec<u8>,
+        heap_start: u64,
+        limits: Limits,
+        seed: u64,
+        credentials: Credentials,
+    ) -> Self {
         let mut processes = BTreeMap::new();
         processes.insert(1, Process::new(1, 0, heap_start));
         let mut threads = BTreeMap::new();
-        threads.insert(1, Thread::new(1, 1));
+        threads.insert(1, Thread::new_with_credentials(1, 1, credentials));
         Self {
             fs,
             processes,
@@ -346,6 +362,35 @@ impl Kernel {
     #[must_use]
     pub fn thread(&self, tid: u64) -> Option<&Thread> {
         self.threads.get(&tid)
+    }
+
+    /// Credentials of the currently active thread.
+    #[must_use]
+    pub fn active_credentials(&self) -> &Credentials {
+        &self.active_thread().credentials
+    }
+
+    /// Credentials of a live thread, if it exists.
+    #[must_use]
+    pub fn thread_credentials(&self, tid: u64) -> Option<&Credentials> {
+        self.threads.get(&tid).map(|thread| &thread.credentials)
+    }
+
+    /// Credentials used for TGID-directed permission checks: the live leader
+    /// thread, else the leader credentials retained at exit (for a live group
+    /// whose leader exited or a zombie process), else another group thread.
+    pub(crate) fn process_credentials(&self, tgid: u64) -> Option<Credentials> {
+        if let Some(thread) = self.threads.get(&tgid) {
+            return Some(thread.credentials.clone());
+        }
+        let process = self.processes.get(&tgid)?;
+        if let Some(credentials) = &process.exit_credentials {
+            return Some(credentials.clone());
+        }
+        self.threads
+            .values()
+            .find(|thread| thread.tgid == tgid)
+            .map(|thread| thread.credentials.clone())
     }
 
     pub(crate) fn thread_mut(&mut self, tid: u64) -> Option<&mut Thread> {
@@ -922,11 +967,13 @@ impl Kernel {
         status: ExitStatus,
         mem: &mut GuestMemory,
     ) -> bool {
-        let Some((tgid, clear)) = self
-            .threads
-            .get(&tid)
-            .map(|thread| (thread.tgid, thread.clear_child_tid))
-        else {
+        let Some((tgid, clear, exiting_credentials)) = self.threads.get(&tid).map(|thread| {
+            (
+                thread.tgid,
+                thread.clear_child_tid,
+                thread.credentials.clone(),
+            )
+        }) else {
             return false;
         };
         self.clear_child_tid_word(tgid, clear, Some(mem));
@@ -941,6 +988,7 @@ impl Kernel {
         if tid == tgid {
             if let Some(process) = self.processes.get_mut(&tgid) {
                 process.leader_exit_status = Some(status);
+                process.exit_credentials = Some(exiting_credentials);
             }
         }
         let remaining = self.threads.values().any(|thread| thread.tgid == tgid);
@@ -970,6 +1018,23 @@ impl Kernel {
         {
             return false;
         }
+        let inherited_credentials = self
+            .processes
+            .get(&tgid)
+            .and_then(|process| process.exit_credentials.clone());
+        let captured_credentials = if inherited_credentials.is_none() {
+            self.threads
+                .get(&tgid)
+                .map(|thread| thread.credentials.clone())
+                .or_else(|| {
+                    self.threads
+                        .values()
+                        .find(|thread| thread.tgid == tgid)
+                        .map(|thread| thread.credentials.clone())
+                })
+        } else {
+            None
+        };
         let victims: Vec<(u64, u64)> = self
             .threads
             .values()
@@ -997,6 +1062,11 @@ impl Kernel {
                         self.wake_futex_key(FutexKey { tgid, addr: clear }, 1, u32::MAX);
                     }
                 }
+            }
+        }
+        if let Some(process) = self.processes.get_mut(&tgid) {
+            if process.exit_credentials.is_none() {
+                process.exit_credentials = captured_credentials;
             }
         }
         self.finalize_process_zombie(tgid, status);
@@ -1069,6 +1139,19 @@ impl Kernel {
         heap_start: u64,
         mem: &mut GuestMemory,
     ) -> Result<u64, Errno> {
+        self.on_exec_success_with_credentials(tid, heap_start, mem, None)
+    }
+
+    /// Complete a successful `execve`, optionally committing the exec's new
+    /// credentials (including setuid/setgid transitions) atomically with the
+    /// rest of the exec state reset.
+    pub fn on_exec_success_with_credentials(
+        &mut self,
+        tid: u64,
+        heap_start: u64,
+        mem: &mut GuestMemory,
+        credentials: Option<Credentials>,
+    ) -> Result<u64, Errno> {
         let Some(thread) = self.threads.get(&tid) else {
             return Err(Errno::Srch);
         };
@@ -1129,6 +1212,7 @@ impl Kernel {
             process.heap_end = heap_start;
             process.heap_mapped_end = heap_start;
             process.leader_exit_status = None;
+            process.exit_credentials = None;
         }
         let new_tid = if tid != tgid {
             let mut moved = self.threads.remove(&tid).ok_or(Errno::Srch)?;
@@ -1159,6 +1243,9 @@ impl Kernel {
             thread.retry_timed_out = false;
             thread.futex_woken = false;
             thread.clear_child_tid = 0;
+            if let Some(credentials) = credentials {
+                thread.credentials = credentials;
+            }
         }
         self.clear_blocked_reason(new_tid);
         Ok(new_tid)

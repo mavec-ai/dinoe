@@ -220,6 +220,10 @@ fn create_from_oci_layout_ref_selects_layers_extras_and_executes() {
     let nested_digest = make_oci_layout(&layout);
     let host_extra = temp.path.join("host-extra.txt");
     fs::write(&host_extra, b"host-extra\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&host_extra, fs::Permissions::from_mode(0o751)).unwrap();
+    }
     let store = temp.path.join("store");
 
     let out = dinoe_with_store(
@@ -254,7 +258,7 @@ fn create_from_oci_layout_ref_selects_layers_extras_and_executes() {
     let sandbox_dir = store.join("sandboxes/demo");
     assert_eq!(
         fs::read_to_string(sandbox_dir.join("meta.json")).unwrap(),
-        r#"{"format":1,"name":"demo","seed":"7"}"#
+        r#"{"format":2,"name":"demo","seed":"7","uid":1000,"gid":1000,"groups":[]}"#
     );
     assert!(sandbox_dir.join("snapshots").is_dir());
     let bytes = fs::read(sandbox_dir.join("fs.dinoefs")).unwrap();
@@ -287,8 +291,10 @@ fn create_from_oci_layout_ref_selects_layers_extras_and_executes() {
     assert_eq!(image.metadata("/hard2"), Some(hard_meta));
     assert_eq!(image.read_file("/hard2"), Some(b"hard\n".to_vec()));
     assert_eq!(image.read_file("/removed-by-opq-old"), Some(b"x".to_vec()));
-    // Extras applied after layers.
+    // Extras applied after layers; host --file mode bits are preserved.
     assert_eq!(image.read_file("/bin/run"), Some(b"host-extra\n".to_vec()));
+    assert_eq!(image.metadata("/bin/run").unwrap().mode, 0o751);
+    assert_eq!(image.metadata("/extra-dir").unwrap().mode, 0o755);
     assert_eq!(image.entry_kind("/extra-dir"), Some(FileKind::Dir));
     assert_eq!(image.entry_kind("/extra-link"), Some(FileKind::Symlink));
     assert_eq!(

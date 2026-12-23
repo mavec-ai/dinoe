@@ -30,7 +30,8 @@ import {
   type RunResult,
 } from "./index";
 
-const MANIFEST_FORMAT = 1;
+const MANIFEST_FORMAT = 2;
+const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MANIFEST_BYTES = 64 * 1024;
 const MAX_ENCODED_FILESYSTEM_BYTES = 64 * 1024 * 1024;
 const MAX_NAME_LEN = 64;
@@ -53,6 +54,13 @@ export interface SandboxInfo {
   snapshots: string[];
 }
 
+/** Persisted initial guest identity (manifest format 2). */
+export interface SandboxIdentity {
+  uid: number;
+  gid: number;
+  groups: number[];
+}
+
 /** Options for {@link LocalSandboxStore.create}. */
 export interface CreateOptions {
   /** Host directory tree to preload as the initial guest filesystem. */
@@ -70,6 +78,12 @@ export interface CreateOptions {
   dirs?: readonly string[];
   /** Guest symlinks as `{ path: target }` (targets resolve inside the guest). */
   symlinks?: Record<string, string>;
+  /** Initial guest user ID persisted in the manifest (default 1000). */
+  uid?: number;
+  /** Initial guest group ID persisted in the manifest (default 1000). */
+  gid?: number;
+  /** Initial supplementary group IDs persisted in the manifest (at most 64). */
+  groups?: readonly number[];
   /** Deterministic RNG seed stored in the manifest (default 15105088951066558465). */
   seed?: bigint | number | string;
 }
@@ -81,6 +95,12 @@ export interface ExecOptions {
   stdin?: Uint8Array | ArrayBuffer | string;
   /** Per-call RNG seed override (not persisted). */
   seed?: bigint | number | string;
+  /** Per-call guest user ID override (not persisted). */
+  uid?: number;
+  /** Per-call guest group ID override (not persisted). */
+  gid?: number;
+  /** Per-call replacement supplementary group IDs (not persisted). */
+  groups?: readonly number[];
   /** Instruction budget for this run. */
   maxSteps?: number;
   /** Combined stdout+stderr capture budget in bytes for this run. */
@@ -169,9 +189,45 @@ function toBytes(value: Uint8Array | ArrayBuffer | string): Uint8Array {
   return new Uint8Array(value);
 }
 
-function manifestBytes(name: string, seed: bigint): Uint8Array {
+function isU32(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    value <= 0xffff_ffff &&
+    !Object.is(value, -0)
+  );
+}
+
+function validateIdentity(uid: unknown, gid: unknown, groups: unknown): SandboxIdentity {
+  if (!isU32(uid)) {
+    throw new DinoeControlError("invalid identity: uid must be an unsigned 32-bit integer");
+  }
+  if (!isU32(gid)) {
+    throw new DinoeControlError("invalid identity: gid must be an unsigned 32-bit integer");
+  }
+  if (!Array.isArray(groups) || !groups.every(isU32)) {
+    throw new DinoeControlError(
+      "invalid identity: groups must be an array of unsigned 32-bit integers",
+    );
+  }
+  if (groups.includes(0xffff_ffff)) {
+    throw new DinoeControlError(
+      "invalid identity: supplementary group IDs must be between 0 and 4294967294",
+    );
+  }
+  if (groups.length > MAX_SUPPLEMENTARY_GROUPS) {
+    throw new DinoeControlError(
+      `invalid identity: supplementary group count exceeds maximum of ${MAX_SUPPLEMENTARY_GROUPS}`,
+    );
+  }
+  return { uid, gid, groups: [...groups] };
+}
+
+function manifestBytes(name: string, manifest: ParsedManifest): Uint8Array {
+  const { seed, identity } = manifest;
   return encoder.encode(
-    `{"format":${MANIFEST_FORMAT},"name":"${name}","seed":"${seed.toString()}"}`,
+    `{"format":${MANIFEST_FORMAT},"name":"${name}","seed":"${seed.toString()}","uid":${identity.uid},"gid":${identity.gid},"groups":[${identity.groups.join(",")}]}`,
   );
 }
 
@@ -179,10 +235,110 @@ function invalidManifest(name: string, message: string): DinoeControlError {
   return new DinoeControlError(`invalid sandbox manifest for ${JSON.stringify(name)}: ${message}`);
 }
 
-function parseManifest(bytes: Uint8Array, name: string): bigint {
+interface ParsedManifest {
+  seed: bigint;
+  identity: SandboxIdentity;
+}
+
+function hasDuplicateTopLevelKey(text: string): boolean {
+  let depth = 0;
+  let i = 0;
+  const keys = new Set<string>();
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      let escaped = false;
+      while (j < text.length) {
+        const c = text[j];
+        if (escaped) {
+          escaped = false;
+          j += 1;
+          continue;
+        }
+        if (c === "\\") {
+          escaped = true;
+          j += 1;
+          continue;
+        }
+        if (c === '"') break;
+        j += 1;
+      }
+      if (j >= text.length) return false;
+      let k = j + 1;
+      while (k < text.length && /\s/.test(text[k] ?? "")) k += 1;
+      if (depth === 1 && text[k] === ":") {
+        let decoded: string;
+        try {
+          decoded = JSON.parse(text.slice(i, j + 1)) as string;
+        } catch {
+          return false;
+        }
+        if (keys.has(decoded)) return true;
+        keys.add(decoded);
+      }
+      i = j + 1;
+      continue;
+    }
+    if (ch === "{" || ch === "[") depth += 1;
+    else if (ch === "}" || ch === "]") depth -= 1;
+    i += 1;
+  }
+  return false;
+}
+
+function hasNonIntegerJsonNumber(text: string): boolean {
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === '"') {
+      let j = i + 1;
+      let escaped = false;
+      while (j < text.length) {
+        const c = text[j];
+        if (escaped) {
+          escaped = false;
+          j += 1;
+          continue;
+        }
+        if (c === "\\") {
+          escaped = true;
+          j += 1;
+          continue;
+        }
+        if (c === '"') {
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    if (ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9")) {
+      let j = i + 1;
+      while (j < text.length && /[0-9eE+.\-]/.test(text[j] ?? "")) j += 1;
+      const token = text.slice(i, j);
+      if (!/^-?(0|[1-9][0-9]*)$/.test(token)) return true;
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  return false;
+}
+
+function parseManifest(bytes: Uint8Array, name: string): ParsedManifest {
+  const text = decodeStrictUtf8(bytes, `invalid sandbox manifest for ${JSON.stringify(name)}: manifest is not valid UTF-8`);
+  if (hasDuplicateTopLevelKey(text)) {
+    throw invalidManifest(name, "duplicate manifest field");
+  }
+  if (hasNonIntegerJsonNumber(text)) {
+    throw invalidManifest(name, "manifest numbers must be integers");
+  }
   let parsed: unknown;
   try {
-    parsed = JSON.parse(decoder.decode(bytes));
+    parsed = JSON.parse(text);
   } catch (error) {
     throw invalidManifest(name, `malformed JSON: ${String(error)}`);
   }
@@ -190,26 +346,28 @@ function parseManifest(bytes: Uint8Array, name: string): bigint {
     throw invalidManifest(name, "manifest is not an object");
   }
   const obj = parsed as Record<string, unknown>;
-  const keys = Object.keys(obj).sort();
-  if (
-    keys.length !== 3 ||
-    keys[0] !== "format" ||
-    keys[1] !== "name" ||
-    keys[2] !== "seed"
-  ) {
-    throw invalidManifest(name, "manifest fields do not match format 1");
-  }
   if (typeof obj.format !== "number" || !Number.isInteger(obj.format)) {
     throw invalidManifest(name, "format is not an integer");
   }
-  if (obj.format !== MANIFEST_FORMAT) {
-    throw invalidManifest(name, `unsupported format ${obj.format}, expected ${MANIFEST_FORMAT}`);
+  if (obj.format !== 1 && obj.format !== MANIFEST_FORMAT) {
+    throw invalidManifest(
+      name,
+      `unsupported format ${obj.format}, expected ${MANIFEST_FORMAT} (or legacy 1)`,
+    );
   }
-  if (obj.name !== name) {
-    throw invalidManifest(name, `manifest name mismatch (${JSON.stringify(obj.name)})`);
+  const expectedKeys =
+    obj.format === MANIFEST_FORMAT
+      ? ["format", "gid", "groups", "name", "seed", "uid"]
+      : ["format", "name", "seed"];
+  const keys = Object.keys(obj).sort();
+  if (keys.length !== expectedKeys.length || keys.some((key, i) => key !== expectedKeys[i])) {
+    throw invalidManifest(name, `manifest fields do not match format ${obj.format}`);
   }
   if (typeof obj.name !== "string") {
     throw invalidManifest(name, "name is not a string");
+  }
+  if (obj.name !== name) {
+    throw invalidManifest(name, `manifest name mismatch (${JSON.stringify(obj.name)})`);
   }
   try {
     validateName("sandbox", obj.name);
@@ -228,7 +386,32 @@ function parseManifest(bytes: Uint8Array, name: string): bigint {
   if (seed > MAX_U64) {
     throw invalidManifest(name, `invalid seed ${JSON.stringify(obj.seed)}`);
   }
-  return seed;
+  let identity: SandboxIdentity = { uid: 1000, gid: 1000, groups: [] };
+  if (obj.format === MANIFEST_FORMAT) {
+    if (!isU32(obj.uid)) {
+      throw invalidManifest(name, "uid is not an unsigned 32-bit integer");
+    }
+    if (!isU32(obj.gid)) {
+      throw invalidManifest(name, "gid is not an unsigned 32-bit integer");
+    }
+    if (!Array.isArray(obj.groups) || !obj.groups.every(isU32)) {
+      throw invalidManifest(name, "groups must be an array of unsigned 32-bit integers");
+    }
+    if (obj.groups.includes(0xffff_ffff)) {
+      throw invalidManifest(
+        name,
+        "invalid identity: supplementary group IDs must be between 0 and 4294967294",
+      );
+    }
+    if (obj.groups.length > MAX_SUPPLEMENTARY_GROUPS) {
+      throw invalidManifest(
+        name,
+        `invalid identity: supplementary group count exceeds maximum of ${MAX_SUPPLEMENTARY_GROUPS}`,
+      );
+    }
+    identity = { uid: obj.uid, gid: obj.gid, groups: [...obj.groups] };
+  }
+  return { seed, identity };
 }
 
 function nextTempPath(dir: string): string {
@@ -388,6 +571,9 @@ interface HostTree {
   dirs: string[];
   files: Array<{ path: string; data: Uint8Array }>;
   symlinks: Array<{ path: string; target: string }>;
+  dirModes: Map<string, number>;
+  fileModes: Map<string, number>;
+  rootMode: number;
 }
 
 async function collectRootfs(root: string): Promise<HostTree> {
@@ -400,7 +586,14 @@ async function collectRootfs(root: string): Promise<HostTree> {
   if (!meta.isDirectory()) {
     throw new DinoeControlError(`host path ${root}: rootfs is not a directory`);
   }
-  const tree: HostTree = { dirs: [], files: [], symlinks: [] };
+  const tree: HostTree = {
+    dirs: [],
+    files: [],
+    symlinks: [],
+    dirModes: new Map(),
+    fileModes: new Map(),
+    rootMode: meta.mode & 0o7777,
+  };
   let totalBytes = 0;
   const limits = DEFAULT_LIMITS;
 
@@ -466,6 +659,7 @@ async function collectRootfs(root: string): Promise<HostTree> {
         tree.symlinks.push({ path: guestPath, target });
       } else if (est.isDirectory()) {
         tree.dirs.push(guestPath);
+        tree.dirModes.set(guestPath, est.mode & 0o7777);
         await walk(hostPath, guestPath, depth + 1);
       } else if (est.isFile()) {
         let handle;
@@ -499,6 +693,7 @@ async function collectRootfs(root: string): Promise<HostTree> {
             throw new DinoeControlError("limit exceeded: rootfs exceeds max_fs_bytes");
           }
           totalBytes += data.length;
+          tree.fileModes.set(guestPath, est.mode & 0o7777);
           tree.files.push({ path: guestPath, data });
         } finally {
           await handle.close();
@@ -1054,8 +1249,13 @@ async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
   const image = await FilesystemImage.create();
   try {
     if (tree) {
-      for (const dir of tree.dirs) image.addDir(dir);
-      for (const file of tree.files) image.addFile(file.path, file.data);
+      image.addDir("/", tree.rootMode);
+      for (const dir of tree.dirs) {
+        image.addDir(dir, tree.dirModes.get(dir) ?? 0o755);
+      }
+      for (const file of tree.files) {
+        image.addFile(file.path, file.data, tree.fileModes.get(file.path) ?? 0o644);
+      }
       for (const link of tree.symlinks) image.addSymlink(link.path, link.target);
     }
     if (options.ociLayout !== undefined) {
@@ -1105,7 +1305,7 @@ export class LocalSandboxStore {
     return join(this.#sandboxesDir(), name);
   }
 
-  async #readManifest(name: string): Promise<bigint> {
+  async #readManifest(name: string): Promise<ParsedManifest> {
     if (!(await realDirState(this.#sandboxesDir(), "sandboxes directory"))) {
       throw new DinoeControlError(`sandbox ${JSON.stringify(name)} not found`);
     }
@@ -1196,8 +1396,8 @@ export class LocalSandboxStore {
 
   async #loadImage(
     name: string,
-  ): Promise<{ seed: bigint; image: FilesystemImage; bytes: Uint8Array }> {
-    const seed = await this.#readManifest(name);
+  ): Promise<{ manifest: ParsedManifest; image: FilesystemImage; bytes: Uint8Array }> {
+    const manifest = await this.#readManifest(name);
     const path = join(this.#sandboxDir(name), IMAGE_FILE);
     const read = await readBounded(path, MAX_ENCODED_FILESYSTEM_BYTES);
     if (read.kind === "missing") {
@@ -1217,15 +1417,15 @@ export class LocalSandboxStore {
     }
     const image = await this.#decodeImage(name, read.data);
     const bytes = image.toBytes();
-    return { seed, image, bytes };
+    return { manifest, image, bytes };
   }
 
   async #loadSnapshot(
     name: string,
     snapshot: string,
-  ): Promise<{ seed: bigint; image: FilesystemImage; bytes: Uint8Array }> {
+  ): Promise<{ manifest: ParsedManifest; image: FilesystemImage; bytes: Uint8Array }> {
     validateName("snapshot", snapshot);
-    const seed = await this.#readManifest(name);
+    const manifest = await this.#readManifest(name);
     const snapshotsDir = join(this.#sandboxDir(name), SNAPSHOTS_DIR);
     if (
       !(await realDirState(
@@ -1256,10 +1456,15 @@ export class LocalSandboxStore {
     }
     const image = await this.#decodeImage(name, read.data, `snapshot ${snapshot}`);
     const bytes = image.toBytes();
-    return { seed, image, bytes };
+    return { manifest, image, bytes };
   }
 
-  async #createWithImage(name: string, imageBytes: Uint8Array, seed: bigint): Promise<SandboxInfo> {
+  async #createWithImage(
+    name: string,
+    imageBytes: Uint8Array,
+    manifest: ParsedManifest,
+  ): Promise<SandboxInfo> {
+    const seed = manifest.seed;
     validateName("sandbox", name);
     const sandboxes = this.#sandboxesDir();
     if (!(await realDirState(sandboxes, "sandboxes directory"))) {
@@ -1295,7 +1500,7 @@ export class LocalSandboxStore {
       if (!temp || !tempCreated) {
         throw new DinoeControlError("could not allocate a temporary sandbox directory");
       }
-      await writeNewFileSync(join(temp, MANIFEST_FILE), manifestBytes(name, seed));
+      await writeNewFileSync(join(temp, MANIFEST_FILE), manifestBytes(name, manifest));
       await writeNewFileSync(join(temp, IMAGE_FILE), imageBytes);
       await mkdir(join(temp, SNAPSHOTS_DIR));
       try {
@@ -1327,9 +1532,14 @@ export class LocalSandboxStore {
     try {
       validateName("sandbox", name);
       const seed = options.seed === undefined ? DEFAULT_SEED : parseU64(options.seed, "seed");
+      const identity = validateIdentity(
+        options.uid === undefined ? 1000 : options.uid,
+        options.gid === undefined ? 1000 : options.gid,
+        options.groups === undefined ? [] : options.groups,
+      );
       const image = await buildImage(options);
       try {
-        return await this.#createWithImage(name, image.toBytes(), seed);
+        return await this.#createWithImage(name, image.toBytes(), { seed, identity });
       } finally {
         image.close();
       }
@@ -1347,6 +1557,11 @@ export class LocalSandboxStore {
         );
       }
       const loaded = await this.#loadImage(name);
+      const identity = validateIdentity(
+        options.uid === undefined ? loaded.manifest.identity.uid : options.uid,
+        options.gid === undefined ? loaded.manifest.identity.gid : options.gid,
+        options.groups === undefined ? loaded.manifest.identity.groups : options.groups,
+      );
       let programBytes: Uint8Array | undefined;
       try {
         programBytes = loaded.image.readFile(program);
@@ -1359,11 +1574,14 @@ export class LocalSandboxStore {
         );
       }
       const seed =
-        options.seed === undefined ? loaded.seed : parseU64(options.seed, "seed");
+        options.seed === undefined ? loaded.manifest.seed : parseU64(options.seed, "seed");
       let builder = Sandbox.builder()
         .program(programBytes)
         .programName(program)
         .filesystemImage(loaded.bytes)
+        .uid(identity.uid)
+        .gid(identity.gid)
+        .groups(identity.groups)
         .seed(seed);
       if (options.args) builder = builder.arg(...options.args);
       if (options.env) {
@@ -1430,7 +1648,7 @@ export class LocalSandboxStore {
       }
       return {
         name,
-        seed: loaded.seed.toString(),
+        seed: loaded.manifest.seed.toString(),
         snapshots: await this.#readSnapshotNames(name),
       };
     } catch (error) {
@@ -1443,14 +1661,14 @@ export class LocalSandboxStore {
     try {
       validateName("sandbox", source);
       validateName("sandbox", into);
-      let loaded: { seed: bigint; image: FilesystemImage; bytes: Uint8Array };
+      let loaded: { manifest: ParsedManifest; image: FilesystemImage; bytes: Uint8Array };
       if (options.snapshot !== undefined) {
         loaded = await this.#loadSnapshot(source, options.snapshot);
       } else {
         loaded = await this.#loadImage(source);
       }
       loaded.image.close();
-      return await this.#createWithImage(into, loaded.bytes, loaded.seed);
+      return await this.#createWithImage(into, loaded.bytes, loaded.manifest);
     } catch (error) {
       throw asDinoeError(error);
     }
@@ -1490,9 +1708,9 @@ export class LocalSandboxStore {
             `corrupt store: invalid sandbox entry ${JSON.stringify(name)} in ${dir}`,
           );
         }
-        const seed = await this.#readManifest(name);
+        const manifest = await this.#readManifest(name);
         const snapshots = await this.#readSnapshotNames(name);
-        infos.push({ name, seed: seed.toString(), snapshots });
+        infos.push({ name, seed: manifest.seed.toString(), snapshots });
       }
       infos.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
       return infos;

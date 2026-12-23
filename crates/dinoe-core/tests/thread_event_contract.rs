@@ -131,7 +131,7 @@ fn execve_from_a_non_leader_thread_rekeys_to_group_leader_and_kills_siblings() {
     let mut sb = Sandbox::builder()
         .program(THREAD_EXEC)
         .program_name("/bin/thread_exec")
-        .file("/bin/exec_child", EXIT_CODE.to_vec())
+        .file_with_mode("/bin/exec_child", EXIT_CODE.to_vec(), 0o755)
         .max_steps(100_000)
         .build()
         .unwrap();
