@@ -1,0 +1,19 @@
+[package]
+name = "dinoe-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Public Sandbox API, execution loop, fork and snapshots."
+
+[dependencies]
+dinoe-abi = { workspace = true }
+dinoe-mem = { workspace = true }
+dinoe-elf = { workspace = true }
+dinoe-cpu = { workspace = true }
+dinoe-kernel = { workspace = true }
+serde = { workspace = true }
+postcard = { workspace = true }
+thiserror = { workspace = true }

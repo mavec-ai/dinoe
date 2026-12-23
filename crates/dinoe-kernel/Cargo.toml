@@ -1,0 +1,16 @@
+[package]
+name = "dinoe-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "gVisor-style user-space Linux kernel core for Dinoe."
+
+[dependencies]
+dinoe-abi = { workspace = true }
+dinoe-cpu = { workspace = true }
+dinoe-mem = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }

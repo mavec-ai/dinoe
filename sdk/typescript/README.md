@@ -1,0 +1,100 @@
+# `@mavec/dinoe` — TypeScript SDK
+
+Typed, zero-runtime-dependency SDK over the Dinoe WASM engine (ABI version 1). The engine is
+compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
+time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
+
+> M0 scope: single-task freestanding AArch64 ELF64 `ET_EXEC` guests with the 27-syscall M0
+> Linux ABI subset (see the repository README and design doc). No dynamic linker, guest
+> processes/threads/signals, networking, OCI images, or host filesystem access yet.
+
+## Build and test
+
+From this directory:
+
+```sh
+bun install
+bun run build        # cargo build -p dinoe-wasm --target wasm32-unknown-unknown --release, then embed
+bun run typecheck
+bun test
+```
+
+`bun run build` writes `dinoe_wasm.wasm` and `src/wasm.generated.ts` (both gitignored). To
+rebuild the SDK from an existing cargo artifact without invoking cargo, pass
+`bun run scripts/build.ts --skip-cargo`; to embed a specific wasm file, pass
+`--wasm <path>`.
+
+## Usage
+
+```ts
+import { Sandbox } from "@mavec/dinoe";
+
+const echo = new Uint8Array(await Bun.file("guest/fixtures/echo.elf").arrayBuffer());
+
+const sandbox = await Sandbox.builder()
+  .program(echo)                    // required: AArch64 Linux ELF64 bytes
+  .arg("guest-arg")                // appended after argv[0] (argv[0] defaults to "guest")
+  .stdin("hello\n")               // Uint8Array | ArrayBuffer | string
+  .file("/etc/motd", "hi\n")       // in-memory preloaded file
+  .maxSteps(1_000_000)             // optional instruction budget (default 10,000,000)
+  .create();
+
+const result = await sandbox.run();
+// result.status: "exited" | "step_limit" | "fault"
+// result.exitCode: number | null
+// result.steps: number
+// result.stdout / result.stderr: Uint8Array
+// result.unsupportedSyscalls: number[]
+// result.fault?: { kind, pc, signal, address? }
+new TextDecoder().decode(result.stdout);
+sandbox.close();
+
+// One-shot:
+const out = await Sandbox.run({ program: echo, stdin: "bye\n" });
+```
+
+### Fork and stdin
+
+```ts
+const base = await Sandbox.builder().program(echo).stdin("base\n").create();
+const left = base.fork();
+const right = base.fork();
+left.replaceStdin("left\n");
+right.replaceStdin("right\n");
+const [a, b] = await Promise.all([left.run(), right.run()]);
+left.close();
+right.close();
+base.close();
+```
+
+`fork()` deep-clones CPU, guest memory, filesystem, descriptors, captured output, virtual
+clock, RNG state and limits. `replaceStdin()` rewinds the branch's input stream.
+
+### Errors vs guest outcomes
+
+- Configuration/build/FFI failures throw `DinoeError` (for example no program, invalid ELF,
+  NUL in an argument, closed handle, invalid `maxSteps`). `.maxSteps()` and `.arg()` validate
+  synchronously; `.create()` and `.run()` reject/throw asynchronously where applicable.
+- Guest exits, faults and step-limit stops are **data** in `RunResult`, not exceptions. A
+  fault carries a Linux-like `signal` (SIGILL=4, SIGTRAP=5, SIGBUS=7, SIGSEGV=11), `pc`, and
+  optional `address`.
+
+### Runtime compatibility
+
+Runtime code uses only `WebAssembly`, `atob`, `Uint8Array`, `TextEncoder`, and `TextDecoder`
+(no Node filesystem or process APIs). The generated engine is embedded as base64, so no
+bundler-specific wasm loader is required. The build script, tests, and examples use Bun.
+
+## Engine ABI
+
+The SDK targets `DINOE_WASM_ABI_VERSION = 1`. The raw exports in `crates/dinoe-wasm` are
+documented at the top of `crates/dinoe-wasm/src/lib.rs`; the TS wrapper is the supported
+interface. Handle lifecycle: `create()` allocates a handle; `close()` is idempotent; using a
+closed sandbox throws `DinoeError`. `replaceStdin`/`fork` after close also throw.
+
+## Limits
+
+See the repository README (`Security model`, `Known gaps and deviations`) and
+`docs/superpowers/specs/2026-12-23-dinoe-design.md`. Defaults: 64 MiB guest pages, 4 MiB
+captured stdout+stderr, 16 MiB filesystem, 8 MiB per file, 4,096 filesystem entries, 10,000,000
+steps per `run()` call.

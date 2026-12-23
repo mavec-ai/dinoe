@@ -1,0 +1,614 @@
+//! WebAssembly C-ABI surface for the Dinoe engine.
+//!
+//! The module is deliberately free of `wasm-bindgen`: it exports a small,
+//! versioned C ABI that any JavaScript runtime can call after
+//! `WebAssembly.instantiate`. All handles are validated; every pointer/length
+//! pair is treated as a byte region in this module's linear memory owned by the
+//! trusted JS host. Guests never execute inside this module's address space
+//! with native pointers: they only exist as interpreted AArch64 state and
+//! checked guest-memory pages inside `dinoe-core`.
+//!
+//! # Safety contract for the JS host
+//!
+//! * Buffers passed to `*_set_*`/`*_add_*`/`*_copy` functions must be valid
+//!   regions of this module's memory (normally from [`dinoe_alloc`]).
+//! * A buffer allocated with `dinoe_alloc(len)` must be released exactly once
+//!   with `dinoe_free(ptr, len)` using the same length.
+//! * Handles returned by `dinoe_sandbox_new`/`dinoe_sandbox_fork` must be
+//!   closed once. Using a closed handle returns an error code rather than
+//!   touching freed state.
+//!
+//! The `unsafe` blocks in this file are limited to that FFI boundary; the whole
+//! sandbox engine underneath forbids unsafe code.
+
+#![allow(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use dinoe_core::{FaultKind, Limits, RunStatus, Sandbox, SandboxBuilder};
+
+/// C ABI version implemented by this module.
+pub const DINOE_WASM_ABI_VERSION: u32 = 1;
+
+const OK: i32 = 0;
+const ERR_INVALID_HANDLE: i32 = -1;
+const ERR_WRONG_PHASE: i32 = -2;
+const ERR_INVALID_ARGUMENT: i32 = -3;
+const ERR_NULL_POINTER: i32 = -4;
+
+const STATUS_EXITED: i32 = 0;
+const STATUS_STEP_LIMIT: i32 = 1;
+const STATUS_FAULT: i32 = 2;
+
+#[derive(Default)]
+struct BuildSpec {
+    program: Option<Vec<u8>>,
+    args: Vec<String>,
+    stdin: Vec<u8>,
+    files: Vec<(String, Vec<u8>)>,
+    max_steps: Option<u32>,
+}
+
+enum Phase {
+    Building(BuildSpec),
+    Built(Box<Sandbox>),
+}
+
+struct Slot {
+    phase: Phase,
+    error: Option<String>,
+    last_steps: u64,
+}
+
+impl Default for Slot {
+    fn default() -> Self {
+        Self {
+            phase: Phase::Building(BuildSpec::default()),
+            error: None,
+            last_steps: 0,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    next_handle: u32,
+    slots: BTreeMap<u32, Slot>,
+}
+
+impl State {
+    fn insert(&mut self, slot: Slot) -> u32 {
+        // Handles start at 1; 0 is reserved for "no handle".
+        loop {
+            self.next_handle = self.next_handle.wrapping_add(1);
+            if self.next_handle == 0 {
+                continue;
+            }
+            if !self.slots.contains_key(&self.next_handle) {
+                self.slots.insert(self.next_handle, slot);
+                return self.next_handle;
+            }
+        }
+    }
+
+    fn get(&self, handle: u32) -> Option<&Slot> {
+        self.slots.get(&handle)
+    }
+
+    fn get_mut(&mut self, handle: u32) -> Option<&mut Slot> {
+        self.slots.get_mut(&handle)
+    }
+}
+
+thread_local! {
+    static STATE: RefCell<State> = RefCell::new(State::default());
+}
+
+fn with_state<R>(f: impl FnOnce(&mut State) -> R) -> R {
+    STATE.with(|cell| f(&mut cell.borrow_mut()))
+}
+
+/// Copy a JS-owned byte range out of linear memory.
+///
+/// # Safety
+///
+/// The caller must pass a pointer/length pair that is valid for reads in the
+/// module's linear memory (as guaranteed by the JS host contract).
+unsafe fn bytes_from_raw<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], i32> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    if ptr.is_null() {
+        return Err(ERR_NULL_POINTER);
+    }
+    // SAFETY: guaranteed by the FFI contract documented at module level.
+    Ok(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
+}
+
+fn utf8_from_raw(ptr: *const u8, len: u32) -> Result<String, i32> {
+    // SAFETY: the caller upholds the FFI pointer contract.
+    let bytes = unsafe { bytes_from_raw(ptr, len) }?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| ERR_INVALID_ARGUMENT)
+}
+
+/// Allocate `len` zeroed bytes in the module's linear memory and return a
+/// pointer. Release with `dinoe_free(ptr, len)`.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_alloc(len: u32) -> *mut u8 {
+    let mut buffer = vec![0u8; len as usize];
+    let ptr = buffer.as_mut_ptr();
+    std::mem::forget(buffer);
+    ptr
+}
+
+/// Free a buffer previously returned by `dinoe_alloc` with the same length.
+///
+/// # Safety
+///
+/// `ptr` must come from `dinoe_alloc(len)` and must not have been freed before.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_free(ptr: *mut u8, len: u32) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: caller guarantees ptr came from vec![0u8; len].into_raw parts.
+    drop(unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) });
+}
+
+/// ABI version of this module (currently 1).
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_abi_version() -> u32 {
+    DINOE_WASM_ABI_VERSION
+}
+
+/// Create a new sandbox builder handle. Returns 0 only if handles are exhausted.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_new() -> u32 {
+    with_state(|state| state.insert(Slot::default()))
+}
+
+/// Close a sandbox or builder handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_close(handle: u32) -> i32 {
+    with_state(|state| {
+        if state.slots.remove(&handle).is_some() {
+            OK
+        } else {
+            ERR_INVALID_HANDLE
+        }
+    })
+}
+
+/// Set the guest ELF program bytes. Only valid before `dinoe_sandbox_build`.
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_set_program(handle: u32, ptr: *const u8, len: u32) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    let bytes = match unsafe { bytes_from_raw(ptr, len) } {
+        Ok(bytes) => bytes.to_vec(),
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.program = Some(bytes);
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Append one guest argument (after argv[0]).
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_arg(handle: u32, ptr: *const u8, len: u32) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    let arg = match unsafe { bytes_from_raw(ptr, len) }.and_then(|b| {
+        std::str::from_utf8(b)
+            .map(str::to_string)
+            .map_err(|_| ERR_INVALID_ARGUMENT)
+    }) {
+        Ok(arg) => arg,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.args.push(arg);
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Replace guest stdin. Works both while building and on a built/forked sandbox.
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_set_stdin(handle: u32, ptr: *const u8, len: u32) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    let bytes = match unsafe { bytes_from_raw(ptr, len) } {
+        Ok(bytes) => bytes.to_vec(),
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.stdin = bytes;
+                slot.error = None;
+                OK
+            }
+            Phase::Built(sandbox) => {
+                sandbox.replace_stdin(bytes);
+                OK
+            }
+        },
+    })
+}
+
+/// Preload a file at `path` with `data` bytes. Only valid while building.
+///
+/// # Safety
+///
+/// Both pointer/length pairs must be readable regions of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_file(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    data_ptr: *const u8,
+    data_len: u32,
+) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    // SAFETY: caller upholds the pointer contract.
+    let data = match unsafe { bytes_from_raw(data_ptr, data_len) } {
+        Ok(data) => data.to_vec(),
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.files.push((path, data));
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Override the instruction budget used by `dinoe_sandbox_run`.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_set_max_steps(handle: u32, steps: u32) -> i32 {
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.max_steps = Some(steps);
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Finalize a builder into a ready-to-run sandbox. Returns 0 on success.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_build(handle: u32) -> i32 {
+    with_state(|state| {
+        let Some(slot) = state.get_mut(handle) else {
+            return ERR_INVALID_HANDLE;
+        };
+        let spec = match &mut slot.phase {
+            Phase::Building(spec) => std::mem::take(spec),
+            Phase::Built(_) => return ERR_WRONG_PHASE,
+        };
+        let result = build_from_spec(spec);
+        match result {
+            Ok(sandbox) => {
+                slot.phase = Phase::Built(Box::new(sandbox));
+                slot.error = None;
+                OK
+            }
+            Err(message) => {
+                slot.phase = Phase::Building(BuildSpec::default());
+                slot.error = Some(message);
+                ERR_INVALID_ARGUMENT
+            }
+        }
+    })
+}
+
+fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
+    let program = spec
+        .program
+        .ok_or_else(|| "no guest program was supplied".to_string())?;
+    let mut builder = SandboxBuilder::new()
+        .program(program)
+        .stdin(spec.stdin)
+        .limits(Limits::default());
+    for arg in spec.args {
+        builder = builder.arg(arg);
+    }
+    for (path, data) in spec.files {
+        builder = builder.file(path, data);
+    }
+    if let Some(steps) = spec.max_steps {
+        builder = builder.max_steps(u64::from(steps));
+    }
+    builder.build().map_err(|err| err.to_string())
+}
+
+/// Run a built sandbox. Returns `0` exited, `1` step limit, `2` fault,
+/// or a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_run(handle: u32) -> i32 {
+    with_state(|state| {
+        let Some(slot) = state.get_mut(handle) else {
+            return ERR_INVALID_HANDLE;
+        };
+        let Slot {
+            phase,
+            error,
+            last_steps,
+        } = slot;
+        let Phase::Built(sandbox) = phase else {
+            return ERR_WRONG_PHASE;
+        };
+        let result = sandbox.run();
+        *last_steps = result.steps;
+        *error = None;
+        match result.status {
+            RunStatus::Exited(_) => STATUS_EXITED,
+            RunStatus::StepLimit => STATUS_STEP_LIMIT,
+            RunStatus::Fault(_) => STATUS_FAULT,
+        }
+    })
+}
+
+/// Fork a built sandbox, returning a new handle (0 on error).
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_fork(handle: u32) -> u32 {
+    with_state(|state| {
+        let Some(slot) = state.get(handle) else {
+            return 0;
+        };
+        let Phase::Built(sandbox) = &slot.phase else {
+            return 0;
+        };
+        let child = Slot {
+            phase: Phase::Built(Box::new(sandbox.fork())),
+            error: None,
+            last_steps: 0,
+        };
+        state.insert(child)
+    })
+}
+
+/// Instructions retired by the most recent `run`/`run_steps` call.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_steps(handle: u32) -> f64 {
+    with_state(|state| {
+        state
+            .get(handle)
+            .map_or(-1.0, |slot| slot.last_steps as f64)
+    })
+}
+
+/// Guest exit code, or -1 if the sandbox has not exited.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_exit_code(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Built(sandbox)) => sandbox.exit_code().unwrap_or(-1),
+        _ => -1,
+    })
+}
+
+/// Fault kind code: 0 none, 1 illegal instruction, 2 unaligned pc,
+/// 3 instruction fetch, 4 memory access, 5 breakpoint.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_fault_kind(handle: u32) -> i32 {
+    with_state(|state| {
+        fault_of(state, handle).map_or(0, |fault| match fault.kind {
+            FaultKind::IllegalInstruction => 1,
+            FaultKind::UnalignedPc => 2,
+            FaultKind::InstructionFetch => 3,
+            FaultKind::MemoryAccess => 4,
+            FaultKind::Breakpoint => 5,
+        })
+    })
+}
+
+/// Faulting program counter, or 0 when there is no fault.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_fault_pc(handle: u32) -> f64 {
+    with_state(|state| fault_of(state, handle).map_or(0.0, |fault| fault.pc as f64))
+}
+
+/// Linux signal for the fault, or 0 when there is no fault.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_fault_signal(handle: u32) -> i32 {
+    with_state(|state| fault_of(state, handle).map_or(0, |fault| fault.signal))
+}
+
+/// Faulting data address, or -1 when there is no fault / no address.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_fault_address(handle: u32) -> f64 {
+    with_state(|state| {
+        fault_of(state, handle).map_or(-1.0, |fault| fault.address.map_or(-1.0, |addr| addr as f64))
+    })
+}
+
+fn fault_of(state: &State, handle: u32) -> Option<dinoe_core::Fault> {
+    let slot = state.get(handle)?;
+    let Phase::Built(sandbox) = &slot.phase else {
+        return None;
+    };
+    match sandbox.status() {
+        Some(RunStatus::Fault(fault)) => Some(fault.clone()),
+        _ => None,
+    }
+}
+
+fn byte_len(handle: u32, selector: fn(&Slot) -> Option<&[u8]>) -> i32 {
+    with_state(|state| match state.get(handle).and_then(selector) {
+        Some(bytes) => i32::try_from(bytes.len()).unwrap_or(i32::MAX),
+        None => -1,
+    })
+}
+
+/// Length of captured stdout, or -1 for an invalid/non-built handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_stdout_len(handle: u32) -> i32 {
+    byte_len(handle, |slot| match &slot.phase {
+        Phase::Built(sandbox) => Some(sandbox.stdout()),
+        Phase::Building(_) => None,
+    })
+}
+
+/// Length of captured stderr, or -1 for an invalid/non-built handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_stderr_len(handle: u32) -> i32 {
+    byte_len(handle, |slot| match &slot.phase {
+        Phase::Built(sandbox) => Some(sandbox.stderr()),
+        Phase::Building(_) => None,
+    })
+}
+
+/// Length of the last build/runtime error message, or -1 for an invalid handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_error_len(handle: u32) -> i32 {
+    byte_len(handle, |slot| slot.error.as_deref().map(str::as_bytes))
+}
+
+/// Copy stdout bytes into `dst` (capacity `cap`). Returns bytes copied, or a
+/// negative error code.
+///
+/// # Safety
+///
+/// `dst..dst+cap` must be a writable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_stdout_copy(handle: u32, dst: *mut u8, cap: u32) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    unsafe {
+        copy_out(handle, dst, cap, |slot| match &slot.phase {
+            Phase::Built(sandbox) => Some(sandbox.stdout()),
+            Phase::Building(_) => None,
+        })
+    }
+}
+
+/// Copy stderr bytes into `dst` (capacity `cap`). Returns bytes copied, or a
+/// negative error code.
+///
+/// # Safety
+///
+/// `dst..dst+cap` must be a writable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_stderr_copy(handle: u32, dst: *mut u8, cap: u32) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    unsafe {
+        copy_out(handle, dst, cap, |slot| match &slot.phase {
+            Phase::Built(sandbox) => Some(sandbox.stderr()),
+            Phase::Building(_) => None,
+        })
+    }
+}
+
+/// Copy the last error message into `dst` (capacity `cap`). Returns bytes
+/// copied, or a negative error code.
+///
+/// # Safety
+///
+/// `dst..dst+cap` must be a writable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_error_copy(handle: u32, dst: *mut u8, cap: u32) -> i32 {
+    // SAFETY: caller upholds the pointer contract.
+    unsafe {
+        copy_out(handle, dst, cap, |slot| {
+            slot.error.as_deref().map(str::as_bytes)
+        })
+    }
+}
+
+/// # Safety
+///
+/// Callers must guarantee `dst..dst+cap` is writable in linear memory.
+unsafe fn copy_out(
+    handle: u32,
+    dst: *mut u8,
+    cap: u32,
+    selector: fn(&Slot) -> Option<&[u8]>,
+) -> i32 {
+    let result = with_state(|state| {
+        let bytes = state.get(handle).and_then(selector).map(<[u8]>::to_vec);
+        match bytes {
+            None => None,
+            Some(bytes) => {
+                let take = bytes.len().min(cap as usize);
+                if take > 0 {
+                    if dst.is_null() {
+                        return Some(Err(ERR_NULL_POINTER));
+                    }
+                    // SAFETY: caller guarantees dst..dst+take is writable. The
+                    // source vector is owned, so there is no aliasing with it.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, take);
+                    }
+                }
+                Some(Ok(take as i32))
+            }
+        }
+    });
+    match result {
+        None => -1,
+        Some(Ok(n)) => n,
+        Some(Err(code)) => code,
+    }
+}
+
+/// Number of distinct unsupported syscalls recorded by the sandbox.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_unsupported_count(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Built(sandbox)) => {
+            i32::try_from(sandbox.unsupported_syscalls().len()).unwrap_or(i32::MAX)
+        }
+        _ => -1,
+    })
+}
+
+/// The `index`-th unsupported syscall number, or -1 if out of range/invalid.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_unsupported_at(handle: u32, index: u32) -> f64 {
+    with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Built(sandbox)) => sandbox
+            .unsupported_syscalls()
+            .get(index as usize)
+            .map_or(-1.0, |nr| *nr as f64),
+        _ => -1.0,
+    })
+}

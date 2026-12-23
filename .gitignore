@@ -1,0 +1,9 @@
+/target
+.DS_Store
+*.swp
+node_modules/
+/sdk/typescript/dinoe_wasm.wasm
+/sdk/typescript/src/wasm.generated.ts
+/sdk/typescript/dist/
+/sdk/typescript/coverage/
+*.nxs

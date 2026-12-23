@@ -1,0 +1,20 @@
+[package]
+name = "dinoe-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Command-line interface for the Dinoe portable Linux ABI sandbox."
+
+[dependencies]
+base64 = { workspace = true }
+clap = { workspace = true }
+dinoe-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+
+[[bin]]
+name = "dinoe"
+path = "src/main.rs"

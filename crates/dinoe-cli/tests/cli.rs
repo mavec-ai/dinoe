@@ -1,0 +1,251 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use serde_json::Value;
+
+fn fixture(name: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../guest/fixtures")
+        .join(name)
+}
+
+fn dinoe(args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(args)
+        .output()
+        .expect("failed to spawn dinoe")
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn temp_file(tag: &str, data: &[u8]) -> PathBuf {
+    let mut path = std::env::temp_dir();
+    path.push(format!("dinoe-cli-test-{tag}-{}.txt", std::process::id()));
+    fs::write(&path, data).unwrap();
+    path
+}
+
+#[test]
+fn run_hello_prints_program_output_and_succeeds() {
+    let hello = fixture("hello.elf");
+    let out = dinoe(&["run", hello.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "hello from dinoe\n");
+    assert_eq!(stderr(&out), "");
+}
+
+#[test]
+fn guest_exit_status_and_streams_are_forwarded() {
+    let prog = fixture("exit_code.elf");
+    let out = dinoe(&["run", prog.to_str().unwrap(), "300"]);
+    assert_eq!(out.status.code(), Some(44));
+    assert_eq!(stdout(&out), "bye\n");
+    assert_eq!(stderr(&out), "err\n");
+
+    let out = dinoe(&["run", prog.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(7));
+}
+
+#[test]
+fn stdin_flags_and_file_preloading_reach_the_guest() {
+    let echo = fixture("echo.elf");
+    let out = dinoe(&["run", echo.to_str().unwrap(), "--stdin", "ping\n"]);
+    assert!(out.status.success());
+    assert_eq!(stdout(&out), "echo:ping\n");
+
+    let stdin_path = temp_file("stdin", b"from-file\n");
+    let out = dinoe(&[
+        "run",
+        echo.to_str().unwrap(),
+        "--stdin-file",
+        stdin_path.to_str().unwrap(),
+    ]);
+    assert_eq!(stdout(&out), "echo:from-file\n");
+    let _ = fs::remove_file(stdin_path);
+
+    let motd = temp_file("motd", b"host-motd\n");
+    let abi = fixture("abi.elf");
+    let spec = format!("/etc/motd={}", motd.to_str().unwrap());
+    let out = dinoe(&[
+        "run",
+        abi.to_str().unwrap(),
+        "--file",
+        &spec,
+        "--env",
+        "DINOE_TEST=yes",
+        "--stdin",
+        "abcde",
+        "--",
+        "--arg-not-a-flag",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("motd=host-motd\n"), "{text}");
+    assert!(text.contains("env=DINOE_TEST=yes\n"), "{text}");
+    assert!(text.contains("file=9:file-data\n"), "{text}");
+    assert!(text.contains("argv1=--arg-not-a-flag\n"), "{text}");
+    let _ = fs::remove_file(motd);
+}
+
+#[test]
+fn json_report_is_complete_and_machine_readable() {
+    let abi = fixture("abi.elf");
+    let motd = temp_file("json-motd", b"json-motd\n");
+    let spec = format!("/etc/motd={}", motd.to_str().unwrap());
+    let out = dinoe(&[
+        "run",
+        abi.to_str().unwrap(),
+        "--file",
+        &spec,
+        "--stdin",
+        "abcde",
+        "--json",
+        "--seed",
+        "7",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(
+        stderr(&out),
+        "",
+        "JSON mode keeps stderr for diagnostics only"
+    );
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "exited");
+    assert_eq!(report["exitCode"], 0);
+    assert!(report["steps"].as_u64().unwrap() > 100);
+    assert_eq!(report["fault"], Value::Null);
+    assert_eq!(report["unsupportedSyscalls"], serde_json::json!([999]));
+    let decoded = BASE64.decode(report["stdout"].as_str().unwrap()).unwrap();
+    let text = String::from_utf8(decoded).unwrap();
+    assert!(text.contains("uname=0 Linux dinoe aarch64\n"), "{text}");
+    assert!(text.contains("rnd="), "{text}");
+    let decoded_err = BASE64.decode(report["stderr"].as_str().unwrap()).unwrap();
+    assert!(decoded_err.is_empty());
+    let _ = fs::remove_file(motd);
+}
+
+#[test]
+fn faults_map_to_shell_style_exit_codes_and_clear_diagnostics() {
+    let fault = fixture("fault.elf");
+    let out = dinoe(&["run", fault.to_str().unwrap(), "ill"]);
+    assert_eq!(out.status.code(), Some(132));
+    assert_eq!(stdout(&out), "");
+    let err = stderr(&out);
+    assert!(err.contains("guest fault: illegal_instruction"), "{err}");
+    assert!(err.contains("signal 4"), "{err}");
+
+    let out = dinoe(&["run", fault.to_str().unwrap(), "segv"]);
+    assert_eq!(out.status.code(), Some(139));
+    assert!(stderr(&out).contains("memory_access"), "{}", stderr(&out));
+    assert!(stderr(&out).contains("0xdead0000"), "{}", stderr(&out));
+
+    let out = dinoe(&["run", fault.to_str().unwrap(), "bp"]);
+    assert_eq!(out.status.code(), Some(133));
+
+    let out = dinoe(&["run", fault.to_str().unwrap(), "spin", "--max-steps", "250"]);
+    assert_eq!(out.status.code(), Some(124));
+    let err = stderr(&out);
+    assert!(err.contains("instruction budget after 250 steps"), "{err}");
+}
+
+#[test]
+fn json_fault_report_and_step_limit_report() {
+    let fault = fixture("fault.elf");
+    let out = dinoe(&["run", fault.to_str().unwrap(), "ill", "--json"]);
+    assert_eq!(out.status.code(), Some(132));
+    assert!(stderr(&out).is_empty());
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "fault");
+    assert_eq!(report["exitCode"], Value::Null);
+    assert_eq!(report["fault"]["kind"], "illegal_instruction");
+    assert_eq!(report["fault"]["signal"], 4);
+    assert!(report["fault"]["pc"].as_u64().unwrap() >= 0x100_0000);
+    assert_eq!(
+        BASE64.decode(report["stdout"].as_str().unwrap()).unwrap(),
+        b""
+    );
+
+    let out = dinoe(&[
+        "run",
+        fault.to_str().unwrap(),
+        "spin",
+        "--max-steps",
+        "10",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(124));
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "step_limit");
+    assert_eq!(report["steps"], 10);
+    assert_eq!(report["fault"], Value::Null);
+}
+
+#[test]
+fn invalid_inputs_fail_cleanly_with_exit_one() {
+    let hello = fixture("hello.elf");
+    let out = dinoe(&["run", "/definitely/not/here.elf"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("cannot read program"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = dinoe(&["run", hello.to_str().unwrap(), "--env", "NO_EQUALS"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("invalid --env"), "{}", stderr(&out));
+
+    let out = dinoe(&["run", hello.to_str().unwrap(), "--file", "GUEST_ONLY"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("invalid --file"), "{}", stderr(&out));
+
+    let out = dinoe(&[
+        "run",
+        hello.to_str().unwrap(),
+        "--file",
+        "/x=/no/such/host/file",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("cannot read --file"),
+        "{}",
+        stderr(&out)
+    );
+
+    let out = dinoe(&["run", hello.to_str().unwrap(), "--max-steps", "abc"]);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "clap usage errors use exit code 2"
+    );
+    let out = dinoe(&[
+        "run",
+        hello.to_str().unwrap(),
+        "--stdin",
+        "a",
+        "--stdin-file",
+        "/x",
+    ]);
+    assert_eq!(out.status.code(), Some(2), "stdin flags conflict");
+}
+
+#[test]
+fn version_and_help_are_available() {
+    let out = dinoe(&["--version"]);
+    assert!(out.status.success());
+    assert!(stdout(&out).starts_with("dinoe "));
+    let out = dinoe(&["run", "--help"]);
+    assert!(out.status.success());
+    let help = stdout(&out);
+    assert!(help.contains("--stdin-file"), "{help}");
+    assert!(help.contains("--max-output-bytes"), "{help}");
+}

@@ -1,0 +1,12 @@
+[package]
+name = "dinoe-abi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Linux (asm-generic / AArch64) ABI constants for the Dinoe sandbox kernel."
+
+[dependencies]
+serde = { workspace = true }

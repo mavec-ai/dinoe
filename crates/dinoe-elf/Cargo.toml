@@ -1,0 +1,14 @@
+[package]
+name = "dinoe-elf"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "ELF64 AArch64 loader and initial Linux stack builder."
+
+[dependencies]
+dinoe-abi = { workspace = true }
+dinoe-mem = { workspace = true }
+thiserror = { workspace = true }

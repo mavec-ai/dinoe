@@ -1,0 +1,107 @@
+use dinoe_abi::errno::Errno;
+use dinoe_abi::fcntl;
+use dinoe_abi::mman;
+use dinoe_abi::sysno::Sysno;
+use dinoe_abi::time;
+
+#[test]
+fn syscall_numbers_match_linux_asm_generic() {
+    // Values from Linux include/uapi/asm-generic/unistd.h (AArch64 uses this table).
+    let cases = [
+        (Sysno::Openat, 56),
+        (Sysno::Close, 57),
+        (Sysno::Lseek, 62),
+        (Sysno::Read, 63),
+        (Sysno::Write, 64),
+        (Sysno::Readv, 65),
+        (Sysno::Writev, 66),
+        (Sysno::Exit, 93),
+        (Sysno::ExitGroup, 94),
+        (Sysno::SetTidAddress, 96),
+        (Sysno::SetRobustList, 99),
+        (Sysno::Nanosleep, 101),
+        (Sysno::ClockGettime, 113),
+        (Sysno::ClockGetres, 114),
+        (Sysno::Uname, 160),
+        (Sysno::Getpid, 172),
+        (Sysno::Getppid, 173),
+        (Sysno::Getuid, 174),
+        (Sysno::Geteuid, 175),
+        (Sysno::Getgid, 176),
+        (Sysno::Getegid, 177),
+        (Sysno::Gettid, 178),
+        (Sysno::Brk, 214),
+        (Sysno::Munmap, 215),
+        (Sysno::Mmap, 222),
+        (Sysno::Mprotect, 226),
+        (Sysno::Getrandom, 278),
+    ];
+    for (sysno, expected) in cases {
+        assert_eq!(sysno.as_u64(), expected, "{sysno:?}");
+        assert_eq!(Sysno::from_u64(expected), Some(sysno), "{expected}");
+    }
+    assert_eq!(
+        Sysno::from_u64(221),
+        None,
+        "execve is outside the M0 surface"
+    );
+    assert_eq!(Sysno::from_u64(0), None);
+    assert_eq!(Sysno::Openat.name(), "openat");
+}
+
+#[test]
+fn errno_values_and_negative_encoding_match_linux() {
+    assert_eq!(Errno::Perm as i32, 1);
+    assert_eq!(Errno::NoEnt as i32, 2);
+    assert_eq!(Errno::BadF as i32, 9);
+    assert_eq!(Errno::NoMem as i32, 12);
+    assert_eq!(Errno::Acces as i32, 13);
+    assert_eq!(Errno::Fault as i32, 14);
+    assert_eq!(Errno::Exists as i32, 17);
+    assert_eq!(Errno::NotDir as i32, 20);
+    assert_eq!(Errno::IsDir as i32, 21);
+    assert_eq!(Errno::Inval as i32, 22);
+    assert_eq!(Errno::NoSpc as i32, 28);
+    assert_eq!(Errno::Range as i32, 34);
+    assert_eq!(Errno::NameTooLong as i32, 36);
+    assert_eq!(Errno::NoSys as i32, 38);
+    assert_eq!(Errno::NotEmpty as i32, 39);
+    assert_eq!(Errno::Fault.return_value(), -14);
+    assert_eq!(Errno::NoSys.return_value(), -38);
+    assert_eq!(Errno::from_return_value(-2), Some(Errno::NoEnt));
+    assert_eq!(Errno::from_return_value(2), None);
+    assert_eq!(Errno::from_return_value(-4096), None);
+}
+
+#[test]
+fn fcntl_and_mman_constants_match_linux_asm_generic() {
+    assert_eq!(fcntl::O_RDONLY, 0);
+    assert_eq!(fcntl::O_WRONLY, 1);
+    assert_eq!(fcntl::O_RDWR, 2);
+    assert_eq!(fcntl::O_CREAT, 0o100);
+    assert_eq!(fcntl::O_EXCL, 0o200);
+    assert_eq!(fcntl::O_TRUNC, 0o1000);
+    assert_eq!(fcntl::O_APPEND, 0o2000);
+    assert_eq!(fcntl::O_NONBLOCK, 0o4000);
+    assert_eq!(fcntl::O_DIRECTORY, 0o200000);
+    assert_eq!(fcntl::O_CLOEXEC, 0o2000000);
+    assert_eq!(fcntl::AT_FDCWD, -100);
+
+    assert_eq!(mman::PROT_NONE, 0);
+    assert_eq!(mman::PROT_READ, 1);
+    assert_eq!(mman::PROT_WRITE, 2);
+    assert_eq!(mman::PROT_EXEC, 4);
+    assert_eq!(mman::MAP_SHARED, 1);
+    assert_eq!(mman::MAP_PRIVATE, 2);
+    assert_eq!(mman::MAP_FIXED, 0x10);
+    assert_eq!(mman::MAP_ANONYMOUS, 0x20);
+}
+
+#[test]
+fn clock_ids_and_page_size_match_linux() {
+    assert_eq!(time::CLOCK_REALTIME, 0);
+    assert_eq!(time::CLOCK_MONOTONIC, 1);
+    assert_eq!(time::CLOCK_BOOTTIME, 7);
+    assert_eq!(dinoe_abi::PAGE_SIZE, 4096);
+    assert_eq!(dinoe_abi::UTSNAME_LEN, 65);
+}
