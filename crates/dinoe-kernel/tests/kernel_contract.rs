@@ -160,7 +160,7 @@ fn open_flags_permissions_and_errors() {
     let ro = h.open("/etc/motd", O_RDONLY);
     assert_eq!(neg(Errno::BadF), h.write_fd(ro, SCRATCH, 1));
 
-    assert_eq!(neg(Errno::Inval), h.open("/x", 0o4000000)); // unknown flag bit
+    assert_eq!(neg(Errno::Inval), h.open("/x", 0o10000000)); // O_PATH is not implemented
     // Bad dirfd (not AT_FDCWD and not an open dir fd).
     let ptr = h.cstr("/etc/motd");
     assert_eq!(

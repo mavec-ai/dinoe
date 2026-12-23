@@ -21,6 +21,11 @@ pub struct CpuState {
     pub(crate) pc: u64,
     pub(crate) nzcv: u32,
     pub(crate) tpidr_el0: u64,
+    pub(crate) fpcr: u32,
+    pub(crate) fpsr: u32,
+    /// 32 128-bit FP/SIMD vector registers, stored as two 64-bit halves
+    /// (`v[i][0]` is bits 63:0, `v[i][1]` is bits 127:64).
+    pub(crate) v: [[u64; 2]; 32],
 }
 
 impl CpuState {
@@ -33,6 +38,9 @@ impl CpuState {
             pc,
             nzcv: 0,
             tpidr_el0: 0,
+            fpcr: 0,
+            fpsr: 0,
+            v: [[0; 2]; 32],
         }
     }
 
@@ -197,6 +205,20 @@ impl CpuState {
             }
         } else {
             self.set_reg(idx as usize, value);
+        }
+    }
+
+    /// Read a 128-bit vector register as two little-endian 64-bit halves.
+    #[must_use]
+    pub fn vreg(&self, idx: usize) -> [u64; 2] {
+        self.v.get(idx).copied().unwrap_or([0, 0])
+    }
+
+    /// Write a 128-bit vector register. Index 31 is a real register (V31),
+    /// unlike the general-purpose XZR encoding.
+    pub fn set_vreg(&mut self, idx: usize, value: [u64; 2]) {
+        if let Some(slot) = self.v.get_mut(idx) {
+            *slot = value;
         }
     }
 }

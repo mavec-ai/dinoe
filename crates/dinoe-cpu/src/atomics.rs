@@ -1,0 +1,207 @@
+//! AArch64 atomics for Dinoe's single-task interpreter (M1).
+//!
+//! M1 has one guest task and no preemption between instructions, so every
+//! atomic operation has a simple sequentially consistent implementation:
+//! exclusive stores always succeed, compare-and-swap compares and writes
+//! without interference, and acquire/release ordering is a no-op. A multi-task
+//! M1b must replace the exclusive monitor and add scheduling points.
+
+use dinoe_mem::GuestMemory;
+
+use crate::state::{CpuState, mask};
+use crate::{CpuError, Step};
+
+/// Load/store exclusive group (`bits[29:24] == 001000`, bit 23 == 0).
+pub(crate) fn try_exclusive(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    insn: u32,
+) -> Result<Option<Step>, CpuError> {
+    if (insn >> 24) & 0x3f != 0b001000 || (insn >> 23) & 1 != 0 {
+        return Ok(None);
+    }
+    let size_code = (insn >> 30) & 0x3;
+    let is_load = (insn >> 22) & 1 != 0;
+    let is_pair = (insn >> 21) & 1 != 0;
+    let rs = (insn >> 16) & 0x1f;
+    let rt2 = (insn >> 10) & 0x1f;
+    let rn = (insn >> 5) & 0x1f;
+    let rt = insn & 0x1f;
+    let base = cpu.gpr(rn);
+
+    if is_pair {
+        // 64-bit pair exclusives encode size == 0b11 (X registers);
+        // 32-bit pairs (W registers) encode size == 0b00.
+        let elem = match size_code {
+            0b00 => 4usize,
+            0b11 => 8usize,
+            _ => return Ok(None),
+        };
+        let total = elem * 2;
+        if is_load {
+            let bytes = read_mem(mem, base, total)?;
+            cpu.set_gpr(rt, read_le(&bytes[..elem]));
+            cpu.set_gpr(rt2, read_le(&bytes[elem..]));
+        } else {
+            let mut bytes = [0u8; 16];
+            let first = cpu.gpr(rt).to_le_bytes();
+            let second = cpu.gpr(rt2).to_le_bytes();
+            bytes[..elem].copy_from_slice(&first[..elem]);
+            bytes[elem..total].copy_from_slice(&second[..elem]);
+            write_mem(mem, base, &bytes[..total])?;
+            cpu.set_gpr(rs, 0);
+        }
+        return Ok(Some(Step::Continue));
+    }
+
+    if rt2 != 31 {
+        return Ok(None);
+    }
+    let width = size_bytes(size_code);
+    if is_load {
+        let bytes = read_mem(mem, base, width)?;
+        cpu.set_gpr(rt, read_le(&bytes));
+    } else {
+        let value = cpu.gpr(rt).to_le_bytes();
+        write_mem(mem, base, &value[..width])?;
+        cpu.set_gpr(rs, 0);
+    }
+    Ok(Some(Step::Continue))
+}
+
+/// Load-acquire / store-release (LDAR/STLR and byte/halfword forms) and
+/// compare-and-swap (CAS/CASA/CASAL/CASL). These share the `001000` group
+/// with exclusives but set bit 23.
+pub(crate) fn try_acquire_release_or_cas(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    insn: u32,
+) -> Result<Option<Step>, CpuError> {
+    if (insn >> 24) & 0x3f != 0b001000 || (insn >> 23) & 1 == 0 {
+        return Ok(None);
+    }
+    let size_code = (insn >> 30) & 0x3;
+    let width = size_bytes(size_code);
+    let rn = (insn >> 5) & 0x1f;
+    let rt = insn & 0x1f;
+    let base = cpu.gpr(rn);
+
+    // CAS family: bit 21 == 1, Rt2 field bits[14:10] == 11111. Bit 15 and bit
+    // 22 are acquire/release ordering variants and are no-ops here.
+    if (insn >> 21) & 1 == 1 && (insn >> 10) & 0x1f == 0x1f {
+        let rs = (insn >> 16) & 0x1f;
+        let old_bytes = read_mem(mem, base, width)?;
+        let old = read_le(&old_bytes);
+        let m = mask((width * 8) as u32);
+        let expected = cpu.gpr(rs) & m;
+        let new_value = cpu.gpr(rt);
+        if old == expected {
+            write_mem(mem, base, &new_value.to_le_bytes()[..width])?;
+        }
+        cpu.set_gpr(rs, old);
+        return Ok(Some(Step::Continue));
+    }
+
+    // LDAR / STLR: bit 21 == 0, bits[15:10] == 111111, Rs == 31.
+    if (insn >> 21) & 1 == 0 && (insn >> 10) & 0x3f == 0x3f && (insn >> 16) & 0x1f == 0x1f {
+        let is_load = (insn >> 22) & 1 != 0;
+        if is_load {
+            let bytes = read_mem(mem, base, width)?;
+            cpu.set_gpr(rt, read_le(&bytes));
+        } else {
+            let value = cpu.gpr(rt).to_le_bytes();
+            write_mem(mem, base, &value[..width])?;
+        }
+        return Ok(Some(Step::Continue));
+    }
+
+    Ok(None)
+}
+
+/// LSE atomic memory operations (LDADD/LDCLR/LDEOR/LDSET/LDSMAX/LDSMIN/
+/// LDUMAX/LDUMIN/SWP and their A/L/AL/ST aliases). Called from the register
+/// load/store decoder for `bits[11:10] == 00` with bit 21 set.
+pub(crate) fn try_atomic_rmw(
+    cpu: &mut CpuState,
+    mem: &mut GuestMemory,
+    insn: u32,
+    width: usize,
+) -> Result<Option<Step>, CpuError> {
+    // Only the atomic group (bits[29:24] == 111000) has this encoding shape.
+    if (insn >> 24) & 0x3f != 0b111000 || (insn >> 21) & 1 == 0 || (insn >> 10) & 0x3 != 0 {
+        return Ok(None);
+    }
+    let opc = (insn >> 12) & 0xf;
+    // Validate the opcode before touching guest memory so unallocated
+    // encodings trap without causing memory faults or side effects.
+    if opc > 8 {
+        return Ok(None);
+    }
+    let rs = (insn >> 16) & 0x1f;
+    let rt = insn & 0x1f;
+    let rn = (insn >> 5) & 0x1f;
+    let addr = cpu.gpr(rn);
+    let bits = (width * 8) as u32;
+    let m = mask(bits);
+    let old = read_le(&read_mem(mem, addr, width)?);
+    let operand = cpu.gpr(rs) & m;
+    let new_value = match opc {
+        0 => old.wrapping_add(operand),      // LDADD
+        1 => old & !operand,                 // LDCLR
+        2 => old ^ operand,                  // LDEOR
+        3 => old | operand,                  // LDSET
+        4 => signed_max(old, operand, bits), // LDSMAX
+        5 => signed_min(old, operand, bits), // LDSMIN
+        6 => old.max(operand),               // LDUMAX
+        7 => old.min(operand),               // LDUMIN
+        8 => operand,                        // SWP
+        _ => return Ok(None),
+    } & m;
+    write_mem(mem, addr, &new_value.to_le_bytes()[..width])?;
+    if rt != 31 {
+        cpu.set_gpr(rt, old);
+    }
+    Ok(Some(Step::Continue))
+}
+
+fn signed_max(a: u64, b: u64, bits: u32) -> u64 {
+    let sa = sign_extend_width(a, bits);
+    let sb = sign_extend_width(b, bits);
+    if sa >= sb { a } else { b }
+}
+
+fn signed_min(a: u64, b: u64, bits: u32) -> u64 {
+    let sa = sign_extend_width(a, bits);
+    let sb = sign_extend_width(b, bits);
+    if sa <= sb { a } else { b }
+}
+
+fn sign_extend_width(value: u64, bits: u32) -> i64 {
+    let shift = 64 - bits;
+    ((value << shift) as i64) >> shift
+}
+
+fn size_bytes(size_code: u32) -> usize {
+    match size_code {
+        0b00 => 1,
+        0b01 => 2,
+        0b10 => 4,
+        _ => 8,
+    }
+}
+
+fn read_le(bytes: &[u8]) -> u64 {
+    let mut buf = [0u8; 8];
+    buf[..bytes.len()].copy_from_slice(bytes);
+    u64::from_le_bytes(buf)
+}
+
+fn read_mem(mem: &GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, CpuError> {
+    mem.read(addr, len)
+        .map_err(|source| CpuError::Memory { addr, source })
+}
+
+fn write_mem(mem: &mut GuestMemory, addr: u64, data: &[u8]) -> Result<(), CpuError> {
+    mem.write(addr, data)
+        .map_err(|source| CpuError::Memory { addr, source })
+}

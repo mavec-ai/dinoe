@@ -35,6 +35,8 @@ pub enum Errno {
     Inval = 22,
     /// Too many open files (per process).
     MFile = 24,
+    /// Inappropriate ioctl for device.
+    NotTy = 25,
     /// Too many open files (system-wide).
     NFile = 23,
     /// File too large.
@@ -89,6 +91,7 @@ impl Errno {
             22 => Self::Inval,
             23 => Self::NFile,
             24 => Self::MFile,
+            25 => Self::NotTy,
             27 => Self::FBig,
             28 => Self::NoSpc,
             29 => Self::SPipe,
@@ -122,6 +125,7 @@ impl Errno {
             Self::IsDir => "EISDIR",
             Self::Inval => "EINVAL",
             Self::MFile => "EMFILE",
+            Self::NotTy => "ENOTTY",
             Self::NFile => "ENFILE",
             Self::FBig => "EFBIG",
             Self::NoSpc => "ENOSPC",

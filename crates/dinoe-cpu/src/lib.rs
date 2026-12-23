@@ -14,10 +14,13 @@
 
 #![forbid(unsafe_code)]
 
+mod atomics;
 mod branch;
 mod dp_imm;
 mod dp_reg;
+mod fp;
 mod load_store;
+mod simd;
 mod state;
 
 use dinoe_mem::{GuestMemory, MemError};
@@ -95,8 +98,12 @@ impl CpuState {
             branch::try_exec(self, mem, insn, pc)?
         } else if insn & 0x0e00_0000 == 0x0800_0000 {
             load_store::try_exec(self, mem, insn, pc)?
+        } else if insn & 0x0e00_0000 == 0x0c00_0000 {
+            simd::try_mem(self, mem, insn, pc)?
         } else if insn & 0x0e00_0000 == 0x0a00_0000 {
             dp_reg::try_exec(self, mem, insn, pc)?
+        } else if insn & 0x0e00_0000 == 0x0e00_0000 {
+            simd::try_dp(self, insn, pc)?
         } else {
             None
         };

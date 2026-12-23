@@ -662,28 +662,22 @@ fn svc_breakpoint_system_registers_and_faults() {
     assert!(
         matches!(h.cpu.step(&mut h.mem), Err(CpuError::IllegalInstruction { pc, insn: 0 }) if pc == CODE)
     );
-    let mut h = host(&[0x1e20_2800]); // floating-point add (unsupported in M0)
+    let mut h = host(&[0x04a0_0000]); // SVE encoding: outside the M1 surface
     assert!(matches!(
         h.cpu.step(&mut h.mem),
         Err(CpuError::IllegalInstruction { .. })
     ));
-    let mut h = host(&[0x4e22_8420]); // SIMD vector add: V=1, outside M0 surface
+    let mut h = host(&[0x1e28_4000]); // FRINTN: not in the M1 FP subset yet
     assert!(matches!(
         h.cpu.step(&mut h.mem),
         Err(CpuError::IllegalInstruction { .. })
     ));
-    // Atomics share the load/store register group but have bit 21 set with
-    // bits[11:10] == 00 (LDADD/SWP/CAS). They must trap, not become LDUR/STUR.
-    for atomic in [0xf820_0020u32, 0xf820_0040, 0xf8a0_7c20] {
-        let mut h = host(&[atomic]);
-        assert!(
-            matches!(
-                h.cpu.step(&mut h.mem),
-                Err(CpuError::IllegalInstruction { .. })
-            ),
-            "atomic encoding {atomic:#010x} must be rejected"
-        );
-    }
+    // LSE atomic opcodes above SWP (opc 9..15) are unallocated and must trap.
+    let mut h = host(&[0xf820_9041]); // LDADD-space with opc == 9
+    assert!(matches!(
+        h.cpu.step(&mut h.mem),
+        Err(CpuError::IllegalInstruction { .. })
+    ));
 
     // Unaligned PC.
     let mut h = host(&[]);
@@ -696,4 +690,469 @@ fn svc_breakpoint_system_registers_and_faults() {
     assert!(
         matches!(h.cpu.step(&mut h.mem), Err(CpuError::Fetch { pc, source: MemError::Permission(_) }) if pc == DATA)
     );
+}
+
+#[test]
+fn exclusive_loads_stores_lse_atomics_and_barriers() {
+    // ldxr x0,[x1]; stlxr w2,x3,[x1]; ldadd x0,x1,[x2]; swp x0,x1,[x2];
+    // cas x0,x1,[x2]; casal x0,x1,[x2]; stlrb wzr,[x8]; ldar x0,[x1]
+    let mut h = host(&[
+        0xc85f_7c20,
+        0xc802_fc23,
+        0xf821_0040,
+        0xf821_8040,
+        0xc8a0_7c41,
+        0xc8e0_fc41,
+        0x089f_fd1f,
+        0xc8df_fc20,
+    ]);
+    let addr = DATA + 0x100;
+    h.mem.write_u64(addr, 0x1122_3344_5566_7788).unwrap();
+    h.cpu.set_reg(1, addr);
+    run(&mut h, 1); // ldxr x0, [x1]
+    assert_eq!(h.cpu.reg(0), 0x1122_3344_5566_7788);
+
+    h.cpu.set_reg(3, 0xaabb_ccdd_eeff_0011);
+    run(&mut h, 1); // stlxr w2, x3, [x1] -> succeeds with status 0
+    assert_eq!(h.cpu.reg(2), 0);
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0xaabb_ccdd_eeff_0011);
+
+    h.cpu.set_reg(2, addr);
+    h.cpu.set_reg(1, 5);
+    run(&mut h, 1); // ldadd x0, x1, [x2]: return old, add 5
+    assert_eq!(h.cpu.reg(0), 0xaabb_ccdd_eeff_0011);
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0xaabb_ccdd_eeff_0016);
+
+    h.cpu.set_reg(1, 0x55);
+    run(&mut h, 1); // swp x0, x1, [x2]: return old, store 0x55
+    assert_eq!(h.cpu.reg(0), 0xaabb_ccdd_eeff_0016);
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0x55);
+
+    h.cpu.set_reg(0, 0x55); // expected
+    h.cpu.set_reg(1, 0x77); // new value
+    run(&mut h, 1); // cas x0, x1, [x2]: match -> store 0x77, x0 = old 0x55
+    assert_eq!(h.cpu.reg(0), 0x55);
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0x77);
+
+    h.cpu.set_reg(0, 0x55); // expected (stale)
+    h.cpu.set_reg(1, 0x99); // new value
+    run(&mut h, 1); // casal x0, x1, [x2]: mismatch -> no store, x0 = old 0x77
+    assert_eq!(h.cpu.reg(0), 0x77);
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0x77);
+
+    h.cpu.set_reg(8, addr + 1);
+    run(&mut h, 1); // stlrb wzr, [x8]: zero byte 1
+    assert_eq!(h.mem.read_u64(addr).unwrap() & 0xff00, 0);
+    h.cpu.set_reg(1, addr);
+    run(&mut h, 1); // ldar x0, [x1]
+    assert_eq!(h.cpu.reg(0), 0x77);
+
+    // Pair exclusive: ldxp x0,x4,[x1] then stxp w2,x0,x4,[x1].
+    let mut h = host(&[0xc87f_1020, 0xc822_1020]);
+    h.mem.write_u64(addr, 0x1111).unwrap();
+    h.mem.write_u64(addr + 8, 0x2222).unwrap();
+    h.cpu.set_reg(1, addr);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), 0x1111);
+    assert_eq!(h.cpu.reg(4), 0x2222);
+    h.cpu.set_reg(0, 0xaaaa);
+    h.cpu.set_reg(4, 0xbbbb);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(2), 0);
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0xaaaa);
+    assert_eq!(h.mem.read_u64(addr + 8).unwrap(), 0xbbbb);
+
+    // dmb ish, isb, clrex retire without changing registers.
+    let mut h = host(&[0xd503_3bbf, 0xd503_3fdf, 0xd503_3f5f]);
+    h.cpu.set_reg(5, 123);
+    run(&mut h, 3);
+    assert_eq!(h.cpu.reg(5), 123);
+    assert_eq!(h.cpu.pc(), CODE + 12);
+}
+
+fn set_v(h: &mut Host, idx: usize, bytes: [u8; 16]) {
+    let lo = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let hi = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    h.cpu.set_vreg(idx, [lo, hi]);
+}
+
+fn get_v(h: &Host, idx: usize) -> [u8; 16] {
+    let [lo, hi] = h.cpu.vreg(idx);
+    let mut out = [0u8; 16];
+    out[..8].copy_from_slice(&lo.to_le_bytes());
+    out[8..].copy_from_slice(&hi.to_le_bytes());
+    out
+}
+
+#[test]
+fn simd_load_store_q_d_s_pair_and_literal() {
+    // str q0,[x1]; ldr q1,[x1]; stp q0,q1,[sp,#-32]!; ldp q2,q3,[sp],#32
+    let mut h = host(&[0x3d80_0020, 0x3dc0_0021, 0xadbf_07e0, 0xacc1_0fe2]);
+    let v0 = [0x11u8; 16];
+    let base = DATA + 0x100;
+    h.cpu.set_reg(1, base);
+    set_v(&mut h, 0, v0);
+    run(&mut h, 1); // str q0,[x1]
+    assert_eq!(h.mem.read(base, 16).unwrap(), v0);
+    run(&mut h, 1); // ldr q1,[x1]
+    assert_eq!(get_v(&h, 1), v0);
+
+    let sp = h.cpu.sp();
+    let v1: [u8; 16] = std::array::from_fn(|i| (0xa0 + i) as u8);
+    set_v(&mut h, 1, v1);
+    run(&mut h, 1); // stp q0,q1,[sp,#-32]!
+    assert_eq!(h.cpu.sp(), sp - 32);
+    assert_eq!(h.mem.read(sp - 32, 16).unwrap(), v0);
+    assert_eq!(h.mem.read(sp - 16, 16).unwrap(), v1);
+    set_v(&mut h, 2, [0; 16]);
+    set_v(&mut h, 3, [0; 16]);
+    run(&mut h, 1); // ldp q2,q3,[sp],#32
+    assert_eq!(h.cpu.sp(), sp);
+    assert_eq!(get_v(&h, 2), v0);
+    assert_eq!(get_v(&h, 3), v1);
+
+    // Stores of D and loads of S zero the unused upper bytes of the V register.
+    let mut h = host(&[0xfd00_0020, 0xfd40_0021, 0xbd40_0022]);
+    let base = DATA + 0x200;
+    h.cpu.set_reg(1, base);
+    let v0: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+    set_v(&mut h, 0, v0);
+    run(&mut h, 1); // str d0,[x1] writes 8 bytes
+    assert_eq!(h.mem.read(base, 8).unwrap(), &v0[..8]);
+    set_v(&mut h, 1, [0xff; 16]);
+    run(&mut h, 1); // ldr d1,[x1] zeroes upper 64 bits
+    let loaded = get_v(&h, 1);
+    assert_eq!(&loaded[..8], &v0[..8]);
+    assert_eq!(&loaded[8..], &[0u8; 8]);
+    h.mem.write(base + 4, &[0xaa, 0xbb, 0xcc, 0xdd]).unwrap();
+    run(&mut h, 1); // ldr s2,[x1] (imm12=0 -> base)
+    let loaded2 = get_v(&h, 2);
+    assert_eq!(&loaded2[..4], &v0[..4]);
+    assert_eq!(&loaded2[4..], &[0u8; 12]);
+}
+
+#[test]
+fn simd_immediates_dup_logical_ext_cnt() {
+    // movi v0.4s,#0x12; movi v0.16b,#0x3f; movi v0.2d,#0;
+    // movi v0.2d,#0xff00ff00ff00ff00; fmov v0.2d,#1.0; fmov d0,#1.0
+    let mut h = host(&[
+        0x4f00_0640,
+        0x4f01_e7e0,
+        0x6f00_e400,
+        0x6f05_e540,
+        0x6f03_f600,
+        0x1e6e_1000,
+    ]);
+    run(&mut h, 1);
+    let mut exp = [0u8; 16];
+    for chunk in exp.chunks_mut(4) {
+        chunk.copy_from_slice(&0x12u32.to_le_bytes());
+    }
+    assert_eq!(get_v(&h, 0), exp);
+    run(&mut h, 1);
+    assert_eq!(get_v(&h, 0), [0x3f; 16]);
+    run(&mut h, 1);
+    assert_eq!(get_v(&h, 0), [0u8; 16]);
+    run(&mut h, 1);
+    let mut exp = [0u8; 16];
+    exp[..8].copy_from_slice(&0xff00_ff00_ff00_ff00u64.to_le_bytes());
+    exp[8..].copy_from_slice(&0xff00_ff00_ff00_ff00u64.to_le_bytes());
+    assert_eq!(get_v(&h, 0), exp);
+    run(&mut h, 1); // fmov v0.2d,#1.0
+    let one = 1.0f64.to_bits().to_le_bytes();
+    assert_eq!(&get_v(&h, 0)[..8], &one);
+    assert_eq!(&get_v(&h, 0)[8..], &one);
+    run(&mut h, 1); // fmov d0,#1.0 (scalar)
+    assert_eq!(&get_v(&h, 0)[..8], &one);
+    assert_eq!(&get_v(&h, 0)[8..], &[0u8; 8]);
+
+    // dup v0.16b, w1; and v0.16b, v1.16b, v2.16b; ext v0.16b, v1, v2, #3; cnt v0.16b, v1.16b
+    let mut h = host(&[0x4e01_0c20, 0x4e22_1c20, 0x6e02_1820, 0x4e20_5820]);
+    h.cpu.set_reg(1, 0xabcd_ef12);
+    run(&mut h, 1);
+    assert_eq!(get_v(&h, 0), [0x12; 16]);
+    let v1 = [0xf0u8; 16];
+    let v2 = [0x0fu8; 16];
+    set_v(&mut h, 1, v1);
+    set_v(&mut h, 2, v2);
+    run(&mut h, 1); // and -> 0
+    assert_eq!(get_v(&h, 0), [0u8; 16]);
+    let v1: [u8; 16] = std::array::from_fn(|i| i as u8);
+    let v2: [u8; 16] = std::array::from_fn(|i| (100 + i) as u8);
+    set_v(&mut h, 1, v1);
+    set_v(&mut h, 2, v2);
+    run(&mut h, 1); // ext #3
+    let expected: [u8; 16] = std::array::from_fn(|i| {
+        let combined_idx = 3 + i;
+        if combined_idx < 16 {
+            v1[combined_idx]
+        } else {
+            v2[combined_idx - 16]
+        }
+    });
+    assert_eq!(get_v(&h, 0), expected);
+    set_v(
+        &mut h,
+        1,
+        [0, 1, 3, 7, 15, 31, 63, 127, 255, 0x55, 0xaa, 0, 0, 0, 0, 0],
+    );
+    run(&mut h, 1); // cnt
+    assert_eq!(&get_v(&h, 0)[..11], &[0, 1, 2, 3, 4, 5, 6, 7, 8, 4, 4]);
+    assert_eq!(&get_v(&h, 0)[11..], &[0, 0, 0, 0, 0]);
+
+    // dup v0.16b, v1.b[3]
+    let mut h = host(&[0x4e07_0420]);
+    let v1: [u8; 16] = std::array::from_fn(|i| (i * 3) as u8);
+    set_v(&mut h, 1, v1);
+    run(&mut h, 1);
+    assert_eq!(get_v(&h, 0), [v1[3]; 16]);
+}
+
+#[test]
+fn simd_reductions_permutes_widening_and_compare() {
+    // uaddlp v0.8h,v1.16b; uadalp v0.8h,v1.16b; addv b0,v1.16b
+    let mut h = host(&[0x6e20_2820, 0x6e20_6820, 0x4e31_b820]);
+    let v1: [u8; 16] = std::array::from_fn(|i| (i + 1) as u8);
+    set_v(&mut h, 1, v1);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    for j in 0..8 {
+        let sum = u16::from(v1[2 * j]) + u16::from(v1[2 * j + 1]);
+        assert_eq!(u16::from_le_bytes([out[2 * j], out[2 * j + 1]]), sum);
+    }
+    run(&mut h, 1); // accumulate again -> doubled, upper 64 zero
+    let out = get_v(&h, 0);
+    for j in 0..8 {
+        let sum = u16::from(v1[2 * j]) + u16::from(v1[2 * j + 1]);
+        assert_eq!(u16::from_le_bytes([out[2 * j], out[2 * j + 1]]), sum * 2);
+    }
+    run(&mut h, 1); // addv b0, v1.16b -> sum 136 in byte 0, rest zero
+    assert_eq!(
+        get_v(&h, 0),
+        [136, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+
+    // xtn v0.8b,v1.8h; uzp1 v0.4s,v1.4s,v2.4s; zip1 v0.4s; trn1 v0.4s
+    let mut h = host(&[0x0e21_2820, 0x4e82_1820, 0x4e82_3820, 0x4e82_2820]);
+    h.cpu.set_reg(1, 0);
+    // halfwords [0x0102, 0x0304, 0x0506, 0x0708, 0x1112, ...]
+    let mut v1 = [0u8; 16];
+    for i in 0..8u16 {
+        let hw = (i + 1) * 0x0202;
+        v1[2 * i as usize..2 * i as usize + 2].copy_from_slice(&hw.to_le_bytes());
+    }
+    set_v(&mut h, 1, v1);
+    run(&mut h, 1); // xtn
+    let out = get_v(&h, 0);
+    assert_eq!(&out[..8], &[0x02, 0x04, 0x06, 0x08, 0x0a, 0x0c, 0x0e, 0x10]);
+    assert_eq!(&out[8..], &[0u8; 8]);
+
+    // UZP1/ZIP1/TRN1 on 4S vectors.
+    let lanes = |vals: [u32; 4]| -> [u8; 16] {
+        let mut b = [0u8; 16];
+        for (i, v) in vals.iter().enumerate() {
+            b[4 * i..4 * i + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        b
+    };
+    let n = lanes([10, 11, 12, 13]);
+    let m = lanes([20, 21, 22, 23]);
+    let read4 = |bytes: [u8; 16]| -> [u32; 4] {
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()))
+    };
+    set_v(&mut h, 1, n);
+    set_v(&mut h, 2, m);
+    // uzp1 v0.4s, v1.4s, v2.4s (0x4e825820? our encoder has Q=1,size=10,Rm=2: base 0x4e025820 | (2<<16)=0x4e225820? Wait sample had rm=2, rn=1 -> 0x4e021820 was 16b with rm=2? Let's construct explicitly below.)
+    // Use the exact encodings from the probe: rm=2, rn=1, rd=0, Q=1:
+    // uzp1 v0.16b: 0x4e021820; zip1: 0x4e023820; trn1: 0x4e022820.
+    // For 4S with rm=2: add (2<<16)=0x20000 and size=10 (bit23)=0x800000.
+    let uzp1 = 0x4e82_1820u32;
+    let zip1 = 0x4e82_3820u32;
+    let trn1 = 0x4e82_2820u32;
+    let mut h = host(&[uzp1, zip1, trn1]);
+    set_v(&mut h, 1, n);
+    set_v(&mut h, 2, m);
+    run(&mut h, 1); // uzp1: even elements of v1 then even elements of v2
+    assert_eq!(read4(get_v(&h, 0)), [10, 12, 20, 22]);
+    run(&mut h, 1); // zip1: interleave low halves
+    assert_eq!(read4(get_v(&h, 0)), [10, 20, 11, 21]);
+    run(&mut h, 1); // trn1: n0,m0,n2,m2
+    assert_eq!(read4(get_v(&h, 0)), [10, 20, 12, 22]);
+
+    // ushll v0.8h,v1.8b,#1; umull v0.8h,v1.8b,v2.8b
+    let mut h = host(&[0x2f09_a420, 0x2e22_c020]);
+    let v1 = [1u8, 2, 3, 4, 5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0];
+    let v2 = [10u8, 10, 10, 10, 10, 10, 10, 10, 0, 0, 0, 0, 0, 0, 0, 0];
+    set_v(&mut h, 1, v1);
+    set_v(&mut h, 2, v2);
+    run(&mut h, 1); // ushll #1
+    let out = get_v(&h, 0);
+    for i in 0..8 {
+        let v = u16::from_le_bytes([out[2 * i], out[2 * i + 1]]);
+        assert_eq!(v, u16::from(v1[i]) << 1);
+    }
+    run(&mut h, 1); // umull
+    let out = get_v(&h, 0);
+    for i in 0..8 {
+        let v = u16::from_le_bytes([out[2 * i], out[2 * i + 1]]);
+        assert_eq!(v, u16::from(v1[i]) * u16::from(v2[i]));
+    }
+
+    // add v0.16b,v1.16b,v2.16b; sub v0.16b; cmhi v0.16b,v1,v2
+    let mut h = host(&[0x4e22_8420, 0x6e22_8420, 0x6e22_3420]);
+    let n: [u8; 16] = std::array::from_fn(|i| (i as u8) * 10);
+    let m: [u8; 16] = [5u8; 16];
+    set_v(&mut h, 1, n);
+    set_v(&mut h, 2, m);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    for i in 0..16 {
+        assert_eq!(out[i], n[i].wrapping_add(m[i]));
+    }
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    for i in 0..16 {
+        assert_eq!(out[i], n[i].wrapping_sub(m[i]));
+    }
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    for i in 0..16 {
+        assert_eq!(out[i], if n[i] > m[i] { 0xff } else { 0x00 });
+    }
+}
+
+#[test]
+fn simd_fmov_lane_moves() {
+    // mov x1,v0.d[1]; fmov v0.d[1],x3; fmov x1,v0.d[1]; mov v1.d[1],x2
+    let mut h = host(&[0x4e18_3c01, 0x9eaf_0060, 0x9eae_0001, 0x4e18_1c41]);
+    h.cpu
+        .set_vreg(0, [0x1111_2222_3333_4444, 0x5555_6666_7777_8888]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(1), 0x5555_6666_7777_8888);
+    h.cpu.set_reg(3, 0xaaaa_bbbb_cccc_dddd);
+    run(&mut h, 1); // fmov v0.d[1], x3
+    assert_eq!(
+        h.cpu.vreg(0),
+        [0x1111_2222_3333_4444, 0xaaaa_bbbb_cccc_dddd]
+    );
+    run(&mut h, 1); // fmov x1, v0.d[1]
+    assert_eq!(h.cpu.reg(1), 0xaaaa_bbbb_cccc_dddd);
+    h.cpu.set_vreg(1, [0, 0]);
+    h.cpu.set_reg(2, 0x1234);
+    run(&mut h, 1); // mov v1.d[1], x2
+    assert_eq!(h.cpu.vreg(1), [0, 0x1234]);
+}
+
+#[test]
+fn scalar_fp_arithmetic_compare_convert() {
+    // fadd d0,d1,d2; fsub d0,d1,d2; fmul s0,s1,s2 (0x1e220820); fdiv d0,d1,d2
+    let mut h = host(&[0x1e62_2820, 0x1e62_3820, 0x1e22_0820, 0x1e62_1820]);
+    h.cpu.set_vreg(1, [1.5f64.to_bits(), 0]);
+    h.cpu.set_vreg(2, [2.25f64.to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 3.75);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), -0.75);
+    h.cpu.set_vreg(1, [u64::from(2.0f32.to_bits()), 0]);
+    h.cpu.set_vreg(2, [u64::from(4.0f32.to_bits()), 0]);
+    run(&mut h, 1);
+    assert_eq!(f32::from_bits(h.cpu.vreg(0)[0] as u32), 8.0);
+    h.cpu.set_vreg(1, [9.0f64.to_bits(), 0]);
+    h.cpu.set_vreg(2, [2.0f64.to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 4.5);
+
+    // fneg d0,d1; fabs d0,d1; fsqrt d0,d1; frintm d0,d1
+    let mut h = host(&[0x1e61_4020, 0x1e60_c020, 0x1e61_c020, 0x1e65_4020]);
+    h.cpu.set_vreg(1, [(-2.5f64).to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 2.5);
+    h.cpu.set_vreg(1, [(-2.5f64).to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 2.5);
+    h.cpu.set_vreg(1, [9.0f64.to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 3.0);
+    h.cpu.set_vreg(1, [(-2.1f64).to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), -3.0);
+
+    // scvtf d0,x1; fcvtzs x0,d1; fcvtzu w0,s1; fcvt d0,s1; fcvt s0,d1
+    let mut h = host(&[
+        0x9e62_0020,
+        0x9e78_0020,
+        0x1e39_0020,
+        0x1e22_c020,
+        0x1e62_4020,
+    ]);
+    h.cpu.set_reg(1, (-7i64) as u64);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), -7.0);
+    h.cpu.set_vreg(1, [(-3.9f64).to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), (-3i64) as u64);
+    h.cpu.set_vreg(1, [u64::from(5.9f32.to_bits()), 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), 5);
+    h.cpu.set_vreg(1, [u64::from(1.5f32.to_bits()), 0]);
+    run(&mut h, 1); // fcvt d0,s1
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 1.5);
+    h.cpu.set_vreg(1, [2.75f64.to_bits(), 0]);
+    run(&mut h, 1); // fcvt s0,d1
+    assert_eq!(f32::from_bits(h.cpu.vreg(0)[0] as u32), 2.75);
+
+    // saturation / NaN conversion
+    h.cpu.set_vreg(1, [f64::INFINITY.to_bits(), 0]);
+    h.cpu.set_pc(CODE + 4); // fcvtzs x0,d1
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), i64::MAX as u64);
+    h.cpu.set_vreg(1, [f64::NAN.to_bits(), 0]);
+    h.cpu.set_pc(CODE + 4);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), 0);
+    h.cpu.set_reg(0, 0);
+    h.cpu.set_vreg(1, [u64::from((-1.0f32).to_bits()), 0]);
+    h.cpu.set_pc(CODE + 8); // fcvtzu w0,s1
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), 0);
+
+    // fcmp: less, equal, unordered, fcmp #0, fcsel
+    let mut h = host(&[0x1e61_2000, 0x1e60_2008, 0x1e62_0c20]);
+    h.cpu.set_vreg(0, [1.0f64.to_bits(), 0]);
+    h.cpu.set_vreg(1, [2.0f64.to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.nzcv(), 0x8000_0000);
+    h.cpu.set_vreg(0, [(-0.0f64).to_bits(), 0]);
+    h.cpu.set_vreg(1, [0.0f64.to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.nzcv(), 0x6000_0000);
+    h.cpu.set_vreg(0, [f64::NAN.to_bits(), 0]);
+    h.cpu.set_pc(CODE);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.nzcv(), 0x3000_0000);
+    // fcsel d0,d1,d2,eq: set Z=1, rn=1 (x1), rm=2 (x2)
+    let mut h = host(&[0x1e62_0c20]);
+    h.cpu.set_nzcv(0x4000_0000);
+    h.cpu.set_vreg(1, [7.0f64.to_bits(), 0]);
+    h.cpu.set_vreg(2, [9.0f64.to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 7.0);
+
+    // fmadd d0,d1,d2,d3: 2*3 + 4 = 10
+    let mut h = host(&[0x1f42_0c20]);
+    h.cpu.set_vreg(1, [2.0f64.to_bits(), 0]);
+    h.cpu.set_vreg(2, [3.0f64.to_bits(), 0]);
+    h.cpu.set_vreg(3, [4.0f64.to_bits(), 0]);
+    run(&mut h, 1);
+    assert_eq!(f64::from_bits(h.cpu.vreg(0)[0]), 10.0);
+
+    // FMOV general <-> FP both directions: fmov x1,d0 and fmov s2,w1.
+    let mut h = host(&[0x9e66_0001, 0x1e27_0022]);
+    h.cpu.set_vreg(0, [42.5f64.to_bits(), 0]);
+    run(&mut h, 1); // fmov x1, d0
+    assert_eq!(h.cpu.reg(1), 42.5f64.to_bits());
+    h.cpu.set_reg(1, u64::from(1.25f32.to_bits()));
+    run(&mut h, 1); // fmov s2, w1
+    assert_eq!(h.cpu.vreg(2)[0] as u32, 1.25f32.to_bits());
+    assert_eq!(h.cpu.vreg(2)[1], 0);
 }

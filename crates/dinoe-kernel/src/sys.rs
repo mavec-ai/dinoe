@@ -8,8 +8,8 @@
 
 use dinoe_abi::errno::Errno;
 use dinoe_abi::fcntl::{
-    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECTORY, O_EXCL, O_NONBLOCK, O_RDONLY, O_RDWR,
-    O_TRUNC, O_WRONLY,
+    O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_LARGEFILE,
+    O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY,
 };
 use dinoe_abi::mman::{MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE};
 use dinoe_abi::sysno::Sysno;
@@ -33,6 +33,9 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<u64, Errno> {
         match sysno {
+            Sysno::Getcwd => self.sys_getcwd(args, mem),
+            Sysno::Fcntl => self.sys_fcntl(args),
+            Sysno::Ioctl => self.sys_ioctl(args),
             Sysno::Openat => self.sys_openat(args, mem),
             Sysno::Close => self.sys_close(args),
             Sysno::Lseek => self.sys_lseek(args),
@@ -46,7 +49,21 @@ impl Kernel {
             Sysno::Nanosleep => self.sys_nanosleep(args, mem),
             Sysno::ClockGettime => self.sys_clock_gettime(args, mem),
             Sysno::ClockGetres => self.sys_clock_getres(args, mem),
+            Sysno::SchedGetaffinity => self.sys_sched_getaffinity(args, mem),
+            Sysno::SchedYield => Ok(0),
+            Sysno::RtSigaction => self.sys_rt_sigaction(args, mem),
+            Sysno::RtSigprocmask => self.sys_rt_sigprocmask(args, mem),
+            Sysno::Setregid
+            | Sysno::Setgid
+            | Sysno::Setreuid
+            | Sysno::Setuid
+            | Sysno::Setresuid
+            | Sysno::Setresgid
+            | Sysno::Setfsgid => Ok(0),
+            Sysno::Setfsuid => Ok(GUEST_UID),
             Sysno::Uname => self.sys_uname(args, mem),
+            Sysno::Umask => Ok(0o022),
+            Sysno::Prctl => Ok(0),
             Sysno::Getpid | Sysno::Gettid => Ok(1),
             Sysno::Getppid => Ok(0),
             Sysno::Getuid | Sysno::Geteuid => Ok(GUEST_UID),
@@ -55,8 +72,97 @@ impl Kernel {
             Sysno::Munmap => self.sys_munmap(args, mem),
             Sysno::Mmap => self.sys_mmap(args, mem),
             Sysno::Mprotect => self.sys_mprotect(args, mem),
+            Sysno::Mlock | Sysno::Mlockall | Sysno::Madvise | Sysno::Membarrier => Ok(0),
             Sysno::Getrandom => self.sys_getrandom(args, mem),
         }
+    }
+
+    fn sys_getcwd(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        // M1 has a fixed cwd of "/". The buffer must hold "/\0" (2 bytes).
+        let size = args[1];
+        if size < 2 {
+            return Err(Errno::Range);
+        }
+        mem.write(args[0], b"/\0").map_err(|_| Errno::Fault)?;
+        Ok(args[0])
+    }
+
+    fn sys_fcntl(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        let cmd = args[1] as u32;
+        let entry = self.fds.get(&fd).ok_or(Errno::BadF)?;
+        match cmd {
+            1 => Ok(0), // F_GETFD: no close-on-exec bits tracked in M1
+            2 => Ok(0), // F_SETFD
+            3 => {
+                // F_GETFL
+                let flags = match entry {
+                    FdEntry::File(file) => {
+                        let access = match file.access {
+                            Access::ReadOnly => O_RDONLY,
+                            Access::WriteOnly => O_WRONLY,
+                            Access::ReadWrite => O_RDWR,
+                        };
+                        u64::from(access | if file.append { O_APPEND } else { 0 })
+                    }
+                    FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => u64::from(O_RDWR),
+                };
+                Ok(flags)
+            }
+            4 => Ok(0), // F_SETFL: O_NONBLOCK has no effect in M1; accept
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    fn sys_ioctl(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if !self.fds.contains_key(&fd) {
+            return Err(Errno::BadF);
+        }
+        // No terminal/device ioctls are modelled: ENOTTY makes isatty() false,
+        // which is the correct answer for captured pipes.
+        Err(Errno::NotTy)
+    }
+
+    fn sys_sched_getaffinity(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<u64, Errno> {
+        let pid = args[0] as u32 as i32;
+        if pid != 0 && pid != 1 {
+            return Err(Errno::NoEnt);
+        }
+        let len = usize::try_from(args[1]).map_err(|_| Errno::Inval)?;
+        if len < 8 {
+            return Err(Errno::Inval);
+        }
+        // One CPU: bit 0 set, remaining bytes zeroed up to 128 (kernel cpumask).
+        let mut mask = [0u8; 128];
+        mask[0] = 1;
+        let write_len = len.min(mask.len());
+        mem.write(args[2], &mask[..write_len])
+            .map_err(|_| Errno::Fault)?;
+        Ok(write_len as u64)
+    }
+
+    fn sys_rt_sigaction(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        // M1 has no signal delivery. Keep the ABI shape: a 32-byte
+        // kernel_sigaction is reported as "all default handlers" when queried.
+        if args[2] != 0 {
+            mem.write(args[2], &[0u8; 32]).map_err(|_| Errno::Fault)?;
+        }
+        Ok(0)
+    }
+
+    fn sys_rt_sigprocmask(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        if args[3] != 8 {
+            return Err(Errno::Inval);
+        }
+        if args[2] != 0 {
+            mem.write(args[2], &[0u8; 8]).map_err(|_| Errno::Fault)?;
+        }
+        Ok(0)
     }
 
     fn sys_openat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
@@ -69,6 +175,10 @@ impl Kernel {
             return Err(Errno::NoEnt);
         }
         let flags = args[2] as u32;
+        // Flags that carry no semantics for the in-memory filesystem are
+        // accepted and ignored (O_NOCTTY, O_DSYNC, O_DIRECT, O_LARGEFILE,
+        // O_SYNC, O_NOFOLLOW), matching how Linux ignores hints it does not
+        // need. O_PATH/O_TMPFILE/O_DIRECT-after-open edge cases stay rejected.
         let allowed = O_ACCMODE
             | O_CREAT
             | O_EXCL
@@ -76,7 +186,13 @@ impl Kernel {
             | O_APPEND
             | O_NONBLOCK
             | O_DIRECTORY
-            | O_CLOEXEC;
+            | O_CLOEXEC
+            | O_NOCTTY
+            | O_DSYNC
+            | O_DIRECT
+            | O_LARGEFILE
+            | O_SYNC
+            | O_NOFOLLOW;
         if flags & !allowed != 0 {
             return Err(Errno::Inval);
         }

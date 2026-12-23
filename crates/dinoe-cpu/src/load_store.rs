@@ -48,6 +48,15 @@ pub(crate) fn try_exec(
     pc: u64,
 ) -> Result<Option<Step>, CpuError> {
     match (insn >> 27) & 0x7 {
+        0b001 => {
+            // Exclusives (bit 23 == 0) and LDAR/STLR/CAS (bit 23 == 1)
+            // share the same top-level group.
+            let result = crate::atomics::try_exclusive(cpu, mem, insn)?;
+            if result.is_some() {
+                return Ok(result);
+            }
+            crate::atomics::try_acquire_release_or_cas(cpu, mem, insn)
+        }
         0b011 => exec_literal(cpu, mem, insn, pc),
         0b101 => exec_pair(cpu, mem, insn, pc),
         0b111 => exec_register(cpu, mem, insn, pc),
@@ -204,10 +213,13 @@ fn exec_register(
         }
         0b00 => match (insn >> 10) & 0x3 {
             0b00 => {
-                // Unscaled immediate (LDUR/STUR).
+                // With bit 21 set and bits[11:10] == 00 this is an LSE atomic
+                // memory operation (LDADD/SWP/CAS/LDCLR/...), not LDUR/STUR.
                 if bit21 {
-                    return Ok(None);
+                    let width = size.bytes();
+                    return crate::atomics::try_atomic_rmw(cpu, mem, insn, width);
                 }
+                // Unscaled immediate (LDUR/STUR).
                 let imm9 = sign_extend(((insn >> 12) & 0x1ff) as u64, 9);
                 (base.wrapping_add(imm9), None)
             }
