@@ -35,12 +35,12 @@ use dinoe_kernel::epoll::{
 };
 use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
 pub use dinoe_kernel::net::{
-    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NET_MAX_POLICY_ENTRIES,
-    NET_STREAM_BUFFER_BYTES, NET_TIMEOUT_BYTES, NET_UDP_MAX_PAYLOAD_V4, NET_UDP_MAX_PAYLOAD_V6,
-    NET_UDP_QUEUE_BYTES, NET_UDP_QUEUE_PACKETS, NetDomain, NetError, NetIp, NetSocket,
-    NetSocketKind, NetState, NetworkAddressError, NetworkCompletion, NetworkEndpoint,
-    NetworkPolicy, NetworkPolicyError, NetworkProtocol, NetworkRequest, NetworkRule, UdpDatagram,
-    UdpOutbound,
+    AcceptedConnection, NET_LISTEN_MAX_BACKLOG, NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS,
+    NET_MAX_POLICY_ENTRIES, NET_STREAM_BUFFER_BYTES, NET_TIMEOUT_BYTES, NET_UDP_MAX_PAYLOAD_V4,
+    NET_UDP_MAX_PAYLOAD_V6, NET_UDP_QUEUE_BYTES, NET_UDP_QUEUE_PACKETS, NetDomain, NetError,
+    NetIp, NetSocket, NetSocketKind, NetState, NetworkAddressError, NetworkCompletion,
+    NetworkDirection, NetworkEndpoint, NetworkPolicy, NetworkPolicyError, NetworkProtocol,
+    NetworkRequest, NetworkRule, PendingAccept, UdpDatagram, UdpOutbound,
 };
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{
@@ -81,7 +81,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 13;
+const SNAPSHOT_VERSION: u16 = 14;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -2652,6 +2652,37 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         )));
                     }
                 }
+                BlockReason::NetListen { sock } => {
+                    let Some(socket) = state.kernel.net_sockets().get(sock) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        )));
+                    };
+                    if socket.kind != NetSocketKind::Stream
+                        || !matches!(socket.state, NetState::ListenPending { .. })
+                    {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} network listen wait targets invalid socket {sock}"
+                        )));
+                    }
+                }
+                BlockReason::NetAccept { sock, .. } => {
+                    let Some(socket) = state.kernel.net_sockets().get(sock) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        )));
+                    };
+                    if socket.kind != NetSocketKind::Stream
+                        || !matches!(
+                            socket.state,
+                            NetState::Listening | NetState::ListenPending { .. }
+                        )
+                    {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} network accept wait targets invalid socket {sock}"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -3296,7 +3327,7 @@ mod validation_tests {
         validate_machine(&sb.state).unwrap();
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 13u16.to_le_bytes());
+        assert_eq!(blob[8..10], 14u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let forked = sb.fork().unwrap();
@@ -4132,7 +4163,7 @@ mod m3e_validation_tests {
             .unwrap();
         assert!(validate_machine(&sb.state).is_ok());
         let blob = sb.snapshot().unwrap();
-        assert_eq!(blob[8..10], 13u16.to_le_bytes());
+        assert_eq!(blob[8..10], 14u16.to_le_bytes());
         assert!(Sandbox::restore(&blob).is_ok());
         let proc = sb.state.kernel.process(1).unwrap();
         assert!(proc.exe_path.is_some());
@@ -4199,7 +4230,7 @@ mod m3e_validation_tests {
         assert!(zombie.vm_regions.is_empty());
         assert!(!zombie.comm.is_empty());
         let blob = finished.snapshot().unwrap();
-        assert_eq!(blob[8..10], 13u16.to_le_bytes());
+        assert_eq!(blob[8..10], 14u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let restored_zombie = restored.state.kernel.process(1).unwrap();
@@ -4764,7 +4795,7 @@ mod net_core_tests {
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, -(dinoe_abi::errno::Errno::InProgress as i64));
         assert_eq!(sb.pending_network_count(), 1);
-        // A crafted v13 blob containing live network state is rejected on restore.
+        // A crafted v14 blob containing live network state is rejected on restore.
         let live_envelope = SnapshotEnvelope {
             step_limit: sb.step_limit,
             state: sb.state.clone(),
@@ -4826,12 +4857,12 @@ mod net_core_tests {
         assert_eq!(restored.snapshot().unwrap(), blob);
         assert!(sb.fork().is_ok());
 
-        // v12 snapshots are rejected by v13 restore.
-        let mut v12 = blob.clone();
-        v12[8..10].copy_from_slice(&12u16.to_le_bytes());
-        assert!(matches!(Sandbox::restore(&v12), Err(Error::Snapshot(_))));
+        // v13 snapshots are rejected by v14 restore.
+        let mut v13 = blob.clone();
+        v13[8..10].copy_from_slice(&13u16.to_le_bytes());
+        assert!(matches!(Sandbox::restore(&v13), Err(Error::Snapshot(_))));
 
-        // After live-state cleanup, a fresh v13 envelope round-trips exactly.
+        // After live-state cleanup, a fresh v14 envelope round-trips exactly.
         let envelope = SnapshotEnvelope {
             step_limit: sb.step_limit,
             state: sb.state.clone(),
@@ -4957,7 +4988,7 @@ mod net_core_tests {
     }
 
     #[test]
-    fn udp_policy_options_snapshot_v13_and_fork_roundtrip() {
+    fn udp_policy_options_snapshot_v14_and_fork_roundtrip() {
         let policy = NetworkPolicy::new()
             .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
             .unwrap()
@@ -4991,7 +5022,7 @@ mod net_core_tests {
 
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 13u16.to_le_bytes());
+        assert_eq!(blob[8..10], 14u16.to_le_bytes());
         let mut restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.state.kernel.network_policy(), &policy);
         assert_eq!(restored.snapshot().unwrap(), blob);
@@ -5059,7 +5090,7 @@ mod net_core_tests {
         assert_eq!(result, 0);
         assert_eq!(reads[0], 1i32.to_le_bytes());
 
-        for old_version in [12u16, 11u16] {
+        for old_version in [13u16, 12u16] {
             let mut bad = blob.clone();
             bad[8..10].copy_from_slice(&old_version.to_le_bytes());
             let err = Sandbox::restore(&bad).unwrap_err();
@@ -5067,7 +5098,7 @@ mod net_core_tests {
                 matches!(err, Error::Snapshot(ref message)
                     if message.contains("unsupported version")
                         && message.contains(&old_version.to_string())
-                        && message.contains("expected 13")),
+                        && message.contains("expected 14")),
                 "{err:?}"
             );
         }
@@ -5493,5 +5524,327 @@ mod net_core_tests {
             matches!(err, Error::Snapshot(ref msg) if msg.contains("blocked network")),
             "{err:?}"
         );
+    }
+
+    fn sockaddr_v4_loopback(port: u16) -> Vec<u8> {
+        let mut out = Vec::with_capacity(16);
+        out.extend_from_slice(&(AF_INET as u16).to_le_bytes());
+        out.extend_from_slice(&port.to_be_bytes());
+        out.extend_from_slice(&[127, 0, 0, 1]);
+        out.extend_from_slice(&[0u8; 8]);
+        out
+    }
+
+    fn drain_all_close_requests(sb: &mut Sandbox) {
+        loop {
+            let requests = sb.pending_network_requests();
+            if requests.is_empty() {
+                break;
+            }
+            let request = requests.into_iter().next().unwrap();
+            assert!(
+                matches!(request, NetworkRequest::Close { .. }),
+                "unexpected pending request {request:?}"
+            );
+            sb.complete_network_request(NetworkCompletion::Close {
+                request_id: request.request_id(),
+            })
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn tcp_listener_policy_snapshot_v14_and_live_state_rejection() {
+        let policy = NetworkPolicy::new()
+            .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
+            .unwrap()
+            .allow_udp("127.0.0.1".parse().unwrap(), 9090)
+            .unwrap()
+            .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8080)
+            .unwrap();
+        assert!(policy.allows_tcp_inbound(
+            NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080)
+        ));
+        let mut sb = sandbox_with(M2A, "/bin/m2a", policy.clone());
+        let (outcome, fd) = inject(
+            &mut sb,
+            Sysno::Socket,
+            [
+                u64::from(AF_INET),
+                u64::from(SOCK_STREAM | SOCK_NONBLOCK),
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(fd, 3);
+        let blob = sb.snapshot().unwrap();
+        assert_eq!(&blob[..8], b"DINOESNP");
+        assert_eq!(blob[8..10], 14u16.to_le_bytes());
+        let restored = Sandbox::restore(&blob).unwrap();
+        assert_eq!(restored.state.kernel.network_policy(), &policy);
+        assert_eq!(restored.snapshot().unwrap(), blob);
+        assert_eq!(sb.fork().unwrap().snapshot().unwrap(), blob);
+        let mut v13 = blob.clone();
+        v13[8..10].copy_from_slice(&13u16.to_le_bytes());
+        assert!(matches!(Sandbox::restore(&v13), Err(Error::Snapshot(_))));
+
+        let sa = sockaddr_v4_loopback(8080);
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Bind,
+            [fd as u64, DATA, 16, 0, 0, 0],
+            &[(DATA, sa.as_slice())],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        assert!(sb.snapshot().is_err(), "bound listener is live state");
+        assert!(sb.fork().is_err());
+        assert!(matches!(
+            Sandbox::restore(&crafted_envelope_blob(&sb)),
+            Err(Error::Snapshot(_))
+        ));
+
+        let (outcome, _, _) = inject_io(
+            &mut sb,
+            Sysno::Listen,
+            [fd as u64, 4, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Blocked);
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 1);
+        let listen_id = match pending[0] {
+            NetworkRequest::TcpListen { request_id, .. } => request_id,
+            ref other => panic!("unexpected request {other:?}"),
+        };
+        sb.complete_network_request(NetworkCompletion::TcpListen {
+            request_id: listen_id,
+            result: Ok(()),
+        })
+        .unwrap();
+        sb.state.kernel.poll_wakeups();
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Listen,
+            [fd as u64, 4, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 1);
+        let (accept_id, listener_id, child_id) = match pending[0] {
+            NetworkRequest::TcpAccept {
+                request_id,
+                socket_id,
+                accepted_socket_id,
+            } => (request_id, socket_id, accepted_socket_id),
+            ref other => panic!("unexpected request {other:?}"),
+        };
+        assert_eq!(listener_id, 1);
+        assert!(sb.snapshot().is_err());
+        assert!(sb.fork().is_err());
+        assert!(matches!(
+            Sandbox::restore(&crafted_envelope_blob(&sb)),
+            Err(Error::Snapshot(_))
+        ));
+        let local = NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080);
+        let peer = NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 40020);
+        sb.complete_network_request(NetworkCompletion::TcpAccept {
+            request_id: accept_id,
+            result: Ok(AcceptedConnection { local, peer }),
+        })
+        .unwrap();
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 1, "next accept armed");
+        assert!(matches!(pending[0], NetworkRequest::TcpAccept { .. }));
+        assert!(sb.state.kernel.net_sockets().contains_key(&child_id));
+        let (outcome, child_fd, _) = inject_io(
+            &mut sb,
+            Sysno::Accept4,
+            [fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert!(child_fd >= 0);
+        assert!(sb.snapshot().is_err());
+        assert!(sb.fork().is_err());
+
+        // Close listener and accepted child; drain host Close tombstones.
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Close,
+            [fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Close,
+            [child_fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        drain_all_close_requests(&mut sb);
+        assert_eq!(sb.state.kernel.validate_network_state(), Ok(()));
+        let clean = sb.snapshot().unwrap();
+        assert_eq!(Sandbox::restore(&clean).unwrap().snapshot().unwrap(), clean);
+        assert!(sb.fork().is_ok());
+    }
+
+    #[test]
+    fn tcp_listener_network_wait_accept_timeout_and_cleanup() {
+        let policy = NetworkPolicy::new()
+            .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8080)
+            .unwrap();
+        let mut sb = sandbox_with(M2A, "/bin/m2a", policy);
+        let (outcome, fd) = inject(
+            &mut sb,
+            Sysno::Socket,
+            [u64::from(AF_INET), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        let sa = sockaddr_v4_loopback(8080);
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Bind,
+            [fd as u64, DATA, 16, 0, 0, 0],
+            &[(DATA, sa.as_slice())],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        let (outcome, _, _) = inject_io(
+            &mut sb,
+            Sysno::Listen,
+            [fd as u64, 4, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Blocked);
+        let result = sb.run_steps(10);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(result.steps, 0);
+        assert!(sb.snapshot().is_err());
+        assert!(sb.fork().is_err());
+        assert!(matches!(
+            Sandbox::restore(&crafted_envelope_blob(&sb)),
+            Err(Error::Snapshot(_))
+        ));
+        let listen_req = sb.pending_network_requests().remove(0);
+        assert!(matches!(listen_req, NetworkRequest::TcpListen { .. }));
+        sb.complete_network_request(NetworkCompletion::TcpListen {
+            request_id: listen_req.request_id(),
+            result: Ok(()),
+        })
+        .unwrap();
+        sb.state.kernel.poll_wakeups();
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Listen,
+            [fd as u64, 4, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        // Listener SO_RCVTIMEO=1ms drives a deterministic accept deadline.
+        let mut tv = [0u8; 16];
+        tv[8..16].copy_from_slice(&1_000i64.to_le_bytes());
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Setsockopt,
+            [
+                fd as u64,
+                u64::from(SOL_SOCKET),
+                u64::from(SO_RCVTIMEO),
+                DATA,
+                16,
+                0,
+            ],
+            &[(DATA, &tv)],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        let (outcome, _, _) = inject_io(
+            &mut sb,
+            Sysno::Accept4,
+            [fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Blocked);
+        let result = sb.run_steps(10);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(result.steps, 0);
+        assert!(sb.snapshot().is_err());
+        assert!(sb.fork().is_err());
+        assert!(sb.state.kernel.next_wake_deadline_ns().is_some());
+        assert!(sb.expire_next_deadline());
+        sb.state.kernel.poll_wakeups();
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Accept4,
+            [fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, -i64::from(Errno::Again as i32));
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 1, "standing accept survives timeout");
+        let accept_id = match pending[0] {
+            NetworkRequest::TcpAccept { request_id, .. } => request_id,
+            ref other => panic!("unexpected request {other:?}"),
+        };
+        let local = NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080);
+        let peer = NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 40021);
+        sb.complete_network_request(NetworkCompletion::TcpAccept {
+            request_id: accept_id,
+            result: Ok(AcceptedConnection { local, peer }),
+        })
+        .unwrap();
+        let (outcome, child_fd, _) = inject_io(
+            &mut sb,
+            Sysno::Accept4,
+            [fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert!(child_fd >= 0);
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Close,
+            [fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        let (outcome, result, _) = inject_io(
+            &mut sb,
+            Sysno::Close,
+            [child_fd as u64, 0, 0, 0, 0, 0],
+            &[],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        drain_all_close_requests(&mut sb);
+        assert_eq!(sb.state.kernel.validate_network_state(), Ok(()));
+        assert!(sb.snapshot().is_ok());
     }
 }
