@@ -237,7 +237,9 @@ impl Kernel {
         };
         match info.kind {
             FileKind::File => {}
-            FileKind::Dir | FileKind::CharDevice => return Err(Errno::Acces),
+            FileKind::Dir | FileKind::CharDevice | FileKind::Socket => {
+                return Err(Errno::Acces);
+            }
             FileKind::Symlink => return Err(Errno::NoEnt),
         }
         self.require_access_info(&info, crate::credentials::MAY_EXEC)?;

@@ -779,6 +779,11 @@ impl FilesystemImage {
                         );
                     }
                 }
+                FileKind::Socket => {
+                    return Err(Error::FilesystemImage(format!(
+                        "socket node cannot be encoded in filesystem image: {child}"
+                    )));
+                }
                 FileKind::CharDevice => {
                     if let Some(group) = chars.get_mut(&ino) {
                         group.paths.push(child);
@@ -1323,5 +1328,18 @@ mod tests {
         write_meta(&mut out, &NodeMeta::file_default());
         assert_eq!(out.len(), META_LEN);
         assert_eq!(out.len(), 4 + 4 + 4 + 3 * (8 + 4));
+    }
+
+    #[test]
+    fn socket_nodes_validate_in_memory_and_fail_wire_export() {
+        let mut image = FilesystemImage::new();
+        let meta = NodeMeta::new(0o755, 0, 0, Timestamp::INITIAL);
+        image
+            .fs
+            .create_socket_at("/runtime.sock", meta, Timestamp::INITIAL, Some(9))
+            .unwrap();
+        assert!(image.validate(&Limits::default()).is_ok());
+        let err = image.encode().unwrap_err();
+        assert!(err.to_string().contains("socket node"), "{err}");
     }
 }

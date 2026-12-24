@@ -48,6 +48,7 @@ const STAT_SIZE: usize = 128;
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
+const S_IFSOCK: u32 = 0o140000;
 const S_IFLNK: u32 = 0o120000;
 const AT_EACCESS: u64 = 0x200;
 const AT_NO_AUTOMOUNT: u64 = 0x800;
@@ -243,7 +244,21 @@ impl Kernel {
             | Sysno::Setpgid
             | Sysno::Getpgid
             | Sysno::Setsid
-            | Sysno::Getsid => Err(Errno::NoSys),
+            | Sysno::Getsid
+            | Sysno::Socket
+            | Sysno::Socketpair
+            | Sysno::Bind
+            | Sysno::Listen
+            | Sysno::Accept
+            | Sysno::Connect
+            | Sysno::Getsockname
+            | Sysno::Getpeername
+            | Sysno::Sendto
+            | Sysno::Recvfrom
+            | Sysno::Setsockopt
+            | Sysno::Getsockopt
+            | Sysno::Shutdown
+            | Sysno::Accept4 => Err(Errno::NoSys),
         }
     }
 
@@ -901,7 +916,7 @@ impl Kernel {
                     return Ok(u64::from(fd));
                 }
                 FileKind::Symlink => return Err(Errno::Loop),
-                FileKind::CharDevice => return Err(Errno::Inval),
+                FileKind::CharDevice | FileKind::Socket => return Err(Errno::Inval),
             }
         }
 
@@ -2231,6 +2246,7 @@ impl Kernel {
                 FileKind::File => 8,
                 FileKind::Symlink => 10,
                 FileKind::CharDevice => 2,
+                FileKind::Socket => 12,
             };
             entry[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
             out.extend_from_slice(&entry);
@@ -3654,6 +3670,7 @@ fn encode_stat(info: &NodeInfo) -> [u8; STAT_SIZE] {
         FileKind::File => S_IFREG,
         FileKind::Symlink => S_IFLNK,
         FileKind::CharDevice => S_IFCHR,
+        FileKind::Socket => S_IFSOCK,
     };
     encode_stat_raw_with_rdev(
         mode_type | (info.mode & MODE_MASK),

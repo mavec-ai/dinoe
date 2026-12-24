@@ -297,6 +297,9 @@ pub enum Node {
     Symlink(String),
     /// Character device node identity.
     CharDevice(DeviceId),
+    /// AF_UNIX socket node; `Some(socket_id)` while bound to a live socket,
+    /// `None` for a stale pathname node left after the socket closed.
+    Socket(Option<u64>),
 }
 
 /// One inode: metadata, payload and hard-link count.
@@ -322,6 +325,8 @@ pub enum FileKind {
     Symlink,
     /// Character device node.
     CharDevice,
+    /// AF_UNIX socket node.
+    Socket,
 }
 
 /// Filesystem errors mapped to Linux errno by the syscall layer.
@@ -1049,6 +1054,7 @@ impl MemFs {
             Node::Dir(_) => (0, None),
             Node::Symlink(target) => (target.len() as u64, None),
             Node::CharDevice(device) => (0, Some(*device)),
+            Node::Socket(_) => (0, None),
         };
         Some(NodeInfo {
             kind: node_kind(&inode.node),
@@ -1194,6 +1200,66 @@ impl MemFs {
         }
         let id = self.insert_inode(meta, Node::Symlink(target.to_string()), 1)?;
         self.insert_dir_entry(parent, leaf.to_string(), id, now)
+    }
+
+    /// Create a new AF_UNIX socket node with explicit metadata and initial
+    /// owning kernel socket id.
+    pub fn create_socket_at(
+        &mut self,
+        path: &str,
+        meta: NodeMeta,
+        now: Timestamp,
+        owner: Option<u64>,
+    ) -> Result<InodeId, FsError> {
+        validate_meta(&meta)?;
+        let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
+        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
+        let parent = self.resolve_dir_direct(parents)?;
+        if self.dir_child(parent, leaf)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let id = self.insert_inode(meta, Node::Socket(owner), 1)?;
+        self.insert_dir_entry(parent, leaf.to_string(), id, now)?;
+        Ok(id)
+    }
+
+    /// Owning socket id for an inode if it is a socket node. Returns `None`
+    /// when the inode is missing or not a socket, `Some(None)` for a stale node.
+    #[must_use]
+    pub fn socket_owner_by_inode(&self, id: InodeId) -> Option<Option<u64>> {
+        match &self.inodes.get(&id)?.node {
+            Node::Socket(owner) => Some(*owner),
+            _ => None,
+        }
+    }
+
+    /// Owning socket id for a canonical pathname socket node.
+    #[must_use]
+    pub fn socket_owner(&self, path: &str) -> Option<Option<u64>> {
+        let id = self.resolve_ino_direct(path)?;
+        self.socket_owner_by_inode(id)
+    }
+
+    /// Set or clear a socket node's owning kernel socket id. Returns true when
+    /// a live socket inode changed owner. Updates ctime.
+    pub fn set_socket_owner_by_inode(
+        &mut self,
+        id: InodeId,
+        owner: Option<u64>,
+        now: Timestamp,
+    ) -> bool {
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return false;
+        };
+        let Node::Socket(current) = &mut inode.node else {
+            return false;
+        };
+        if *current == owner {
+            return false;
+        }
+        *current = owner;
+        inode.meta.ctime = now;
+        true
     }
 
     /// Rename `old` to `new` (both canonical absolute paths) with the default
@@ -1344,7 +1410,7 @@ impl MemFs {
         match &inode.node {
             Node::Dir(children) if children.is_empty() => {}
             Node::Dir(_) => return Err(FsError::NotEmpty),
-            Node::File(_) | Node::Symlink(_) | Node::CharDevice(_) => {
+            Node::File(_) | Node::Symlink(_) | Node::CharDevice(_) | Node::Socket(_) => {
                 return Err(FsError::NotDir);
             }
         }
@@ -1426,7 +1492,7 @@ impl MemFs {
                 Ok(())
             }
             Node::Dir(_) => Err(FsError::IsDir),
-            Node::CharDevice(_) => Err(FsError::NotFile),
+            Node::CharDevice(_) | Node::Socket(_) => Err(FsError::NotFile),
             Node::Symlink(_) => Err(FsError::NotSymlink),
         }
     }
@@ -1567,7 +1633,7 @@ impl MemFs {
             match &inode.node {
                 Node::File(data) => total = total.saturating_add(data.len() as u64),
                 Node::Dir(children) => stack.extend(children.values().copied()),
-                Node::Symlink(_) | Node::CharDevice(_) => {}
+                Node::Symlink(_) | Node::CharDevice(_) | Node::Socket(_) => {}
             }
         }
         total
@@ -1589,7 +1655,7 @@ impl MemFs {
             match &inode.node {
                 Node::File(data) => max = max.max(data.len() as u64),
                 Node::Dir(children) => stack.extend(children.values().copied()),
-                Node::Symlink(_) | Node::CharDevice(_) => {}
+                Node::Symlink(_) | Node::CharDevice(_) | Node::Socket(_) => {}
             }
         }
         max
@@ -1634,7 +1700,7 @@ impl MemFs {
         let Node::File(file) = &mut inode.node else {
             return Err(match &inode.node {
                 Node::Dir(_) => FsError::IsDir,
-                Node::CharDevice(_) => FsError::NotFile,
+                Node::CharDevice(_) | Node::Socket(_) => FsError::NotFile,
                 _ => FsError::NotSymlink,
             });
         };
@@ -1691,7 +1757,7 @@ impl MemFs {
         let Node::File(file) = &mut inode.node else {
             return Err(match &inode.node {
                 Node::Dir(_) => FsError::IsDir,
-                Node::CharDevice(_) => FsError::NotFile,
+                Node::CharDevice(_) | Node::Socket(_) => FsError::NotFile,
                 _ => FsError::NotSymlink,
             });
         };
@@ -1797,6 +1863,9 @@ impl MemFs {
                     return Err(format!("inode {id} has an invalid character device id"));
                 }
             }
+            if let Node::Socket(Some(0)) = &inode.node {
+                return Err(format!("inode {id} has socket owner id zero"));
+            }
         }
         let mut visited_dirs = BTreeSet::new();
         let mut linked: BTreeMap<InodeId, u32> = BTreeMap::new();
@@ -1844,7 +1913,7 @@ impl MemFs {
                             .ok_or_else(|| "directory link count overflow".to_string())?;
                         stack.push((child_id, child_path));
                     }
-                    Node::File(_) | Node::Symlink(_) | Node::CharDevice(_) => {
+                    Node::File(_) | Node::Symlink(_) | Node::CharDevice(_) | Node::Socket(_) => {
                         let count = linked.entry(child_id).or_insert(0);
                         *count = count
                             .checked_add(1)
@@ -2148,6 +2217,7 @@ impl PartialEq for MemFs {
                 (Node::File(a_data), Node::File(b_data)) => a_data == b_data,
                 (Node::Symlink(a_target), Node::Symlink(b_target)) => a_target == b_target,
                 (Node::CharDevice(a_device), Node::CharDevice(b_device)) => a_device == b_device,
+                (Node::Socket(a_owner), Node::Socket(b_owner)) => a_owner == b_owner,
                 (Node::Dir(a_children), Node::Dir(b_children)) => {
                     if a_children.len() != b_children.len() {
                         return false;
@@ -2181,6 +2251,7 @@ fn node_kind(node: &Node) -> FileKind {
         Node::Dir(_) => FileKind::Dir,
         Node::Symlink(_) => FileKind::Symlink,
         Node::CharDevice(_) => FileKind::CharDevice,
+        Node::Socket(_) => FileKind::Socket,
     }
 }
 
@@ -2299,6 +2370,29 @@ mod tests {
         assert!(fs.validate().unwrap_err().contains("root inode"));
         fs.root = ROOT_INODE;
         assert_eq!(fs.validate(), Ok(()));
+    }
+
+    #[test]
+    fn socket_nodes_carry_owner_metadata_and_follow_links() {
+        let mut fs = MemFs::with_default_devices();
+        let meta = NodeMeta::new(0o750, 123, 456, Timestamp::INITIAL);
+        let id = fs.create_socket_at("/run.sock", meta, Timestamp::INITIAL, Some(7)).unwrap();
+        assert_eq!(fs.node_info("/run.sock").unwrap().kind, FileKind::Socket);
+        assert_eq!(fs.node_info("/run.sock").unwrap().mode, 0o750);
+        assert_eq!(fs.node_info("/run.sock").unwrap().size, 0);
+        assert_eq!(fs.socket_owner("/run.sock"), Some(Some(7)));
+        assert_eq!(fs.socket_owner_by_inode(id), Some(Some(7)));
+        assert_eq!(fs.kind("/run.sock"), Some(FileKind::Socket));
+        assert!(fs.create_socket_at("/run.sock", meta, Timestamp::INITIAL, Some(8)).is_err());
+        fs.add_hard_link("/run.sock", "/run-link.sock").unwrap();
+        fs.rename("/run-link.sock", "/renamed.sock", false).unwrap();
+        assert_eq!(fs.socket_owner("/renamed.sock"), Some(Some(7)));
+        assert!(fs.set_socket_owner_by_inode(id, None, Timestamp::INITIAL));
+        assert_eq!(fs.socket_owner("/run.sock"), Some(None));
+        assert_eq!(fs.socket_owner("/renamed.sock"), Some(None));
+        assert!(!fs.set_socket_owner_by_inode(2, Some(1), Timestamp::INITIAL));
+        assert_eq!(fs.validate(), Ok(()));
+        assert_eq!(crate::Limits::default().max_sockets, 64);
     }
 
     #[test]

@@ -106,6 +106,8 @@ pub struct Limits {
     pub max_epolls: usize,
     /// Maximum number of live timerfd objects.
     pub max_timerfds: usize,
+    /// Maximum number of live AF_UNIX socket objects.
+    pub max_sockets: usize,
     /// Maximum number of POSIX timers per process.
     pub max_posix_timers: usize,
 }
@@ -124,6 +126,7 @@ impl Default for Limits {
             max_eventfds: 64,
             max_epolls: 64,
             max_timerfds: 64,
+            max_sockets: 64,
             max_posix_timers: 64,
         }
     }

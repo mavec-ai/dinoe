@@ -726,7 +726,9 @@ fn whiteout_parents_are_directories(
                     "{what} {target}: parent {prefix} is a symlink (not a directory, not followed)"
                 )));
             }
-            Some(FileKind::File) | Some(FileKind::CharDevice) => return Ok(false),
+            Some(FileKind::File) | Some(FileKind::CharDevice) | Some(FileKind::Socket) => {
+                return Ok(false);
+            }
             None => return Ok(false),
         }
     }
@@ -756,7 +758,7 @@ fn apply_parsed_layer(
                     continue;
                 }
                 match image.entry_kind(path) {
-                    None | Some(FileKind::File) | Some(FileKind::CharDevice) => {}
+                    None | Some(FileKind::File) | Some(FileKind::CharDevice) | Some(FileKind::Socket) => {}
                     Some(FileKind::Symlink) => {
                         return Err(OciError::Layer(format!(
                             "opaque whiteout {path}: path is a symlink (not a directory)"
