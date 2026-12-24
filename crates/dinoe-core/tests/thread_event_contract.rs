@@ -84,8 +84,8 @@ fn snapshot_restore_and_fork_preserve_multi_thread_progress() {
             "snapshot canonical at {checkpoint}"
         );
 
-        let mut left = base.fork();
-        let mut right = restored.fork();
+        let mut left = base.fork().unwrap();
+        let mut right = restored.fork().unwrap();
         let mut original = base;
         let a = left.run();
         let b = right.run();
@@ -197,8 +197,8 @@ fn woken_ppoll_timeout_completes_before_pending_signal_delivery() {
         let blob = base.snapshot().unwrap();
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
-        let mut left = base.fork();
-        let mut right = restored.fork();
+        let mut left = base.fork().unwrap();
+        let mut right = restored.fork().unwrap();
         let mut original = base;
         for (label, sandbox) in [
             ("left", &mut left),

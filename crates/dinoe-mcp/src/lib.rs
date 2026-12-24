@@ -686,6 +686,7 @@ fn run_result_to_value(sandbox: &str, result: &RunResult) -> Value {
         RunStatus::Exited(code) => ("exited", Some(*code), Value::Null),
         RunStatus::StepLimit => ("step_limit", None, Value::Null),
         RunStatus::Deadlock => ("deadlock", None, Value::Null),
+        RunStatus::NetworkWait => ("network_wait", None, Value::Null),
         RunStatus::Fault(fault) => (
             "fault",
             None,

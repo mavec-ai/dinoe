@@ -88,7 +88,7 @@ fn timer_fixture_is_deterministic_and_snapshot_version_is_v11() {
     let mut initial = timer_sandbox(&[]);
     let blob = initial.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 11u16.to_le_bytes());
+    assert_eq!(blob[8..10], 12u16.to_le_bytes());
     let restored = Sandbox::restore(&blob).unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
     // v10 snapshots are intentionally rejected.
@@ -135,8 +135,8 @@ fn timer_fixture_snapshot_restore_and_fork_match_at_checkpoints() {
             blob,
             "canonical at {checkpoint}"
         );
-        let mut left = base.fork();
-        let mut right = restored.fork();
+        let mut left = base.fork().unwrap();
+        let mut right = restored.fork().unwrap();
         let mut original = base;
         let mut expected_steps = None;
         for (label, sandbox) in [
@@ -191,8 +191,9 @@ fn timer_cpu_fixture_snapshot_restore_and_fork_mid_loop() {
         let blob = base.snapshot().unwrap();
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
-        let mut fork = base.fork();
-        for (label, sandbox) in [("restored", &mut restored.clone()), ("fork", &mut fork)] {
+        let mut fork = base.fork().unwrap();
+        let mut restored_branch = restored.fork().unwrap();
+        for (label, sandbox) in [("restored", &mut restored_branch), ("fork", &mut fork)] {
             let result = sandbox.run();
             assert_eq!(
                 result.status,

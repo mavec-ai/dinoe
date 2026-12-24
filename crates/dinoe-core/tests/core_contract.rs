@@ -279,12 +279,12 @@ fn fork_branches_are_independent_and_get_their_own_stdin() {
     let first = base.run_steps(5);
     assert_eq!(first.status, RunStatus::StepLimit);
 
-    let mut left = base.fork();
-    let mut right = base.fork();
+    let mut left = base.fork().unwrap();
+    let mut right = base.fork().unwrap();
     left.replace_stdin(b"left\n".to_vec());
     right.replace_stdin(b"right\n".to_vec());
 
-    let mut original = base.fork();
+    let mut original = base.fork().unwrap();
     let a = run_ok(&mut left);
     let b = run_ok(&mut right);
     let c = run_ok(&mut original);

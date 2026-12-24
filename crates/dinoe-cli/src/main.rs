@@ -28,6 +28,8 @@ use serde::Serialize;
 const EXIT_STEP_LIMIT: u8 = 124;
 /// Exit code used when all guest tasks deadlock with no possible wakeup.
 const EXIT_DEADLOCK: u8 = 125;
+/// Exit code used when guests wait on host network I/O without a transport pump.
+const EXIT_NETWORK_WAIT: u8 = 126;
 /// Exit code used for host-side CLI or build errors.
 const EXIT_ERROR: u8 = 1;
 
@@ -792,6 +794,13 @@ fn emit_human(result: &RunResult) -> Result<(), String> {
             )
             .map_err(|err| format!("cannot write stderr: {err}"))?;
         }
+        RunStatus::NetworkWait => {
+            writeln!(
+                stderr,
+                "dinoe: guest is blocked on host-mediated network I/O without an active transport pump"
+            )
+            .map_err(|err| format!("cannot write stderr: {err}"))?;
+        }
         RunStatus::Fault(fault) => {
             let kind = fault_kind_name(fault.kind);
             match fault.address {
@@ -817,6 +826,7 @@ fn emit_json(result: &RunResult) -> Result<(), String> {
         RunStatus::Exited(code) => ("exited", Some(*code), None),
         RunStatus::StepLimit => ("step_limit", None, None),
         RunStatus::Deadlock => ("deadlock", None, None),
+        RunStatus::NetworkWait => ("network_wait", None, None),
         RunStatus::Fault(fault) => (
             "fault",
             None,
@@ -853,6 +863,7 @@ fn exit_code_for(result: &RunResult) -> u8 {
         RunStatus::Exited(code) => (*code & 0xff) as u8,
         RunStatus::StepLimit => EXIT_STEP_LIMIT,
         RunStatus::Deadlock => EXIT_DEADLOCK,
+        RunStatus::NetworkWait => EXIT_NETWORK_WAIT,
         RunStatus::Fault(fault) => (128 + fault.signal).clamp(0, 255) as u8,
     }
 }

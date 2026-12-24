@@ -1025,6 +1025,61 @@ impl Kernel {
         })
     }
 
+    /// True when any blocked thread is waiting on host-mediated network I/O
+    /// (a network block reason, a ppoll whose watches include a network socket,
+    /// or an epoll wait whose interests include a network socket).
+    #[must_use]
+    pub fn has_network_waiter(&self) -> bool {
+        for thread in self.threads.values() {
+            let Some(reason) = &thread.blocked else {
+                continue;
+            };
+            match reason {
+                BlockReason::NetConnect { .. }
+                | BlockReason::NetRead { .. }
+                | BlockReason::NetWrite { .. } => return true,
+                BlockReason::Poll { watches, .. } => {
+                    let Some(process) = self.processes.get(&thread.tgid) else {
+                        continue;
+                    };
+                    for watch in watches {
+                        if watch.fd < 0 {
+                            continue;
+                        }
+                        let Some(entry) = process.fds.get(&(watch.fd as u32)) else {
+                            continue;
+                        };
+                        match entry {
+                            FdEntry::NetSocket { .. } => return true,
+                            FdEntry::Epoll { id }
+                                if self.epolls.get(id).is_some_and(|epoll| {
+                                    epoll.interests.values().any(|interest| {
+                                        matches!(interest.target, FdEntry::NetSocket { .. })
+                                    })
+                                }) =>
+                            {
+                                return true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                BlockReason::EpollWait { epoll, .. }
+                    if self.epolls.get(epoll).is_some_and(|epoll| {
+                        epoll
+                            .interests
+                            .values()
+                            .any(|interest| matches!(interest.target, FdEntry::NetSocket { .. }))
+                    }) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
     /// Validate this kernel's network state for a snapshot. Live connections,
     /// pending requests or host attachments are rejected explicitly.
     ///

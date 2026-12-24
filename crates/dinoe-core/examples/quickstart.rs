@@ -21,8 +21,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let partial = base.run_steps(5);
     assert_eq!(partial.status, RunStatus::StepLimit);
 
-    let mut left = base.fork();
-    let mut right = base.fork();
+    let mut left = base.fork().unwrap();
+    let mut right = base.fork().unwrap();
     left.replace_stdin(b"left\n".to_vec());
     right.replace_stdin(b"right\n".to_vec());
 

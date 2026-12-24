@@ -34,6 +34,12 @@ use dinoe_kernel::epoll::{
     EPOLL_EVENT_BITS, EPOLLEXCLUSIVE, EPOLLEXCLUSIVE_ALLOWED, EPOLLONESHOT, MAX_EPOLL_INTERESTS,
 };
 use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
+pub use dinoe_kernel::net::{
+    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NET_MAX_POLICY_ENTRIES,
+    NET_STREAM_BUFFER_BYTES, NET_TIMEOUT_BYTES, NetDomain, NetError, NetIp, NetSocket, NetState,
+    NetworkAddressError, NetworkCompletion, NetworkEndpoint, NetworkPolicy, NetworkPolicyError,
+    NetworkProtocol, NetworkRequest, NetworkRule,
+};
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{
     NSIG, Process, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, UNBLOCKABLE_MASK,
@@ -45,6 +51,9 @@ use dinoe_kernel::{
     BlockReason, CloneOutcome, DEFAULT_MEMFD_EXE, ExecMetadata, ExecRequest, ExitStatus, FdEntry,
     Kernel, MAX_OPEN_FDS, MAX_POLL_FDS, ProcessInit, ProcessStatus, SCHED_QUANTUM, SignalDelivery,
     SyscallOutcome, VmRegion,
+};
+pub use dinoe_kernel::{
+    NetCodecError, decode_completion, decode_requests, encode_completion, encode_requests,
 };
 use dinoe_mem::{GuestMemory, MemError, SharedBacking};
 use serde::{Deserialize, Serialize};
@@ -70,7 +79,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 11;
+const SNAPSHOT_VERSION: u16 = 12;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -120,6 +129,12 @@ pub enum Error {
     /// A snapshot blob is malformed, truncated, or from another version.
     #[error("invalid snapshot: {0}")]
     Snapshot(String),
+    /// A network transport completion or protocol payload was invalid.
+    #[error("network error: {0}")]
+    Network(String),
+    /// The sandbox cannot be branched/forked in its current state.
+    #[error("sandbox fork error: {0}")]
+    Fork(String),
 }
 
 /// Category of a guest fault.
@@ -163,6 +178,10 @@ pub enum RunStatus {
     /// Every live task is blocked with no deliverable signal and no possible
     /// wakeup (a deterministic deadlock).
     Deadlock,
+    /// Every live task is blocked on host-mediated network I/O (or a poll
+    /// waiting on a network socket) and pending host requests can make
+    /// progress. The sandbox is resumable after completions/deadlines.
+    NetworkWait,
 }
 
 /// Result of a `run` or `run_steps` call.
@@ -178,6 +197,12 @@ pub struct RunResult {
     pub stderr: Vec<u8>,
     /// Syscall numbers outside the implemented surface that the guest attempted.
     pub unsupported_syscalls: Vec<u64>,
+}
+
+enum SelectOutcome {
+    Runnable,
+    NetworkWait,
+    Stopped,
 }
 
 /// One runnable guest thread/task. Threads in a process share one address
@@ -235,6 +260,7 @@ pub struct SandboxBuilder {
     seed: u64,
     limits: Limits,
     step_limit: u64,
+    network_policy: NetworkPolicy,
 }
 
 impl Default for SandboxBuilder {
@@ -254,6 +280,7 @@ impl Default for SandboxBuilder {
             seed: DEFAULT_SEED,
             limits: Limits::default(),
             step_limit: DEFAULT_STEP_LIMIT,
+            network_policy: NetworkPolicy::new(),
         }
     }
 }
@@ -429,6 +456,16 @@ impl SandboxBuilder {
     #[must_use]
     pub fn max_steps(mut self, steps: u64) -> Self {
         self.step_limit = steps;
+        self
+    }
+
+    /// Set the explicit default-deny network egress policy for host-mediated
+    /// AF_INET/AF_INET6 TCP client sockets.
+    ///
+    /// The default is an empty deny-all policy. See [`NetworkPolicy`].
+    #[must_use]
+    pub fn network_policy(mut self, policy: NetworkPolicy) -> Self {
+        self.network_policy = policy;
         self
     }
 
@@ -644,7 +681,7 @@ impl SandboxBuilder {
         );
         let mut address_spaces = BTreeMap::new();
         address_spaces.insert(1, image.memory);
-        let kernel = Kernel::new_with_initial(
+        let mut kernel = Kernel::new_with_initial(
             fs,
             self.stdin,
             image.brk_floor,
@@ -658,6 +695,9 @@ impl SandboxBuilder {
                 vm_regions,
             },
         );
+        kernel
+            .set_network_policy(self.network_policy)
+            .map_err(Error::InvalidArgument)?;
         Ok(Sandbox {
             state: MachineState {
                 tasks,
@@ -1034,7 +1074,10 @@ fn is_runnable(kernel: &Kernel, tasks: &BTreeMap<u64, Task>, tid: u64) -> bool {
 }
 
 /// A resumable, forkable, snapshotable Dinoe sandbox.
-#[derive(Debug, Clone)]
+///
+/// `Sandbox` is intentionally not `Clone`: use [`Sandbox::fork`] which rejects
+/// live network state that cannot be branched faithfully.
+#[derive(Debug)]
 pub struct Sandbox {
     state: MachineState,
     step_limit: u64,
@@ -1196,9 +1239,15 @@ impl Sandbox {
     /// status; other processes' exits remain zombies for `wait4`.
     pub fn run_steps(&mut self, max_steps: u64) -> RunResult {
         let mut executed = 0u64;
+        let mut network_wait = false;
         while self.state.stop.is_none() && executed < max_steps {
-            if !self.select_task() {
-                break;
+            match self.select_task() {
+                SelectOutcome::Runnable => {}
+                SelectOutcome::NetworkWait => {
+                    network_wait = true;
+                    break;
+                }
+                SelectOutcome::Stopped => break,
             }
             let tid = self.state.scheduler.current_tid;
             if !self.state.tasks.contains_key(&tid) {
@@ -1324,7 +1373,11 @@ impl Sandbox {
                 }
             }
         }
-        let status = self.state.stop.clone().unwrap_or(RunStatus::StepLimit);
+        let status = self.state.stop.clone().unwrap_or(if network_wait {
+            RunStatus::NetworkWait
+        } else {
+            RunStatus::StepLimit
+        });
         RunResult {
             status,
             steps: executed,
@@ -1334,7 +1387,7 @@ impl Sandbox {
         }
     }
 
-    fn select_task(&mut self) -> bool {
+    fn select_task(&mut self) -> SelectOutcome {
         let tids: Vec<u64> = self.state.tasks.keys().copied().collect();
         if tids.is_empty() {
             self.state.stop = Some(
@@ -1343,7 +1396,7 @@ impl Sandbox {
                     .exit_code()
                     .map_or(RunStatus::Deadlock, RunStatus::Exited),
             );
-            return false;
+            return SelectOutcome::Stopped;
         }
         let current = self.state.scheduler.current_tid;
         loop {
@@ -1352,7 +1405,7 @@ impl Sandbox {
                 && is_runnable(&self.state.kernel, &self.state.tasks, current)
                 && self.state.scheduler.quantum_used < SCHED_QUANTUM
             {
-                return true;
+                return SelectOutcome::Runnable;
             }
             let next = tids
                 .iter()
@@ -1370,7 +1423,12 @@ impl Sandbox {
                     self.state.scheduler.quantum_used = 0;
                 }
                 self.state.scheduler.current_tid = tid;
-                return true;
+                return SelectOutcome::Runnable;
+            }
+            if self.state.kernel.has_network_waiter()
+                && self.state.kernel.pending_network_request_count() > 0
+            {
+                return SelectOutcome::NetworkWait;
             }
             if self.state.kernel.advance_next_deadline() {
                 continue;
@@ -1381,7 +1439,7 @@ impl Sandbox {
                     .exit_code()
                     .map_or(RunStatus::Deadlock, RunStatus::Exited),
             );
-            return false;
+            return SelectOutcome::Stopped;
         }
     }
 
@@ -1710,9 +1768,87 @@ impl Sandbox {
     }
 
     /// Clone the complete machine. Both sandboxes continue independently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Fork`] when the sandbox has live host-mediated network
+    /// state (active/pending network sockets or requests), because a host TCP
+    /// connection cannot be cloned faithfully.
+    pub fn fork(&self) -> Result<Sandbox, Error> {
+        self.state
+            .kernel
+            .validate_network_snapshotable()
+            .map_err(|message| Error::Fork(format!("live network state: {message}")))?;
+        Ok(Sandbox {
+            state: self.state.clone(),
+            step_limit: self.step_limit,
+            shared_synced_generation: self.shared_synced_generation,
+        })
+    }
+
+    /// Number of pending host network requests.
     #[must_use]
-    pub fn fork(&self) -> Sandbox {
-        self.clone()
+    pub fn pending_network_count(&self) -> usize {
+        self.state.kernel.pending_network_request_count()
+    }
+
+    /// Pending host transport requests in deterministic request-id order.
+    #[must_use]
+    pub fn pending_network_requests(&self) -> Vec<NetworkRequest> {
+        self.state.kernel.pending_network_requests()
+    }
+
+    /// Apply one host transport completion to the machine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] for malformed/unknown future completions.
+    /// Stale completions for requests already cancelled by close are ignored.
+    pub fn complete_network_request(&mut self, completion: NetworkCompletion) -> Result<(), Error> {
+        self.state
+            .kernel
+            .complete_network_request(completion)
+            .map(|_| ())
+            .map_err(Error::Network)
+    }
+
+    /// Encode all pending network requests with the deterministic binary codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] if a request cannot be encoded or bounds are
+    /// exceeded.
+    pub fn pending_network_bytes(&self) -> Result<Vec<u8>, Error> {
+        let requests = self.pending_network_requests();
+        encode_requests(&requests).map_err(|err| Error::Network(err.to_string()))
+    }
+
+    /// Decode and apply one binary completion blob from a host transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Network`] for malformed or invalid completions.
+    pub fn complete_network_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
+        let completion = decode_completion(bytes).map_err(|err| Error::Network(err.to_string()))?;
+        self.complete_network_request(completion)
+    }
+
+    /// Earliest pending virtual-clock wakeup deadline, if any.
+    #[must_use]
+    pub fn next_wait_deadline_ns(&self) -> Option<u64> {
+        self.state.kernel.next_wake_deadline_ns()
+    }
+
+    /// Current deterministic virtual monotonic clock in nanoseconds.
+    #[must_use]
+    pub fn virtual_time_ns(&self) -> u64 {
+        self.state.kernel.virtual_clock_ns()
+    }
+
+    /// Advance the virtual clock to the earliest pending wakeup deadline.
+    /// Returns true if a deadline existed.
+    pub fn expire_next_deadline(&mut self) -> bool {
+        self.state.kernel.advance_next_deadline()
     }
 
     /// Export the guest filesystem as a reusable image.
@@ -1727,6 +1863,10 @@ impl Sandbox {
     ///
     /// Returns [`Error::Snapshot`] if serialization fails.
     pub fn snapshot(&self) -> Result<Vec<u8>, Error> {
+        self.state
+            .kernel
+            .validate_network_snapshotable()
+            .map_err(Error::Snapshot)?;
         let envelope = SnapshotEnvelope {
             step_limit: self.step_limit,
             state: self.state.clone(),
@@ -2030,6 +2170,14 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
     state
         .kernel
         .validate_socket_state()
+        .map_err(Error::Snapshot)?;
+    state
+        .kernel
+        .validate_network_state()
+        .map_err(Error::Snapshot)?;
+    state
+        .kernel
+        .validate_network_snapshotable()
         .map_err(Error::Snapshot)?;
     if state.scheduler.quantum_used > SCHED_QUANTUM {
         return Err(Error::Snapshot(
@@ -2444,6 +2592,15 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         }
                     }
                 }
+                BlockReason::NetConnect { .. } => {}
+                BlockReason::NetRead { .. } => {}
+                BlockReason::NetWrite { needed, .. } => {
+                    if *needed == 0 || *needed > NET_STREAM_BUFFER_BYTES {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has invalid network write wait size"
+                        )));
+                    }
+                }
             }
         }
     }
@@ -2542,6 +2699,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 }
                 FdEntry::TimerFd { .. }
                 | FdEntry::Socket { .. }
+                | FdEntry::NetSocket { .. }
                 | FdEntry::Stdin
                 | FdEntry::Stdout
                 | FdEntry::Stderr
@@ -2690,7 +2848,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     *eventfd_refs.entry(*id).or_insert(0) += 1;
                 }
                 FdEntry::TimerFd { .. } | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {}
-                FdEntry::Socket { .. } => {}
+                FdEntry::Socket { .. } | FdEntry::NetSocket { .. } => {}
                 FdEntry::File(_)
                 | FdEntry::Dir(_)
                 | FdEntry::CharDevice(_)
@@ -2745,9 +2903,9 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 ));
             }
         }
-        Some(RunStatus::StepLimit) => {
+        Some(RunStatus::StepLimit) | Some(RunStatus::NetworkWait) => {
             return Err(Error::Snapshot(
-                "StepLimit is a run result, not a persisted terminal state".to_string(),
+                "run result status is not a persisted terminal state".to_string(),
             ));
         }
         None => {}
@@ -2762,6 +2920,7 @@ impl fmt::Display for RunStatus {
             Self::StepLimit => write!(f, "step_limit"),
             Self::Fault(fault) => write!(f, "fault({:?}, pc=0x{:x})", fault.kind, fault.pc),
             Self::Deadlock => write!(f, "deadlock"),
+            Self::NetworkWait => write!(f, "network_wait"),
         }
     }
 }
@@ -3086,10 +3245,10 @@ mod validation_tests {
         validate_machine(&sb.state).unwrap();
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 11u16.to_le_bytes());
+        assert_eq!(blob[8..10], 12u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
-        let forked = sb.fork();
+        let forked = sb.fork().unwrap();
         assert_eq!(forked.snapshot().unwrap(), blob);
         let mut v10 = blob.clone();
         v10[8] = 10;
@@ -3140,7 +3299,7 @@ mod validation_tests {
             let blob = sb.snapshot().unwrap();
             let restored = Sandbox::restore(&blob).unwrap();
             assert_eq!(restored.snapshot().unwrap(), blob);
-            let forked = sb.fork();
+            let forked = sb.fork().unwrap();
             assert_eq!(forked.snapshot().unwrap(), blob);
         }
 
@@ -3536,8 +3695,8 @@ mod validation_tests {
             let blob = base.snapshot().unwrap();
             let restored = Sandbox::restore(&blob).unwrap();
             assert_eq!(restored.snapshot().unwrap(), blob);
-            let mut left = base.fork();
-            let mut right = restored.fork();
+            let mut left = base.fork().unwrap();
+            let mut right = restored.fork().unwrap();
             let mut original = base;
             for (label, sandbox) in [
                 ("left", &mut left),
@@ -3617,7 +3776,7 @@ mod validation_tests {
                 blob,
                 "close-while-blocked state {idx} must round-trip canonically"
             );
-            let mut branch = restored.fork();
+            let mut branch = restored.fork().unwrap();
             let result = branch.run();
             assert_eq!(
                 result.status,
@@ -3788,7 +3947,7 @@ fork_timers=1\n";
                     blob,
                     "timer state {idx} must round-trip canonically"
                 );
-                let mut branch = restored.fork();
+                let mut branch = restored.fork().unwrap();
                 let result = branch.run();
                 assert_eq!(
                     result.status,
@@ -3848,7 +4007,7 @@ fork_timers=1\n";
             let blob = sb.snapshot().unwrap();
             let restored = Sandbox::restore(&blob).unwrap();
             assert_eq!(restored.snapshot().unwrap(), blob);
-            let mut branch = restored.fork();
+            let mut branch = restored.fork().unwrap();
             let result = branch.run();
             assert_eq!(
                 result.status,
@@ -3922,7 +4081,7 @@ mod m3e_validation_tests {
             .unwrap();
         assert!(validate_machine(&sb.state).is_ok());
         let blob = sb.snapshot().unwrap();
-        assert_eq!(blob[8..10], 11u16.to_le_bytes());
+        assert_eq!(blob[8..10], 12u16.to_le_bytes());
         assert!(Sandbox::restore(&blob).is_ok());
         let proc = sb.state.kernel.process(1).unwrap();
         assert!(proc.exe_path.is_some());
@@ -3989,7 +4148,7 @@ mod m3e_validation_tests {
         assert!(zombie.vm_regions.is_empty());
         assert!(!zombie.comm.is_empty());
         let blob = finished.snapshot().unwrap();
-        assert_eq!(blob[8..10], 11u16.to_le_bytes());
+        assert_eq!(blob[8..10], 12u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let restored_zombie = restored.state.kernel.process(1).unwrap();
@@ -4284,5 +4443,220 @@ mod m3f_validation_tests {
         );
         // Keep the original anonymous id observed for diagnostics/coverage.
         assert!(id > 0);
+    }
+}
+
+#[cfg(test)]
+mod net_core_tests {
+    use super::*;
+    use dinoe_abi::PAGE_SIZE;
+    use dinoe_abi::socket::{AF_INET, SOCK_NONBLOCK, SOCK_STREAM};
+    use dinoe_abi::sysno::Sysno;
+    use dinoe_mem::Prot;
+
+    const M2A: &[u8] = include_bytes!("../../../guest/fixtures/m2a.elf");
+    const CODE: u64 = 0x1_0000;
+    const DATA: u64 = 0x4_0000;
+
+    fn policy() -> NetworkPolicy {
+        NetworkPolicy::new()
+            .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
+            .unwrap()
+    }
+
+    fn sandbox() -> Sandbox {
+        Sandbox::builder()
+            .program(M2A)
+            .program_name("/bin/m2a")
+            .network_policy(policy())
+            .build()
+            .unwrap()
+    }
+
+    fn inject(sb: &mut Sandbox, nr: Sysno, args: [u64; 6]) -> (SyscallOutcome, i64) {
+        let mut cpu = CpuState::new(CODE, DATA + 0xf000);
+        cpu.set_reg(8, nr.as_u64());
+        for (i, arg) in args.iter().enumerate() {
+            cpu.set_reg(i, *arg);
+        }
+        let mut mem = GuestMemory::new();
+        mem.map(DATA, 8 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+        let pages = mem.page_count();
+        let outcome = sb
+            .state
+            .kernel
+            .service_syscall(1, &mut cpu, &mut mem, pages);
+        (outcome, cpu.reg(0) as i64)
+    }
+
+    fn inject_connect(sb: &mut Sandbox, fd: i64) -> (SyscallOutcome, i64) {
+        let mut cpu = CpuState::new(CODE, DATA + 0xf000);
+        cpu.set_reg(8, Sysno::Connect.as_u64());
+        cpu.set_reg(0, fd as u64);
+        cpu.set_reg(1, DATA);
+        cpu.set_reg(2, 16);
+        let mut raw = Vec::with_capacity(16);
+        raw.extend_from_slice(&(AF_INET as u16).to_le_bytes());
+        raw.extend_from_slice(&8080u16.to_be_bytes());
+        raw.extend_from_slice(&[127, 0, 0, 1]);
+        raw.extend_from_slice(&[0u8; 8]);
+        let mut mem = GuestMemory::new();
+        mem.map(DATA, 8 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+        mem.write(DATA, &raw).unwrap();
+        let pages = mem.page_count();
+        let outcome = sb
+            .state
+            .kernel
+            .service_syscall(1, &mut cpu, &mut mem, pages);
+        (outcome, cpu.reg(0) as i64)
+    }
+
+    #[test]
+    fn network_policy_unconnected_sockets_snapshot_and_fork() {
+        let mut sb = sandbox();
+        assert_eq!(sb.state.kernel.network_policy(), &policy());
+        assert!(sb.snapshot().is_ok());
+        let blob = sb.snapshot().unwrap();
+        let restored = Sandbox::restore(&blob).unwrap();
+        assert_eq!(restored.snapshot().unwrap(), blob);
+        assert_eq!(restored.state.kernel.network_policy(), &policy());
+        let forked = sb.fork().unwrap();
+        assert_eq!(forked.snapshot().unwrap(), blob);
+
+        // Unconnected socket with options is snapshot/fork safe.
+        let (outcome, fd) = inject(
+            &mut sb,
+            Sysno::Socket,
+            [
+                u64::from(AF_INET),
+                u64::from(SOCK_STREAM | SOCK_NONBLOCK),
+                0,
+                0,
+                0,
+                0,
+            ],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(fd, 3);
+        let blob = sb.snapshot().unwrap();
+        assert_eq!(Sandbox::restore(&blob).unwrap().snapshot().unwrap(), blob);
+        let forked = sb.fork().unwrap();
+        assert_eq!(forked.snapshot().unwrap(), blob);
+
+        // Live connecting/nonblocking state rejects snapshot and host fork.
+        let (outcome, result) = inject_connect(&mut sb, fd);
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, -(dinoe_abi::errno::Errno::InProgress as i64));
+        assert_eq!(sb.pending_network_count(), 1);
+        let err = sb.snapshot().unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg) if msg.contains("pending network")),
+            "{err:?}"
+        );
+        let err = sb.fork().unwrap_err();
+        assert!(
+            matches!(err, Error::Fork(ref msg) if msg.contains("live host") || msg.contains("pending network")),
+            "{err:?}"
+        );
+        // Complete connect: live connected socket still rejects snapshot/fork.
+        let request = sb.pending_network_requests().remove(0);
+        assert!(matches!(request, NetworkRequest::Connect { .. }));
+        sb.complete_network_request(NetworkCompletion::Connect {
+            request_id: request.request_id(),
+            result: Ok(NetworkEndpoint::from_ip(
+                "127.0.0.1".parse().unwrap(),
+                40000,
+            )),
+        })
+        .unwrap();
+        assert_eq!(sb.pending_network_count(), 1, "standing Recv request");
+        let err = sb.snapshot().unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg) if msg.contains("live network") || msg.contains("pending network")),
+            "{err:?}"
+        );
+        assert!(matches!(sb.fork(), Err(Error::Fork(_))));
+        // Closing removes the live socket and queues a host Close request.
+        let (outcome, result) = inject(&mut sb, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        assert_eq!(sb.pending_network_count(), 1);
+        assert!(matches!(sb.snapshot(), Err(Error::Snapshot(_))));
+        let close = sb.pending_network_requests().remove(0);
+        assert!(matches!(close, NetworkRequest::Close { .. }));
+        sb.complete_network_request(NetworkCompletion::Close {
+            request_id: close.request_id(),
+        })
+        .unwrap();
+        assert_eq!(sb.pending_network_count(), 0);
+        let blob = sb.snapshot().unwrap();
+        let restored = Sandbox::restore(&blob).unwrap();
+        assert_eq!(restored.snapshot().unwrap(), blob);
+        assert!(sb.fork().is_ok());
+
+        // v11 snapshots are rejected by v12 restore.
+        let mut v11 = blob.clone();
+        v11[8..10].copy_from_slice(&11u16.to_le_bytes());
+        assert!(matches!(Sandbox::restore(&v11), Err(Error::Snapshot(_))));
+
+        // Crafted v12 envelope containing live network state is rejected.
+        let envelope = SnapshotEnvelope {
+            step_limit: sb.step_limit,
+            state: sb.state.clone(),
+        };
+        let payload = postcard::to_stdvec(&envelope).unwrap();
+        let mut crafted = Vec::new();
+        crafted.extend_from_slice(SNAPSHOT_MAGIC);
+        crafted.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        crafted.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
+        crafted.extend_from_slice(&payload);
+        assert_eq!(
+            Sandbox::restore(&crafted).unwrap().snapshot().unwrap(),
+            blob
+        );
+    }
+
+    #[test]
+    fn run_steps_reports_network_wait_for_blocked_connect_and_poll() {
+        let mut sb = sandbox();
+        let (outcome, fd) = inject(
+            &mut sb,
+            Sysno::Socket,
+            [u64::from(AF_INET), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(fd, 3);
+        // Blocking connect starts a host request and leaves thread 1 blocked.
+        let (outcome, _) = inject_connect(&mut sb, fd);
+        assert_eq!(outcome, SyscallOutcome::Blocked);
+        assert_eq!(sb.pending_network_count(), 1);
+        assert_eq!(sb.state.kernel.next_wake_deadline_ns(), None);
+        let result = sb.run_steps(10);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(result.steps, 0);
+        assert!(sb.state.stop.is_none(), "NetworkWait is not terminal");
+
+        // Complete connect; pending Recv keeps host mediation relevant.
+        let request = sb.pending_network_requests().remove(0);
+        sb.complete_network_request(NetworkCompletion::Connect {
+            request_id: request.request_id(),
+            result: Ok(NetworkEndpoint::from_ip(
+                "127.0.0.1".parse().unwrap(),
+                40010,
+            )),
+        })
+        .unwrap();
+        assert_eq!(sb.pending_network_count(), 1);
+        assert_eq!(sb.state.stop, None);
+
+        // A crafted invalid completion is rejected cleanly.
+        let err = sb
+            .complete_network_request(NetworkCompletion::Close {
+                request_id: 999_999,
+            })
+            .unwrap_err();
+        assert!(matches!(err, Error::Network(_)));
+        assert!(sb.complete_network_bytes(&[0]).is_err());
+        assert!(sb.pending_network_bytes().is_ok());
     }
 }

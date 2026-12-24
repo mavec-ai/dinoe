@@ -85,8 +85,8 @@ fn snapshot_restore_and_fork_preserve_multi_process_progress() {
             "snapshot is canonical at {checkpoint}"
         );
 
-        let mut left = base.fork();
-        let mut right = restored.fork();
+        let mut left = base.fork().unwrap();
+        let mut right = restored.fork().unwrap();
         let mut original = base;
         let a = left.run();
         let b = right.run();

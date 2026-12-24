@@ -65,7 +65,7 @@ fn socket_fixture_snapshot_restore_and_fork_continue_identically() {
     assert!(prefix.stdout.is_empty(), "snapshot taken mid-fixture");
     let blob = split.snapshot().unwrap();
     let restored = Sandbox::restore(&blob).unwrap();
-    let forked = restored.fork();
+    let forked = restored.fork().unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
     assert_eq!(forked.snapshot().unwrap(), blob);
 

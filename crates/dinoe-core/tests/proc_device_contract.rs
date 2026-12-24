@@ -243,7 +243,7 @@ fn staged_procdev_snapshot_split_restores_live_metadata_and_fds() {
     assert!(!text(&first.stdout).contains("stage=end\n"));
     let blob = split.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 11u16.to_le_bytes());
+    assert_eq!(blob[8..10], 12u16.to_le_bytes());
     let mut restored = Sandbox::restore(&blob).unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
     let second = restored.run();

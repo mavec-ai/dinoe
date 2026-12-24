@@ -45,6 +45,7 @@ const STATUS_EXITED: i32 = 0;
 const STATUS_STEP_LIMIT: i32 = 1;
 const STATUS_FAULT: i32 = 2;
 const STATUS_DEADLOCK: i32 = 3;
+const STATUS_NETWORK_WAIT: i32 = 4;
 
 #[derive(Default)]
 struct BuildSpec {
@@ -851,6 +852,7 @@ pub extern "C" fn dinoe_sandbox_run(handle: u32) -> i32 {
             RunStatus::StepLimit => STATUS_STEP_LIMIT,
             RunStatus::Fault(_) => STATUS_FAULT,
             RunStatus::Deadlock => STATUS_DEADLOCK,
+            RunStatus::NetworkWait => STATUS_NETWORK_WAIT,
         }
     })
 }
@@ -859,18 +861,27 @@ pub extern "C" fn dinoe_sandbox_run(handle: u32) -> i32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_sandbox_fork(handle: u32) -> u32 {
     with_state(|state| {
-        let Some(slot) = state.get(handle) else {
+        let Some(slot) = state.get_mut(handle) else {
             return 0;
         };
         let Phase::Built(sandbox) = &slot.phase else {
             return 0;
         };
-        let child = Slot {
-            phase: Phase::Built(Box::new(sandbox.fork())),
-            error: None,
-            last_steps: 0,
-        };
-        state.insert(child)
+        match sandbox.fork() {
+            Ok(sandbox) => {
+                slot.error = None;
+                let child = Slot {
+                    phase: Phase::Built(Box::new(sandbox)),
+                    error: None,
+                    last_steps: 0,
+                };
+                state.insert(child)
+            }
+            Err(err) => {
+                slot.error = Some(err.to_string());
+                0
+            }
+        }
     })
 }
 
