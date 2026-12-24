@@ -44,11 +44,11 @@
   - `socket` module constants: `AF_UNIX`, `SOCK_STREAM`, `SOCK_DGRAM`, `SOCK_SEQPACKET`, `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, `SOL_SOCKET`, `SO_*` (2,3,4,7,8,16,17,30,38,39), `SHUT_*`, `MSG_*` (PEEK/TRUNC/DONTWAIT/NOSIGNAL/OOB/WAITALL), `UNIX_SOCKADDR_MAX=110`, `SUN_PATH_MAX=108`, `SOCKET_PACKET_MAX_BYTES=32*1024`, etc.
 
 **Steps:**
-- [ ] **Step 1: Write failing ABI tests** adding the 14 syscall number/name cases, count **128**, errno value/name/from_return_value cases, and socket constants described above.
-- [ ] **Step 2: Run `cargo test -p dinoe-abi`** verify failures (missing enum variants/constants/count 114).
-- [ ] **Step 3: Implement** errno variants, sysno variants/match arms/names, `socket.rs`, lib module export; keep existing names/values unchanged.
-- [ ] **Step 4: Run `cargo test -p dinoe-abi` and `cargo clippy -p dinoe-abi --all-targets -- -D warnings`**; expect pass/clean.
-- [ ] **Step 5: Commit** `M3h1: add AF_UNIX ABI constants and syscall numbers`.
+- [x] **Step 1: Write failing ABI tests** adding the 14 syscall number/name cases, count **128**, errno value/name/from_return_value cases, and socket constants described above.
+- [x] **Step 2: Run `cargo test -p dinoe-abi`** verify failures (missing enum variants/constants/count 114).
+- [x] **Step 3: Implement** errno variants, sysno variants/match arms/names, `socket.rs`, lib module export; keep existing names/values unchanged.
+- [x] **Step 4: Run `cargo test -p dinoe-abi` and `cargo clippy -p dinoe-abi --all-targets -- -D warnings`**; expect pass/clean.
+- [x] **Step 5: Commit** `M3h1: add AF_UNIX ABI constants and syscall numbers`.
 
 ### Task 2: VFS socket node and limits
 
@@ -68,11 +68,11 @@
   - FileKind::Socket maps stat `S_IFSOCK=0o140000`, d_type DT_SOCK=12, getdents; fd image export rejects socket nodes.
 
 **Steps:**
-- [ ] **Step 1: Write failing tests** for `create_socket_at` metadata/nlink/stat kind S_IFSOCK, d_type/DT_SOCK in getdents, owner get/set, hardlink/rename/unlink owner semantics, validation of Socket node, `Limits::default().max_sockets == 64`, DINOEFS export error containing socket node (construct via core API? use memfs create and FilesystemImage encode if exposed; else defer export test to core contract).
-- [ ] **Step 2: Run targeted tests** `cargo test -p dinoe-kernel vfs` verify fail.
-- [ ] **Step 3: Implement** Node/FileKind variants, node_kind, node_info, create_socket_at, owner helpers, validate arm, stat/d_type maps, fsimage collect error `FilesystemImage("socket node ... cannot be encoded")`, Limits field/default.
-- [ ] **Step 4: Run `cargo test -p dinoe-kernel` and `cargo test -p dinoe-core`** (fix exhaustiveness compile errors in kernel/core tests/sys temporarily only where needed; sys matches can temporarily return errors until Task 3/4); expect no failure other than planned later work.
-- [ ] **Step 5: Commit** `M3h1: add MemFs socket nodes and max_sockets limit`.
+- [x] **Step 1: Write failing tests** for `create_socket_at` metadata/nlink/stat kind S_IFSOCK, d_type/DT_SOCK in getdents, owner get/set, hardlink/rename/unlink owner semantics, validation of Socket node, `Limits::default().max_sockets == 64`, DINOEFS export error containing socket node (construct via core API? use memfs create and FilesystemImage encode if exposed; else defer export test to core contract).
+- [x] **Step 2: Run targeted tests** `cargo test -p dinoe-kernel vfs` verify fail.
+- [x] **Step 3: Implement** Node/FileKind variants, node_kind, node_info, create_socket_at, owner helpers, validate arm, stat/d_type maps, fsimage collect error `FilesystemImage("socket node ... cannot be encoded")`, Limits field/default.
+- [x] **Step 4: Run `cargo test -p dinoe-kernel` and `cargo test -p dinoe-core`** (fix exhaustiveness compile errors in kernel/core tests/sys temporarily only where needed; sys matches can temporarily return errors until Task 3/4); expect no failure other than planned later work.
+- [x] **Step 5: Commit** `M3h1: add MemFs socket nodes and max_sockets limit`.
 
 ### Task 3: Socket table, fd integration, control plane syscalls
 
@@ -91,7 +91,7 @@
   - `Socket` initial placeholder state with fields per research §4.2; no send/recv yet (Task 4).
 
 **Steps:**
-- [ ] **Step 1: Write failing socket_contract tests** for:
+- [x] **Step 1: Write failing socket_contract tests** for:
   - `socket(AF_UNIX, STREAM/DGRAM/SEQPACKET, 0/1)` returns fd with `fcntl F_GETFL==O_RDWR`, CLOEXEC; proto 2 -> EPROTONOSUPPORT; AF_INET -> EAFNOSUPPORT; raw -> ESOCKTNOSUPPORT; invalid flags EINVAL; `max_sockets=2` -> third ENFILE; socketpair both fds/flags/proto errors, AF_INET -> ENOTSUP, fault on sv pointer cleans up.
   - bind/getsockname pathname in MemFs: creates S_IFSOCK mode 0777&~umask/owner, relative path raw in getsockname while node absolute; bind existing -> EADDRINUSE; missing parent ENOENT; trailing/too-long/no-NUL/non-UTF8 errors; bind twice EINVAL; `addrlen` truncation output/outlen; NULL pointers EFAULT; permission checks (`require_dir_modify` EACCES), umask.
   - abstract bind/duplicate/close reuse, empty abstract len3, autobind len2 -> len8 with deterministic 00001 pattern, invalid input lengths/family.
@@ -99,10 +99,10 @@
   - listen errors/types/backlog/listen twice; accept nonblocking EAGAIN, accept4 flags validation/CLOEXEC/NONBLOCK, accept on bound-not-listening/dgram errors, accepted names, queue transfer; connect stream success/client+accepted names, type mismatch EPROTOTYPE, connected EISCONN, listener self EINVAL, dgram connect/reconnect/getpeer; path permission EACCES, abstract permission-free, missing/regular/stale errors.
   - descriptor ops: dup/fork clone refs, close last frees, O_NONBLOCK shared across dup, fstat synthetic S_IFSOCK, lseek ESPIPE, read/write on non-socket vs socket ops on file ENOTSOCK/EBADF; epoll add socket acceptance? (Task 4 readiness; can test epoll_ctl add succeeds and coil release ref).
   - shutdown validation/state flags and peer_cred semantics across socketpair/listen/connect (using active root/uid creds via `new_with_credentials` and fork if needed).
-- [ ] **Step 2: Run tests** verify compile/fail (new variants missing).
-- [ ] **Step 3: Implement** socket structs/table, id allocation, fd entry integration across exhaustive matches, syscalls above, helper address read/write, fs binding/lifecycle, fcntl/fstat/procfs, snapshot validation basic refs/invariants; temporary stubs for send/recv/sendto/recvfrom returning `ENOSYS`/not dispatched (Task 4).
-- [ ] **Step 4: Run `cargo test -p dinoe-kernel --test socket_contract`, then full `cargo test -p dinoe-kernel`; fix all regressions/exhaustive matches; `cargo clippy -p dinoe-kernel --all-targets -- -D warnings`.**
-- [ ] **Step 5: Commit** `M3h1: add AF_UNIX socket objects and control syscalls`.
+- [x] **Step 2: Run tests** verify compile/fail (new variants missing).
+- [x] **Step 3: Implement** socket structs/table, id allocation, fd entry integration across exhaustive matches, syscalls above, helper address read/write, fs binding/lifecycle, fcntl/fstat/procfs, snapshot validation basic refs/invariants; temporary stubs for send/recv/sendto/recvfrom returning `ENOSYS`/not dispatched (Task 4).
+- [x] **Step 4: Run `cargo test -p dinoe-kernel --test socket_contract`, then full `cargo test -p dinoe-kernel`; fix all regressions/exhaustive matches; `cargo clippy -p dinoe-kernel --all-targets -- -D warnings`.**
+- [x] **Step 5: Commit** `M3h1: add AF_UNIX socket objects and control syscalls`.
 
 ### Task 4: Data plane, readiness, blocking and epoll integration
 
@@ -119,17 +119,17 @@
   - Blocking connect full backlog, accept, stream read/write atomic small send, dgram/seqpacket queue-full send, wake conditions; signal interruption via existing mechanism.
 
 **Steps:**
-- [ ] **Step 1: Write failing tests** covering:
+- [x] **Step 1: Write failing tests** covering:
   - stream pair send/recv/read/write/readv/writev, peek, trunc, zero send/recv, flags DONTWAIT/NOSIGNAL/unknown/OOB; unconnected send ENOTCONN/recv EINVAL/sendto dest ENOTSUP/EISCONN; sendto on connected stream EISCONN; shutdown WR/RD/RDWR/peer close/reset states, EPIPE + SIGPIPE queueing vs MSG_NOSIGNAL, EOF and HUP/ERR masks; blocking send atomic small write with partial free and wake on drain; blocking recv wake on send; close fd-blocked validation (pin).
   - seqpacket pair/pathname: message boundaries, zero-length packet, PEEK/TRUNC full len, atomic blocking when queue full, max payload EMSGSIZE, peer close EOF/poll.
   - dgram socketpair/path/abstract: boundaries, zero-length, unbound source len0, explicit destination resolution, connected default send, reconnect, peer close ECONNREFUSED then ENOTCONN, self-send, sendto self/other, PEEK/TRUNC, max payload EMSGSIZE, queue max 32 packets/64KiB, nonblock EAGAIN, blocking send wake on drain, recvfrom source addr/trunc/null addr behavior, unconnected recv block/EAGAIN, Dgram shutdown WR/RD.
   - poll masks: fresh stream 0x14 unconnected, connected 4, data 5, full peer 0 when unsupported IN/OUT requested, half-close 0x2005, full close 0x2015, reset 0x201d, listener 0/1, dgram queue 4/5, RDHUP gated by request; ppoll blocking wake with timeout/deadline and signal EINTR; epoll add socket, EPOLLIN/OUT/ET/RDHUP/ERR/HUP mapping and wake.
   - blocking connect full backlog nonblock EAGAIN/blocking wake after accept, close listener wake ECONNREFUSED/ENOENT, accept blocking wake on connect, listener pin close-while-accept behavior consistent with existing retry (EBADF).
   - socket options: getsockopt all matrix optlen trunc/outlen/null/EFAULT, unsupported opt/level, SO_PEERCRED values socketpair/listen/connect/accepted/dgram/unconnected/effective creds, setsockopt matrix incl optlen<4/optval null/readonly/levels, SO_REUSEADDR/PASSCRED get/set, SNDBUF/RCVBUF fixed 65536.
-- [ ] **Step 2: Run targeted tests** verify failures (unimplemented dispatch/variants).
-- [ ] **Step 3: Implement** queues/data paths, blocking reasons/wake/pin, poll/epoll arms, socket options, SIGPIPE handling, validation; update all exhaustive matches.
-- [ ] **Step 4: Run full `cargo test -p dinoe-kernel`, `cargo test -p dinoe-core`, fmt/clippy native+wasm; fix.**
-- [ ] **Step 5: Commit** `M3h1: add socket data plane, readiness and blocking`.
+- [x] **Step 2: Run targeted tests** verify failures (unimplemented dispatch/variants).
+- [x] **Step 3: Implement** queues/data paths, blocking reasons/wake/pin, poll/epoll arms, socket options, SIGPIPE handling, validation; update all exhaustive matches.
+- [x] **Step 4: Run full `cargo test -p dinoe-kernel`, `cargo test -p dinoe-core`, fmt/clippy native+wasm; fix.**
+- [x] **Step 5: Commit** `M3h1: add socket data plane, readiness and blocking`.
 
 ### Task 5: Snapshot v11 and validation hardening
 
@@ -142,11 +142,11 @@
 - Produces: `SNAPSHOT_VERSION=11`; exact validation invariants §4.6; restore rejects v10/corrupt; snapshot/fork deterministic roundtrip of connected/blocked/listening/queued/dgram states.
 
 **Steps:**
-- [ ] **Step 1: Write failing tests** in core: fresh socket state snapshot/restore/fork byte-identical; stream connected + unread data, listener with queued pending child, dgram queued packets, blocked SocketRead/Accept/Write/Connect states all validate/roundtrip; malformed states rejected (max_sockets exceed, refs mismatch, missing socket fd/peer/queue child, asymmetric peer, missing peer_addr, invalid address/backlog/queue caps/packet caps, stale abstract duplicates, binding owner mismatch, DgramPeer Connected missing/non-dgram, bound path socket node owner mismatch, next_ids zero/behind, v10 blob rejected); fsimage export of socket node error; `socket.elf` fixture snapshot split (added Task 6 maybe).
-- [ ] **Step 2: Run failing tests** verify v10/validation missing failures.
-- [ ] **Step 3: Implement** v11 bump, core validation for sockets/bindings/ref counts/queues/invariants, update snapshot version test names/comments.
-- [ ] **Step 4: Run `cargo test --workspace` (expect existing tests all green after version updates) + fmt/clippy.**
-- [ ] **Step 5: Commit** `M3h1: validate and serialize sockets in snapshot v11`.
+- [x] **Step 1: Write failing tests** in core: fresh socket state snapshot/restore/fork byte-identical; stream connected + unread data, listener with queued pending child, dgram queued packets, blocked SocketRead/Accept/Write/Connect states all validate/roundtrip; malformed states rejected (max_sockets exceed, refs mismatch, missing socket fd/peer/queue child, asymmetric peer, missing peer_addr, invalid address/backlog/queue caps/packet caps, stale abstract duplicates, binding owner mismatch, DgramPeer Connected missing/non-dgram, bound path socket node owner mismatch, next_ids zero/behind, v10 blob rejected); fsimage export of socket node error; `socket.elf` fixture snapshot split (added Task 6 maybe).
+- [x] **Step 2: Run failing tests** verify v10/validation missing failures.
+- [x] **Step 3: Implement** v11 bump, core validation for sockets/bindings/ref counts/queues/invariants, update snapshot version test names/comments.
+- [x] **Step 4: Run `cargo test --workspace` (expect existing tests all green after version updates) + fmt/clippy.**
+- [x] **Step 5: Commit** `M3h1: validate and serialize sockets in snapshot v11`.
 
 ### Task 6: Guest fixture, core/CLI/SDK smoke, real Alpine verification
 
@@ -160,11 +160,11 @@
 - Produces: self-contained freestanding AArch64 ELF exercising pathname stream server/client in process via nonblocking/poll, abstract bind/listen/connect/accept, autobind, socketpair stream/dgram/seqpacket, blocking helper thread/fork? (single-thread deterministic with nonblocking poll plus fork/block? Use clone thread or fork; simplest poll/nonblock and full blocking using fork child? Fixture can do nonblocking loop deterministic plus blocking handshake with child process via fork if convenient; ensure prints deterministic result), shutdown/half-close, peercred, fcntl/dup/CLOEXEC, getsockopt/setsockopt, SO_PEERCRED, seqpacket/dgram zero & trunc, EPIPE/SIGPIPE maybe ignore signal masked, error checks; prints `OK` summary lines; exit 0 only if all pass.
 
 **Steps:**
-- [ ] **Step 1: Write fixture `socket.c`** with checks above and expected stdout format; compile via `zig` (guest/build.sh) and add failing core/CLI/SDK tests expecting it to run with zero unsupported syscalls.
-- [ ] **Step 2: Run newly added tests** verify fail until fixture/core integration works; debug kernel behavior against expectations.
-- [ ] **Step 3: Fix kernel issues found; rebuild fixture; run core fixture tests, CLI test, Bun SDK tests.**
-- [ ] **Step 4: Real Alpine 3.22 arm64 smoke:** copy compiled static `socket.elf` (or compile fixture for Alpine? guest binary is static musl freestanding, should run in Alpine? It's nostdlib no libc, uses raw syscalls → runs on Linux arm64 directly! We can run `docker run --rm -v fixture:/socket.elf alpine:3.22 /socket.elf` to validate fixture against real Linux kernel too; and use Alpine BusyBox local IPC under Dinoe if helpful). Run fixture natively on Linux arm64 container to confirm expected output matches real kernel (proves fixture expectations), and under Dinoe CLI/WASM.
-- [ ] **Step 5: Commit** `M3h1: add AF_UNIX guest fixture and end-to-end coverage`.
+- [x] **Step 1: Write fixture `socket.c`** with checks above and expected stdout format; compile via `zig` (guest/build.sh) and add failing core/CLI/SDK tests expecting it to run with zero unsupported syscalls.
+- [x] **Step 2: Run newly added tests** verify fail until fixture/core integration works; debug kernel behavior against expectations.
+- [x] **Step 3: Fix kernel issues found; rebuild fixture; run core fixture tests, CLI test, Bun SDK tests.**
+- [x] **Step 4: Real Alpine 3.22 arm64 smoke:** copy compiled static `socket.elf` (or compile fixture for Alpine? guest binary is static musl freestanding, should run in Alpine? It's nostdlib no libc, uses raw syscalls → runs on Linux arm64 directly! We can run `docker run --rm -v fixture:/socket.elf alpine:3.22 /socket.elf` to validate fixture against real Linux kernel too; and use Alpine BusyBox local IPC under Dinoe if helpful). Run fixture natively on Linux arm64 container to confirm expected output matches real kernel (proves fixture expectations), and under Dinoe CLI/WASM.
+- [x] **Step 5: Commit** `M3h1: add AF_UNIX guest fixture and end-to-end coverage`.
 
 ### Task 7: Versions 0.13.0, docs/spec §20, WASM rebuild and full gates
 
@@ -177,11 +177,11 @@
 - Produces: version 0.13.0, system syscall count 128, snapshot v11, docs consistent; WASM size/imports/ABI 5 recorded; Bun tests counts recorded.
 
 **Steps:**
-- [ ] **Step 1: Bump version to 0.13.0** in workspace/lock/SDK/version tests and update syscall/snapshot references in docs/spec (status/roadmap).
-- [ ] **Step 2: Rebuild** release WASM/embed/release CLI; verify size/imports/ABI 5, `dinoe --version`, fixture output via CLI/WASM.
-- [ ] **Step 3: Run full gates** fmt check, clippy native+wasm `-D warnings`, workspace tests, Bun typecheck/test, Docker Alpine fixture and smoke, record exact counts/size.
-- [ ] **Step 4: Update docs** README status/features/limits/deviations/verified counts, SDK README notes, spec §20 authoritative (delivered/deviations/verification/historical reference), research verification, plan checkboxes; re-run fmt/tests if touched docs only no code changes.
-- [ ] **Step 5: Commit** `M3h1: document AF_UNIX sockets and bump to 0.13.0`.
+- [x] **Step 1: Bump version to 0.13.0** in workspace/lock/SDK/version tests and update syscall/snapshot references in docs/spec (status/roadmap).
+- [x] **Step 2: Rebuild** release WASM/embed/release CLI; verify size/imports/ABI 5, `dinoe --version`, fixture output via CLI/WASM.
+- [x] **Step 3: Run full gates** fmt check, clippy native+wasm `-D warnings`, workspace tests, Bun typecheck/test, Docker Alpine fixture and smoke, record exact counts/size.
+- [x] **Step 4: Update docs** README status/features/limits/deviations/verified counts, SDK README notes, spec §20 authoritative (delivered/deviations/verification/historical reference), research verification, plan checkboxes; re-run fmt/tests if touched docs only no code changes.
+- [x] **Step 5: Commit** `M3h1: document AF_UNIX sockets and bump to 0.13.0`.
 
 ### Task 8: Independent review, fixes, final gates, push/CI
 

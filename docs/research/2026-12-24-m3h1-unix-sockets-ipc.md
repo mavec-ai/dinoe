@@ -322,11 +322,12 @@ Descriptor/table:
 - On socket final release: if `bind_inode` still exists with
   `Node::Socket(Some(self_id))` clear owner to `None`; free abstract name by table
   removal; detach/release all peer/listener queue relationships as in §4.4.
-- Abstract binding uniqueness is checked by scanning sockets (bounded by
-  `max_sockets`); no extra map/state to desynchronize. Connect to pathname reads the
-  node's owner id; if absent/non-socket -> `ECONNREFUSED`; stale abstract -> none ->
-  `ECONNREFUSED`. Connect pathname checks `MAY_WRITE` on the node inode. Connect
-  through a symlink follows it; bind final symlink does not.
+- Abstract binding uniqueness is checked per socket kind by scanning sockets (bounded by
+  `max_sockets`); no extra map/state to desynchronize. Connect/sendto resolves abstract
+  names by `(name, kind)` -> absent matching kind `ECONNREFUSED`. Connect to pathname reads
+  the node's owner id; if absent/non-socket -> `ECONNREFUSED`; pathname mismatched type ->
+  `EPROTOTYPE`. Connect pathname checks `MAY_WRITE` on the node inode. Connect through a
+  symlink follows it; bind final symlink does not.
 
 ### 4.4 State transitions and errors
 
@@ -527,3 +528,38 @@ Descriptor/table:
   and wasm32 -D warnings; release CLI/WASM build, size/imports/ABI 5; independent
   review (Rust/security + integration/version/docs) with all findings fixed and
   regression tests.
+
+
+## 6. Implementation verification (recorded 2026-12-24)
+
+- **Versions/matrix:** workspace/SDK **0.13.0**; ABI **128** asm-generic syscalls; snapshot
+  **v11** (rejects v10/earlier); WASM ABI **5** (0 imports, 63 exports); `DINOEFS` **v3**;
+  manifest format **2**; release CLI `dinoe 0.13.0`.
+- **Rust gates:** `cargo fmt --all --check`; workspace native clippy and wasm32 `dinoe-wasm`
+  clippy with `-D warnings` clean; `cargo test --workspace` **364 tests pass**: 5 ABI,
+  12 memory, 12 ELF, 28 CPU, 147 kernel (25 unit incl. 3 socket validation tests, 24 timer,
+  13 thread/event, 18 process, 25 kernel contract, 14 socket contract, 12 proc/device,
+  11 credential, 5 shared mapping), 82 core (18 unit incl. snapshot validation, 18
+  core/M0-M1, 7 timer, 7 credential, 8 filesystem-image, 6 proc/device, 6 process, 6
+  thread/event, 2 shared, 2 socket fixture, 2 structural image), 27 CLI, 11 control-plane,
+  11 MCP, 28 `dinoe-oci` (11 layer, 4 layout, 2 reference, 8 registry, 2 ureq, 1 unit),
+  1 WASM unit.
+- **TypeScript/WASM gates:** `bun run typecheck` clean; `bun test` **41 tests pass** across
+  3 files (23 engine incl. `socket.elf`, 11 `LocalSandboxStore`, 7 registry); release WASM
+  **1,362,010 bytes**, **0 imports**, ABI **5**.
+- **Guest fixture differential smoke:** `guest/fixtures/socket.elf` built by `guest/build.sh`
+  prints `stream_pair=1`, `stream_shutdown=1`, `pathname_stream=1`,
+  `abstract_autobind=1`, `dgram=1`, `seqpacket=1`, `epoll_options_fd=1`, `done=1` with zero
+  unsupported syscalls under native core (default + snapshot at step 100 restored/forked
+  identical), release CLI (`dinoe run`), WASM engine, and real Linux 6.8 arm64 Alpine 3.22
+  (root and `--user 65534:65534`) with identical output. (A fixture short-circuit bug was
+  caught on real Linux when mixed abstract types shared a name; Linux probe confirmed
+  abstract names are per socket type, and the kernel/validation/tests/docs were corrected
+  to match before final verification.)
+- **Fresh snapshot tests:** v11 roundtrip/fork of stream queue, listener with queued client,
+  dgram zero-length packet, blocked accept pin, plus v10 rejection; kernel validation unit
+  tests reject corrupt refs/ids/autobind/limits, stream/dgram/seqpacket queue bounds,
+  addresses/credentials/peer links, listener queues/exposed children, pathname inode
+  ownership and invalid blocked-write states; DINOEFS export rejects socket nodes.
+- **Independent review:** recorded in plan Task 8 after reviewer passes; final CI run after
+  push.

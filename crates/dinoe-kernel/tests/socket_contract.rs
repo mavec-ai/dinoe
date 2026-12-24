@@ -2021,3 +2021,41 @@ fn blocking_connect_wakes_on_listener_close_or_unlink() {
     h.close(c1);
     h.close(c2);
 }
+
+#[test]
+fn blocked_socket_read_interrupted_by_signal_returns_eintr_and_releases_pin() {
+    use dinoe_kernel::process::SignalDelivery;
+    let mut h = setup();
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, 0);
+    let act_addr = DATA + 0x7400;
+    let mut act = [0u8; 32];
+    act[0..8].copy_from_slice(&(CODE + 0x100).to_le_bytes());
+    act[8..16].copy_from_slice(&0x0400_0000u64.to_le_bytes());
+    act[16..24].copy_from_slice(&(CODE + 0x200).to_le_bytes());
+    h.mem.write(act_addr, &act).unwrap();
+    assert_eq!(h.sys(Sysno::RtSigaction, [10, act_addr, 0, 8, 0, 0]), 0);
+    let (outcome, _) = h.call_raw(1, Sysno::Recvfrom, [b as u64, OUT, 4, 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(h.k.sockets().values().any(|s| s.refs >= 2));
+    h.k.raise_signal(1, 10).unwrap();
+    assert!(h.k.has_deliverable_signal(1));
+    assert!(!h.k.take_syscall_retry(1));
+    let delivery = h.k.deliver_pending_signal(1, &mut h.cpu, &mut h.mem);
+    assert_eq!(delivery, SignalDelivery::Handled);
+    assert_eq!(h.cpu.pc(), CODE + 0x100);
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    // Signal delivery released the blocked-read pin (only the two fds remain).
+    assert_eq!(h.k.sockets().values().map(|s| s.refs).sum::<u32>(), 2);
+    assert_eq!(h.k.validate_socket_state(), Ok(()));
+    // Returning from the handler completes the interrupted syscall with EINTR.
+    h.cpu.set_pc(CODE);
+    h.cpu.set_reg(8, Sysno::RtSigreturn.as_u64());
+    let pages = h.mem.page_count();
+    let outcome = h.k.service_syscall(1, &mut h.cpu, &mut h.mem, pages);
+    assert_eq!(outcome, SyscallOutcome::Sigreturn);
+    assert_eq!(h.cpu.pc(), CODE + 4);
+    assert_eq!(h.cpu.reg(0) as i64, neg(Errno::Intr));
+    assert_eq!(h.k.validate_socket_state(), Ok(()));
+    h.close(a);
+    h.close(b);
+}

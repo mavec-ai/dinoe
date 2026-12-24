@@ -7,24 +7,25 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M3g (0.12.0) — host-mediated registry OCI pull and network policy.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3g adds
-> host-side, explicitly policy-gated registry pulls of `linux/arm64` OCI images (pull-only
-> Distribution subset): bounded reference parsing, exact host allowlists for registry/token/
-> redirect targets, HTTPS with opt-in loopback HTTP, anonymous Bearer challenge/token exchange,
-> manual redirects with cross-origin `Authorization` stripping, digest/size/Content-Type
-> verification and M3b-equivalent bounded layer application. Available through CLI
-> `create --oci-image` and TypeScript `LocalSandboxStore.create({ ociImage, registryPolicy })`;
-> the WASM engine stays no-import and guest networking remains absent. It builds on M3f's
-> shared/write-back mappings (`MAP_SHARED`, `msync`, 114 syscalls, snapshot v10), M3e's
-> synthetic `/proc` and character devices (`DINOEFS` v3, WASM ABI 5), M3d deterministic
-> timers, M3c DAC/credentials/setuid, M3b local OCI layout import and M3a's inode-table
-> filesystem. State snapshots are version 10; WASM ABI 5; `DINOEFS` v3; manifest format 2;
-> workspace/SDK version 0.12.0.
+> **Status: M3h1 (0.13.0) — deterministic AF_UNIX sockets and local IPC.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3h1 adds
+> guest-visible `AF_UNIX` stream, datagram and seqpacket sockets and `socketpair`, with
+> pathname nodes in `MemFs` (DAC-checked), per-type abstract names and deterministic
+> autobind, listen/accept/connect, bounded queues/backlogs/headers, `poll`/`epoll` readiness,
+> blocking and signal-interruptible waits, `shutdown`/`SIGPIPE`/`ECONNRESET`, `SO_PEERCRED`/
+> options, descriptor/dup/fork integration and snapshot validation. It is entirely host-side
+> kernel emulation: guests still have no network, no host sockets and no host filesystem
+> access; MCP stays path/network-free. It builds on M3g's policy-gated registry OCI pull
+> (0.12.0), M3f's shared/write-back mappings (`MAP_SHARED`, `msync`), M3e's synthetic `/proc`
+> and character devices (`DINOEFS` v3, WASM ABI 5), M3d deterministic timers, M3c
+> DAC/credentials/setuid, M3b local OCI layout import and M3a's inode-table filesystem.
+> State snapshots are version 11; implemented ABI 128 syscalls; WASM ABI 5; `DINOEFS` v3;
+> manifest format 2; workspace/SDK version 0.13.0.
 >
-> **Not yet implemented (M3+/M4):** sockets/networking and guest network access, live
-> machine snapshots as CLI artifacts, capability sets/user namespaces/ACLs/xattrs,
-> block/FIFO/socket nodes, the full Linux `/proc` schema, private registry credentials/auth,
+> **Not yet implemented (M3h2/M4):** host-mediated TCP/UDP networking (`AF_INET`/`AF_INET6`,
+> guest network egress), live machine snapshots as CLI artifacts, capability sets/user
+> namespaces/ACLs/xattrs, block/FIFO nodes and socket nodes in filesystem images, the full
+> Linux `/proc` schema (including `/proc/net/unix`), private registry credentials/auth,
 > x86-64, KVM/HVF, and hosted/remote backends. Dinoe uses a deliberately simplified
 > root-capabilities model and per-thread raw credentials; see the deviations section below.
 > Dinoe is not yet a drop-in replacement for gVisor, nixvm, microsandbox, or unkernel; it is
@@ -120,7 +121,7 @@ bun test
   `.gid()` and `.groups()` (at most 64 supplementary groups; modes `<= 07777`). A machine owns a
   task table and per-task address spaces, with a deterministic round-robin scheduler
   (`SCHED_QUANTUM=1024`) and explicit `RunStatus::Deadlock` detection.
-- **Linux ABI (114 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
+- **Linux ABI (128 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
   `chdir`, `fchdir`, `mkdirat`, `mknodat` (character/regular nodes), `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
   `symlinkat`, `readlinkat`, `linkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`,
   `stat`-layout metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl`
@@ -138,7 +139,9 @@ bun test
   `eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `timerfd_create`,
   `timerfd_settime`, `timerfd_gettime`, `getitimer`, `setitimer`, `timer_create`,
   `timer_gettime`, `timer_getoverrun`, `timer_settime`, `timer_delete`, `brk`, `mmap`,
-  `munmap`, `mprotect`, `msync`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`.
+  `munmap`, `mprotect`, `msync`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`,
+  `socket`, `socketpair`, `bind`, `listen`, `accept`, `accept4`, `connect`, `getsockname`,
+  `getpeername`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, `shutdown`.
   Unknown syscalls and known calls returning `-ENOSYS` (for example thread-clone flags) are
   recorded in the unsupported-syscall set. M3e also corrected the AArch64 `fcntl` flag values
   (`O_DIRECTORY=0o40000`, `O_NOFOLLOW=0o100000`, `O_DIRECT=0o200000`,
@@ -291,7 +294,19 @@ bun test
   preserve the old mapping). Mapping writes/config require readable fds (writable for shared
   `PROT_WRITE`); `/dev/zero` is the only shared device mapping and other devices return
   `ENODEV`.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 10),
+- **AF_UNIX sockets and local IPC (M3h1)** — guest-visible stream, datagram and seqpacket
+  endpoints plus `socketpair`, created/used only through the deterministic kernel:
+  pathname nodes (`S_IFSOCK`, mode/umask/owner, hard links/rename/unlink, stale path after
+  close, symlink follow on connect but not bind), per-type abstract namespace and `bind`
+  autobind, listen backlog+1 accept queues, nonblocking/blocking connect/accept/read/write,
+  partial nonblocking and atomic small blocking stream sends, message-boundary
+  datagram/seqpacket queues with `MSG_PEEK`/`MSG_TRUNC`/zero-length packets/readv/writev,
+  half-close/peer-close/reset semantics, `EPIPE`+`SIGPIPE`/`MSG_NOSIGNAL`, `ppoll`/epoll
+  readiness and wakeups, `SO_PEERCRED` and bounded socket options, shared `O_NONBLOCK`
+  across `dup`, `fstat`/`/proc/pid/fd` (`socket:[id]`), and snapshot v11 validation of
+  queues/peers/refs/bindings. No host network/socket/path access and no `AF_INET*`; see
+  "Intentional M3h1 socket deviations and limits" below and spec §20.
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 11),
   checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
   address spaces, process/thread tables, per-process exec/cmdline/environ/comm metadata and
   tracked VM regions (protected exactly against the address space including shared flags),
@@ -299,15 +314,18 @@ bun test
   signals and pending timer `siginfo`
   metadata, futex waiters, pipes, eventfds, epoll interests/cursors, timerfd objects/
   refcounts, POSIX/interval timers, CPU time counters and blocked sleep/timerfd states,
-  inode/metadata/link-count/device-node filesystem state, char-device/proc-file descriptors
-  and all fd/object refcounts; resumable step budgets (`StepLimit`). Snapshot v10 rejects v9
-  and earlier.
+  AF_UNIX socket endpoints/queues/addresses/peer credentials/bindings and socket blocked-wait
+  pins, inode/metadata/link-count/device/socket-node filesystem state, char-device/proc-file/
+  socket descriptors and all fd/object refcounts; resumable step budgets (`StepLimit`).
+  Snapshot v11 rejects v10 and earlier.
 - **Resource limits** — total guest pages across all address spaces, processes (64 default,
   zombies included until reaped), threads (256 default), live pipes (64 default, 64 KiB
   buffer each), eventfds (64 default), epolls (64 default, 1024 interests each), timerfd
   objects (64 default), POSIX timers per process (64 default), instruction budget,
   stdout+stderr bytes, file and filesystem bytes, filesystem entry count, open fds, iovec
-  count, per-call I/O, getrandom chunk, path length. W^X and non-mappable page zero.
+  count, per-call I/O, getrandom chunk, path length, live AF_UNIX sockets (64 default,
+  with 64 KiB stream buffers, 32 KiB packet payload and 32-packet/64 KiB packet queues).
+  W^X and non-mappable page zero.
 - **Named sandbox control plane (`dinoe-control` + `dinoe-mcp`)** — daemonless local store
   at `--store DIR` / `$DINOE_STORE` (default `$XDG_STATE_HOME/dinoe` or
   `$HOME/.local/state/dinoe`). Layout: `sandboxes/<name>/{meta.json, fs.dinoefs,
@@ -370,42 +388,29 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **340 tests pass**: 4 ABI (including pinned 114-syscall
-  count), 12 memory, 12 ELF, 28 CPU interpreter, 129 kernel (12 proc/device contract
-  including setgid `mknodat`, hidden `/proc` exec, fdinfo/flags/pipe-stat, trailing-slash
-  and numeric-sort regressions + 25 syscall/VFS/inode-metadata + 24
-  timer/deterministic-clock + 18 process/signal/pipe + 5 shared-mapping contract + 13
-  thread/futex/event/epoll + 11 credential/DAC contract + 21 unit), 78 core (6
-  proc/device contract including staged snapshot split and hidden-shebang/preload
-  regressions + 7 timer + 7 credential/exec/snapshot + 8 filesystem-image + 2
-  structural-image + 6 process + 2 shared-mapping/staged snapshot contract + 6
-  thread/event + 18 M0/M1 + 16 unit), 26 CLI (14 run/rootfs/shared-fixture + 7
-  control/MCP/identity/device + 4 OCI layout/registry + 1 unit), 11 control-plane
-  (10 store/hostfs + 1 unit), 11 MCP (8 contract + 3 unit), 28 `dinoe-oci` (11 layer + 4
-  layout + 2 reference + 8 registry protocol + 2 `ureq` transport + 1 unit), and 1 WASM
-  ABI v5 unit test.
-- `bun run typecheck` clean; `bun test` — **40 tests pass** against the real WASM module:
-  22 engine SDK tests (including `procdev.elf` device/proc checks, `shared.elf`
-  shared/write-back/fork/msync checks, builder/FilesystemImage/OCI char devices,
-  `timer.elf`, credentials, ABI v5 image/OciLayer, and metadata/hardlink persistence across
-  v3 export), 11 `LocalSandboxStore` control-plane tests (manifest v2,
-  devices/store/CLI byte parity, host rootfs modes including `/dev` symlink imports, OCI
-  parity and shared-store interop) and 7 host registry tests (`ociImage` reference
-  parsing, loopback auth/token/cache with combined Basic+Bearer challenges, same/cross-origin
-  redirect auth handling, `access_token` fallback, acquisition cap, loopback-HTTP policy,
-  policy/conflict/digest pinning, Content-Type/digest/size/streaming/metadata/token/header
-  bounds and sanitized OCI/OAuth errors including C1 controls).
+- `cargo test --workspace` — **364 tests pass**: 5 ABI (including pinned 128-syscall
+  count), 12 memory, 12 ELF, 28 CPU interpreter, 147 kernel (unit 25 including 3 socket
+  validation tests + 24 timer/deterministic-clock + 13 thread/futex/event/epoll + 18
+  process/signal/pipe + 25 syscall/VFS/inode-metadata + 14 socket contract + 12 proc/device
+  contract + 11 credential/DAC + 5 shared-mapping), 82 core (unit 18 including M3h1 socket
+  snapshot validation + 18 M0/M1 + 7 timer + 7 credential/exec/snapshot + 8 filesystem-image
+  + 6 proc/device + 6 process + 6 thread/event + 2 shared + 2 socket-fixture + 2
+  structural-image), 27 CLI (15 run/rootfs/shared/socket fixture + 7 control/MCP/identity/
+  device + 2 OCI layout + 2 registry + 1 unit), 11 control-plane, 11 MCP, 28 `dinoe-oci`
+  (11 layer + 4 layout + 2 reference + 8 registry protocol + 2 `ureq` transport + 1 unit),
+  and 1 WASM ABI v5 unit test.
+- `bun run typecheck` clean; `bun test` — **41 tests pass** against the real WASM module:
+  23 engine SDK tests (including `socket.elf` AF_UNIX local IPC, `procdev.elf` device/proc,
+  `shared.elf` shared/write-back/fork/msync, builder/FilesystemImage/OCI char devices,
+  `timer.elf`, credentials, ABI v5 image/OciLayer and metadata/hardlink persistence across
+  v3 export), 11 `LocalSandboxStore` control-plane tests and 7 host registry tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,273,195` bytes, ABI version 5.
-- Release CLI `0.12.0` (`dinoe --version`), 114 syscalls; `guest/fixtures/procdev.elf`
-  runs its deterministic proc/device/root/mknod/staged/exec-script suite with zero
-  unsupported syscalls; `guest/fixtures/shared.elf` passes its default
-  file/anon/zero/fork/clear_child_tid/msync/truncate/EOF/unlink/rename/O_TRUNC suite and
-  staged shared snapshot split (including a recreated-path adjacent inode VMA) with zero
-  unsupported syscalls; real Alpine 3.22 smoke verified `/dev`
-  nodes/stat, `/proc/{version,uptime,mounts,self/{status,stat,maps,fd}}`, BusyBox `ps`/
-  `mount`, device redirections/ENOSPC/zero reads, shared-mmap file/anon/fork/msync/truncate
-  coherence and denied proc mutations.
+  `1,362,010` bytes, ABI version 5.
+- Release CLI `0.13.0` (`dinoe --version`), 128 syscalls; `guest/fixtures/socket.elf` passes
+  all stream/seqpacket/dgram/pathname/abstract/autobind/epoll/options checks with zero
+  unsupported syscalls under core, WASM, release CLI and real Alpine 3.22 arm64 Linux 6.8
+  (root and uid 65534), with identical output; snapshot split/restore/fork is identical;
+  existing proc/device/shared/OCI/registry fixture and Alpine smoke checks remain green.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the
@@ -709,7 +714,7 @@ control store, and TS control module; the engine itself never performs a host sy
   all tasks/address spaces, process table, signals, timerfd/POSIX/interval timers, CPU
   counters and blocked sleeps, pipe buffers/refcounts, outputs, clock, RNG and limits. A
   machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version 10 (`u16` LE) · FNV-1a 64 checksum LE ·
+- Snapshot format: `DINOESNP` magic · version 11 (`u16` LE) · FNV-1a 64 checksum LE ·
   postcard payload `{ step_limit, state }` where state includes tasks, shared address
   spaces with per-page shared backing/offset/dirty metadata, scheduler state, kernel
   processes/threads/signals/pending timer `siginfo`/per-thread
@@ -717,21 +722,23 @@ control store, and TS control module; the engine itself never performs a host sy
   (including shared flags and backing file inode), kernel `next_anon_shared_id`/
   `fs_generation`,
   timerfd objects and POSIX/interval timers, pipes, eventfds, epoll instances/interests/
-  cursors, inode table/metadata/link counts/char devices, proc/char-device descriptors and
-  stop status.
+  cursors, AF_UNIX socket table/next ids/autobind counter/endpoints/queues/bindings,
+  inode table/metadata/link counts/char and socket devices, proc/char-device/socket
+  descriptors and stop status.
   Re-snapshotting an untouched restored machine is byte-identical. Restore validates
   magic/version/checksum, page-table invariants and total page limit, task/live-thread
   bijection (zombies own no thread/fds), address-space references/non-emptiness/next-asid,
   process/thread limits, per-thread credential supplementary-group bounds, timer limits/
   clock/target/pending-signal/refcount invariants and signal metadata, filesystem
   inode-graph/metadata/link-count invariants and entry/byte/file limits, pipe/eventfd/epoll
-  limits and object refcounts (including epoll interest targets), descriptor/CLOEXEC bounds,
-  futex/sleep/blocked-wait state, scheduler tid/quantum, and terminal stop/exit-code
-  consistency before accepting the machine.
+  limits and object refcounts (including epoll interest targets), socket table/refcounts/
+  peer symmetry/abstract-per-type/queue/backlog/address/credential/binding/blocked-wait
+  invariants, descriptor/CLOEXEC bounds, futex/sleep/blocked-wait state, scheduler tid/
+  quantum, and terminal stop/exit-code consistency before accepting the machine.
 - The checksum detects corruption only; **snapshots are trusted host artifacts**, not
   authenticated messages. Do not feed untrusted snapshot blobs to `restore()`.
 
-## Security model (M3g)
+## Security model (M3h1)
 
 - **Threat model:** the host/embedder and snapshots are trusted; the guest program and its
   syscalls are not. Guests never name host paths, sockets, host processes, env vars, or host
@@ -765,6 +772,16 @@ control store, and TS control module; the engine itself never performs a host sy
   read-only (no hidden MemFs access/mutation), device nodes are virtual (never host devices),
   cross-uid proc inspection is denied for sensitive entries, and default/imported device ids
   are bounds-checked.
+- AF_UNIX local IPC is fully in-kernel and deterministic: guest sockets never touch host
+  sockets, paths or network interfaces, and only `AF_UNIX` is accepted (`AF_INET*`/
+  `AF_NETLINK`/raw rejected). Pathname bind/connect enforce guest DAC create/traverse/
+  write rules, symlinks follow on connect but never on bind, stale path nodes become
+  `ECONNREFUSED`, and abstract names are scoped per socket type. Queue/backlog/socket-
+  count/address/header bounds are enforced on every operation; blocked waits pin objects
+  through snapshot validation and interrupt cleanly on signals; every snapshot restore
+  revalidates refs, peer links, bindings, queues and blocked-wait targets (rejecting
+  corrupt/old v10 snapshots). MCP tools remain path/network-free; host registry pull code
+  is unchanged.
 - Host-side registry pulls are explicit, bounded host actions only: every registry, token
   realm and redirect target host/port must be allowlisted; HTTPS is required except opt-in
   loopback HTTP; env proxies and automatic redirects are disabled; TLS verification/custom
@@ -1066,8 +1083,9 @@ Intentional M3f shared-mapping deviations and limits:
   matching its region inode, attached regular-file kind, detached-inode absence with
   `0 < inode < MemFs::next_inode`, anonymous id bounds, and a constant `offset - page_addr`
   relation per anonymous id across splits and forks (plus contiguous offsets). Snapshot v10
-  rejects v9 and earlier; `DINOEFS` stays v3; manifest format 2; workspace/SDK **0.11.0**
-  at M3f (current **0.12.0**); WASM ABI stays **5**; **114 syscalls** (`msync=227`).
+  rejects v9 and earlier; at M3f `DINOEFS` stayed v3, manifest format 2, workspace/SDK was
+  **0.11.0**, WASM ABI stayed **5** and the surface was **114 syscalls** (`msync=227`)
+  (superseded by M3h1 snapshot v11, 128 syscalls, 0.13.0).
 
 Intentional M3g registry-pull deviations and limits:
 
@@ -1105,9 +1123,40 @@ Intentional M3g registry-pull deviations and limits:
   16 KiB, challenge 8 KiB, response headers 64 KiB, error text sanitized/truncated, one
   60 s request timeout, plus M3b metadata 4 MiB, layer blob 64 MiB, at most 256 layers and
   256 MiB cumulative declared layer blob size per manifest, depth 8, descriptors 4096,
-  cumulative metadata 64 MiB and final `Limits` validation. Snapshot version 10,
-  `DINOEFS` v3, manifest format 2, WASM ABI 5 and 114 syscalls are unchanged; workspace/SDK
-  version is **0.12.0**.
+  cumulative metadata 64 MiB and final `Limits` validation. At M3g snapshot version 10,
+  `DINOEFS` v3, manifest format 2, WASM ABI 5 and 114 syscalls were unchanged and
+  workspace/SDK version was **0.12.0** (superseded by M3h1 snapshot v11, 128 syscalls,
+  0.13.0).
+
+Intentional M3h1 socket deviations and limits:
+
+- **Local AF_UNIX only, host-free:** no `AF_INET`/`AF_INET6`/`AF_NETLINK`/raw sockets, no
+  host socket/path/network access, no host syscalls for guest IPC; `sendmsg`/`recvmsg`/
+  `sendmmsg`/`recvmmsg`, ancillary data (`SCM_RIGHTS`/`SCM_CREDENTIALS`), `SO_PASSCRED`
+  delivery, socket timeouts/linger, `AF_UNSPEC` disconnect, `/proc/net/unix` and
+  socket-specific `/proc/pid/fd` info beyond `socket:[id]` are not implemented. MCP remains
+  path/network-free; host-mediated TCP/UDP is M3h2.
+- **Deterministic bounds:** `max_sockets=64`; stream receive buffer 64 KiB per endpoint;
+  packet payload ≤32 KiB; packet queue ≤32 packets/64 KiB; listen backlog capped at 127
+  (effective queue +1); sockaddr ≤110, pathname ≤107 UTF-8 bytes + NUL (108-byte
+  unterminated Linux quirk rejected `ENAMETOOLONG`), abstract ≤107 raw bytes, non-UTF-8
+  pathname rejected; autobind uses `\0` + five hex digits from a kernel counter; one table
+  ref per fd/epoll replica/queued child/blocked pin. `SO_SNDBUF`/`SO_RCVBUF` report fixed
+  65536 and sets are no-ops.
+- **Behavior model:** blocking stream writes ≤64 KiB wait atomically for full space;
+  larger/nonblocking writes may return partial bytes (`EAGAIN` only at zero space).
+  Blocking socket syscalls retry by descriptor number like existing pipes/eventfds (closing
+  a waited-on fd from another thread yields `EBADF` on retry; intermediate states remain
+  snapshot-valid). Pathname connect mismatch is `EPROTOTYPE`, abstract lookup matches
+  `(name,type)` and absent matching type is `ECONNREFUSED`; abstract names may be shared
+  across different socket types (Linux 6.8 probe). `SO_PEERCRED` captures effective uid/gid
+  + tgid at creation/listen/connect/accept (dgram connect leaves it unset); listener
+  `listen()` captures its own credentials. `listen` requires a bound socket. Socket nodes
+  are runtime-only and rejected by `DINOEFS` export (images remain v3); snapshots are v11
+  and reject v10/earlier. Unknown send/recv flags are ignored like Linux AF_UNIX except
+  `MSG_OOB` receive `EINVAL`; `MSG_WAITALL` is ignored.
+- **Versions:** workspace/SDK **0.13.0**, ABI **128** syscalls, snapshot **v11**, WASM ABI
+  **5**, `DINOEFS` **v3**, manifest format **2**; release CLI `dinoe 0.13.0`.
 
 Intentional M2b1 / M2a deviations and limits:
 
@@ -1170,8 +1219,9 @@ Intentional M2b1 / M2a deviations and limits:
   networking and sockets remain absent; host-side registry OCI pull with explicit policy
   was added in M3g (§19) (local OCI layout import is M3b); M3e added synthetic `/proc`,
   char device nodes, `mknodat`, snapshot v9 and `DINOEFS` v3; M3f added shared mappings,
-  `msync`, snapshot v10 and version 0.11.0; M3g adds registry pull and version 0.12.0.
-  Old snapshot versions are intentionally incompatible.
+  `msync`, snapshot v10 and version 0.11.0; M3g added registry pull and version 0.12.0;
+  M3h1 adds AF_UNIX local IPC, snapshot v11 and version 0.13.0. Old snapshot versions are
+  intentionally incompatible.
 
 - W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private,
   private file, shared file, shared anonymous and shared `/dev/zero` mappings. Private and
@@ -1229,8 +1279,8 @@ Intentional M2b1 / M2a deviations and limits:
   bits as observed by a Linux parent.
 - The ELF loader loads the main image and its `PT_INTERP` interpreter only; the guest dynamic
   linker resolves and maps `DT_NEEDED` libraries itself (through the normal `openat`/`mmap`
-  syscalls and the private rootfs). Snapshot version 10 is intentionally incompatible with
-  v9 and earlier snapshots (restore rejects old versions).
+  syscalls and the private rootfs). Snapshot version 11 is intentionally incompatible with
+  v10 and earlier snapshots (restore rejects old versions).
 
 Intentional M3b OCI-import deviations and limits:
 
@@ -1275,12 +1325,14 @@ Intentional M3b OCI-import deviations and limits:
 - **Baseline/version:** import starts from Dinoe's standard empty image (root plus `/tmp`);
   a layer root/opaque or `.wh.tmp` whiteout can remove `/tmp`, otherwise `/tmp` remains by
   default, and root metadata uses Dinoe defaults unless a root directory entry sets it.
-  Workspace/SDK version `0.12.0` (M3g); WASM ABI 5; snapshot v10, `DINOEFS` v3 (v1/v2 decode)
-  and manifest format 2 (v1 still readable); store layout stays unchanged.
+  At M3b/M3g workspace/SDK version was `0.12.0`; current M3h1 workspace/SDK is `0.13.0`,
+  WASM ABI 5, snapshot v11, 128 syscalls, `DINOEFS` v3 (v1/v2 decode) and manifest format 2
+  (v1 still readable); store layout stays unchanged.
 
 ## M3 and later (not implemented)
 
-Remaining M3 slice: sockets/networking (host-mediated, no raw host passthrough). M4:
+M3h1 deterministic AF_UNIX local IPC is implemented (0.13.0). Remaining M3 slice:
+host-mediated TCP/UDP networking (`AF_INET`/`AF_INET6`, M3h2; no raw host passthrough). M4:
 x86-64, KVM/HVF, CLI live-snapshot artifacts `.dinoesnap`, daemon/remote backends, browser
 demo, and differential/fuzz hardening.
 

@@ -4,21 +4,22 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 5). The e
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3g scope (SDK/engine 0.12.0, WASM ABI v5): **host-side, policy-gated OCI registry
-> pull** through `LocalSandboxStore.create({ ociImage, registryPolicy })` (and the native
-> CLI `create --oci-image ... --registry-allow HOST...`). The host-only registry module
-> parses/normalizes image references, requires an exact `allowedHosts` allowlist for every
-> registry/token-realm/redirect `host[:port]`, uses HTTPS with opt-in loopback HTTP only,
-> performs anonymous Bearer challenge/token exchange (memory-only, never logged), manually
-> follows bounded redirects while stripping Authorization cross-origin, verifies
-> Content-Type/descriptor sizes/digests (`Docker-Content-Digest` included) and applies
-> layers through the same bounded importer as local layouts. The main `@mavec/dinoe` WASM
-> engine stays no-import and unchanged (snapshot v10, 114 syscalls); guest
-> networking/sockets remain unimplemented. It builds on M3f deterministic shared/write-back
-> mappings (`MAP_SHARED`, `msync`), M3e synthetic read-only `/proc` and character device
-> nodes (`/dev/{null,zero,full,random,urandom,tty}`, `mknodat`, `DINOEFS` v3, additive WASM
-> ABI 5 exports), M3d deterministic timers, M3c DAC/credentials/setuid, M3b local OCI
-> layout import and M3a inode metadata:
+> M3h1 scope (SDK/engine 0.13.0, WASM ABI v5): **deterministic AF_UNIX sockets/local
+> IPC in the guest engine** (stream/datagram/seqpacket, `socketpair`, pathname/abstract/
+> autobind addresses, listen/accept/connect, bounded queues/backlogs, poll/epoll readiness,
+> blocking/signal wakeups, shutdown/SIGPIPE, `SO_PEERCRED`/options, snapshot v11 validation).
+> Everything is in-kernel and host-free: guests still have no network and never touch host
+> sockets, paths or files; the main WASM module stays no-import with snapshot v11, WASM ABI
+> 5 and **128 syscalls**; `DINOEFS` stays v3, manifest format 2. M3g's host-side,
+> policy-gated OCI registry pull remains available through
+> `LocalSandboxStore.create({ ociImage, registryPolicy })` (explicit `allowedHosts`,
+> HTTPS/opt-in loopback HTTP, anonymous Bearer token exchange, bounded manual redirects
+> with cross-origin Authorization stripping, digest/size/Content-Type checks, shared
+> bounded importer). It builds on M3f deterministic shared/write-back mappings
+> (`MAP_SHARED`, `msync`), M3e synthetic read-only `/proc` and character device nodes
+> (`/dev/{null,zero,full,random,urandom,tty}`, `mknodat`, `DINOEFS` v3, additive WASM ABI 5
+> exports), M3d deterministic timers, M3c DAC/credentials/setuid, M3b local OCI layout
+> import and M3a inode metadata:
 > AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a
 > preloaded `PT_INTERP`, `#!` scripts), guest processes/threads via
 > `clone`/`fork`/`execve`/`wait4`/`exit`/`exit_group`, blocking pipes, `futex`,
@@ -32,9 +33,11 @@ time; the same code path is tested in Bun against real AArch64 Linux ELF fixture
 > manifest format 2 and v3 filesystem images with local OCI layout import, host-side
 > registry pull, persisted identity, per-call overrides and host rootfs mode/device
 > preservation. Private registry credentials/auth, OCI runtime config application, guest
-> networking/sockets, block/FIFO/socket nodes, the full Linux `/proc` schema, capability
-> sets/user namespaces and guest host-filesystem access are not implemented (see repository
-> README and design doc §17–§19; root capabilities use the simplified model).
+> network access (`AF_INET`/`AF_INET6`; host-mediated TCP/UDP is M3h2), block/FIFO nodes and
+> socket nodes in filesystem images, the full Linux `/proc` schema (including
+> `/proc/net/unix`), capability sets/user namespaces and guest host-filesystem access are
+> not implemented (see repository README and design doc §17–§20; root capabilities use the
+> simplified model).
 
 ## Build and test
 
@@ -270,11 +273,14 @@ rootfs `/dev/fd`-style symlinks or a preloaded `/dev/null`) win over defaults;
 `FilesystemImage.create()` includes defaults, while `FilesystemImage.createEmpty()` omits
 them. M3e snapshot v9 (superseded by M3f snapshot v10) serialized process exec/argv/
 comm/VM-region metadata, char-device/proc descriptors and VFS device inodes; M3f snapshot
-v10 adds shared page metadata/backings, `VmRegion.shared`/backing file inode,
+v10 added shared page metadata/backings, `VmRegion.shared`/backing file inode,
 `Kernel.next_anon_shared_id` and `Kernel.fs_generation` with strict shared/detached/
-inode-layout validation; M3g adds host-side registry pulls without changing snapshot v10,
-`DINOEFS` v3 (v1/v2 decode), manifest format 2, WASM ABI 5 or the 114-syscall surface.
-`DEFAULT_LIMITS` is unchanged (including `maxTimerfds: 64` and `maxPosixTimers: 64`). Virtual wall time advances only when all guest
+inode-layout validation; M3g added host-side registry pulls without changing snapshot v10;
+M3h1 snapshot v11 adds the AF_UNIX socket table/queues/bindings/blocked-wait pins with
+strict reference/peer/queue/address/credential validation and 128 syscalls. `DINOEFS` v3
+(v1/v2 decode), manifest format 2 and WASM ABI 5 are unchanged.
+`DEFAULT_LIMITS` adds `maxSockets: 64` (plus stream 64 KiB/packet 32 KiB/queue bounds) and
+keeps `maxTimerfds: 64` and `maxPosixTimers: 64`. Virtual wall time advances only when all guest
 tasks block (or an already-due timer/sleep is armed); CPU clocks advance 1 ns per retired
 guest instruction; wall timers do not fire during guest busy-loops. `/proc` is synthetic
 read-only (no persisted mutable files; hidden preloaded content is shadowed and never
@@ -297,20 +303,23 @@ attempts/headers/tokens/bodies/timeouts; private credentials, proxies, retries, 
 persistent cache/lockfiles, descriptor `urls` and Docker schema 2 media types are absent.
 Tag pulls are mutable; digest references or `requireDigest` pin content. Guest
 networking/sockets remain M3h. See design §17–§19,
-`docs/research/2026-12-24-m3f-shared-writeback-mappings.md` and
-`docs/research/2026-12-24-m3g-registry-oci-pull.md` for complete semantics and deviations.
+`docs/research/2026-12-24-m3f-shared-writeback-mappings.md`,
+`docs/research/2026-12-24-m3g-registry-oci-pull.md` and
+`docs/research/2026-12-24-m3h1-unix-sockets-ipc.md` for complete semantics and deviations.
 
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§19. Defaults: 64 MiB guest pages
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§20. Defaults: 64 MiB guest pages
 across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
 4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
 buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), 64 timerfd
-objects, 64 POSIX timers per process, 16,384 tracked VM regions per process, and 10,000,000
-steps per `run()` call. `FilesystemImage` blobs are capped at 64 MiB and validated with the
+objects, 64 POSIX timers per process, 16,384 tracked VM regions per process, 64 live
+AF_UNIX sockets (with 64 KiB stream buffers, 32 KiB max packet, 32-packet/64 KiB packet
+queues and backlog cap 127 (+1)), and 10,000,000 steps per `run()` call.
+`FilesystemImage` blobs are capped at 64 MiB and validated with the
 same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
-regular-file/dir/symlink/char-device entries (block/FIFO/socket rejected), a 256-level depth
+regular-file/dir/symlink/char-device entries (block/FIFO/socket nodes rejected), a 256-level depth
 cap, and 4096-byte guest path/target lengths.
 OCI `applyOciLayer` bounds blobs at 64 MiB and decompressed tars at 64 MiB with a 32 MiB
 zstd window; layout import bounds JSON documents to 4 MiB, nested indexes to depth 8,
@@ -327,7 +336,8 @@ Both sources cap manifests at 256 layers and 256 MiB cumulative declared layer b
 Neither layout nor registry import applies OCI runtime config or xattrs (layer modes/owners
 are enforced by M3c DAC; OCI character-device entries are accepted with zero size and
 12/20-bit bounds; `/tmp` baseline and other deviations are documented in repository README
-and design doc §14–§19).
+and design doc §14–§20). Runtime socket nodes are never encoded in `DINOEFS` (export fails
+explicitly), and snapshot v11 rejects v10 and earlier.
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.
 SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
 model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB. `seed` accepts `bigint`, safe integer

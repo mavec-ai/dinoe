@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f and M3g implemented and verified (0.12.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details) and §19 the authoritative M3g addendum, which supersedes earlier registry/network limits and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g and M3h1 implemented and verified (0.13.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum and §20 the authoritative M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -401,8 +401,15 @@ Ordered after M0, each as its own design + plan:
      M3b, CLI `create --oci-image`/`--registry-allow...`, TypeScript
      `LocalSandboxStore.create({ ociImage, registryPolicy })`, optional `ureq` rustls
      transport, real Docker Hub Alpine 3.22 byte-identical smoke and independent review.
-   - **M3 — remaining capabilities (next):** sockets/networking (host-mediated, no raw
-     host passthrough); each remaining slice gets its own design/plan.
+   - **M3h1 — Deterministic AF_UNIX sockets and local IPC (done; see §20):** guest-visible
+     `AF_UNIX` stream/datagram/seqpacket sockets and `socketpair`, pathname/abstract/autobind
+     addresses, `MemFs` socket nodes, listen/accept/connect, bounded queues/backlogs/headers,
+     poll/epoll readiness, blocking/signal wakeups, shutdown/SIGPIPE/ECONNRESET, peercred
+     options, descriptor/fork integration, snapshot v11 validation, guest fixture and real
+     Linux/Alpine differential verification. No host network or host socket/file access.
+   - **M3 — remaining capabilities (next):** host-mediated networking (`AF_INET`/`AF_INET6`
+     TCP/UDP transports and policy, M3h2; no raw host passthrough); each remaining slice gets
+     its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -2010,3 +2017,162 @@ MCP tools remain network-free.
   layer-count/cumulative-layer-size caps, non-ASCII obs-text response headers, decoupled
   loopback HTTP permission vs initial-endpoint scheme, nested index depth/descriptor/metadata
   caps, shared layout/registry apply byte parity and failed-create no-partial-state assertions.
+
+
+## 20. M3h1 addendum — deterministic AF_UNIX sockets and local IPC (implemented, 0.13.0)
+
+M3h1 implements the first socket/local-IPC slice of the M3 roadmap without changing the
+WASM engine contract or host control-plane API: workspace/SDK version becomes **0.13.0**;
+implemented ABI grows from 114 to **128** AArch64 asm-generic syscalls (`socket=198`,
+`socketpair=199`, `bind=200`, `listen=201`, `accept=202`, `connect=203`, `getsockname=204`,
+`getpeername=205`, `sendto=206`, `recvfrom=207`, `setsockopt=208`, `getsockopt=209`,
+`shutdown=210`, `accept4=242`); snapshot bumps **v10 -> v11** and rejects v10/earlier.
+WASM ABI stays **5** (no new imports/exports), `DINOEFS` stays **v3**, manifest format **2**;
+guests/MCP never access host filesystems, host sockets or host networks. Research, real
+Linux 6.8 arm64 probes, comparisons and detailed deviations are in
+`docs/research/2026-12-24-m3h1-unix-sockets-ipc.md`.
+
+### 20.1 Delivered
+
+- **ABI (`dinoe-abi`) —** `Sysno` variants/names/values above; new Linux errno values
+  (`EPROTO=71`, `ENOTSOCK=88`, `EDESTADDRREQ=89`, `EMSGSIZE=90`, `EPROTOTYPE=91`,
+  `ENOPROTOOPT=92`, `EPROTONOSUPPORT=93`, `ESOCKTNOSUPPORT=94`, `EOPNOTSUPP=95`,
+  `EAFNOSUPPORT=97`, `EADDRINUSE=98`, `EADDRNOTAVAIL=99`, `ECONNRESET=104`, `ENOBUFS=105`,
+  `EISCONN=106`, `ENOTCONN=107`, `ECONNREFUSED=111`, `EALREADY=114`, `EINPROGRESS=115`) with
+  return decoding; pinned `socket` constants `AF_UNIX`, stream/dgram/seqpacket, nonblock/cloexec,
+  `SOL_SOCKET`/`SO_*` subset, `SHUT_*`, `MSG_*`, sockaddr path/abstract limits and fixed
+  bounds (`SOCKET_STREAM_BUFFER_BYTES=64 KiB`, `SOCKET_PACKET_MAX_BYTES=32 KiB`,
+  `SOCKET_PACKET_QUEUE_PACKETS=32`, `SOCKET_PACKET_QUEUE_BYTES=64 KiB`,
+  `SOCKET_MAX_BACKLOG=127`).
+- **VFS (`dinoe-kernel::vfs`) —** `Node::Socket(Option<u64>)`, `FileKind::Socket`,
+  `create_socket_at`/owner lookup/set by inode, `socket_bindings` for snapshot validation;
+  S_IFSOCK stat, `DT_SOCK` getdents, hardlink/rename/unlink owner semantics. Socket nodes are
+  runtime-only: `DINOEFS` export rejects them; image wire format remains v3.
+- **Socket kernel module (`dinoe-kernel::socket`) —** bounded `Kernel.sockets` table (64
+  default `Limits.max_sockets`), endpoint objects (`Socket`, `SocketKind`,
+  `SocketState::{Unconnected,Listening,Stream,Seqpacket,Dgram}`, `UnixAddress`,
+  `PeerCred`, `Packet`, `Datagram`, `DgramPeer`) with deterministic ids/autobind counters;
+  `FdEntry::Socket { id }` integrated across fd/dup/dup3/fork/fcntl/lseek/fstat/stat/procfs
+  fd (`socket:[id]`, flags/stat), epoll interests, sendfile/mmap/fchdir/ftruncate
+  rejections and `read`/`write`/`readv`/`writev`. `O_NONBLOCK` is a shared socket status
+  flag across dup (pipes unchanged).
+- **Address/binding semantics:** pathname addresses raw as supplied (relative paths created
+  relative to cwd, raw name returned by getname; max 107 UTF-8 bytes + NUL; final symlink
+  not followed on bind, followed on connect; DAC create/traverse/write checks, umask,
+  setgid parent rules); abstract names per socket type (Linux-verified: different types may
+  share a name; same-type duplicate `EADDRINUSE`; lookup matches name+type; missing matching
+  type `ECONNREFUSED`); empty explicit abstract name (`addrlen=3`) distinct from deterministic
+  autobind (`addrlen=2`, `\0` + five lowercase hex digits from `next_autobind_id`).
+  Pathname unlink/rename/hardlink/stale-node/rebind behavior matches probes; closing a bound
+  socket clears live node ownership leaving stale paths (`ECONNREFUSED`, `EADDRINUSE`).
+- **Stream/seqpacket lifecycle:** `socket`/`socketpair` type+protocol+flag validation
+  (protocol 0/1 accepted, others `EPROTONOSUPPORT`; domain `AF_UNIX` only; raw/inet rejected),
+  nonblocking/cloexec fd flags; bind/listen (bound required, backlog+1 effective capacity,
+  re-listen allowed, connected/dgram errors)/accept/accept4 (flags validation, address
+  truncation output, nonblocking `EAGAIN`, blocking wait, queue ref transfer, accepted
+  local/peer names and credentials); connect (unbound client keeps empty local name,
+  connected `EISCONN`, listener `EINVAL`, bound non-listener `ECONNREFUSED`, pathname
+  `EPROTOTYPE` mismatch, abstract type lookup, full-backlog nonblock `EAGAIN`/blocking wait,
+  listener close/unlink wakeups); half-close `shutdown` flags (`SHUT_RD` keeps buffered data
+  readable then EOF and rejects peer send with EPIPE; `SHUT_WR` peer EOF/half-close RDHUP;
+  `SHUT_RDWR` HUP+RDHUP; idempotent, persistent across later connect); peer close buffered
+  drain then EOF; listener close resets queued unaccepted clients (`ECONNRESET` + poll
+  `POLLERR|POLLHUP|POLLRDHUP`); EPIPE queues `SIGPIPE` unless `MSG_NOSIGNAL`.
+- **Data plane/options:** stream byte queues with `MSG_PEEK`/`MSG_TRUNC`, zero-length send,
+  nonblocking partial writes and atomic blocking small writes (≤64 KiB), full-buffer EAGAIN;
+  seqpacket/dgram message boundaries, zero-length packets, PEEK/TRUNC full-length returns,
+  `EMSGSIZE` >32 KiB, 32-packet/64 KiB queue caps, blocking queue waits, datagram explicit
+  destination resolution/self-send/connected default send/reconnect/peer-close
+  (`ECONNREFUSED` then `ENOTCONN`)/SHUT_WR/SHUT_RD semantics, source addresses (empty for
+  unbound), readv/writev packet gather/scatter; stream/seqpacket `recvfrom` source address
+  (empty/0 length when unnamed); getsockname/getpeername/accept address truncation rules;
+  `getsockopt`/`setsockopt` optlen/copy/truncation/NULL/EFAULT/ENOPROTOOPT/ENOTSUP matrix
+  (`SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_ERROR`, `SO_PEERCRED`
+  12-byte `struct ucred` captured from effective uid/gid + tgid on creation/listen/connect/
+  accept, `SO_SNDBUF`/`SO_RCVBUF` fixed 65536, `SO_REUSEADDR`/`SO_PASSCRED` booleans).
+- **Readiness/blocking:** `ppoll`/`epoll` socket readiness masks matching probes
+  (unconnected stream `POLLOUT|POLLHUP`, listener queue `POLLIN`, stream/seqpacket data/
+  half-close/RDHUP/full-close HUP/reset ERR, full buffer no POLLOUT, dgram queue/source/read
+  shutdown RDHUP); `EPOLLIN/OUT/RDHUP/HUP/ERR` mapping and epoll interest clone/release refs;
+  `BlockReason::{SocketRead,SocketAccept,SocketWrite,SocketConnect}` with wake readiness,
+  reference pinning (read/accept/write; connect unpinned), accept/backlog-close wakes,
+  listener pin persistence on closed-fd retry, signal delivery releasing the pin and
+  returning `EINTR` after handler return, and deterministic retry-by-fd semantics consistent
+  with existing pipes/eventfds.
+- **Snapshot v11/validation —** serializes socket table, `next_socket_id`,
+  `next_autobind_id`, queues/peers/addresses/credentials/bindings/pins; validates socket
+  limit, ids/autobind counter, refs exact against fds+epoll+accept queues+blocked pins,
+  kind/state compatibility, address validity, per-type abstract uniqueness, peer symmetry,
+  close flags, packet/stream/queue bounds, dgram targets, pathname inode ownership in both
+  directions, no exposed queued children, blocked-wait bounds/targets and id bounds; rejects
+  v10/earlier; core validation calls it for every restore; snapshot/restore/fork roundtrips
+  deterministic.
+- **Guest fixture (`guest/programs/socket.c` -> `socket.elf`) —** freestanding deterministic
+  fixture covering stream socketpair data/peek/flags/readv/writev/nonblocking partial/full
+  queue, shutdown half-close/SHUT_RD/EPIPE/SIGPIPE suppression/poll masks, pathname
+  stream bind/listen/connect/accept/names/peercred/DAC permissions/unlink/stale/rebind,
+  abstract namespace per-type sharing/autobind, datagram paths/unbound sources/connect/
+  reconnect/peer close/zero-length/PEEK/TRUNC/readv/shutdown, seqpacket boundaries/trunc/
+  zero/EOF/type mismatch, epoll readiness, option validation and dup/cloexec shared flags.
+  Verified under the WASM engine, native core/CLI, and real Linux 6.8 arm64 Alpine 3.22
+  (including as non-root uid 65534) with identical output.
+- **Versions/tests/docs —** workspace/SDK `0.13.0`; ABI pinned **128** syscalls; new kernel
+  unit/socket contract tests, core snapshot/validation and fixture tests, CLI/SDK tests,
+  updated READMEs, research verification, plan and this addendum.
+
+### 20.2 Deviations and limits
+
+- **Local IPC only, host-free:** only `AF_UNIX`; `AF_INET`/`AF_INET6`/`AF_NETLINK` and raw
+  sockets rejected (`EAFNOSUPPORT`/`ESOCKTNOSUPPORT`); no host socket/path/network access,
+  no host syscalls; MCP remains network/path-free. Host-mediated TCP/UDP is M3h2.
+- **Unsupported socket API:** no `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`, ancillary data,
+  `SCM_RIGHTS`/`SCM_CREDENTIALS`, `SO_PASSCRED` delivery (get/set boolean only), socket
+  credentials beyond static `SO_PEERCRED`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, linger, scatter-gather
+  `sendmsg`, `AF_UNSPEC` connect disconnect, `/proc/net/unix`, or `/proc/<pid>/fd`
+  high-level socket info beyond `socket:[id]`. Unknown flags ignored like AF_UNIX probes
+  except `MSG_OOB` receive `EINVAL`; `MSG_WAITALL` ignored. `SO_SNDBUF`/`SO_RCVBUF` fixed
+  65536 and sets validated no-ops.
+- **Exact deterministic bounds:** `max_sockets=64`; stream receive 64 KiB per endpoint;
+  packet payload 32 KiB; 32 packets/64 KiB packet queue; listen backlog cap 127 (+1
+  queue); sockaddr 110, pathname 107 UTF-8 bytes + NUL (108-byte unterminated Linux quirk
+  rejected `ENAMETOOLONG`), abstract ≤107 raw bytes, non-UTF-8 pathnames `EINVAL`; autobind
+  deterministic 5-hex counter instead of Linux random; one socket table entry per fd/queue/
+  epoll clone/blocked pin.
+- **Semantics deviations:** blocking stream sends ≤64 KiB wait atomically for full space
+  (`>64 KiB` partial/blocked at zero); blocking send/recv/accept/connect retry by descriptor
+  number like existing pipes/eventfds (closing another thread's fd yields `EBADF` on retry
+  rather than hidden Linux file-ref completion; intermediate states snapshot-valid);
+  datagram queue limits fixed rather than Linux dynamic `SO_SNDBUF`/`rcvbuf`/`max_dgram_qlen`;
+  per-type abstract namespaces and connect/sendto type lookup follow Linux 6.8 probes (path
+  targets still `EPROTOTYPE` on mismatch, abstract mismatch `ECONNREFUSED`); `SO_PEERCRED`
+  records effective uid/gid + tgid at creation/listen/connect (not dynamic updates); dgram
+  connect leaves peercred unset; `listen` captures own credentials on first listen; listener
+  accept queue and socket objects persist through blocking waits; no `/proc/net/unix`; socket
+  nodes absent from `DINOEFS`/manifest/store import (wire export errors explicitly).
+- **Bounds/version matrix:** `cargo fmt`/clippy native+wasm clean; workspace tests **364**
+  pass (ABI 5, memory 12, ELF 12, CPU 28, kernel 147, core 82, CLI 27, control-plane 11,
+  MCP 11, `dinoe-oci` 28, WASM 1); Bun **41** tests pass (23 engine, 11 `LocalSandboxStore`,
+  7 registry) with clean typecheck; WASM release **0 imports**, ABI **5**, size recorded in
+  research/verification (1,362,010 bytes at docs update); release CLI `dinoe 0.13.0`.
+  Snapshot v11, WASM ABI 5, `DINOEFS` v3, manifest format 2 unchanged; workspace/SDK 0.13.0.
+
+### 20.3 Verification
+
+- Full gates: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
+  wasm32 `dinoe-wasm` clippy; workspace tests **364**; Bun typecheck/tests **41**; release
+  WASM imports 0/ABI 5/size **1,362,010 bytes**; release CLI `dinoe 0.13.0`.
+- Real fixture verification: `socket.elf` runs under native core, release CLI and WASM
+  engine with deterministic output (`stream_pair=1`, `stream_shutdown=1`,
+  `pathname_stream=1`, `abstract_autobind=1`, `dgram=1`, `seqpacket=1`,
+  `epoll_options_fd=1`, `done=1`), zero unsupported syscalls, and on real Linux 6.8 arm64
+  Alpine 3.22 (root and uid 65534) with identical output; snapshot split at step 100
+  restores/forks and produces byte-identical stdout/stderr/status; failed creates leave no
+  partial store state (existing M3g parity).
+- Malformed/security coverage: invalid/path/abstract addresses, per-type abstract conflicts
+  and mixed-type lookup, symbolic links, DAC create/connect permissions, stale/unlinked
+  paths, hardlink/rename ownership, backlog+1/full-backlog wait, listener close reset/alarm,
+  queue exact caps and EMSGSIZE, zero-length messages, PEEK/TRUNC, SIGPIPE/MSG_NOSIGNAL,
+  shutdown combinations, datagram peer-close errors, self-send, option optlen/NULL/error
+  matrix, epoll/ppoll masks and wakeups, signal EINTR pin release, close-while-blocked
+  retry, and v11 validation rejection of ref/id/limit/address/peer/queue/binding/credential/
+  blocked-wait corruption plus v10 rejection and DINOEFS socket-export rejection.
