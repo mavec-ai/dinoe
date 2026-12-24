@@ -501,11 +501,18 @@ fn creation_options_names_and_malformed_addresses() {
             h.sys(Sysno::Getpeername, [fd as u64, ADDRBUF, LENPTR, 0, 0, 0]),
             neg(Errno::NotConn)
         );
-        // Bind/listen/accept unsupported for UDP.
-        let addr = h.scratch(&sockaddr_v4([127, 0, 0, 1], 0));
+        // UDP bind is policy-gated (port 0 is never allowed); listen/accept
+        // remain unsupported for datagram sockets.
+        let (addr, addrlen) = if domain == AF_INET {
+            (h.scratch(&sockaddr_v4([127, 0, 0, 1], 0)), 16u64)
+        } else {
+            let mut ip = [0u8; 16];
+            ip[15] = 1;
+            (h.scratch(&sockaddr_v6(ip, 0)), 28u64)
+        };
         assert_eq!(
-            h.sys(Sysno::Bind, [fd as u64, addr, 16, 0, 0, 0]),
-            neg(Errno::NotSup)
+            h.sys(Sysno::Bind, [fd as u64, addr, addrlen, 0, 0, 0]),
+            neg(Errno::Acces)
         );
         assert_eq!(
             h.sys(Sysno::Listen, [fd as u64, 1, 0, 0, 0, 0]),

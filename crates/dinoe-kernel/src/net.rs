@@ -49,6 +49,8 @@ pub const NET_UDP_MAX_PAYLOAD_V6: usize = 65_527;
 pub const NET_UDP_QUEUE_PACKETS: usize = 32;
 /// Maximum cumulative UDP payload bytes queued per direction and socket.
 pub const NET_UDP_QUEUE_BYTES: usize = NET_STREAM_BUFFER_BYTES;
+/// Maximum distinct learned reply peers retained per inbound-bound UDP socket.
+pub const NET_UDP_MAX_LEARNED_PEERS: usize = 64;
 /// Size of the lowest-level read/write timeout value (`struct timeval`).
 pub const NET_TIMEOUT_BYTES: usize = dinoe_abi::socket::INET_TIMEOUT_TIMEVAL_LEN;
 
@@ -1047,6 +1049,14 @@ pub struct NetSocket {
     pub shutdown_request: Option<u64>,
     /// In-flight host UdpOpen request id.
     pub open_request: Option<u64>,
+    /// In-flight host UdpBind request id for an explicit inbound bind.
+    pub bind_request: Option<u64>,
+    /// True once this datagram socket was explicitly bound to an inbound endpoint.
+    pub inbound_bound: bool,
+    /// Bounded recently received remote peers allowed as replies (FIFO-unique).
+    pub learned_peers: VecDeque<NetworkEndpoint>,
+    /// One-shot host bind error awaiting the blocked bind retry.
+    pub udp_bind_error: Option<NetError>,
     /// Queued outbound UDP datagrams (head may be in flight via `send_request`).
     pub udp_send_queue: VecDeque<UdpOutbound>,
     /// Queued received UDP datagrams (bounded 32 packets / 64 KiB).
@@ -1112,6 +1122,10 @@ impl NetSocket {
             recv_request: None,
             shutdown_request: None,
             open_request: None,
+            bind_request: None,
+            inbound_bound: false,
+            learned_peers: VecDeque::new(),
+            udp_bind_error: None,
             udp_send_queue: VecDeque::new(),
             udp_recv_queue: VecDeque::new(),
             udp_error: None,
@@ -1168,6 +1182,10 @@ impl NetSocket {
             && self.recv_request.is_none()
             && self.shutdown_request.is_none()
             && self.open_request.is_none()
+            && self.bind_request.is_none()
+            && !self.inbound_bound
+            && self.learned_peers.is_empty()
+            && self.udp_bind_error.is_none()
             && self.udp_send_queue.is_empty()
             && self.udp_recv_queue.is_empty()
             && self.udp_error.is_none()
@@ -1589,6 +1607,7 @@ impl Kernel {
             };
             match reason {
                 BlockReason::NetConnect { .. }
+                | BlockReason::NetBind { .. }
                 | BlockReason::NetRead { .. }
                 | BlockReason::NetWrite { .. }
                 | BlockReason::NetListen { .. }
@@ -1653,6 +1672,7 @@ impl Kernel {
                 thread.blocked,
                 Some(
                     BlockReason::NetConnect { .. }
+                        | BlockReason::NetBind { .. }
                         | BlockReason::NetRead { .. }
                         | BlockReason::NetWrite { .. }
                         | BlockReason::NetListen { .. }
@@ -1797,6 +1817,19 @@ impl Kernel {
                     }
                     Some(*sock)
                 }
+                BlockReason::NetBind { sock } => {
+                    let Some(socket) = self.net_sockets.get(sock) else {
+                        return Err(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        ));
+                    };
+                    if socket.kind != NetSocketKind::Datagram || socket.bind_request.is_none() {
+                        return Err(format!(
+                            "thread {tid} network bind wait targets invalid socket {sock}"
+                        ));
+                    }
+                    Some(*sock)
+                }
                 BlockReason::NetListen { sock } => {
                     let Some(socket) = self.net_sockets.get(sock) else {
                         return Err(format!(
@@ -1917,6 +1950,10 @@ impl Kernel {
                 return Err(format!("stream network socket {id} has Datagram state"));
             }
             if socket.open_request.is_some()
+                || socket.bind_request.is_some()
+                || socket.inbound_bound
+                || !socket.learned_peers.is_empty()
+                || socket.udp_bind_error.is_some()
                 || !socket.udp_send_queue.is_empty()
                 || !socket.udp_recv_queue.is_empty()
                 || socket.udp_error.is_some()
@@ -3975,6 +4012,7 @@ mod tests {
             .insert(3, FdEntry::NetSocket { id: 1 });
         for reason in [
             BlockReason::NetConnect { sock: 1 },
+            BlockReason::NetBind { sock: 1 },
             BlockReason::NetRead {
                 sock: 1,
                 needed: 1,
@@ -4216,6 +4254,230 @@ mod tests {
                 reuseaddr: false,
             },
         );
+        assert!(k.validate_network_state().is_err());
+    }
+    #[test]
+    fn validation_rejects_corrupt_udp_server_state() {
+        use crate::vfs::MemFs;
+        let mut k = Kernel::new(
+            MemFs::with_default_devices(),
+            Vec::new(),
+            0x4_0000,
+            crate::Limits::default(),
+            1,
+        );
+        let policy = NetworkPolicy::new()
+            .allow_udp_inbound(v4(127, 0, 0, 1), 5353)
+            .unwrap();
+        k.set_network_policy(policy).unwrap();
+        let local = NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 5353);
+        let peer = NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 40001);
+        let other = NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 40002);
+        let mut bound = NetSocket::new(NetDomain::Ipv4, NetSocketKind::Datagram, false);
+        bound.refs = 1;
+        bound.local = Some(local);
+        bound.host_attached = true;
+        bound.inbound_bound = true;
+        k.net_sockets.insert(1, bound);
+        k.next_net_socket_id = 2;
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .fds
+            .insert(3, FdEntry::NetSocket { id: 1 });
+        assert_eq!(k.validate_network_state(), Ok(()));
+        assert!(k.validate_network_snapshotable().is_err());
+
+        // Learned peers: valid, duplicate, invalid endpoint/family, and bound.
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .learned_peers
+            .push_back(peer);
+        assert_eq!(k.validate_network_state(), Ok(()));
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .learned_peers
+            .push_back(peer);
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("duplicate learned")
+        );
+        k.net_sockets.get_mut(&1).unwrap().learned_peers.pop_back();
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .learned_peers
+            .push_back(NetworkEndpoint::new(NetIp::V4([127, 0, 0, 1]), 0));
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().learned_peers.pop_back();
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .learned_peers
+            .push_back(NetworkEndpoint::new(NetIp::V6([0; 16]), 40001));
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().learned_peers.pop_back();
+        for port in 40010..(40010 + NET_UDP_MAX_LEARNED_PEERS as u16 + 1) {
+            k.net_sockets
+                .get_mut(&1)
+                .unwrap()
+                .learned_peers
+                .push_back(NetworkEndpoint::new(NetIp::V4([127, 0, 0, 1]), port));
+        }
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("exceed bound")
+        );
+        k.net_sockets.get_mut(&1).unwrap().learned_peers.clear();
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .learned_peers
+            .push_back(peer);
+
+        // Outbound queue allows learned reply peers (no outbound policy) and
+        // rejects unlearned peers.
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .udp_send_queue
+            .push_back(UdpOutbound {
+                endpoint: peer,
+                data: vec![1],
+            });
+        assert_eq!(k.validate_network_state(), Ok(()));
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .udp_send_queue
+            .front_mut()
+            .unwrap()
+            .endpoint = other;
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().udp_send_queue.clear();
+
+        // Inbound queue accepts arbitrary valid sources but rejects peer
+        // mismatch and invalid sources; non-inbound sockets keep source policy.
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .udp_recv_queue
+            .push_back(UdpDatagram {
+                source: peer,
+                data: vec![1],
+            });
+        assert_eq!(k.validate_network_state(), Ok(()));
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .udp_recv_queue
+            .front_mut()
+            .unwrap()
+            .source = other;
+        assert_eq!(k.validate_network_state(), Ok(()));
+        k.net_sockets.get_mut(&1).unwrap().peer = Some(peer);
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().peer = None;
+        k.net_sockets.get_mut(&1).unwrap().udp_recv_queue.clear();
+
+        // Corrupt inbound local endpoints and flags.
+        k.net_sockets.get_mut(&1).unwrap().local =
+            Some(NetworkEndpoint::new(NetIp::V4([0, 0, 0, 0]), 5353));
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().local =
+            Some(NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 5354));
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().local = Some(local);
+        k.net_sockets.get_mut(&1).unwrap().inbound_bound = false;
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("learned reply peers")
+        );
+        k.net_sockets.get_mut(&1).unwrap().inbound_bound = true;
+        assert_eq!(k.validate_network_state(), Ok(()));
+
+        // Bind-pending state invariants and matching request.
+        let mut pending = NetSocket::new(NetDomain::Ipv4, NetSocketKind::Datagram, false);
+        pending.refs = 1;
+        pending.local = Some(local);
+        pending.host_attached = true;
+        pending.inbound_bound = true;
+        pending.bind_request = Some(5);
+        k.net_sockets.insert(2, pending);
+        k.next_net_socket_id = 3;
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .fds
+            .insert(4, FdEntry::NetSocket { id: 2 });
+        k.next_net_request_id = 6;
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("invalid in-flight bind request")
+        );
+        k.net_requests.insert(
+            5,
+            NetworkRequest::UdpBind {
+                request_id: 5,
+                socket_id: 2,
+                endpoint: local,
+            },
+        );
+        assert_eq!(k.validate_network_state(), Ok(()));
+        k.net_sockets
+            .get_mut(&2)
+            .unwrap()
+            .learned_peers
+            .push_back(peer);
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("bind-pending")
+        );
+        k.net_sockets.get_mut(&2).unwrap().learned_peers.clear();
+        k.net_sockets.get_mut(&2).unwrap().peer = Some(peer);
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("bind-pending")
+        );
+        k.net_sockets.get_mut(&2).unwrap().peer = None;
+        k.net_requests.insert(
+            5,
+            NetworkRequest::UdpBind {
+                request_id: 5,
+                socket_id: 2,
+                endpoint: other,
+            },
+        );
+        assert!(k.validate_network_state().is_err());
+        k.net_requests.remove(&5);
+        k.net_sockets.remove(&2);
+        k.processes.get_mut(&1).unwrap().fds.remove(&4);
+
+        // One-shot bind error state must be fresh/unattached.
+        let mut failed = NetSocket::new(NetDomain::Ipv4, NetSocketKind::Datagram, false);
+        failed.refs = 1;
+        failed.udp_bind_error = Some(NetError::AddrInUse);
+        k.net_sockets.insert(3, failed);
+        k.next_net_socket_id = 4;
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .fds
+            .insert(5, FdEntry::NetSocket { id: 3 });
+        assert_eq!(k.validate_network_state(), Ok(()));
+        assert!(k.validate_network_snapshotable().is_err());
+        k.net_sockets.get_mut(&3).unwrap().local = Some(local);
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&3).unwrap().local = None;
+        k.net_sockets.get_mut(&3).unwrap().host_attached = true;
         assert!(k.validate_network_state().is_err());
     }
 }

@@ -9,11 +9,13 @@ use dinoe_abi::socket::{
 };
 
 use crate::net::{
-    NET_MAX_MESSAGE_BYTES, NET_STREAM_BUFFER_BYTES, NET_UDP_MAX_PAYLOAD_V6, NET_UDP_QUEUE_BYTES,
-    NET_UDP_QUEUE_PACKETS, NetDomain, NetError, NetIp, NetSocket, NetSocketKind, NetState,
-    NetworkAddressError, NetworkCompletion, NetworkEndpoint, NetworkProtocol, NetworkRequest,
-    UdpOutbound, encode_timeval_ns, parse_timeval_ns, write_u32_mem,
+    NET_MAX_MESSAGE_BYTES, NET_STREAM_BUFFER_BYTES, NET_UDP_MAX_LEARNED_PEERS,
+    NET_UDP_MAX_PAYLOAD_V6, NET_UDP_QUEUE_BYTES, NET_UDP_QUEUE_PACKETS, NetDomain, NetError, NetIp,
+    NetSocket, NetSocketKind, NetState, NetworkAddressError, NetworkCompletion, NetworkEndpoint,
+    NetworkProtocol, NetworkRequest, UdpOutbound, encode_timeval_ns, parse_timeval_ns,
+    write_u32_mem,
 };
+use crate::net_server::{native_concrete_endpoint, parse_bind_sockaddr};
 use crate::process::BlockReason;
 use crate::socket::read_iovec_entry;
 use crate::sys::IoOutcome;
@@ -43,6 +45,27 @@ fn udp_endpoint_fits_family(socket: &NetSocket, endpoint: NetworkEndpoint) -> bo
     }
 }
 
+fn endpoint_fits_udp_bind(
+    domain: NetDomain,
+    endpoint: NetworkEndpoint,
+    policy: &crate::net::NetworkPolicy,
+) -> bool {
+    native_concrete_endpoint(domain, endpoint)
+        && endpoint.canonical() == endpoint
+        && endpoint.validate_remote().is_ok()
+        && policy.allows_udp_inbound(endpoint)
+}
+
+fn udp_note_learned_peer(socket: &mut NetSocket, source: NetworkEndpoint) {
+    if !socket.inbound_bound || socket.learned_peers.contains(&source) {
+        return;
+    }
+    if socket.learned_peers.len() >= NET_UDP_MAX_LEARNED_PEERS {
+        socket.learned_peers.pop_front();
+    }
+    socket.learned_peers.push_back(source);
+}
+
 impl Kernel {
     fn net_udp_socket(&self, id: u64) -> Result<NetSocket, Errno> {
         let socket = self.net_sockets.get(&id).ok_or(Errno::BadF)?;
@@ -65,8 +88,91 @@ impl Kernel {
         error
     }
 
+    pub(crate) fn net_bind_wake_ready(&self, sock: u64) -> bool {
+        self.net_sockets
+            .get(&sock)
+            .is_none_or(|socket| socket.bind_request.is_none())
+    }
+
+    pub(crate) fn net_udp_bind(
+        &mut self,
+        id: u64,
+        args: [u64; 6],
+        mem: &dinoe_mem::GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let retry_completed = self.active_thread().net_bind_completed;
+        if retry_completed {
+            self.active_thread_mut().net_bind_completed = false;
+            let socket = self.net_udp_socket(id)?;
+            if let Some(error) = socket.udp_bind_error {
+                if let Some(socket) = self.net_sockets.get_mut(&id) {
+                    socket.udp_bind_error = None;
+                }
+                return Err(error.errno());
+            }
+            if socket.inbound_bound && socket.local.is_some() && socket.bind_request.is_none() {
+                return Ok(SyscallReply::Value(0));
+            }
+            return Err(Errno::Inval);
+        }
+        let socket = self.net_udp_socket(id)?;
+        if socket.bind_request.is_some() {
+            self.set_blocked_reason(BlockReason::NetBind { sock: id });
+            return Ok(SyscallReply::Blocked);
+        }
+        if let Some(error) = socket.udp_bind_error {
+            if let Some(socket) = self.net_sockets.get_mut(&id) {
+                socket.udp_bind_error = None;
+            }
+            return Err(error.errno());
+        }
+        if socket.local.is_some()
+            || socket.peer.is_some()
+            || socket.host_attached
+            || socket.open_request.is_some()
+            || socket.inbound_bound
+        {
+            return Err(Errno::Inval);
+        }
+        let endpoint = parse_bind_sockaddr(mem, args[1], args[2], socket.domain)?;
+        if !endpoint_fits_udp_bind(socket.domain, endpoint, &self.network_policy) {
+            return Err(Errno::Acces);
+        }
+        let conflict = self.net_sockets.iter().any(|(&other_id, other)| {
+            other_id != id && other.kind == NetSocketKind::Datagram && other.local == Some(endpoint)
+        });
+        if conflict {
+            return Err(Errno::AddrInUse);
+        }
+        if !self.net_can_attach_host_socket() {
+            return Err(Errno::NoBufs);
+        }
+        let request_id = self.alloc_net_request_id();
+        self.net_requests.insert(
+            request_id,
+            NetworkRequest::UdpBind {
+                request_id,
+                socket_id: id,
+                endpoint,
+            },
+        );
+        if let Some(socket) = self.net_sockets.get_mut(&id) {
+            socket.bind_request = Some(request_id);
+            socket.host_attached = true;
+            socket.local = Some(endpoint);
+            socket.inbound_bound = true;
+            socket.udp_bind_error = None;
+            socket.learned_peers.clear();
+        }
+        self.set_blocked_reason(BlockReason::NetBind { sock: id });
+        Ok(SyscallReply::Blocked)
+    }
+
     fn net_udp_ensure_open(&mut self, id: u64) -> Result<(), Errno> {
         let socket = self.net_udp_socket(id)?;
+        if socket.bind_request.is_some() {
+            return Err(Errno::Inval);
+        }
         if socket.host_attached || socket.open_request.is_some() {
             return Ok(());
         }
@@ -98,6 +204,7 @@ impl Kernel {
             || !matches!(socket.state, NetState::Datagram)
             || !socket.host_attached
             || socket.open_request.is_some()
+            || socket.bind_request.is_some()
             || socket.recv_request.is_some()
         {
             return;
@@ -138,6 +245,7 @@ impl Kernel {
             || !matches!(socket.state, NetState::Datagram)
             || !socket.host_attached
             || socket.open_request.is_some()
+            || socket.bind_request.is_some()
             || socket.send_request.is_some()
         {
             return;
@@ -232,21 +340,29 @@ impl Kernel {
         }
     }
 
+    fn udp_send_destination_allowed(&self, socket: &NetSocket, endpoint: NetworkEndpoint) -> bool {
+        self.network_policy.allows(endpoint, NetworkProtocol::Udp)
+            || (socket.inbound_bound && socket.learned_peers.contains(&endpoint))
+    }
+
     fn validate_udp_destination(
         &self,
-        domain: NetDomain,
-        v6only: bool,
+        socket: &NetSocket,
         endpoint: NetworkEndpoint,
+        allow_learned: bool,
     ) -> Result<NetworkEndpoint, Errno> {
         let endpoint = endpoint.canonical();
-        if domain == NetDomain::Ipv6 && v6only && matches!(endpoint.ip, NetIp::V4(_)) {
+        if socket.domain == NetDomain::Ipv6 && socket.v6only && matches!(endpoint.ip, NetIp::V4(_))
+        {
             return Err(Errno::NetUnreach);
         }
-        if domain == NetDomain::Ipv4 && matches!(endpoint.ip, NetIp::V6(_)) {
+        if socket.domain == NetDomain::Ipv4 && matches!(endpoint.ip, NetIp::V6(_)) {
             return Err(Errno::AddrFamilySupport);
         }
         endpoint.validate_remote().map_err(address_error_errno)?;
-        if !self.network_policy.allows(endpoint, NetworkProtocol::Udp) {
+        let allowed = self.network_policy.allows(endpoint, NetworkProtocol::Udp)
+            || (allow_learned && socket.inbound_bound && socket.learned_peers.contains(&endpoint));
+        if !allowed {
             return Err(Errno::Acces);
         }
         Ok(endpoint)
@@ -259,6 +375,9 @@ impl Kernel {
         mem: &mut dinoe_mem::GuestMemory,
     ) -> Result<SyscallReply, Errno> {
         let socket = self.net_udp_socket(id)?;
+        if socket.bind_request.is_some() {
+            return Err(Errno::Inval);
+        }
         let addr = args[1];
         let len = Self::udp_sockaddr_len(args[2])?;
         if addr == 0 {
@@ -281,7 +400,7 @@ impl Kernel {
             }
             return Ok(SyscallReply::Value(0));
         };
-        let endpoint = self.validate_udp_destination(socket.domain, socket.v6only, parsed)?;
+        let endpoint = self.validate_udp_destination(&socket, parsed, false)?;
         self.net_udp_ensure_open(id)?;
         if let Some(socket) = self.net_sockets.get_mut(&id) {
             socket.peer = Some(endpoint);
@@ -412,8 +531,10 @@ impl Kernel {
                         let value = Self::read_udp_bool(mem, value_ptr, optlen)?;
                         if socket.host_attached
                             || socket.open_request.is_some()
+                            || socket.bind_request.is_some()
                             || socket.local.is_some()
                             || socket.peer.is_some()
+                            || socket.inbound_bound
                         {
                             return Err(Errno::Inval);
                         }
@@ -528,6 +649,9 @@ impl Kernel {
             self.active_thread_mut().retry_timed_out = false;
         }
         let socket = self.net_udp_socket(id)?;
+        if socket.bind_request.is_some() {
+            return Err(Errno::Inval);
+        }
         let nonblock = socket.nonblock || flags & MSG_DONTWAIT != 0;
         let no_signal = flags & MSG_NOSIGNAL != 0;
         if socket.write_shutdown {
@@ -538,7 +662,7 @@ impl Kernel {
         }
         let destination = if dest_ptr == 0 {
             let peer = socket.peer.ok_or(Errno::DestAddrReq)?;
-            self.validate_udp_destination(socket.domain, socket.v6only, peer)?
+            self.validate_udp_destination(&socket, peer, false)?
         } else {
             let len = Self::udp_sockaddr_len(dest_len)?;
             let parsed = Self::parse_udp_sockaddr(
@@ -550,7 +674,7 @@ impl Kernel {
                 UdpAddrOp::SendTo,
             )?
             .ok_or(Errno::AddrFamilySupport)?;
-            self.validate_udp_destination(socket.domain, socket.v6only, parsed)?
+            self.validate_udp_destination(&socket, parsed, true)?
         };
         let max_payload = destination.max_datagram_payload();
         if count > max_payload as u64 {
@@ -607,6 +731,9 @@ impl Kernel {
             self.active_thread_mut().retry_timed_out = false;
         }
         let socket = self.net_udp_socket(id)?;
+        if socket.bind_request.is_some() {
+            return Err(Errno::Inval);
+        }
         // Linux imports/copies the iovec descriptor array before socket state
         // or destination checks, so bad iovec memory wins with EFAULT.
         let entries = Self::read_udp_iovec_entries(mem, iov, count)?;
@@ -617,7 +744,7 @@ impl Kernel {
             return Err(error.errno());
         }
         let peer = socket.peer.ok_or(Errno::DestAddrReq)?;
-        let destination = self.validate_udp_destination(socket.domain, socket.v6only, peer)?;
+        let destination = self.validate_udp_destination(&socket, peer, false)?;
         let max_payload = destination.max_datagram_payload();
         let mut total = 0usize;
         for &(_, len) in &entries {
@@ -683,6 +810,9 @@ impl Kernel {
             self.active_thread_mut().retry_timed_out = false;
         }
         let socket = self.net_udp_socket(id)?;
+        if socket.bind_request.is_some() {
+            return Err(Errno::Inval);
+        }
         let nonblock = socket.nonblock || flags & MSG_DONTWAIT != 0;
         let peek = flags & MSG_PEEK != 0;
         if let Some(error) = self.net_udp_take_error(id) {
@@ -756,6 +886,9 @@ impl Kernel {
             self.active_thread_mut().retry_timed_out = false;
         }
         let socket = self.net_udp_socket(id)?;
+        if socket.bind_request.is_some() {
+            return Err(Errno::Inval);
+        }
         // Copy/validate the iovec descriptor array before consuming a queued
         // datagram or deciding readiness, matching Linux import_iovec.
         let entries = Self::read_udp_iovec_entries(mem, iov, count)?;
@@ -834,6 +967,47 @@ impl Kernel {
                     }
                 }
             }
+            (
+                NetworkRequest::UdpBind {
+                    socket_id,
+                    endpoint,
+                    ..
+                },
+                NetworkCompletion::UdpBind { .. },
+            ) => {
+                if endpoint.canonical() != *endpoint || endpoint.validate_remote().is_err() {
+                    return Err("udp bind request endpoint is invalid".to_string());
+                }
+                let Some(socket) = self.net_sockets.get(socket_id) else {
+                    return Err("udp bind completion lacks matching socket".to_string());
+                };
+                if socket.kind != NetSocketKind::Datagram
+                    || socket.bind_request != Some(request_id)
+                    || !socket.host_attached
+                    || !socket.inbound_bound
+                    || socket.local != Some(*endpoint)
+                    || socket.open_request.is_some()
+                    || socket.peer.is_some()
+                    || !socket.learned_peers.is_empty()
+                    || !socket.udp_send_queue.is_empty()
+                    || !socket.udp_recv_queue.is_empty()
+                    || socket.send_request.is_some()
+                    || socket.recv_request.is_some()
+                    || socket.shutdown_request.is_some()
+                    || socket.udp_error.is_some()
+                    || socket.udp_bind_error.is_some()
+                    || socket.read_shutdown
+                    || socket.write_shutdown
+                    || socket.write_shutdown_sent
+                    || socket.peer_closed
+                    || socket.reset.is_some()
+                    || socket.write_error.is_some()
+                    || socket.hup
+                    || !endpoint_fits_udp_bind(socket.domain, *endpoint, &self.network_policy)
+                {
+                    return Err("udp bind completion lacks matching socket state".to_string());
+                }
+            }
             (NetworkRequest::UdpSend { .. }, NetworkCompletion::UdpSend { .. }) => {}
             (
                 NetworkRequest::UdpRecv {
@@ -897,6 +1071,52 @@ impl Kernel {
                 Ok(true)
             }
             (
+                NetworkRequest::UdpBind {
+                    socket_id,
+                    endpoint,
+                    ..
+                },
+                NetworkCompletion::UdpBind { result, .. },
+            ) => {
+                if let Some(socket) = self.net_sockets.get_mut(socket_id)
+                    && socket.bind_request == Some(request_id)
+                    && socket.local == Some(*endpoint)
+                    && socket.inbound_bound
+                {
+                    socket.bind_request = None;
+                    match result {
+                        Ok(()) => {
+                            if socket.domain == NetDomain::Ipv6 {
+                                socket.v6only = true;
+                            }
+                        }
+                        Err(error) => {
+                            socket.host_attached = false;
+                            socket.local = None;
+                            socket.inbound_bound = false;
+                            socket.learned_peers.clear();
+                            socket.udp_send_queue.clear();
+                            socket.udp_recv_queue.clear();
+                            socket.send_request = None;
+                            socket.recv_request = None;
+                            socket.open_request = None;
+                            socket.shutdown_request = None;
+                            socket.read_shutdown = false;
+                            socket.write_shutdown = false;
+                            socket.write_shutdown_sent = false;
+                            socket.peer_closed = false;
+                            socket.reset = None;
+                            socket.write_error = None;
+                            socket.hup = false;
+                            socket.udp_error = None;
+                            socket.udp_bind_error = Some(error);
+                        }
+                    }
+                }
+                self.net_enqueue_due_requests();
+                Ok(true)
+            }
+            (
                 NetworkRequest::UdpSend { socket_id, .. },
                 NetworkCompletion::UdpSend { result, .. },
             ) => {
@@ -924,9 +1144,13 @@ impl Kernel {
                     match result {
                         Ok(datagram) => {
                             let peer_ok = socket.peer.is_none_or(|peer| peer == datagram.source);
-                            let policy_ok = self
-                                .network_policy
-                                .allows(datagram.source, NetworkProtocol::Udp);
+                            let policy_ok = socket.inbound_bound
+                                || self
+                                    .network_policy
+                                    .allows(datagram.source, NetworkProtocol::Udp);
+                            if peer_ok && socket.inbound_bound {
+                                udp_note_learned_peer(socket, datagram.source);
+                            }
                             let room = socket.udp_recv_queue.len() < NET_UDP_QUEUE_PACKETS
                                 && socket.udp_recv_bytes().saturating_add(datagram.data.len())
                                     <= NET_UDP_QUEUE_BYTES;
@@ -966,11 +1190,11 @@ impl Kernel {
             return Err(format!("datagram socket {id} has non-datagram state"));
         }
         if socket.refs == 0 {
-            return Err(format!("network socket {id} has no live references"));
+            return Err(format!("datagram socket {id} has no live references"));
         }
         if socket.refs != expected_refs {
             return Err(format!(
-                "network socket {id} reference count {} does not match descriptors/waits {expected_refs}",
+                "datagram socket {id} reference count {} does not match descriptors/waits {expected_refs}",
                 socket.refs
             ));
         }
@@ -989,13 +1213,77 @@ impl Kernel {
         if socket.domain == NetDomain::Ipv4 && socket.v6only {
             return Err(format!("IPv4 network socket {id} has IPV6_V6ONLY set"));
         }
+        if socket.open_request.is_some() && socket.bind_request.is_some() {
+            return Err(format!(
+                "datagram socket {id} has overlapping open and bind requests"
+            ));
+        }
+        if socket.inbound_bound && (!socket.host_attached || socket.local.is_none()) {
+            return Err(format!(
+                "inbound datagram socket {id} lacks host attachment/local endpoint"
+            ));
+        }
+        if socket.udp_bind_error.is_some()
+            && (socket.host_attached
+                || socket.local.is_some()
+                || socket.peer.is_some()
+                || socket.inbound_bound
+                || socket.bind_request.is_some()
+                || socket.open_request.is_some()
+                || !socket.learned_peers.is_empty()
+                || !socket.udp_send_queue.is_empty()
+                || !socket.udp_recv_queue.is_empty()
+                || socket.send_request.is_some()
+                || socket.recv_request.is_some()
+                || socket.udp_error.is_some()
+                || socket.read_shutdown
+                || socket.write_shutdown
+                || socket.write_shutdown_sent
+                || socket.peer_closed
+                || socket.reset.is_some()
+                || socket.write_error.is_some()
+                || socket.hup)
+        {
+            return Err(format!(
+                "datagram socket {id} has retained state with bind error"
+            ));
+        }
+        if socket.bind_request.is_some()
+            && (!socket.host_attached
+                || !socket.inbound_bound
+                || socket.local.is_none()
+                || socket.open_request.is_some()
+                || socket.peer.is_some()
+                || !socket.learned_peers.is_empty()
+                || !socket.udp_send_queue.is_empty()
+                || !socket.udp_recv_queue.is_empty()
+                || socket.send_request.is_some()
+                || socket.recv_request.is_some()
+                || socket.shutdown_request.is_some()
+                || socket.udp_error.is_some()
+                || socket.udp_bind_error.is_some()
+                || socket.read_shutdown
+                || socket.write_shutdown
+                || socket.write_shutdown_sent
+                || socket.peer_closed
+                || socket.reset.is_some()
+                || socket.write_error.is_some()
+                || socket.hup)
+        {
+            return Err(format!(
+                "datagram socket {id} has invalid bind-pending state"
+            ));
+        }
         if socket.open_request.is_some() && !socket.host_attached {
             return Err(format!(
                 "datagram socket {id} has open request without host attachment"
             ));
         }
         if socket.host_attached {
-            if socket.open_request.is_none() && socket.local.is_none() {
+            if socket.open_request.is_none()
+                && socket.bind_request.is_none()
+                && socket.local.is_none()
+            {
                 return Err(format!(
                     "datagram socket {id} lacks local endpoint after open"
                 ));
@@ -1005,8 +1293,18 @@ impl Kernel {
                     "datagram socket {id} has local endpoint while open pending"
                 ));
             }
+            if socket.bind_request.is_some() && socket.local.is_none() {
+                return Err(format!(
+                    "datagram socket {id} has bind pending without local endpoint"
+                ));
+            }
         } else {
-            if socket.local.is_some() || socket.open_request.is_some() {
+            if socket.local.is_some()
+                || socket.open_request.is_some()
+                || socket.bind_request.is_some()
+                || socket.inbound_bound
+                || !socket.learned_peers.is_empty()
+            {
                 return Err(format!(
                     "unattached datagram socket {id} has retained host binding"
                 ));
@@ -1031,7 +1329,9 @@ impl Kernel {
             ));
         }
         if (socket.send_request.is_some() || socket.recv_request.is_some())
-            && (!socket.host_attached || socket.open_request.is_some())
+            && (!socket.host_attached
+                || socket.open_request.is_some()
+                || socket.bind_request.is_some())
         {
             return Err(format!(
                 "datagram socket {id} has in-flight request without completed open"
@@ -1043,9 +1343,6 @@ impl Kernel {
                     "network socket {id} local endpoint is not canonical"
                 ));
             }
-            local
-                .validate_udp_local()
-                .map_err(|err| format!("network socket {id} local endpoint invalid: {err}"))?;
             let family_ok = match socket.domain {
                 NetDomain::Ipv4 => matches!(local.ip, NetIp::V4(_)),
                 NetDomain::Ipv6 => matches!(local.ip, NetIp::V6(_)),
@@ -1055,6 +1352,31 @@ impl Kernel {
                     "datagram socket {id} local endpoint family mismatch"
                 ));
             }
+            if socket.inbound_bound {
+                if !native_concrete_endpoint(socket.domain, local)
+                    || local.validate_remote().is_err()
+                    || !self.network_policy.allows_udp_inbound(local)
+                {
+                    return Err(format!(
+                        "inbound datagram socket {id} local endpoint is not allowed"
+                    ));
+                }
+                if socket.domain == NetDomain::Ipv6
+                    && socket.bind_request.is_none()
+                    && !socket.v6only
+                {
+                    return Err(format!("inbound IPv6 datagram socket {id} is not v6only"));
+                }
+            } else {
+                local
+                    .validate_udp_local()
+                    .map_err(|err| format!("network socket {id} local endpoint invalid: {err}"))?;
+                if socket.domain == NetDomain::Ipv6 && !socket.v6only {
+                    // Dual-stack client open is valid; only inbound binds force v6only.
+                }
+            }
+        } else if socket.inbound_bound {
+            return Err(format!("inbound datagram socket {id} lacks local endpoint"));
         }
         if let Some(peer) = socket.peer {
             if peer != peer.canonical() {
@@ -1075,6 +1397,33 @@ impl Kernel {
                 ));
             }
         }
+        if !socket.inbound_bound && !socket.learned_peers.is_empty() {
+            return Err(format!(
+                "non-inbound datagram socket {id} has learned reply peers"
+            ));
+        }
+        if socket.learned_peers.len() > NET_UDP_MAX_LEARNED_PEERS {
+            return Err(format!(
+                "datagram socket {id} learned reply peers exceed bound"
+            ));
+        }
+        let mut seen_learned: Vec<NetworkEndpoint> = Vec::with_capacity(socket.learned_peers.len());
+        for peer in &socket.learned_peers {
+            if seen_learned.contains(peer) {
+                return Err(format!(
+                    "datagram socket {id} has duplicate learned reply peer"
+                ));
+            }
+            seen_learned.push(*peer);
+            if *peer != peer.canonical()
+                || !udp_endpoint_fits_family(socket, *peer)
+                || peer.validate_remote().is_err()
+            {
+                return Err(format!(
+                    "datagram socket {id} has invalid learned reply peer"
+                ));
+            }
+        }
         if (socket.read_shutdown || socket.write_shutdown) && socket.peer.is_none() {
             return Err(format!(
                 "datagram socket {id} has shutdown flags without a peer"
@@ -1089,9 +1438,7 @@ impl Kernel {
             if datagram.endpoint != datagram.endpoint.canonical()
                 || !udp_endpoint_fits_family(socket, datagram.endpoint)
                 || datagram.endpoint.validate_remote().is_err()
-                || !self
-                    .network_policy
-                    .allows(datagram.endpoint, NetworkProtocol::Udp)
+                || !self.udp_send_destination_allowed(socket, datagram.endpoint)
                 || datagram.data.len() > datagram.endpoint.max_datagram_payload()
                 || datagram.data.len() > NET_MAX_MESSAGE_BYTES
             {
@@ -1109,9 +1456,11 @@ impl Kernel {
             if datagram.source != datagram.source.canonical()
                 || !udp_endpoint_fits_family(socket, datagram.source)
                 || datagram.source.validate_remote().is_err()
-                || !self
-                    .network_policy
-                    .allows(datagram.source, NetworkProtocol::Udp)
+                || (!socket.inbound_bound
+                    && !self
+                        .network_policy
+                        .allows(datagram.source, NetworkProtocol::Udp))
+                || socket.peer.is_some_and(|peer| peer != datagram.source)
                 || datagram.data.len() > datagram.source.max_datagram_payload()
                 || datagram.data.len() > NET_MAX_MESSAGE_BYTES
             {
@@ -1135,9 +1484,28 @@ impl Kernel {
                         && *v6only == socket.v6only
                 )
             });
-            if !valid {
+            if !valid || socket.inbound_bound || socket.bind_request.is_some() {
                 return Err(format!(
                     "datagram socket {id} has invalid in-flight open request"
+                ));
+            }
+        }
+        if let Some(request_id) = socket.bind_request {
+            let valid = self.net_requests.get(&request_id).is_some_and(|request| {
+                matches!(
+                    request,
+                    NetworkRequest::UdpBind {
+                        request_id: rid,
+                        socket_id,
+                        endpoint,
+                    } if *rid == request_id
+                        && *socket_id == id
+                        && socket.local == Some(*endpoint)
+                )
+            });
+            if !valid {
+                return Err(format!(
+                    "datagram socket {id} has invalid in-flight bind request"
                 ));
             }
         }
@@ -1191,6 +1559,50 @@ impl Kernel {
         request: &NetworkRequest,
     ) -> Result<(), String> {
         match request {
+            NetworkRequest::UdpBind {
+                socket_id,
+                endpoint,
+                ..
+            } => {
+                if endpoint.canonical() != *endpoint || endpoint.validate_remote().is_err() {
+                    return Err(format!(
+                        "UDP bind request {request_id} has invalid endpoint"
+                    ));
+                }
+                let Some(socket) = self.net_sockets.get(socket_id) else {
+                    return Err(format!(
+                        "UDP bind request {request_id} lacks matching socket"
+                    ));
+                };
+                if socket.kind != NetSocketKind::Datagram
+                    || !socket.host_attached
+                    || !socket.inbound_bound
+                    || socket.bind_request != Some(request_id)
+                    || socket.local != Some(*endpoint)
+                    || socket.open_request.is_some()
+                    || socket.peer.is_some()
+                    || !socket.learned_peers.is_empty()
+                    || !socket.udp_send_queue.is_empty()
+                    || !socket.udp_recv_queue.is_empty()
+                    || socket.send_request.is_some()
+                    || socket.recv_request.is_some()
+                    || socket.shutdown_request.is_some()
+                    || socket.udp_error.is_some()
+                    || socket.udp_bind_error.is_some()
+                    || socket.read_shutdown
+                    || socket.write_shutdown
+                    || socket.write_shutdown_sent
+                    || socket.peer_closed
+                    || socket.reset.is_some()
+                    || socket.write_error.is_some()
+                    || socket.hup
+                    || !endpoint_fits_udp_bind(socket.domain, *endpoint, &self.network_policy)
+                {
+                    return Err(format!(
+                        "UDP bind request {request_id} lacks matching socket state"
+                    ));
+                }
+            }
             NetworkRequest::UdpOpen {
                 socket_id,
                 family,
@@ -1206,6 +1618,9 @@ impl Kernel {
                     || !socket.host_attached
                     || socket.local.is_some()
                     || socket.open_request != Some(request_id)
+                    || socket.bind_request.is_some()
+                    || socket.inbound_bound
+                    || socket.udp_bind_error.is_some()
                     || socket.domain != *family
                     || socket.v6only != *v6only
                 {
@@ -1220,10 +1635,7 @@ impl Kernel {
                 data,
                 ..
             } => {
-                if *endpoint != endpoint.canonical()
-                    || endpoint.validate_remote().is_err()
-                    || !self.network_policy.allows(*endpoint, NetworkProtocol::Udp)
-                {
+                if *endpoint != endpoint.canonical() || endpoint.validate_remote().is_err() {
                     return Err(format!(
                         "UDP send request {request_id} has invalid endpoint"
                     ));
@@ -1236,9 +1648,11 @@ impl Kernel {
                 if socket.kind != NetSocketKind::Datagram
                     || !socket.host_attached
                     || socket.open_request.is_some()
+                    || socket.bind_request.is_some()
                     || socket.local.is_none()
                     || socket.send_request != Some(request_id)
                     || !udp_endpoint_fits_family(socket, *endpoint)
+                    || !self.udp_send_destination_allowed(socket, *endpoint)
                     || socket
                         .udp_send_queue
                         .front()
@@ -1268,6 +1682,7 @@ impl Kernel {
                 if socket.kind != NetSocketKind::Datagram
                     || !socket.host_attached
                     || socket.open_request.is_some()
+                    || socket.bind_request.is_some()
                     || socket.local.is_none()
                     || socket.recv_request != Some(request_id)
                 {
@@ -1286,5 +1701,91 @@ impl Kernel {
             _ => return Err(format!("request {request_id} is not a UDP request")),
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::NetworkPolicy;
+    use crate::vfs::MemFs;
+    use crate::{FdEntry, Kernel, Limits};
+    use dinoe_abi::PAGE_SIZE;
+    use dinoe_mem::{GuestMemory, Prot};
+
+    #[test]
+    fn udp_bind_pending_rejects_io_and_completes_to_armed_recv() {
+        let mut k = Kernel::new(
+            MemFs::with_default_devices(),
+            Vec::new(),
+            0x4_0000,
+            Limits::default(),
+            7,
+        );
+        let policy = NetworkPolicy::new()
+            .allow_udp_inbound("127.0.0.1".parse().unwrap(), 5353)
+            .unwrap();
+        k.set_network_policy(policy).unwrap();
+        let endpoint = NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 5353);
+        let mut socket = NetSocket::new(NetDomain::Ipv4, NetSocketKind::Datagram, false);
+        socket.refs = 1;
+        socket.local = Some(endpoint);
+        socket.host_attached = true;
+        socket.inbound_bound = true;
+        socket.bind_request = Some(1);
+        k.net_sockets.insert(1, socket);
+        k.next_net_socket_id = 2;
+        k.next_net_request_id = 2;
+        k.net_requests.insert(
+            1,
+            NetworkRequest::UdpBind {
+                request_id: 1,
+                socket_id: 1,
+                endpoint,
+            },
+        );
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .fds
+            .insert(3, FdEntry::NetSocket { id: 1 });
+        let mut mem = GuestMemory::new();
+        mem.map(0x2_0000, PAGE_SIZE * 2, Prot::READ_WRITE).unwrap();
+        assert!(k.validate_network_state().is_ok());
+        assert_eq!(
+            k.net_udp_connect(1, [3, 0, 0, 0, 0, 0], &mut mem).err(),
+            Some(Errno::Inval)
+        );
+        assert_eq!(
+            k.net_udp_send_io(1, 0, 0, 0, 0, 0, &mut mem).err(),
+            Some(Errno::Inval)
+        );
+        assert_eq!(
+            k.net_udp_writev_io(1, 0, 0, &mut mem).err(),
+            Some(Errno::Inval)
+        );
+        assert_eq!(
+            k.net_udp_recv_io(1, 0, 0, 0, 0, 0, &mut mem).err(),
+            Some(Errno::Inval)
+        );
+        assert_eq!(
+            k.net_udp_readv_io(1, 0, 0, &mut mem).err(),
+            Some(Errno::Inval)
+        );
+        assert!(
+            k.complete_network_request(NetworkCompletion::UdpBind {
+                request_id: 1,
+                result: Ok(()),
+            })
+            .is_ok()
+        );
+        assert!(k.net_sockets()[&1].bind_request.is_none());
+        assert!(k.net_sockets()[&1].inbound_bound);
+        assert!(k.validate_network_state().is_ok());
+        assert!(
+            k.pending_network_requests()
+                .iter()
+                .any(|r| matches!(r, NetworkRequest::UdpRecv { .. }))
+        );
     }
 }

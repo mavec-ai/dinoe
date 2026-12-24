@@ -529,6 +529,11 @@ pub enum BlockReason {
         /// Network socket object id (pinned).
         sock: u64,
     },
+    /// Host-mediated UDP server bind waiting for its completion.
+    NetBind {
+        /// Network socket object id (pinned).
+        sock: u64,
+    },
     /// TCP receive/read waiting for data, EOF, error or timeout.
     NetRead {
         /// Network socket object id (pinned).
@@ -1174,6 +1179,9 @@ pub struct Thread {
     /// Set when this thread's blocked TCP connect woke so the retried
     /// `connect` can report the completed result; cleared after the syscall.
     pub net_connect_completed: bool,
+    /// Set when this thread's blocked UDP bind woke so the retried `bind` can
+    /// report the completed result or one-shot error; cleared after the syscall.
+    pub net_bind_completed: bool,
 }
 
 impl Thread {
@@ -1199,6 +1207,7 @@ impl Thread {
             credentials,
             cpu_time_ns: 0,
             net_connect_completed: false,
+            net_bind_completed: false,
         }
     }
 }

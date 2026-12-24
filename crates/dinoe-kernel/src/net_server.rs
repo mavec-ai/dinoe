@@ -15,7 +15,7 @@ use crate::process::BlockReason;
 use crate::sys_poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
 use crate::{FdEntry, Kernel, SyscallReply};
 
-fn native_concrete_endpoint(domain: NetDomain, endpoint: NetworkEndpoint) -> bool {
+pub(crate) fn native_concrete_endpoint(domain: NetDomain, endpoint: NetworkEndpoint) -> bool {
     match (domain, endpoint.ip) {
         (NetDomain::Ipv4, NetIp::V4(_)) => true,
         (NetDomain::Ipv6, NetIp::V6(_)) => endpoint.ip.ipv4_mapped().is_none(),
@@ -95,7 +95,7 @@ impl Kernel {
     ) -> Result<SyscallReply, Errno> {
         let socket = self.net_sockets.get(&id).ok_or(Errno::BadF)?;
         if socket.kind == NetSocketKind::Datagram {
-            return Err(Errno::NotSup);
+            return self.net_udp_bind(id, args, mem);
         }
         if !matches!(socket.state, NetState::Unconnected)
             || socket.local.is_some()
@@ -554,6 +554,10 @@ impl Kernel {
             && socket.recv_request.is_none()
             && socket.shutdown_request.is_none()
             && socket.open_request.is_none()
+            && socket.bind_request.is_none()
+            && !socket.inbound_bound
+            && socket.learned_peers.is_empty()
+            && socket.udp_bind_error.is_none()
             && socket.udp_send_queue.is_empty()
             && socket.udp_recv_queue.is_empty()
             && socket.udp_error.is_none()

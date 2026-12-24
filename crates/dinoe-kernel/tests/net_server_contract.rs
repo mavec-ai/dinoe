@@ -1014,7 +1014,8 @@ fn socket_slot_reservation_and_udp_server_ops_stay_unsupported() {
         let raw = sockaddr_v4([127, 0, 0, 1], 8080);
         let (out, r) = h.call_raw_addr(Sysno::Bind, udp, &raw, 16);
         assert_eq!(out, SyscallOutcome::Completed);
-        assert_eq!(r, neg(Errno::NotSup));
+        // The TCP-only inbound rule does not authorize a UDP bind.
+        assert_eq!(r, neg(Errno::Acces));
         assert_eq!(h.listen_call(udp, 1).1, neg(Errno::NotSup));
         assert_eq!(h.accept_sys(udp, 0), neg(Errno::NotSup));
         h.close(udp);

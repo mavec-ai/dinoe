@@ -820,6 +820,7 @@ impl Kernel {
                 }
             }
             BlockReason::NetConnect { sock }
+            | BlockReason::NetBind { sock }
             | BlockReason::NetRead { sock, .. }
             | BlockReason::NetWrite { sock, .. }
             | BlockReason::NetListen { sock }
@@ -867,6 +868,7 @@ impl Kernel {
                 self.release_fd_entry(&FdEntry::Socket { id: *sock });
             }
             BlockReason::NetConnect { sock }
+            | BlockReason::NetBind { sock }
             | BlockReason::NetRead { sock, .. }
             | BlockReason::NetWrite { sock, .. }
             | BlockReason::NetListen { sock }
@@ -891,6 +893,7 @@ impl Kernel {
         thread.retry_timed_out = false;
         thread.futex_woken = false;
         thread.net_connect_completed = false;
+        thread.net_bind_completed = false;
     }
 
     /// Remove a thread's blocked-wait state and release any object pin it held.
@@ -1075,6 +1078,7 @@ impl Kernel {
                     self.socket_connect_wake_ready(*listener)
                 }
                 BlockReason::NetConnect { sock } => self.net_connect_wake_ready(*sock),
+                BlockReason::NetBind { sock } => self.net_bind_wake_ready(*sock),
                 BlockReason::NetRead {
                     sock,
                     needed,
@@ -1136,6 +1140,9 @@ impl Kernel {
                     }
                     if matches!(reason, Some(BlockReason::NetConnect { .. })) {
                         thread.net_connect_completed = true;
+                    }
+                    if matches!(reason, Some(BlockReason::NetBind { .. })) {
+                        thread.net_bind_completed = true;
                     }
                     reason
                 } else {
@@ -1613,6 +1620,7 @@ impl Kernel {
             thread.futex_woken = false;
             thread.clear_child_tid = 0;
             thread.net_connect_completed = false;
+            thread.net_bind_completed = false;
             if let Some(credentials) = credentials {
                 thread.credentials = credentials;
             }
@@ -1680,6 +1688,7 @@ impl Kernel {
         let reply = self.dispatch(sysno, args, cpu, mem, total_address_space_pages);
         if let Some(thread) = self.threads.get_mut(&tid) {
             thread.net_connect_completed = false;
+            thread.net_bind_completed = false;
             // Any timed-out retry marker is only valid for the immediate
             // retried syscall; discard it if dispatch did not consume it
             // (for example EBADF on a closed/replaced descriptor).

@@ -2608,6 +2608,18 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         )));
                     }
                 }
+                BlockReason::NetBind { sock } => {
+                    let Some(socket) = state.kernel.net_sockets().get(sock) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        )));
+                    };
+                    if socket.kind != NetSocketKind::Datagram || socket.bind_request.is_none() {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} network bind wait targets invalid socket {sock}"
+                        )));
+                    }
+                }
                 BlockReason::NetRead { sock, needed, .. } => {
                     if *needed == 0 || *needed > NET_STREAM_BUFFER_BYTES {
                         return Err(Error::Snapshot(format!(
