@@ -145,7 +145,7 @@
 - [x] Bump version 0.11.0; update all pinned assertions `0.11.0`, syscall count 114, snapshot v10, ABI 5 unchanged, docs feature matrix/deviations/verification.
 - [x] Run fmt, native+wasm clippy `-D warnings`, `cargo test --workspace`, WASM release build (zero imports, ABI 5, record size), TS embed/typecheck/test, release CLI build `0.11.0`, shared fixture and Alpine smoke.
 - [x] Dispatch independent review of whole diff; fix findings with regression tests; re-run gates.
-- [ ] Final delivery (performed after committing the reviewed tree): commit `M3f: add shared write-back mappings`, push `main`, watch GitHub Actions CI green and report.
+- [x] Final delivery: commit `M3f: add shared write-back mappings`, push `main`, watch GitHub Actions CI green and report.
 
 ## Independent review fixes
 
