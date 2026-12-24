@@ -2149,18 +2149,18 @@ Linux 6.8 arm64 probes, comparisons and detailed deviations are in
   connect leaves peercred unset; `listen` captures own credentials on first listen; listener
   accept queue and socket objects persist through blocking waits; no `/proc/net/unix`; socket
   nodes absent from `DINOEFS`/manifest/store import (wire export errors explicitly).
-- **Bounds/version matrix:** `cargo fmt`/clippy native+wasm clean; workspace tests **364**
-  pass (ABI 5, memory 12, ELF 12, CPU 28, kernel 147, core 82, CLI 27, control-plane 11,
-  MCP 11, `dinoe-oci` 28, WASM 1); Bun **41** tests pass (23 engine, 11 `LocalSandboxStore`,
-  7 registry) with clean typecheck; WASM release **0 imports**, ABI **5**, size recorded in
-  research/verification (1,362,010 bytes at docs update); release CLI `dinoe 0.13.0`.
+- **Bounds/version matrix:** `cargo fmt`/clippy native+wasm clean; workspace tests **370**
+  pass (ABI 5, memory 12, ELF 12, CPU 28, kernel 152, core 83, CLI 27, control-plane 11,
+  MCP 11, `dinoe-oci` 28, WASM 1); Bun **42** tests pass (24 engine, 11 `LocalSandboxStore`,
+  7 registry) with clean typecheck; WASM release **0 imports**, ABI **5**, size **1,362,194
+  bytes**; release CLI `dinoe 0.13.0`.
   Snapshot v11, WASM ABI 5, `DINOEFS` v3, manifest format 2 unchanged; workspace/SDK 0.13.0.
 
 ### 20.3 Verification
 
 - Full gates: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
-  wasm32 `dinoe-wasm` clippy; workspace tests **364**; Bun typecheck/tests **41**; release
-  WASM imports 0/ABI 5/size **1,362,010 bytes**; release CLI `dinoe 0.13.0`.
+  wasm32 `dinoe-wasm` clippy; workspace tests **370**; Bun typecheck/tests **42**; release
+  WASM imports 0/ABI 5/size **1,362,194 bytes**; release CLI `dinoe 0.13.0`.
 - Real fixture verification: `socket.elf` runs under native core, release CLI and WASM
   engine with deterministic output (`stream_pair=1`, `stream_shutdown=1`,
   `pathname_stream=1`, `abstract_autobind=1`, `dgram=1`, `seqpacket=1`,
@@ -2176,3 +2176,10 @@ Linux 6.8 arm64 probes, comparisons and detailed deviations are in
   matrix, epoll/ppoll masks and wakeups, signal EINTR pin release, close-while-blocked
   retry, and v11 validation rejection of ref/id/limit/address/peer/queue/binding/credential/
   blocked-wait corruption plus v10 rejection and DINOEFS socket-export rejection.
+
+- Independent review: kernel/security and integration/QA reviewers checked the complete
+  slice; all findings were fixed with regressions and reverified (writev partial progress,
+  unpinned write-peer validation, backlog shrink snapshot, local SHUT_RDWR HUP, EPOLLRDHUP
+  pipe compatibility, global queued-child uniqueness/binding checks, trailing-slash bind,
+  dgram SHUT_RD poll/recv contract, 1-byte poll threshold, `write_inode_existing_at`, SDK
+  `DEFAULT_LIMITS`, fork/CLOEXEC/proc-fd/blocked-snapshot coverage and doc parity).

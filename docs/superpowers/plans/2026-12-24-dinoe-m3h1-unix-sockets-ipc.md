@@ -188,7 +188,32 @@
 **Files:** all M3h1 changes.
 
 **Steps:**
-- [ ] **Step 1: Dispatch two fresh independent reviewers** (Rust kernel/security/snapshot; integration/docs/ABI/parity/fixture) with time-box; collect findings severity/file/line/fix.
-- [ ] **Step 2: Fix every finding with regression tests**, rerun targeted + full gates, reverify high/medium with reviewer.
-- [ ] **Step 3: Final clean git status/diff check**, fmt/clippy native+wasm, full tests, Bun, WASM embed, release CLI, real Alpine/WASM smoke; record final counts; commit reviewed tree.
+- [x] **Step 1: Dispatch two fresh independent reviewers** (Rust kernel/security/snapshot; integration/docs/ABI/parity/fixture) with time-box; collect findings severity/file/line/fix.
+- [x] **Step 2: Fix every finding with regression tests**, rerun targeted + full gates, reverify high/medium with reviewer.
+- [x] **Step 3: Final clean git status/diff check**, fmt/clippy native+wasm, full tests, Bun, WASM embed, release CLI, real Alpine/WASM smoke; record final counts; commit reviewed tree.
 - [ ] **Step 4: Push `main`, watch GitHub Actions CI green**, update plan final delivery checkbox if needed (tiny docs commit + watch CI), report concise Indonesian summary with evidence.
+
+
+## Independent review fixes
+
+- **Integration/QA review:** fixed all findings — documented Linux dgram `SHUT_RD` empty-recv
+  `EAGAIN` + 0x2005 poll quirk (code already matched the real probe; docs contradicted
+  themselves), added empty-recv assertion; added `maxSockets: 64` to SDK `DEFAULT_LIMITS`
+  with test; corrected README/SDK README/research doc stale WASM size, known-gaps wording,
+  design links §19 history/§20 authoritative, AF_INET M3h2 framing, MCP/guest/registry
+  policy scope, poll writable/shutdown wording and fixture coverage claims; aligned
+  dgram/seqpacket poll writability with a 1-byte minimum at queue byte cap (test added);
+  required `peer_full_close` when stream/seqpacket peer is detached (unit test added);
+  fixed `write_inode_existing_at` socket-node error mapping; added targeted fork refcounts,
+  exec CLOEXEC close, `/proc/self/fd`/`fdinfo`, and blocked SocketRead/Write/Connect
+  snapshot roundtrip tests.
+- **Rust/security review:** fixed all findings — stream `writev` now returns bytes already
+  written if a later iovec fails/blocks/EAGAINs (test added); snapshot validation allows an
+  unpinned `SocketWrite` peer to disappear before `poll_wakeups` (core + kernel validation
+  update, unit test); `listen` backlog may shrink below queued connections without failing
+  restore (validation uses the hard queue cap; core snapshot test now covers lowered backlog
+  with queued clients); local `shutdown(SHUT_RDWR)` poll returns `POLLHUP` for stream/
+  seqpacket/dgram (tests added); `EPOLLRDHUP` still maps `POLLHUP` for non-socket targets
+  (pipe epoll test added); pathname locals require a binding inode except accepted stream/
+  seqpacket children, queued children are validated globally unique across listeners (unit
+  test), and `bind("path/")` on an existing node returns `EADDRINUSE` (contract test).

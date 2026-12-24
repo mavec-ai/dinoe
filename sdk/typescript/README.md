@@ -302,8 +302,8 @@ loopback HTTP), anonymous Bearer tokens only, with bounded references/URLs/redir
 attempts/headers/tokens/bodies/timeouts; private credentials, proxies, retries, Range/resume,
 persistent cache/lockfiles, descriptor `urls` and Docker schema 2 media types are absent.
 Tag pulls are mutable; digest references or `requireDigest` pin content. Guest
-networking/sockets remain M3h. See design §17–§19,
-`docs/research/2026-12-24-m3f-shared-writeback-mappings.md`,
+`AF_INET`/`AF_INET6` networking remains M3h2 (local `AF_UNIX` IPC is M3h1; see design
+§17–§20), and `docs/research/2026-12-24-m3f-shared-writeback-mappings.md`,
 `docs/research/2026-12-24-m3g-registry-oci-pull.md` and
 `docs/research/2026-12-24-m3h1-unix-sockets-ipc.md` for complete semantics and deviations.
 

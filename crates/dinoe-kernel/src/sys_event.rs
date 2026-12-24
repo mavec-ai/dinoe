@@ -56,6 +56,9 @@ fn epoll_events_from_poll(revents: i16, requested: u32) -> u32 {
     }
     if revents & POLLHUP != 0 {
         out |= EPOLLHUP;
+        if requested & EPOLLRDHUP != 0 {
+            out |= EPOLLRDHUP;
+        }
     }
     if revents & POLLRDHUP != 0 && requested & EPOLLRDHUP != 0 {
         out |= EPOLLRDHUP;

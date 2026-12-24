@@ -401,6 +401,13 @@ fn pathname_bind_metadata_names_errors_and_permissions() {
     // Existing paths of any kind are EADDRINUSE.
     let mut other = h.socket(SOCK_DGRAM, 0);
     assert_eq!(h.bind_path(other, "/run/a.sock"), neg(Errno::AddrInUse));
+    let slash = h.socket(SOCK_DGRAM, 0);
+    assert_eq!(
+        h.bind_path(slash, "/run/a.sock/"),
+        neg(Errno::AddrInUse),
+        "trailing slash on an existing socket still reports EADDRINUSE"
+    );
+    h.close(slash);
     h.close(other);
     other = h.socket(SOCK_DGRAM, 0);
     assert_eq!(h.bind_path(other, "/etc/motd"), neg(Errno::AddrInUse));
@@ -1260,6 +1267,22 @@ fn stream_data_shutdown_sigpipe_and_poll_masks() {
     assert_eq!(r, SOCKET_STREAM_BUFFER_BYTES as i64);
     h.close(p1);
     h.close(p2);
+
+    // writev partial progress: an error/EAGAIN on a later iovec must return
+    // the bytes already written instead of discarding them and reporting an
+    // error (which would cause retry duplication).
+    let (w1, w2) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    assert_eq!(
+        h.sendto_raw(w1, &vec![b'x'; SOCKET_STREAM_BUFFER_BYTES - 4], 0, None),
+        (SOCKET_STREAM_BUFFER_BYTES - 4) as i64
+    );
+    assert_eq!(h.write_iov(w1, &[b"ABCD", b"EFGH"]), 4);
+    let (r, parts) = h.read_iov(w2, &[SOCKET_STREAM_BUFFER_BYTES]);
+    assert_eq!(r, SOCKET_STREAM_BUFFER_BYTES as i64);
+    let tail = &parts[0][SOCKET_STREAM_BUFFER_BYTES - 4..];
+    assert_eq!(tail, b"ABCD");
+    h.close(w1);
+    h.close(w2);
 }
 
 #[test]
@@ -1320,6 +1343,7 @@ fn stream_shutdown_states_and_poll_errors() {
         0
     );
     assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
+    assert_eq!(h.poll_socket(a, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
     assert_eq!(h.sendto_raw(b, b"z", MSG_NOSIGNAL, None), neg(Errno::Pipe));
     assert_eq!(h.recv_from(b, 10, 0, 0, 0).0, 0);
     assert_eq!(
@@ -1416,6 +1440,11 @@ fn seqpacket_and_dgram_message_semantics_and_bounds() {
         h.sendto_raw(a2, b"z", MSG_DONTWAIT | MSG_NOSIGNAL, None),
         neg(Errno::Again)
     );
+    assert_eq!(
+        h.poll_socket(a2, 4),
+        0,
+        "poll writable must match a 1-byte packet send at the byte cap"
+    );
     h.close(a2);
     h.close(b2);
     // Peer close semantics for seqpacket.
@@ -1460,6 +1489,11 @@ fn seqpacket_and_dgram_message_semantics_and_bounds() {
     assert_eq!(
         h.sendto_raw(a2, b"z", MSG_DONTWAIT | MSG_NOSIGNAL, None),
         neg(Errno::Again)
+    );
+    assert_eq!(
+        h.poll_socket(a2, 4),
+        0,
+        "poll writable must match a 1-byte datagram send at the byte cap"
     );
     h.close(a2);
     h.close(b2);
@@ -1548,6 +1582,10 @@ fn seqpacket_and_dgram_message_semantics_and_bounds() {
         0
     );
     assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2005);
+    // Linux AF_UNIX keeps the SHUT_RD poll mask but empty recv is EAGAIN
+    // (the peer is rejected with EPIPE so no read can become ready).
+    let (r, _, _) = h.recv_from(b, 8, MSG_DONTWAIT, 0, 0);
+    assert_eq!(r, neg(Errno::Again));
     assert_eq!(
         h.sendto_raw(a, b"z", MSG_DONTWAIT | MSG_NOSIGNAL, None),
         neg(Errno::Pipe)
@@ -1555,6 +1593,23 @@ fn seqpacket_and_dgram_message_semantics_and_bounds() {
     assert_eq!(h.sendto_raw(a, b"x", MSG_DONTWAIT, None), neg(Errno::Pipe));
     h.close(a);
     h.close(b);
+    let (da, db) = h.socketpair_flags(SOCK_DGRAM, SOCK_NONBLOCK);
+    assert_eq!(
+        h.sys(
+            Sysno::Shutdown,
+            [da as u64, u64::from(SHUT_RDWR), 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(h.poll_socket(da, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
+    assert_eq!(h.poll_socket(db, 4), 4);
+    assert_eq!(
+        h.sendto_raw(db, b"x", MSG_DONTWAIT | MSG_NOSIGNAL, None),
+        neg(Errno::Pipe)
+    );
+    assert_eq!(h.recv_from(da, 8, MSG_DONTWAIT, 0, 0).0, neg(Errno::Again));
+    h.close(da);
+    h.close(db);
     h.close(cl);
     h.close(cl2);
 }
@@ -2058,4 +2113,121 @@ fn blocked_socket_read_interrupted_by_signal_returns_eintr_and_releases_pin() {
     assert_eq!(h.k.validate_socket_state(), Ok(()));
     h.close(a);
     h.close(b);
+}
+
+#[test]
+fn socket_fds_fork_refcounts_and_proc_fd_links() {
+    let mut h = setup();
+    let (a, b) = h.socketpair_flags(SOCK_STREAM | SOCK_NONBLOCK, 0);
+    let outcome = h.call(Sysno::Clone, [17, 0, 0, 0, 0, 0]);
+    let SyscallOutcome::Clone(clone) = outcome else {
+        panic!("expected fork, got {outcome:?}");
+    };
+    assert_eq!(clone.child_tid, 2);
+    assert_eq!(clone.tgid, 2);
+    assert_eq!(
+        h.k.sockets().values().map(|s| s.refs).sum::<u32>(),
+        4,
+        "fork clones both socket descriptors"
+    );
+    assert_eq!(h.k.validate_socket_state(), Ok(()));
+    // Child uses its inherited descriptor to send; parent reads it.
+    let payload = h.scratch(b"fork");
+    let (outcome, sent) = h.call_raw(2, Sysno::Sendto, [a as u64, payload, 4, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(sent, 4);
+    let (r, data, _) = h.recv_from(b, 8, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (4, b"fork".as_slice()));
+    // Child closes its copies; parent's refs remain one each.
+    for fd in [a, b] {
+        let (outcome, r) = h.call_raw(2, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(r, 0);
+    }
+    assert_eq!(h.k.sockets().values().map(|s| s.refs).sum::<u32>(), 2);
+    assert_eq!(h.k.validate_socket_state(), Ok(()));
+    assert_eq!(h.sendto_raw(a, b"ok", 0, None), 2);
+    let (r, data, _) = h.recv_from(b, 4, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"ok".as_slice()));
+
+    // /proc/self/fd/<n> reports socket:[id] and fdinfo reports shared flags.
+    let link_path = h.cstr(&format!("/proc/self/fd/{a}"));
+    let link_buf = DATA + 0x7500;
+    let len = h.sys(
+        Sysno::Readlinkat,
+        [AT_FDCWD as u64, link_path, link_buf, 64, 0, 0],
+    );
+    assert!(len > 0);
+    let link = h.mem.read(link_buf, len as usize).unwrap();
+    let link = String::from_utf8(link).unwrap();
+    assert!(link.starts_with("socket:["), "{link:?}");
+    assert!(link.ends_with(']'), "{link:?}");
+    let info_path = h.cstr(&format!("/proc/self/fdinfo/{a}"));
+    let info_fd = h.sys(
+        Sysno::Openat,
+        [AT_FDCWD as u64, info_path, u64::from(O_RDONLY), 0, 0, 0],
+    );
+    assert!(info_fd >= 0);
+    let n = h.sys(Sysno::Read, [info_fd as u64, OUT, 128, 0, 0, 0]);
+    assert!(n > 0);
+    let text = String::from_utf8(h.mem.read(OUT, n as usize).unwrap()).unwrap();
+    assert!(text.contains("flags:\t04002"), "{text:?}");
+    assert_eq!(h.sys(Sysno::Close, [info_fd as u64, 0, 0, 0, 0, 0]), 0);
+    h.close(a);
+    h.close(b);
+}
+
+#[test]
+fn socket_cloexec_descriptor_closed_on_exec_success() {
+    let mut h = setup();
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, 0);
+    assert_eq!(h.fcntl(a, 2, 1), 0, "set FD_CLOEXEC");
+    let tid = h.k.on_exec_success(1, HEAP, &mut h.mem).unwrap();
+    assert_eq!(tid, 1);
+    assert_eq!(
+        h.sys(Sysno::Fcntl, [a as u64, 3, 0, 0, 0, 0]),
+        neg(Errno::BadF),
+        "CLOEXEC socket closed by exec"
+    );
+    assert_eq!(h.fcntl(b, 3, 0), i64::from(O_RDWR));
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
+    assert_eq!(h.k.validate_socket_state(), Ok(()));
+    h.close(b);
+}
+
+#[test]
+fn epoll_rdhup_still_maps_pipe_hup() {
+    use dinoe_kernel::epoll::{EPOLLHUP, EPOLLIN, EPOLLRDHUP};
+    let mut h = setup();
+    let pipe = DATA + 0x7800;
+    assert_eq!(h.sys(Sysno::Pipe2, [pipe, 0, 0, 0, 0, 0]), 0);
+    let raw = h.mem.read(pipe, 8).unwrap();
+    let read_fd = i32::from_le_bytes(raw[0..4].try_into().unwrap()) as i64;
+    let write_fd = i32::from_le_bytes(raw[4..8].try_into().unwrap()) as i64;
+    let ep = h.sys(Sysno::EpollCreate1, [0, 0, 0, 0, 0, 0]);
+    assert!(ep >= 0);
+    let ev_addr = DATA + 0x7900;
+    let out_ev = DATA + 0x7a00;
+    let mut ev = [0u8; 16];
+    ev[0..4].copy_from_slice(&(EPOLLIN | EPOLLRDHUP).to_le_bytes());
+    ev[8..16].copy_from_slice(&9u64.to_le_bytes());
+    h.mem.write(ev_addr, &ev).unwrap();
+    assert_eq!(
+        h.sys(
+            Sysno::EpollCtl,
+            [ep as u64, 1, read_fd as u64, ev_addr, 0, 0]
+        ),
+        0
+    );
+    h.close(write_fd);
+    assert_eq!(h.sys(Sysno::EpollPwait, [ep as u64, out_ev, 1, 0, 0, 0]), 1);
+    let events = u32::from_le_bytes(h.mem.read(out_ev, 4).unwrap().try_into().unwrap());
+    assert_ne!(events & EPOLLHUP, 0, "pipe write close reports HUP");
+    assert_ne!(
+        events & EPOLLRDHUP,
+        0,
+        "EPOLLRDHUP still maps HUP for non-socket targets"
+    );
+    h.close(read_fd);
+    h.close(ep);
 }

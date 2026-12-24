@@ -1816,7 +1816,7 @@ impl MemFs {
         let Node::File(file) = &mut inode.node else {
             return Err(match &inode.node {
                 Node::Dir(_) => FsError::IsDir,
-                Node::CharDevice(_) => FsError::NotFile,
+                Node::CharDevice(_) | Node::Socket(_) => FsError::NotFile,
                 _ => FsError::NotSymlink,
             });
         };
@@ -2409,6 +2409,10 @@ mod tests {
         assert_eq!(fs.socket_owner("/run.sock"), Some(None));
         assert_eq!(fs.socket_owner("/renamed.sock"), Some(None));
         assert!(!fs.set_socket_owner_by_inode(2, Some(1), Timestamp::INITIAL));
+        assert_eq!(
+            fs.write_inode_existing_at(id, 0, b"x", Timestamp::INITIAL),
+            Err(FsError::NotFile)
+        );
         assert_eq!(fs.validate(), Ok(()));
         assert_eq!(crate::Limits::default().max_sockets, 64);
     }

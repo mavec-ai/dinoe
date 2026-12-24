@@ -2433,13 +2433,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                             "thread {tid} has invalid socket write wait size"
                         )));
                     }
-                    if let Some(peer_id) = peer {
-                        if !sockets.contains_key(peer_id) {
-                            return Err(Error::Snapshot(format!(
-                                "thread {tid} blocks on missing socket peer {peer_id}"
-                            )));
-                        }
-                    }
+                    let _ = peer;
                 }
                 BlockReason::SocketConnect { listener } => {
                     if let Some(socket) = sockets.get(listener) {
@@ -2981,6 +2975,38 @@ mod validation_tests {
             .1,
             0
         );
+        let client2 = call(
+            &mut sb,
+            &mut cpu,
+            &mut mem,
+            Sysno::Socket,
+            [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+        )
+        .1;
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Connect,
+                [client2 as u64, base + 0x200, addr.len() as u64, 0, 0, 0],
+            )
+            .1,
+            0
+        );
+        // Lowering the backlog keeps already-queued clients valid (queue length
+        // may exceed the new backlog+1 until accepted).
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Listen,
+                [listener as u64, 0, 0, 0, 0, 0],
+            )
+            .1,
+            0
+        );
         // Datagram pair with one queued zero-length packet.
         assert_eq!(
             call(
@@ -3069,7 +3095,232 @@ mod validation_tests {
         v10[8] = 10;
         v10[9] = 0;
         assert!(matches!(Sandbox::restore(&v10), Err(Error::Snapshot(_))));
-        let _ = (b, client);
+        let _ = (b, client, client2);
+    }
+
+    #[test]
+    fn socket_blocked_read_write_connect_snapshot_roundtrip() {
+        use dinoe_abi::PAGE_SIZE;
+        use dinoe_abi::fcntl::O_NONBLOCK;
+        use dinoe_abi::socket::{AF_UNIX, SOCK_STREAM};
+        use dinoe_abi::sysno::Sysno;
+        use dinoe_mem::{GuestMemory, Prot};
+
+        fn call(
+            sb: &mut Sandbox,
+            cpu: &mut CpuState,
+            mem: &mut GuestMemory,
+            nr: Sysno,
+            args: [u64; 6],
+        ) -> (SyscallOutcome, i64) {
+            cpu.set_pc(0x1_0000);
+            cpu.set_reg(8, nr.as_u64());
+            for (i, arg) in args.iter().enumerate() {
+                cpu.set_reg(i, *arg);
+            }
+            let pages = mem.page_count();
+            let outcome = sb.state.kernel.service_syscall(1, cpu, mem, pages);
+            (outcome, cpu.reg(0) as i64)
+        }
+
+        fn fresh() -> (Sandbox, CpuState, GuestMemory) {
+            let sb = Sandbox::builder()
+                .program(M2A)
+                .program_name("/bin/m2a")
+                .build()
+                .unwrap();
+            let cpu = CpuState::new(0x1_0000, 0x4f000);
+            let mut mem = GuestMemory::new();
+            mem.map(0x4_0000, 24 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+            (sb, cpu, mem)
+        }
+
+        fn roundtrip(sb: &Sandbox) {
+            validate_machine(&sb.state).unwrap();
+            let blob = sb.snapshot().unwrap();
+            let restored = Sandbox::restore(&blob).unwrap();
+            assert_eq!(restored.snapshot().unwrap(), blob);
+            let forked = sb.fork();
+            assert_eq!(forked.snapshot().unwrap(), blob);
+        }
+
+        const BASE: u64 = 0x4_0000;
+
+        // Blocked stream read.
+        {
+            let (mut sb, mut cpu, mut mem) = fresh();
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Socketpair,
+                    [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, BASE, 0, 0],
+                )
+                .1,
+                0
+            );
+            let raw = mem.read(BASE, 8).unwrap();
+            let b = i32::from_le_bytes(raw[4..8].try_into().unwrap()) as u64;
+            let (outcome, _) = call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Recvfrom,
+                [b, BASE + 0x100, 4, 0, 0, 0],
+            );
+            assert_eq!(outcome, SyscallOutcome::Blocked);
+            assert!(matches!(
+                sb.state.kernel.thread(1).unwrap().blocked,
+                Some(dinoe_kernel::BlockReason::SocketRead { .. })
+            ));
+            roundtrip(&sb);
+        }
+
+        // Blocked atomic stream write with a full peer receive queue.
+        {
+            let (mut sb, mut cpu, mut mem) = fresh();
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Socketpair,
+                    [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, BASE, 0, 0],
+                )
+                .1,
+                0
+            );
+            let raw = mem.read(BASE, 8).unwrap();
+            let a = i32::from_le_bytes(raw[0..4].try_into().unwrap()) as u64;
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Fcntl,
+                    [a, 4, u64::from(O_NONBLOCK), 0, 0, 0],
+                )
+                .1,
+                0
+            );
+            let payload = vec![b'x'; 64 * 1024];
+            mem.write(BASE + 0x1000, &payload).unwrap();
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Sendto,
+                    [a, BASE + 0x1000, 64 * 1024, 0, 0, 0],
+                )
+                .1,
+                65536
+            );
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Fcntl,
+                    [a, 4, 0, 0, 0, 0],
+                )
+                .1,
+                0
+            );
+            let (outcome, _) = call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Sendto,
+                [a, BASE + 0x1000, 4, 0, 0, 0],
+            );
+            assert_eq!(outcome, SyscallOutcome::Blocked);
+            assert!(matches!(
+                sb.state.kernel.thread(1).unwrap().blocked,
+                Some(dinoe_kernel::BlockReason::SocketWrite { .. })
+            ));
+            roundtrip(&sb);
+        }
+
+        // Blocked connect on a full backlog.
+        {
+            let (mut sb, mut cpu, mut mem) = fresh();
+            let listener = call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Socket,
+                [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+            )
+            .1;
+            let mut addr = (AF_UNIX as u16).to_le_bytes().to_vec();
+            addr.extend_from_slice(b"/m3h-block.sock");
+            addr.push(0);
+            mem.write(BASE + 0x200, &addr).unwrap();
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Bind,
+                    [listener as u64, BASE + 0x200, addr.len() as u64, 0, 0, 0],
+                )
+                .1,
+                0
+            );
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Listen,
+                    [listener as u64, 0, 0, 0, 0, 0],
+                )
+                .1,
+                0
+            );
+            let c1 = call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Socket,
+                [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+            )
+            .1;
+            assert_eq!(
+                call(
+                    &mut sb,
+                    &mut cpu,
+                    &mut mem,
+                    Sysno::Connect,
+                    [c1 as u64, BASE + 0x200, addr.len() as u64, 0, 0, 0],
+                )
+                .1,
+                0
+            );
+            let c2 = call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Socket,
+                [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+            )
+            .1;
+            let (outcome, _) = call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Connect,
+                [c2 as u64, BASE + 0x200, addr.len() as u64, 0, 0, 0],
+            );
+            assert_eq!(outcome, SyscallOutcome::Blocked);
+            assert!(matches!(
+                sb.state.kernel.thread(1).unwrap().blocked,
+                Some(dinoe_kernel::BlockReason::SocketConnect { .. })
+            ));
+            roundtrip(&sb);
+        }
     }
 
     #[test]

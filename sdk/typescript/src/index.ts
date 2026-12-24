@@ -32,6 +32,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxEpolls: 64,
   maxTimerfds: 64,
   maxPosixTimers: 64,
+  maxSockets: 64,
 });
 
 /** Status returned by `Sandbox.run()`. */

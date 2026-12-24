@@ -606,15 +606,23 @@ impl Kernel {
                 Ok(SyscallReply::Value(0))
             }
             ParsedAddress::Path(name) => {
+                if name.ends_with('/') {
+                    let trimmed = name.trim_end_matches('/');
+                    if trimmed.is_empty() {
+                        return Err(Errno::AddrInUse);
+                    }
+                    let resolved = self.resolve_at(AT_FDCWD as i32, trimmed, false)?;
+                    if self.fs.node_info(&resolved).is_some() {
+                        return Err(Errno::AddrInUse);
+                    }
+                    return Err(Errno::NoEnt);
+                }
                 let resolved = self.resolve_at(AT_FDCWD as i32, &name, false)?;
                 if is_proc_path(&resolved) {
                     return Err(Errno::Acces);
                 }
                 if self.fs.node_info(&resolved).is_some() {
                     return Err(Errno::AddrInUse);
-                }
-                if resolved.ends_with('/') {
-                    return Err(Errno::NoEnt);
                 }
                 let parent = self.require_dir_modify(socket_parent(&resolved))?;
                 if self.fs.entry_count() >= self.limits.max_files {
@@ -1810,19 +1818,26 @@ impl Kernel {
                 if len == 0 {
                     continue;
                 }
-                match self.socket_send_io(id, base, len, 0, 0, 0, mem)? {
-                    IoOutcome::Done(0) => break,
-                    IoOutcome::Done(n) => {
+                match self.socket_send_io(id, base, len, 0, 0, 0, mem) {
+                    Ok(IoOutcome::Done(0)) => break,
+                    Ok(IoOutcome::Done(n)) => {
                         total = total.saturating_add(n);
                         if n < len {
                             break;
                         }
                     }
-                    IoOutcome::Blocked(reason) => {
+                    Ok(IoOutcome::Blocked(reason)) => {
                         return if total > 0 {
                             Ok(IoOutcome::Done(total))
                         } else {
                             Ok(IoOutcome::Blocked(reason))
+                        };
+                    }
+                    Err(err) => {
+                        return if total > 0 {
+                            Ok(IoOutcome::Done(total))
+                        } else {
+                            Err(err)
                         };
                     }
                 }
@@ -1951,7 +1966,7 @@ impl Kernel {
                             SocketState::Seqpacket { .. } => self
                                 .sockets
                                 .get(peer_id)
-                                .and_then(|peer_socket| seqpacket_peer_room(peer_socket, 0))
+                                .and_then(|peer_socket| seqpacket_peer_room(peer_socket, 1))
                                 .unwrap_or(false),
                             _ => false,
                         }
@@ -1967,7 +1982,7 @@ impl Kernel {
                 }
                 if *peer_reset {
                     out |= POLLERR | POLLHUP;
-                } else if *peer_full_close {
+                } else if *peer_full_close || (socket.read_shutdown && socket.write_shutdown) {
                     out |= POLLHUP;
                 }
             }
@@ -1984,13 +1999,16 @@ impl Kernel {
                         DgramPeer::Connected(target) => self
                             .sockets
                             .get(target)
-                            .and_then(|target_socket| dgram_peer_room(target_socket, 0))
+                            .and_then(|target_socket| dgram_peer_room(target_socket, 1))
                             .unwrap_or(false),
                         DgramPeer::Closed => false,
                     };
                     if writable {
                         out |= POLLOUT;
                     }
+                }
+                if socket.read_shutdown && socket.write_shutdown {
+                    out |= POLLHUP;
                 }
             }
         }
@@ -2160,6 +2178,7 @@ impl Kernel {
         let mut expected_refs: BTreeMap<u64, u32> = BTreeMap::new();
         let mut exposed: BTreeSet<u64> = BTreeSet::new();
         let mut abstract_names: BTreeSet<(SocketKind, Vec<u8>)> = BTreeSet::new();
+        let mut queued_children: BTreeSet<u64> = BTreeSet::new();
 
         for (pid, process) in &self.processes {
             for (&fd, entry) in &process.fds {
@@ -2214,13 +2233,7 @@ impl Kernel {
                     if *needed > limit {
                         return Err(format!("thread {tid} has invalid socket write wait size"));
                     }
-                    if let Some(peer_id) = peer {
-                        if !self.sockets.contains_key(peer_id) {
-                            return Err(format!(
-                                "thread {tid} blocks on missing socket peer {peer_id}"
-                            ));
-                        }
-                    }
+                    let _ = peer;
                     *expected_refs.entry(*sock).or_insert(0) += 1;
                 }
                 BlockReason::SocketConnect { listener } => {
@@ -2256,6 +2269,17 @@ impl Kernel {
                     UnixAddress::Path(path) => {
                         if path.len() > SUN_PATH_MAX - 1 {
                             return Err(format!("socket {id} pathname exceeds limit"));
+                        }
+                        if socket.bind_inode.is_none()
+                            && (!matches!(socket.kind, SocketKind::Stream | SocketKind::Seqpacket)
+                                || !matches!(
+                                    socket.state,
+                                    SocketState::Stream { .. } | SocketState::Seqpacket { .. }
+                                ))
+                        {
+                            return Err(format!(
+                                "socket {id} pathname address lacks a binding inode"
+                            ));
                         }
                     }
                     UnixAddress::Abstract(name) => {
@@ -2354,8 +2378,10 @@ impl Kernel {
                     if *backlog > SOCKET_MAX_BACKLOG {
                         return Err(format!("socket {id} has an invalid listen backlog"));
                     }
-                    if queue.len() > *backlog as usize + 1 {
-                        return Err(format!("socket {id} accept queue exceeds backlog capacity"));
+                    if queue.len() > SOCKET_MAX_BACKLOG as usize + 1 {
+                        return Err(format!(
+                            "socket {id} accept queue exceeds hard backlog capacity"
+                        ));
                     }
                     if socket.local.is_none() {
                         return Err(format!("listening socket {id} is unbound"));
@@ -2368,8 +2394,10 @@ impl Kernel {
                     }
                     let mut queued = BTreeSet::new();
                     for &child_id in queue {
-                        if !queued.insert(child_id) {
-                            return Err(format!("socket {id} accept queue has duplicates"));
+                        if !queued.insert(child_id) || !queued_children.insert(child_id) {
+                            return Err(format!(
+                                "socket {id} accept queue has duplicate child {child_id}"
+                            ));
                         }
                         if child_id == id || exposed.contains(&child_id) {
                             return Err(format!(
@@ -2434,9 +2462,9 @@ impl Kernel {
                         {
                             return Err(format!("stream socket {id} has an asymmetric peer link"));
                         }
-                    } else if !*peer_closed {
+                    } else if !*peer_closed || !*peer_full_close {
                         return Err(format!(
-                            "stream socket {id} has no peer but is not marked closed"
+                            "stream socket {id} has no peer but is not marked fully closed"
                         ));
                     }
                 }
@@ -2497,9 +2525,9 @@ impl Kernel {
                                 "seqpacket socket {id} has an asymmetric peer link"
                             ));
                         }
-                    } else if !*peer_closed {
+                    } else if !*peer_closed || !*peer_full_close {
                         return Err(format!(
-                            "seqpacket socket {id} has no peer but is not marked closed"
+                            "seqpacket socket {id} has no peer but is not marked fully closed"
                         ));
                     }
                 }
@@ -2889,7 +2917,7 @@ mod tests {
         assert!(
             h.k.validate_socket_state()
                 .unwrap_err()
-                .contains("socket node inode")
+                .contains("binding inode")
         );
         h.k.sockets.get_mut(&pid).unwrap().bind_inode = Some(inode);
         assert_eq!(h.k.validate_socket_state(), Ok(()));
@@ -2920,7 +2948,7 @@ mod tests {
         assert!(
             h.k.validate_socket_state()
                 .unwrap_err()
-                .contains("duplicates")
+                .contains("duplicate")
         );
         if let SocketState::Listening { queue, .. } = &mut h.k.sockets.get_mut(&sid).unwrap().state
         {
@@ -2957,5 +2985,109 @@ mod tests {
         h.k.sockets.get_mut(&sid).unwrap().refs -= 1;
         h.k.threads.get_mut(&1).unwrap().blocked = old_blocked;
         assert_eq!(h.k.validate_socket_state(), Ok(()));
+    }
+
+    #[test]
+    fn validation_requires_full_close_flag_when_peer_detached() {
+        let mut h = setup();
+        let (a, b) = h.pair(u64::from(SOCK_STREAM) as u32);
+        let aid = h.socket_id_for_fd(a);
+        let bid = h.socket_id_for_fd(b);
+        if let SocketState::Stream {
+            peer,
+            peer_closed,
+            peer_full_close,
+            peer_reset,
+            ..
+        } = &mut h.k.sockets.get_mut(&aid).unwrap().state
+        {
+            *peer = None;
+            *peer_closed = true;
+            *peer_full_close = false;
+            *peer_reset = false;
+        }
+        let other = h.k.sockets.get_mut(&bid).unwrap();
+        other.state = SocketState::Unconnected;
+        other.peer_addr = None;
+        assert!(
+            h.k.validate_socket_state()
+                .unwrap_err()
+                .contains("fully closed")
+        );
+        if let SocketState::Stream {
+            peer_full_close, ..
+        } = &mut h.k.sockets.get_mut(&aid).unwrap().state
+        {
+            *peer_full_close = true;
+        }
+        assert_eq!(h.k.validate_socket_state(), Ok(()));
+    }
+
+    #[test]
+    fn validation_allows_unpinned_missing_write_peer_and_rejects_bad_bindings() {
+        let mut h = setup();
+        let (a, _b) = h.pair(u64::from(SOCK_STREAM) as u32);
+        let aid = h.socket_id_for_fd(a);
+        let old_blocked = h.k.threads.get_mut(&1).unwrap().blocked.take();
+        h.k.sockets.get_mut(&aid).unwrap().refs += 1;
+        h.k.threads.get_mut(&1).unwrap().blocked = Some(BlockReason::SocketWrite {
+            sock: aid,
+            peer: Some(999_999),
+            needed: 4,
+        });
+        assert_eq!(h.k.validate_socket_state(), Ok(()));
+        h.k.threads.get_mut(&1).unwrap().blocked = old_blocked;
+        h.k.sockets.get_mut(&aid).unwrap().refs -= 1;
+        // A pathname local address without a bind inode is invalid for dgram;
+        // listener queues are globally unique across all listeners.
+        let dg = h.socket(SOCK_DGRAM);
+        let dgid = h.socket_id_for_fd(dg);
+        assert_eq!(h.bind(dg, "/run/unbind.sock"), 0);
+        let dg_inode = h.k.sockets[&dgid].bind_inode.unwrap();
+        h.k.sockets.get_mut(&dgid).unwrap().bind_inode = None;
+        assert!(
+            h.k.validate_socket_state()
+                .unwrap_err()
+                .contains("lacks a binding inode")
+        );
+        h.k.sockets.get_mut(&dgid).unwrap().bind_inode = Some(dg_inode);
+        let (s1, _c1) = {
+            let listener = h.socket(SOCK_STREAM);
+            let lid = h.socket_id_for_fd(listener);
+            assert_eq!(h.bind(listener, "/run/q1.sock"), 0);
+            assert_eq!(h.sys(Sysno::Listen, [listener as u64, 1, 0, 0, 0, 0]), 0);
+            let client = h.socket(SOCK_STREAM);
+            let mut raw = (AF_UNIX as u16).to_le_bytes().to_vec();
+            raw.extend_from_slice(b"/run/q1.sock");
+            raw.push(0);
+            let addr = DATA + 0x7b00;
+            h.mem.write(addr, &raw).unwrap();
+            assert_eq!(
+                h.sys(
+                    Sysno::Connect,
+                    [client as u64, addr, raw.len() as u64, 0, 0, 0]
+                ),
+                0
+            );
+            let child = match &h.k.sockets[&lid].state {
+                SocketState::Listening { queue, .. } => queue[0],
+                _ => unreachable!(),
+            };
+            (lid, child)
+        };
+        let s2 = h.socket(SOCK_STREAM);
+        let s2id = h.socket_id_for_fd(s2);
+        assert_eq!(h.bind(s2, "/run/q2.sock"), 0);
+        assert_eq!(h.sys(Sysno::Listen, [s2 as u64, 0, 0, 0, 0, 0]), 0);
+        if let SocketState::Listening { queue, .. } = &mut h.k.sockets.get_mut(&s2id).unwrap().state
+        {
+            queue.push_back(_c1);
+        }
+        assert!(
+            h.k.validate_socket_state()
+                .unwrap_err()
+                .contains("duplicate child")
+        );
+        let _ = (s1, s2);
     }
 }

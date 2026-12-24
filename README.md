@@ -367,7 +367,7 @@ bun test
   `create` (and `--device` extras); `exec` accepts optional per-call `--uid`/`--gid`/`--group` overrides. `exec`
   forwards streams and guest exit codes like `run`; mutations are silent in human mode and
   structured with `--json`.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.21 MiB (1,273,195 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.30 MiB (1,362,194 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v5); typed `Sandbox.builder()` with `program`/
   `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/`filesystemImage`/
   `seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups` and optional file/dir/
@@ -388,24 +388,24 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **364 tests pass**: 5 ABI (including pinned 128-syscall
-  count), 12 memory, 12 ELF, 28 CPU interpreter, 147 kernel (unit 25 including 3 socket
+- `cargo test --workspace` — **370 tests pass**: 5 ABI (including pinned 128-syscall
+  count), 12 memory, 12 ELF, 28 CPU interpreter, 152 kernel (unit 27 including 5 socket
   validation tests + 24 timer/deterministic-clock + 13 thread/futex/event/epoll + 18
-  process/signal/pipe + 25 syscall/VFS/inode-metadata + 14 socket contract + 12 proc/device
-  contract + 11 credential/DAC + 5 shared-mapping), 82 core (unit 18 including M3h1 socket
+  process/signal/pipe + 25 syscall/VFS/inode-metadata + 17 socket contract + 12 proc/device
+  contract + 11 credential/DAC + 5 shared-mapping), 83 core (unit 19 including M3h1 socket
   snapshot validation + 18 M0/M1 + 7 timer + 7 credential/exec/snapshot + 8 filesystem-image
   + 6 proc/device + 6 process + 6 thread/event + 2 shared + 2 socket-fixture + 2
   structural-image), 27 CLI (15 run/rootfs/shared/socket fixture + 7 control/MCP/identity/
   device + 2 OCI layout + 2 registry + 1 unit), 11 control-plane, 11 MCP, 28 `dinoe-oci`
   (11 layer + 4 layout + 2 reference + 8 registry protocol + 2 `ureq` transport + 1 unit),
   and 1 WASM ABI v5 unit test.
-- `bun run typecheck` clean; `bun test` — **41 tests pass** against the real WASM module:
-  23 engine SDK tests (including `socket.elf` AF_UNIX local IPC, `procdev.elf` device/proc,
+- `bun run typecheck` clean; `bun test` — **42 tests pass** against the real WASM module:
+  24 engine SDK tests (including `socket.elf` AF_UNIX local IPC, `procdev.elf` device/proc,
   `shared.elf` shared/write-back/fork/msync, builder/FilesystemImage/OCI char devices,
   `timer.elf`, credentials, ABI v5 image/OciLayer and metadata/hardlink persistence across
   v3 export), 11 `LocalSandboxStore` control-plane tests and 7 host registry tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,362,010` bytes, ABI version 5.
+  `1,362,194` bytes, ABI version 5.
 - Release CLI `0.13.0` (`dinoe --version`), 128 syscalls; `guest/fixtures/socket.elf` passes
   all stream/seqpacket/dgram/pathname/abstract/autobind/epoll/options checks with zero
   unsupported syscalls under core, WASM, release CLI and real Alpine 3.22 arm64 Linux 6.8
@@ -810,10 +810,11 @@ control store, and TS control module; the engine itself never performs a host sy
 ## Known gaps and deviations
 
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
-artifacts (M4), sockets/networking/guest network access, capability sets/user namespaces,
-`statx`, block/FIFO/socket nodes, the full Linux `/proc` schema, xattrs/ACLs,
-`O_PATH`/`O_TMPFILE`, private registry credentials/auth, x86-64, KVM/HVF, wall-clock
-cancellation, a browser demo page, daemon/remote backends, and hosted services.
+artifacts (M4), host-mediated networking / guest network access (`AF_INET`/`AF_INET6`,
+M3h2), capability sets/user namespaces, `statx`, block/FIFO nodes and socket nodes in
+filesystem images, the full Linux `/proc` schema (including `/proc/net/unix`),
+xattrs/ACLs, `O_PATH`/`O_TMPFILE`, private registry credentials/auth, x86-64, KVM/HVF,
+wall-clock cancellation, a browser demo page, daemon/remote backends, and hosted services.
 M3b OCI import is **local-layout filesystem import**; M3g adds **host-side, policy-gated
 registry pulling** (pull-only OCI Distribution subset, explicit registry/token/redirect
 host allowlist, no guest network) through `create --oci-image` and
@@ -1374,8 +1375,8 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
   testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2, §13 M3a, §14 M3b,
-  §15 M3c, §16 M3d (history), §17 M3e (history), §18 M3f (history) and §19 M3g
-  (authoritative current behavior).
+  §15 M3c, §16 M3d (history), §17 M3e (history), §18 M3f (history), §19 M3g (history)
+  and §20 M3h1 (authoritative current behavior).
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)

@@ -5,7 +5,7 @@ import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 
-import { DinoeError, FilesystemImage, Sandbox } from "../src/index";
+import { DEFAULT_LIMITS, DinoeError, FilesystemImage, Sandbox } from "../src/index";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(here, "../../..");
@@ -852,6 +852,12 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     } finally {
       sandbox.close();
     }
+  });
+
+  test("default limits mirror the M3h1 socket bound", () => {
+    expect(DEFAULT_LIMITS.maxSockets).toBe(64);
+    expect(DEFAULT_LIMITS.maxTimerfds).toBe(64);
+    expect(DEFAULT_LIMITS.maxPosixTimers).toBe(64);
   });
 
   test("closed sandboxes reject further use", async () => {

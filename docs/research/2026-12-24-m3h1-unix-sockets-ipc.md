@@ -37,7 +37,8 @@ Explicit non-goals for this slice (each documented below and in the spec):
 `AF_INET`/`AF_INET6`/`AF_NETLINK` (M3h2), `sendmsg`/`recvmsg`/`sendmmsg`/`recvmmsg`,
 SCM_RIGHTS/SCM_CREDENTIALS ancillary data, `SOCK_RAW`, `/proc/net/unix`,
 non-UTF-8 pathname bytes, and host networking/filesystem passthrough of any kind.
-MCP tools and host control APIs remain network-free and path-free.
+MCP tools remain network/path-free and guest syscalls have no host network/path path;
+the existing host-side policy-gated registry pull (M3g) is unchanged.
 
 ## 2. Verified Linux AArch64 facts (probes)
 
@@ -197,6 +198,12 @@ AArch64 uses asm-generic numbers: `socket=198`, `socketpair=199`, `bind=200`,
 - `listen`/`accept` on dgram -> `ENOTSUP`. Dgram socketpair peers are connected and
   report empty addresses. `shutdown(SHUT_WR)` on connected dgram -> subsequent send
   `EPIPE`; `SHUT_RD` leaves queued packets readable.
+
+- `shutdown(SHUT_WR)` on connected dgram blocks later sends with `EPIPE`. `SHUT_RD`
+  keeps queued datagrams readable, is rejected only for peer sends (`EPIPE`), and after
+  the queue drains a nonblocking recv returns `EAGAIN` (blocking recv remains blocked)
+  while `poll` reports `POLLIN|POLLOUT|POLLRDHUP` (0x2005) — Linux 6.8's poll mask does
+  not imply recv progress for dgram read-shutdown; M3h1 matches this probe.
 
 ### 2.5 Socket options and credentials
 
@@ -366,8 +373,10 @@ Descriptor/table:
   checks => EPIPE; `SHUT_WR` sets local write_shutdown and peer peer_closed=true;
   `SHUT_RDWR` also sets peer_full_close=true (HUP); stream/seqpacket peer updates
   when peer exists; dgram local flags only (write_shutdown causes EPIPE on later send;
-  read_shutdown leaves queued packets readable then returns 0); unconnected sets flags
-  and succeeds (so later connect writes EPIPE, matching probe).
+  read_shutdown keeps queued packets readable, then empty dgram recv is EAGAIN/blocked
+  while poll still reports `POLLIN|POLLRDHUP` as observed on Linux 6.8, and peer sends
+  fail EPIPE); unconnected sets flags and succeeds (so later connect writes EPIPE, matching
+  probe).
 - Close/peer close: writes to dangling/unconnected/closed/shutdown targets:
   stream/seqpacket peer closed -> `EPIPE` (+SIGPIPE unless MSG_NOSIGNAL);
   unconnected stream -> `ENOTCONN`; listening stream send -> `ENOTCONN`/EPIPE?
@@ -417,17 +426,21 @@ Descriptor/table:
 - Stream/seqpacket connected:
   - `readable = data/packet nonempty || peer_closed || peer_reset || (empty && read_shutdown)`
     (for finite poll, read_shutdown with empty treated readable);
-  - `writable = !write_shutdown && !peer_reset && !peer_closed && space available for
-    a minimal/sensible write` (if full queue -> not writable); for peer closed Linux
-    reports POLLOUT anyway; M3h1 reports POLLOUT when `!write_shutdown` even if peer
-    closed/reset to match observed 0x2015/0x201d when requested, plus POLLERR on reset
-    and POLLHUP/POLLRDHUP when peer_closed/full close; half-close -> RDHUP.
+  - `writable`: peer closed/reset/none -> `POLLOUT` (observed 0x2015/0x201d); otherwise
+    `POLLOUT` when the peer receive queue has space for a minimal stream byte; a local
+    `write_shutdown` does not clear `POLLOUT` (probe: stream poll returns 4 after
+    `SHUT_WR` while `send` returns EPIPE), and full queues clear `POLLOUT`. Reset adds
+    `POLLERR`, full close adds `POLLHUP`, half/read close adds requested `POLLRDHUP`.
   - Request gating: only set IN/OUT/RDHUP when requested; ERR/HUP always returned.
-  - read_shutdown contributes POLLRDHUP to local poll (probe 8197), and peer sees its
-    own HUP only on full close.
-- Dgram: readable if queue nonempty; writable if unconnected or connected target
-  exists and target queue can accept a minimal (1-byte/1-packet) send; Closed target
-  -> no POLLOUT; errors direct to send rather than poll ERR/HUP; queued data POLLIN.
+  - read_shutdown contributes `POLLIN` and (when requested) `POLLRDHUP` to local poll
+    (probe 8197), and peer sees its own HUP only on full close.
+- Dgram: readable if queue nonempty or local `read_shutdown`; `POLLRDHUP` when requested
+  and `read_shutdown`; writable if unconnected or connected target exists and target
+  queue can accept a minimal 1-byte/1-packet send (local `write_shutdown` does not clear
+  POLLOUT, matching dgram probe); Closed target -> no POLLOUT; errors direct to send
+  rather than poll ERR/HUP; queued data POLLIN. Empty dgram recv after read-shutdown is
+  still EAGAIN/blocked (Linux probe), so the 0x2005 mask is an intentional Linux-parity
+  quirk rather than a wake promise.
 - `BlockReason` wake conditions in `poll_wakeups`:
   - `SocketRead { sock }`: socket missing or reader has data/EOF/reset/shutdown-ready.
   - `SocketAccept { sock }`: queue nonempty.
@@ -474,9 +487,10 @@ Descriptor/table:
   `MAX_ENCODED_FILESYSTEM_BYTES`/machine limits unchanged. Filesystem image export
   rejects `S_IFSOCK` runtime nodes (not encodable; store images remain socket-free).
 - Guest fixture `guest/programs/socket.c` (compiled to `guest/fixtures/socket.elf`
-  with zig) exercises stream/dgram/seqpacket, pathname/abstract, nonblocking and
-  blocking, poll/epoll, shutdown, peercred, fork/dup/CLOEXEC, snapshot split maybe via
-  core tests.
+  with zig) exercises stream/dgram/seqpacket, pathname/abstract, nonblocking/poll/epoll
+  readiness, partial writes/full queues, shutdown, peercred, options and dup/CLOEXEC;
+  blocking waits, signal EINTR, fork refcounts, `/proc` fd links and snapshot split are
+  covered by kernel/core Rust contract tests (and run identically on real Alpine Linux).
 
 ### 4.8 Explicit deviations and bounds summary
 
@@ -536,17 +550,17 @@ Descriptor/table:
   **v11** (rejects v10/earlier); WASM ABI **5** (0 imports, 63 exports); `DINOEFS` **v3**;
   manifest format **2**; release CLI `dinoe 0.13.0`.
 - **Rust gates:** `cargo fmt --all --check`; workspace native clippy and wasm32 `dinoe-wasm`
-  clippy with `-D warnings` clean; `cargo test --workspace` **364 tests pass**: 5 ABI,
-  12 memory, 12 ELF, 28 CPU, 147 kernel (25 unit incl. 3 socket validation tests, 24 timer,
-  13 thread/event, 18 process, 25 kernel contract, 14 socket contract, 12 proc/device,
-  11 credential, 5 shared mapping), 82 core (18 unit incl. snapshot validation, 18
+  clippy with `-D warnings` clean; `cargo test --workspace` **370 tests pass**: 5 ABI,
+  12 memory, 12 ELF, 28 CPU, 152 kernel (27 unit incl. 5 socket validation tests, 24 timer,
+  13 thread/event, 18 process, 25 kernel contract, 17 socket contract, 12 proc/device,
+  11 credential, 5 shared mapping), 83 core (19 unit incl. snapshot validation, 18
   core/M0-M1, 7 timer, 7 credential, 8 filesystem-image, 6 proc/device, 6 process, 6
   thread/event, 2 shared, 2 socket fixture, 2 structural image), 27 CLI, 11 control-plane,
   11 MCP, 28 `dinoe-oci` (11 layer, 4 layout, 2 reference, 8 registry, 2 ureq, 1 unit),
   1 WASM unit.
-- **TypeScript/WASM gates:** `bun run typecheck` clean; `bun test` **41 tests pass** across
-  3 files (23 engine incl. `socket.elf`, 11 `LocalSandboxStore`, 7 registry); release WASM
-  **1,362,010 bytes**, **0 imports**, ABI **5**.
+- **TypeScript/WASM gates:** `bun run typecheck` clean; `bun test` **42 tests pass** across
+  3 files (24 engine incl. `socket.elf` + limits, 11 `LocalSandboxStore`, 7 registry); release WASM
+  **1,362,194 bytes**, **0 imports**, ABI **5**.
 - **Guest fixture differential smoke:** `guest/fixtures/socket.elf` built by `guest/build.sh`
   prints `stream_pair=1`, `stream_shutdown=1`, `pathname_stream=1`,
   `abstract_autobind=1`, `dgram=1`, `seqpacket=1`, `epoll_options_fd=1`, `done=1` with zero
@@ -561,5 +575,11 @@ Descriptor/table:
   tests reject corrupt refs/ids/autobind/limits, stream/dgram/seqpacket queue bounds,
   addresses/credentials/peer links, listener queues/exposed children, pathname inode
   ownership and invalid blocked-write states; DINOEFS export rejects socket nodes.
-- **Independent review:** recorded in plan Task 8 after reviewer passes; final CI run after
-  push.
+- **Independent review:** two fresh reviewers (Rust kernel/security/snapshot and
+  integration/QA/documentation) reported 12 + 7 findings; all were fixed with regression
+  tests (dgram read-shutdown poll/recv contract, poll 1-byte writable threshold, full-close
+  validation, writev partial progress, unpinned write-peer snapshot validation, lowered
+  listen backlog, local RDWR HUP, EPOLLRDHUP pipe HUP, global queued-child uniqueness,
+  pathname binding checks, trailing-slash bind, `write_inode_existing_at`, SDK
+  `DEFAULT_LIMITS`, docs/links/counts) and re-verified through full gates above; final CI
+  run after push.
