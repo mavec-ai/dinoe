@@ -491,7 +491,10 @@ fn tcp_transport_listener_accept_data_plane_close_and_duplicate() {
             result: Ok(accepted),
         } => {
             assert_eq!(accepted.local, localhost(port));
-            assert!(matches!(accepted.peer.ip, dinoe_core::NetIp::V4([127, 0, 0, 1])));
+            assert!(matches!(
+                accepted.peer.ip,
+                dinoe_core::NetIp::V4([127, 0, 0, 1])
+            ));
             assert_ne!(accepted.peer.port, 0);
         }
         other => panic!("unexpected accept completion: {other:?}"),
@@ -663,9 +666,7 @@ fn tcp_transport_listener_rejects_invalid_requests_and_ipv6_loopback() {
             request_id: 4,
             socket_id: 1,
             endpoint: NetworkEndpoint::new(
-                dinoe_core::NetIp::V6([
-                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1,
-                ]),
+                dinoe_core::NetIp::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]),
                 port,
             ),
             backlog: 1,

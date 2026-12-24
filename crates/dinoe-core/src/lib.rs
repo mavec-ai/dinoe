@@ -37,10 +37,10 @@ use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
 pub use dinoe_kernel::net::{
     AcceptedConnection, NET_LISTEN_MAX_BACKLOG, NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS,
     NET_MAX_POLICY_ENTRIES, NET_STREAM_BUFFER_BYTES, NET_TIMEOUT_BYTES, NET_UDP_MAX_PAYLOAD_V4,
-    NET_UDP_MAX_PAYLOAD_V6, NET_UDP_QUEUE_BYTES, NET_UDP_QUEUE_PACKETS, NetDomain, NetError,
-    NetIp, NetSocket, NetSocketKind, NetState, NetworkAddressError, NetworkCompletion,
-    NetworkDirection, NetworkEndpoint, NetworkPolicy, NetworkPolicyError, NetworkProtocol,
-    NetworkRequest, NetworkRule, PendingAccept, UdpDatagram, UdpOutbound,
+    NET_UDP_MAX_PAYLOAD_V6, NET_UDP_QUEUE_BYTES, NET_UDP_QUEUE_PACKETS, NetDomain, NetError, NetIp,
+    NetSocket, NetSocketKind, NetState, NetworkAddressError, NetworkCompletion, NetworkDirection,
+    NetworkEndpoint, NetworkPolicy, NetworkPolicyError, NetworkProtocol, NetworkRequest,
+    NetworkRule, PendingAccept, UdpDatagram, UdpOutbound,
 };
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{
@@ -5562,9 +5562,9 @@ mod net_core_tests {
             .unwrap()
             .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8080)
             .unwrap();
-        assert!(policy.allows_tcp_inbound(
-            NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080)
-        ));
+        assert!(
+            policy.allows_tcp_inbound(NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080))
+        );
         let mut sb = sandbox_with(M2A, "/bin/m2a", policy.clone());
         let (outcome, fd) = inject(
             &mut sb,
@@ -5608,13 +5608,8 @@ mod net_core_tests {
             Err(Error::Snapshot(_))
         ));
 
-        let (outcome, _, _) = inject_io(
-            &mut sb,
-            Sysno::Listen,
-            [fd as u64, 4, 0, 0, 0, 0],
-            &[],
-            &[],
-        );
+        let (outcome, _, _) =
+            inject_io(&mut sb, Sysno::Listen, [fd as u64, 4, 0, 0, 0, 0], &[], &[]);
         assert_eq!(outcome, SyscallOutcome::Blocked);
         let pending = sb.pending_network_requests();
         assert_eq!(pending.len(), 1);
@@ -5628,13 +5623,8 @@ mod net_core_tests {
         })
         .unwrap();
         sb.state.kernel.poll_wakeups();
-        let (outcome, result, _) = inject_io(
-            &mut sb,
-            Sysno::Listen,
-            [fd as u64, 4, 0, 0, 0, 0],
-            &[],
-            &[],
-        );
+        let (outcome, result, _) =
+            inject_io(&mut sb, Sysno::Listen, [fd as u64, 4, 0, 0, 0, 0], &[], &[]);
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, 0);
         let pending = sb.pending_network_requests();
@@ -5678,13 +5668,8 @@ mod net_core_tests {
         assert!(sb.fork().is_err());
 
         // Close listener and accepted child; drain host Close tombstones.
-        let (outcome, result, _) = inject_io(
-            &mut sb,
-            Sysno::Close,
-            [fd as u64, 0, 0, 0, 0, 0],
-            &[],
-            &[],
-        );
+        let (outcome, result, _) =
+            inject_io(&mut sb, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0], &[], &[]);
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, 0);
         let (outcome, result, _) = inject_io(
@@ -5725,13 +5710,8 @@ mod net_core_tests {
         );
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, 0);
-        let (outcome, _, _) = inject_io(
-            &mut sb,
-            Sysno::Listen,
-            [fd as u64, 4, 0, 0, 0, 0],
-            &[],
-            &[],
-        );
+        let (outcome, _, _) =
+            inject_io(&mut sb, Sysno::Listen, [fd as u64, 4, 0, 0, 0, 0], &[], &[]);
         assert_eq!(outcome, SyscallOutcome::Blocked);
         let result = sb.run_steps(10);
         assert_eq!(result.status, RunStatus::NetworkWait);
@@ -5750,13 +5730,8 @@ mod net_core_tests {
         })
         .unwrap();
         sb.state.kernel.poll_wakeups();
-        let (outcome, result, _) = inject_io(
-            &mut sb,
-            Sysno::Listen,
-            [fd as u64, 4, 0, 0, 0, 0],
-            &[],
-            &[],
-        );
+        let (outcome, result, _) =
+            inject_io(&mut sb, Sysno::Listen, [fd as u64, 4, 0, 0, 0, 0], &[], &[]);
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, 0);
         // Listener SO_RCVTIMEO=1ms drives a deterministic accept deadline.
@@ -5825,13 +5800,8 @@ mod net_core_tests {
         );
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert!(child_fd >= 0);
-        let (outcome, result, _) = inject_io(
-            &mut sb,
-            Sysno::Close,
-            [fd as u64, 0, 0, 0, 0, 0],
-            &[],
-            &[],
-        );
+        let (outcome, result, _) =
+            inject_io(&mut sb, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0], &[], &[]);
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, 0);
         let (outcome, result, _) = inject_io(

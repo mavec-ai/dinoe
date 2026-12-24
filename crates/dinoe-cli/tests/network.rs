@@ -418,3 +418,126 @@ fn run_combined_inbound_allowlists_share_the_64_rule_limit() {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--net-allow-tcp-inbound"), "{stderr}");
 }
+
+#[test]
+fn run_netserver_fixture_with_explicit_inbound_policy() {
+    let port = refused_port();
+    let server = fixture("netserver");
+    let allow = format!("127.0.0.1:{port}");
+    let out = dinoe(&[
+        "run",
+        "--net-allow",
+        &allow,
+        "--net-allow-tcp-inbound",
+        &allow,
+        server.to_str().unwrap(),
+        "--",
+        &port.to_string(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "socket=1\nbind=1\nlisten=1\naccept_errors=1\naccept=1\ndefaults=1\naccept_addr=1\nfifo=1\nclose_listener=1\ndone=1\n"
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn run_netserver6_fixture_with_explicit_inbound_policy_when_available() {
+    let probe = match TcpListener::bind("[::1]:0") {
+        Ok(probe) => probe,
+        Err(_) => return,
+    };
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let server = fixture("netserver6");
+    let allow6 = format!("[::1]:{port}");
+    let allow4 = format!("127.0.0.1:{port}");
+    let out = dinoe(&[
+        "run",
+        "--net-allow",
+        &allow6,
+        "--net-allow",
+        &allow4,
+        "--net-allow-tcp-inbound",
+        &allow6,
+        server.to_str().unwrap(),
+        "--",
+        &port.to_string(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "socket=1\nlisten=1\naccept=1\ndone=1\n"
+    );
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn run_netservertimeout_and_fork_fixtures() {
+    let port = refused_port();
+    let allow = format!("127.0.0.1:{port}");
+    let timeout = fixture("netservertimeout");
+    let out = dinoe(&[
+        "run",
+        "--net-allow",
+        &allow,
+        "--net-allow-tcp-inbound",
+        &allow,
+        timeout.to_str().unwrap(),
+        "--",
+        &port.to_string(),
+    ]);
+    assert!(out.status.success());
+    assert_eq!(
+        String::from_utf8(out.stdout).unwrap(),
+        "timeout=1\ninherit=1\ndone=1\n"
+    );
+    assert!(out.stderr.is_empty());
+
+    let port = refused_port();
+    let allow = format!("127.0.0.1:{port}");
+    let fork = fixture("netserverfork");
+    let out = dinoe(&[
+        "run",
+        "--net-allow",
+        &allow,
+        "--net-allow-tcp-inbound",
+        &allow,
+        fork.to_str().unwrap(),
+        "--",
+        &port.to_string(),
+    ]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "fork_accept=1\n");
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn run_netserverdeny_fixture_defaults_deny_inbound() {
+    let deny = fixture("netserverdeny");
+    for args in [
+        vec!["run", deny.to_str().unwrap()],
+        vec![
+            "run",
+            "--net-allow",
+            "127.0.0.1:8080",
+            deny.to_str().unwrap(),
+        ],
+    ] {
+        let out = dinoe(&args);
+        assert!(out.status.success(), "{args:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "deny=1\ndone=1\n");
+        assert!(out.stderr.is_empty());
+    }
+}

@@ -481,7 +481,8 @@ impl NetworkPolicy {
             if rule.endpoint != canonical {
                 return Err("network policy rule endpoint is not canonical".to_string());
             }
-            if rule.direction == NetworkDirection::Inbound && rule.protocol != NetworkProtocol::Tcp {
+            if rule.direction == NetworkDirection::Inbound && rule.protocol != NetworkProtocol::Tcp
+            {
                 return Err("inbound network policy rule must use TCP".to_string());
             }
             rule.endpoint
@@ -1324,9 +1325,7 @@ impl Kernel {
         let Some(socket) = self.net_sockets.remove(&id) else {
             return;
         };
-        let pending_child = socket
-            .pending_accept
-            .map(|pending| pending.child_socket_id);
+        let pending_child = socket.pending_accept.map(|pending| pending.child_socket_id);
         let queued_children: Vec<u64> = socket.accept_queue.iter().copied().collect();
         // Cancel all pending non-close requests for this socket.
         let stale: Vec<u64> = self
@@ -1860,9 +1859,7 @@ impl Kernel {
                     || socket.listener_error.is_some()
                     || socket.listen_backlog != 0
                 {
-                    return Err(format!(
-                        "datagram socket {id} has listener state/queue"
-                    ));
+                    return Err(format!("datagram socket {id} has listener state/queue"));
                 }
                 let expected = expected_refs.get(&id).copied().unwrap_or(0);
                 self.net_udp_validate_socket(id, socket, expected)?;
@@ -2654,9 +2651,9 @@ impl Kernel {
                 SO_TYPE => (SOCK_STREAM as i32).to_le_bytes().to_vec(),
                 SO_DOMAIN => (socket.domain.code() as i32).to_le_bytes().to_vec(),
                 SO_PROTOCOL => (IPPROTO_TCP as i32).to_le_bytes().to_vec(),
-                SO_ACCEPTCONN => {
-                    i32::from(matches!(socket.state, NetState::Listening)).to_le_bytes().to_vec()
-                }
+                SO_ACCEPTCONN => i32::from(matches!(socket.state, NetState::Listening))
+                    .to_le_bytes()
+                    .to_vec(),
                 SO_SNDBUF | SO_RCVBUF => (NET_STREAM_BUFFER_BYTES as i32).to_le_bytes().to_vec(),
                 SO_REUSEADDR => i32::from(socket.reuseaddr).to_le_bytes().to_vec(),
                 SO_KEEPALIVE => i32::from(socket.keepalive).to_le_bytes().to_vec(),
@@ -3703,7 +3700,9 @@ mod tests {
             (v6("fe80::1"), 80, NetworkAddressError::Ipv6LinkLocal),
         ] {
             assert_eq!(
-                NetworkPolicy::new().allow_tcp_inbound(ip, port).unwrap_err(),
+                NetworkPolicy::new()
+                    .allow_tcp_inbound(ip, port)
+                    .unwrap_err(),
                 NetworkPolicyError::InvalidEndpoint(expected),
                 "{ip}:{port}"
             );
@@ -3928,10 +3927,11 @@ mod tests {
         assert_eq!(k.validate_network_state(), Ok(()));
         // Bound listener with host attachment or missing local is invalid.
         k.net_sockets.get_mut(&1).unwrap().host_attached = true;
-        assert!(k
-            .validate_network_state()
-            .unwrap_err()
-            .contains("bound listener"));
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("bound listener")
+        );
         k.net_sockets.get_mut(&1).unwrap().host_attached = false;
         k.net_sockets.get_mut(&1).unwrap().local = None;
         assert!(k.validate_network_state().is_err());
@@ -3956,11 +3956,16 @@ mod tests {
         k.net_sockets.get_mut(&1).unwrap().accept_queue.push_back(2);
         assert_eq!(k.validate_network_state(), Ok(()));
         // Missing queued child.
-        k.net_sockets.get_mut(&1).unwrap().accept_queue.push_back(99);
-        assert!(k
-            .validate_network_state()
-            .unwrap_err()
-            .contains("missing child"));
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .accept_queue
+            .push_back(99);
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("missing child")
+        );
         k.net_sockets.get_mut(&1).unwrap().accept_queue.pop_back();
         // Queued child ref mismatch.
         k.net_sockets.get_mut(&2).unwrap().refs = 2;
@@ -3972,10 +3977,7 @@ mod tests {
             .unwrap()
             .fds
             .insert(4, FdEntry::NetSocket { id: 2 });
-        assert!(k
-            .validate_network_state()
-            .unwrap_err()
-            .contains("exposed"));
+        assert!(k.validate_network_state().unwrap_err().contains("exposed"));
         k.processes.get_mut(&1).unwrap().fds.remove(&4);
         // Duplicate queue entries.
         k.net_sockets.get_mut(&1).unwrap().accept_queue.push_back(2);
@@ -3987,10 +3989,11 @@ mod tests {
             child_socket_id: 3,
         });
         k.next_net_socket_id = 4;
-        assert!(k
-            .validate_network_state()
-            .unwrap_err()
-            .contains("without matching request"));
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("without matching request")
+        );
         k.net_requests.insert(
             1,
             NetworkRequest::TcpAccept {
@@ -4036,10 +4039,11 @@ mod tests {
         k.net_sockets.get_mut(&1).unwrap().state = NetState::ListenPending { request_id: 1 };
         k.net_sockets.get_mut(&1).unwrap().listen_backlog = 7;
         k.next_net_request_id = 2;
-        assert!(k
-            .validate_network_state()
-            .unwrap_err()
-            .contains("lacks matching tcp listen request"));
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("lacks matching tcp listen request")
+        );
         k.net_requests.insert(
             1,
             NetworkRequest::TcpListen {

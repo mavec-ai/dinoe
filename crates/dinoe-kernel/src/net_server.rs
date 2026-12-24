@@ -74,7 +74,11 @@ fn parse_bind_sockaddr(
     }
 }
 
-fn endpoint_fits_listener(domain: NetDomain, endpoint: NetworkEndpoint, policy: &NetworkPolicy) -> bool {
+fn endpoint_fits_listener(
+    domain: NetDomain,
+    endpoint: NetworkEndpoint,
+    policy: &NetworkPolicy,
+) -> bool {
     native_concrete_endpoint(domain, endpoint)
         && endpoint.canonical() == endpoint
         && endpoint.validate_remote().is_ok()
@@ -381,7 +385,10 @@ impl Kernel {
                     backlog,
                     ..
                 },
-                NetworkCompletion::TcpListen { request_id: rid, result },
+                NetworkCompletion::TcpListen {
+                    request_id: rid,
+                    result,
+                },
             ) => {
                 if rid != request_id {
                     return Err(format!(
@@ -426,7 +433,10 @@ impl Kernel {
                     accepted_socket_id,
                     ..
                 },
-                NetworkCompletion::TcpAccept { request_id: rid, result },
+                NetworkCompletion::TcpAccept {
+                    request_id: rid,
+                    result,
+                },
             ) => {
                 if rid != request_id {
                     return Err(format!(
@@ -514,7 +524,9 @@ impl Kernel {
             (NetworkRequest::TcpAccept { .. }, _) => Err(format!(
                 "completion does not match pending tcp accept request {request_id}"
             )),
-            _ => Err(format!("request {request_id} is not a TCP listener request")),
+            _ => Err(format!(
+                "request {request_id} is not a TCP listener request"
+            )),
         }
     }
 
@@ -583,7 +595,9 @@ impl Kernel {
                         "bound listener socket {id} has invalid state/host attachment"
                     ));
                 }
-                let local = socket.local.ok_or_else(|| format!("bound socket {id} lacks local"))?;
+                let local = socket
+                    .local
+                    .ok_or_else(|| format!("bound socket {id} lacks local"))?;
                 if !endpoint_fits_listener(socket.domain, local, &self.network_policy)
                     || (socket.domain == NetDomain::Ipv6 && !socket.v6only)
                 {
@@ -607,7 +621,9 @@ impl Kernel {
                         "listen-pending socket {id} has invalid state/host attachment"
                     ));
                 }
-                let local = socket.local.ok_or_else(|| format!("listener {id} lacks local"))?;
+                let local = socket
+                    .local
+                    .ok_or_else(|| format!("listener {id} lacks local"))?;
                 if !endpoint_fits_listener(socket.domain, local, &self.network_policy)
                     || (socket.domain == NetDomain::Ipv6 && !socket.v6only)
                 {
@@ -649,7 +665,9 @@ impl Kernel {
                         "listening socket {id} has invalid state/queue/options"
                     ));
                 }
-                let local = socket.local.ok_or_else(|| format!("listener {id} lacks local"))?;
+                let local = socket
+                    .local
+                    .ok_or_else(|| format!("listener {id} lacks local"))?;
                 if !endpoint_fits_listener(socket.domain, local, &self.network_policy)
                     || (socket.domain == NetDomain::Ipv6 && !socket.v6only)
                 {
@@ -692,18 +710,21 @@ impl Kernel {
                             "listening socket {id} has invalid pending accept child"
                         ));
                     }
-                    let valid = self.net_requests.get(&pending.request_id).is_some_and(|request| {
-                        matches!(
-                            request,
-                            NetworkRequest::TcpAccept {
-                                request_id,
-                                socket_id,
-                                accepted_socket_id,
-                            } if *request_id == pending.request_id
-                                && *socket_id == id
-                                && *accepted_socket_id == pending.child_socket_id
-                        )
-                    });
+                    let valid = self
+                        .net_requests
+                        .get(&pending.request_id)
+                        .is_some_and(|request| {
+                            matches!(
+                                request,
+                                NetworkRequest::TcpAccept {
+                                    request_id,
+                                    socket_id,
+                                    accepted_socket_id,
+                                } if *request_id == pending.request_id
+                                    && *socket_id == id
+                                    && *accepted_socket_id == pending.child_socket_id
+                            )
+                        });
                     if !valid {
                         return Err(format!(
                             "listening socket {id} has pending accept without matching request"
@@ -726,7 +747,9 @@ impl Kernel {
                         "listen-failed socket {id} has invalid state/host attachment"
                     ));
                 }
-                let local = socket.local.ok_or_else(|| format!("listener {id} lacks local"))?;
+                let local = socket
+                    .local
+                    .ok_or_else(|| format!("listener {id} lacks local"))?;
                 if !endpoint_fits_listener(socket.domain, local, &self.network_policy)
                     || (socket.domain == NetDomain::Ipv6 && !socket.v6only)
                 {
@@ -751,8 +774,12 @@ impl Kernel {
                         "accepted-pending child socket {id} has invalid state/refs"
                     ));
                 }
-                let local = socket.local.ok_or_else(|| format!("child {id} lacks local"))?;
-                let peer = socket.peer.ok_or_else(|| format!("child {id} lacks peer"))?;
+                let local = socket
+                    .local
+                    .ok_or_else(|| format!("child {id} lacks local"))?;
+                let peer = socket
+                    .peer
+                    .ok_or_else(|| format!("child {id} lacks peer"))?;
                 if !endpoint_fits_listener(socket.domain, local, &self.network_policy)
                     || !native_concrete_endpoint(socket.domain, peer)
                     || peer.canonical() != peer
@@ -836,7 +863,11 @@ impl Kernel {
                     ));
                 }
             }
-            _ => return Err(format!("request {request_id} is not a TCP listener request")),
+            _ => {
+                return Err(format!(
+                    "request {request_id} is not a TCP listener request"
+                ));
+            }
         }
         Ok(())
     }

@@ -803,9 +803,7 @@ pub unsafe extern "C" fn dinoe_sandbox_add_net_allow_tcp_inbound(
     port: u32,
 ) -> i32 {
     // SAFETY: caller upholds the pointer/length contract.
-    unsafe {
-        add_net_allow_common(handle, host_ptr, host_len, port, NetAllowKind::TcpInbound)
-    }
+    unsafe { add_net_allow_common(handle, host_ptr, host_len, port, NetAllowKind::TcpInbound) }
 }
 
 #[derive(Clone, Copy)]
@@ -2286,9 +2284,7 @@ mod tests {
         assert!(slot_error(builder).unwrap().contains("IP address"));
         let bad_utf8 = [0xffu8];
         assert_eq!(
-            unsafe {
-                dinoe_sandbox_add_net_allow_tcp_inbound(builder, bad_utf8.as_ptr(), 1, port)
-            },
+            unsafe { dinoe_sandbox_add_net_allow_tcp_inbound(builder, bad_utf8.as_ptr(), 1, port) },
             ERR_INVALID_ARGUMENT
         );
         assert!(slot_error(builder).unwrap().contains("UTF-8"));
@@ -2298,14 +2294,17 @@ mod tests {
         );
         assert!(slot_error(builder).unwrap().contains("null"));
         assert_eq!(
-            unsafe {
-                dinoe_sandbox_add_net_allow_tcp_inbound(builder, std::ptr::null(), 0, port)
-            },
+            unsafe { dinoe_sandbox_add_net_allow_tcp_inbound(builder, std::ptr::null(), 0, port) },
             ERR_INVALID_ARGUMENT
         );
         assert_eq!(
             unsafe {
-                dinoe_sandbox_add_net_allow_tcp_inbound(builder, host.as_ptr(), host.len() as u32, 0)
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    host.as_ptr(),
+                    host.len() as u32,
+                    0,
+                )
             },
             ERR_INVALID_ARGUMENT
         );
@@ -2380,27 +2379,33 @@ mod tests {
         let error_before = slot_error(builder);
         assert_eq!(
             unsafe {
-                dinoe_sandbox_add_net_allow_tcp_inbound(builder, host.as_ptr(), host.len() as u32, port)
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    host.as_ptr(),
+                    host.len() as u32,
+                    port,
+                )
             },
             ERR_WRONG_PHASE
         );
         assert_eq!(
-            unsafe {
-                dinoe_sandbox_add_net_allow_tcp_inbound(builder, bad_utf8.as_ptr(), 1, 0)
-            },
+            unsafe { dinoe_sandbox_add_net_allow_tcp_inbound(builder, bad_utf8.as_ptr(), 1, 0) },
             ERR_WRONG_PHASE
         );
         assert_eq!(
-            unsafe {
-                dinoe_sandbox_add_net_allow_tcp_inbound(builder, std::ptr::null(), 1, 0)
-            },
+            unsafe { dinoe_sandbox_add_net_allow_tcp_inbound(builder, std::ptr::null(), 1, 0) },
             ERR_WRONG_PHASE
         );
         assert_eq!(slot_error(builder), error_before);
         assert_eq!(dinoe_sandbox_close(builder), OK);
         assert_eq!(
             unsafe {
-                dinoe_sandbox_add_net_allow_tcp_inbound(builder, host.as_ptr(), host.len() as u32, port)
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    host.as_ptr(),
+                    host.len() as u32,
+                    port,
+                )
             },
             ERR_INVALID_HANDLE
         );

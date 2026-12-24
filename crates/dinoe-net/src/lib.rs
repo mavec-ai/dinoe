@@ -571,12 +571,18 @@ mod tests {
         )
         .unwrap();
         assert_eq!(policy.len(), 4);
-        assert!(policy.allows_tcp_inbound(
-            dinoe_core::NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080)
-        ));
-        assert!(policy.allows_tcp_inbound(
-            dinoe_core::NetworkEndpoint::from_ip("::1".parse().unwrap(), 8443)
-        ));
+        assert!(
+            policy.allows_tcp_inbound(dinoe_core::NetworkEndpoint::from_ip(
+                "127.0.0.1".parse().unwrap(),
+                8080
+            ))
+        );
+        assert!(
+            policy.allows_tcp_inbound(dinoe_core::NetworkEndpoint::from_ip(
+                "::1".parse().unwrap(),
+                8443
+            ))
+        );
         assert_eq!(
             policy
                 .entries()
@@ -592,8 +598,7 @@ mod tests {
             "::1:8080",
             "224.0.0.1:8080",
         ] {
-            let err =
-                policy_from_allow_literals_with_inbound([], [], [bad]).unwrap_err();
+            let err = policy_from_allow_literals_with_inbound([], [], [bad]).unwrap_err();
             assert!(err.contains("--net-allow-tcp-inbound"), "{bad}: {err}");
         }
         let inbound: Vec<String> = (1..=32)

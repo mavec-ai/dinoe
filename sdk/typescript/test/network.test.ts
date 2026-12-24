@@ -2018,3 +2018,279 @@ describe("TCP server codec, builder policy and TcpTransport listeners", () => {
     client.destroy();
   });
 });
+
+
+describe("Node/Bun TcpTransport with real TCP server fixtures", () => {
+  async function freePort(host = "127.0.0.1"): Promise<number> {
+    const probe = createServer();
+    try {
+      return await new Promise<number>((resolve, reject) => {
+        probe.once("error", reject);
+        probe.listen(0, host, () => {
+          const addr = probe.address();
+          if (addr === null || typeof addr === "string") reject(new Error("no address"));
+          else resolve(addr.port);
+        });
+      });
+    } finally {
+      await new Promise<void>((resolveClose) => probe.close(() => resolveClose()));
+    }
+  }
+
+  test("netserver fixture passes over real loopback TCP with explicit inbound policy", async () => {
+    const port = await freePort();
+    const transport = new TcpTransport({
+      allowed: [`127.0.0.1:${port}`],
+      allowedInbound: [`127.0.0.1:${port}`],
+    });
+    try {
+      const program = await fixture("netserver");
+      const result = await Sandbox.run({
+        program,
+        args: [String(port)],
+        networkAllows: [{ host: "127.0.0.1", port }],
+        networkTcpInboundAllows: [{ host: "127.0.0.1", port }],
+        networkTransport: transport,
+      });
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(new TextDecoder().decode(result.stdout)).toBe(
+        "socket=1\nbind=1\nlisten=1\naccept_errors=1\naccept=1\ndefaults=1\naccept_addr=1\nfifo=1\nclose_listener=1\ndone=1\n",
+      );
+      expect(transport.openListeners).toBe(0);
+      expect(transport.openSockets).toBe(0);
+    } finally {
+      transport.dispose();
+    }
+  });
+
+  test("netserver6 fixture passes over a ::1 listener when available", async () => {
+    let port6: number;
+    try {
+      port6 = await freePort("::1");
+    } catch {
+      return;
+    }
+    const transport = new TcpTransport({
+      allowed: [`[::1]:${port6}`, `127.0.0.1:${port6}`],
+      allowedInbound: [`[::1]:${port6}`],
+    });
+    try {
+      const program = await fixture("netserver6");
+      const result = await Sandbox.run({
+        program,
+        args: [String(port6)],
+        networkAllows: [
+          { host: "::1", port: port6 },
+          { host: "127.0.0.1", port: port6 },
+        ],
+        networkTcpInboundAllows: [{ host: "::1", port: port6 }],
+        networkTransport: transport,
+      });
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(new TextDecoder().decode(result.stdout)).toBe(
+        "socket=1\nlisten=1\naccept=1\ndone=1\n",
+      );
+      expect(transport.openListeners).toBe(0);
+      expect(transport.openSockets).toBe(0);
+    } finally {
+      transport.dispose();
+    }
+  });
+
+  test("netservertimeout and netserverfork fixtures pass over real loopback TCP", async () => {
+    for (const [name, expected] of [
+      ["netservertimeout", "timeout=1\ninherit=1\ndone=1\n"],
+      ["netserverfork", "fork_accept=1\n"],
+    ] as const) {
+      const port = await freePort();
+      const transport = new TcpTransport({
+        allowed: [`127.0.0.1:${port}`],
+        allowedInbound: [`127.0.0.1:${port}`],
+      });
+      try {
+        const program = await fixture(name);
+        const result = await Sandbox.run({
+          program,
+          args: [String(port)],
+          networkAllows: [{ host: "127.0.0.1", port }],
+          networkTcpInboundAllows: [{ host: "127.0.0.1", port }],
+          networkTransport: transport,
+        });
+        expect(result.status).toBe("exited");
+        expect(result.exitCode).toBe(0);
+        expect(result.unsupportedSyscalls).toEqual([]);
+        expect(new TextDecoder().decode(result.stdout)).toBe(expected);
+        expect(transport.openListeners).toBe(0);
+        expect(transport.openSockets).toBe(0);
+      } finally {
+        transport.dispose();
+      }
+    }
+  });
+
+  test("netserverdeny fixture default-denies inbound without a host listener", async () => {
+    const program = await fixture("netserverdeny");
+    for (const options of [
+      { program },
+      {
+        program,
+        networkAllows: [{ host: "127.0.0.1", port: 8080 }],
+        networkTcpInboundAllows: [],
+      },
+    ]) {
+      const result = await Sandbox.run(options);
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(new TextDecoder().decode(result.stdout)).toBe("deny=1\ndone=1\n");
+    }
+  });
+
+  test("mock transport pumps listen and accept requests without host sockets", async () => {
+    const program = await fixture("netserverwait");
+    const calls: NetworkRequest[] = [];
+    const transport: NetworkTransport = {
+      connect: async () => {
+        throw new Error("unexpected connect");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      recv: async () => {
+        throw new Error("unexpected recv");
+      },
+      shutdownWrite: async () => {
+        throw new Error("unexpected shutdown");
+      },
+      close: async (request) => {
+        calls.push(request);
+      },
+      listen: async (request) => {
+        calls.push(request);
+      },
+      accept: async (request) => {
+        calls.push(request);
+        return {
+          localAddress: "127.0.0.1",
+          localPort: 8080,
+          peerAddress: "127.0.0.1",
+          peerPort: 40000,
+        };
+      },
+    };
+    const result = await Sandbox.run({
+      program,
+      args: ["8080"],
+      networkTcpInboundAllows: [{ host: "127.0.0.1", port: 8080 }],
+      networkTransport: transport,
+    });
+    expect(result.status).toBe("exited");
+    expect(result.exitCode).toBe(0);
+    expect(result.unsupportedSyscalls).toEqual([]);
+    expect(new TextDecoder().decode(result.stdout)).toBe("serverwait=1\n");
+    expect(calls.map((call) => call.kind)).toEqual([
+      "listen",
+      "accept",
+      "accept",
+      "close",
+      "close",
+      "close",
+    ]);
+    const listen = calls[0];
+    const accept = calls[1];
+    const standingAccept = calls[2];
+    if (
+      listen?.kind !== "listen" ||
+      accept?.kind !== "accept" ||
+      standingAccept?.kind !== "accept"
+    ) {
+      throw new Error("expected listen, accept, stood-up accept");
+    }
+    expect(listen).toMatchObject({
+      family: 4,
+      address: "127.0.0.1",
+      port: 8080,
+      backlog: 4,
+      nodelay: false,
+      keepalive: false,
+      reuseaddr: false,
+    });
+    expect(listen.socketId).toBeGreaterThan(0);
+    expect(accept.socketId).toBe(listen.socketId);
+    expect(accept.acceptedSocketId).toBeGreaterThan(0);
+    expect(accept.acceptedSocketId).not.toBe(listen.socketId);
+    // The kernel re-arms one standing accept with a fresh pre-allocated child.
+    expect(standingAccept.socketId).toBe(listen.socketId);
+    expect(standingAccept.acceptedSocketId).toBeGreaterThan(0);
+    expect(standingAccept.acceptedSocketId).not.toBe(accept.acceptedSocketId);
+    expect(standingAccept.acceptedSocketId).not.toBe(listen.socketId);
+    const closes = calls.filter(
+      (call): call is Extract<NetworkRequest, { kind: "close" }> => call.kind === "close",
+    );
+    // Guest-closed accepted child, listener, then preemptively cancelled
+    // standing-accept child.
+    expect(closes.map((call) => call.socketId)).toEqual([
+      accept.acceptedSocketId,
+      listen.socketId,
+      standingAccept.acceptedSocketId,
+    ]);
+  });
+
+  test("missing listener methods and transport inbound policy fail clearly", async () => {
+    const program = await fixture("netserverwait");
+    const runOptions = {
+      program,
+      args: ["8080"],
+      networkTcpInboundAllows: [{ host: "127.0.0.1", port: 8080 }],
+    };
+    const base: NetworkTransport = {
+      connect: async () => {
+        throw new Error("unexpected connect");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      recv: async () => {
+        throw new Error("unexpected recv");
+      },
+      shutdownWrite: async () => {
+        throw new Error("unexpected shutdown");
+      },
+      close: async () => {},
+    };
+    await expect(
+      Sandbox.run({ ...runOptions, networkTransport: base }),
+    ).rejects.toThrow(/networkTransport\.listen/);
+    await expect(
+      Sandbox.run({
+        ...runOptions,
+        networkTransport: { ...base, listen: async () => {} },
+      }),
+    ).rejects.toThrow(/networkTransport\.accept/);
+
+    const transport = new TcpTransport({});
+    try {
+      await expect(
+        transport.listen({
+          kind: "listen",
+          requestId: 1,
+          socketId: 2,
+          family: 4,
+          address: "127.0.0.1",
+          port: await freePort(),
+          backlog: 4,
+          nodelay: false,
+          keepalive: false,
+          reuseaddr: false,
+        }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      expect(transport.openListeners).toBe(0);
+    } finally {
+      transport.dispose();
+    }
+  });
+});

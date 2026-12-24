@@ -147,7 +147,9 @@ impl TcpTransport {
             self.listen_failed(request_id, map_io_error(&err));
             return;
         }
-        if domain == Domain::IPV6 && let Err(err) = socket.set_only_v6(true) {
+        if domain == Domain::IPV6
+            && let Err(err) = socket.set_only_v6(true)
+        {
             self.listen_failed(request_id, map_io_error(&err));
             return;
         }

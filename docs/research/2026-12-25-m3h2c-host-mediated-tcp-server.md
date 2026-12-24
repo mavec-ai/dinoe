@@ -538,6 +538,23 @@ All gates will be run on the final tree after implementation:
   host/CLI/TS/ABI/fixtures/docs) with every concrete finding fixed and regression-tested
   before push/CI.
 
+Task 6 differential evidence (2026-12-25, before final gates):
+
+- Real Linux Alpine 3.22.4 arm64 (`python:3.11-alpine3.22`, `--security-opt
+  apparmor=unconfined`) root and uid 65534 outputs, release CLI 0.15.0 outputs and
+  WASM/Bun SDK `TcpTransport` outputs were byte-identical for all four positive fixtures:
+  `netserver` (106 bytes, sha256 `111a966945cfbcc170c90c150823e4ef7fdfe23775fb7401616216b3384891e0`),
+  `netserver6` (34 bytes, `5e6f9859b1923bdeca39fcdd2fa158ff75f59465470b7180a5c8f76e501cac36`),
+  `netservertimeout` (27 bytes, `b837d3de896026276af09f73323ba01bfdea3cb54d189886781ec384e782eb88`),
+  `netserverfork` (14 bytes, `c7cc7688eaee3b2031a520fb66516d00809ec5ffd59f1b0aae72347242fc16ee`).
+- `netserverdeny.elf` with no policy, outbound-only policy and no host transport exits 0
+  with `deny=1\ndone=1\n` and zero host requests (the fixture's only prints).
+- An extra `netserverwait.elf` fixture drives low-level pump tests for `TcpListen`/`TcpAccept`
+  (mock transport and missing optional listener method errors) without opening host
+  sockets; the recorded mock sequence is listen(id 1), accept(id 2), standing accept(id 3),
+  close child 2, close listener 1, preemptive close pending child 3.
+- Probe outputs and runner scripts remain under git-ignored `target/m3h2c-probe/`.
+
 ## 7. Independent review and fixes
 
 Pending implementation. This section will record each finding, severity, fix and

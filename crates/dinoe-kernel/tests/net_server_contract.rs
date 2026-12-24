@@ -1,8 +1,8 @@
+use dinoe_abi::PAGE_SIZE;
 use dinoe_abi::errno::Errno;
 use dinoe_abi::fcntl::O_NONBLOCK;
 use dinoe_abi::socket::*;
 use dinoe_abi::sysno::Sysno;
-use dinoe_abi::PAGE_SIZE;
 use dinoe_cpu::CpuState;
 use dinoe_kernel::process::BlockReason;
 use dinoe_kernel::vfs::MemFs;
@@ -196,37 +196,35 @@ impl H {
     }
 
     fn tcp_listen_req(&self) -> Option<(u64, u64, NetworkEndpoint, u16, bool, bool, bool)> {
-        self.pending().into_iter().find_map(|request| match request {
-            NetworkRequest::TcpListen {
-                request_id,
-                socket_id,
-                endpoint,
-                backlog,
-                nodelay,
-                keepalive,
-                reuseaddr,
-            } => Some((
-                request_id,
-                socket_id,
-                endpoint,
-                backlog,
-                nodelay,
-                keepalive,
-                reuseaddr,
-            )),
-            _ => None,
-        })
+        self.pending()
+            .into_iter()
+            .find_map(|request| match request {
+                NetworkRequest::TcpListen {
+                    request_id,
+                    socket_id,
+                    endpoint,
+                    backlog,
+                    nodelay,
+                    keepalive,
+                    reuseaddr,
+                } => Some((
+                    request_id, socket_id, endpoint, backlog, nodelay, keepalive, reuseaddr,
+                )),
+                _ => None,
+            })
     }
 
     fn tcp_accept_req(&self) -> Option<(u64, u64, u64)> {
-        self.pending().into_iter().find_map(|request| match request {
-            NetworkRequest::TcpAccept {
-                request_id,
-                socket_id,
-                accepted_socket_id,
-            } => Some((request_id, socket_id, accepted_socket_id)),
-            _ => None,
-        })
+        self.pending()
+            .into_iter()
+            .find_map(|request| match request {
+                NetworkRequest::TcpAccept {
+                    request_id,
+                    socket_id,
+                    accepted_socket_id,
+                } => Some((request_id, socket_id, accepted_socket_id)),
+                _ => None,
+            })
     }
 
     fn start_listen(&mut self, fd: i64, backlog: u64) -> (u64, u64, NetworkEndpoint, u16) {
@@ -270,7 +268,13 @@ impl H {
         revents
     }
 
-    fn getsockopt(&mut self, fd: i64, level: u32, opt: u32, cap: u32) -> Result<(Vec<u8>, u32), Errno> {
+    fn getsockopt(
+        &mut self,
+        fd: i64,
+        level: u32,
+        opt: u32,
+        cap: u32,
+    ) -> Result<(Vec<u8>, u32), Errno> {
         let val = DATA + 0x8000;
         self.mem.write(val, &[0xa5u8; 64]).unwrap();
         self.mem.write(LENPTR, &cap.to_le_bytes()).unwrap();
@@ -320,11 +324,7 @@ fn bind_parser_policy_conflicts_and_v6_normalization() {
     );
     let fd = h.tcp();
     let good = sockaddr_v4([127, 0, 0, 1], 8080);
-    assert_eq!(
-        h.bind_sys(fd, &[], 0),
-        neg(Errno::Inval),
-        "null len 0"
-    );
+    assert_eq!(h.bind_sys(fd, &[], 0), neg(Errno::Inval), "null len 0");
     for len in [2u64, 16] {
         assert_eq!(
             h.sys(Sysno::Bind, [fd as u64, 0, len, 0, 0, 0]),
@@ -368,10 +368,7 @@ fn bind_parser_policy_conflicts_and_v6_normalization() {
         raw[0..2].copy_from_slice(&(AF_UNSPEC as u16).to_le_bytes());
         raw
     };
-    assert_eq!(
-        h.bind_sys(f, &fam0, 16),
-        neg(Errno::AddrFamilySupport)
-    );
+    assert_eq!(h.bind_sys(f, &fam0, 16), neg(Errno::AddrFamilySupport));
     // Wildcard, port 0, mapped and unlisted endpoints are policy-denied.
     assert_eq!(
         h.bind_sys(f, &sockaddr_v4([0, 0, 0, 0], 8080), 16),
@@ -388,7 +385,10 @@ fn bind_parser_policy_conflicts_and_v6_normalization() {
     h.close(f);
 
     let f6 = h.tcp6();
-    assert_eq!(h.setsockopt(f6, IPPROTO_IPV6, IPV6_V6ONLY, &0i32.to_le_bytes()), 0);
+    assert_eq!(
+        h.setsockopt(f6, IPPROTO_IPV6, IPV6_V6ONLY, &0i32.to_le_bytes()),
+        0
+    );
     assert_eq!(h.i32opt(f6, IPPROTO_IPV6, IPV6_V6ONLY), 0);
     let loop6 = sockaddr_v6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], 8443);
     assert_eq!(h.bind_sys(f6, &loop6, 16), neg(Errno::Inval));
@@ -423,10 +423,7 @@ fn bind_parser_policy_conflicts_and_v6_normalization() {
     let loop6_raw = loop6.clone();
     h.mem.write(near, &loop6_raw).unwrap();
     let fp = h.tcp6();
-    assert_eq!(
-        h.sys(Sysno::Bind, [fp as u64, near, 28, 0, 0, 0]),
-        0
-    );
+    assert_eq!(h.sys(Sysno::Bind, [fp as u64, near, 28, 0, 0, 0]), 0);
     h.close(fp);
     let fp = h.tcp6();
     assert_eq!(
@@ -472,9 +469,18 @@ fn listen_blocking_backlog_clamp_repeat_and_errors() {
     let srv = h.tcp();
     h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
     assert_eq!(h.i32opt(srv, SOL_SOCKET, SO_ACCEPTCONN), 0);
-    assert_eq!(h.setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &1i32.to_le_bytes()), 0);
-    assert_eq!(h.setsockopt(srv, IPPROTO_TCP, TCP_NODELAY, &1i32.to_le_bytes()), 0);
-    assert_eq!(h.setsockopt(srv, SOL_SOCKET, SO_KEEPALIVE, &1i32.to_le_bytes()), 0);
+    assert_eq!(
+        h.setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &1i32.to_le_bytes()),
+        0
+    );
+    assert_eq!(
+        h.setsockopt(srv, IPPROTO_TCP, TCP_NODELAY, &1i32.to_le_bytes()),
+        0
+    );
+    assert_eq!(
+        h.setsockopt(srv, SOL_SOCKET, SO_KEEPALIVE, &1i32.to_le_bytes()),
+        0
+    );
     let timeout = {
         let mut tv = [0u8; 16];
         tv[8..16].copy_from_slice(&250_000i64.to_le_bytes());
@@ -492,7 +498,10 @@ fn listen_blocking_backlog_clamp_repeat_and_errors() {
     assert!(req.4);
     assert!(req.5);
     assert!(req.6);
-    assert_eq!(h.k.net_sockets()[&sid].state, NetState::ListenPending { request_id: rid });
+    assert_eq!(
+        h.k.net_sockets()[&sid].state,
+        NetState::ListenPending { request_id: rid }
+    );
     assert_eq!(h.k.net_sockets()[&sid].listen_backlog, 127);
     assert!(h.k.validate_network_state().is_ok());
     // Repeated listen while pending waits the same request without a duplicate.
@@ -515,17 +524,17 @@ fn listen_blocking_backlog_clamp_repeat_and_errors() {
     assert_eq!(h.revents(srv, POLLOUT), 0);
     let accept_req = h.tcp_accept_req().expect("standing accept after listen");
     assert_eq!(accept_req.1, sid);
-    assert_eq!(h.k.net_sockets()[&sid].pending_accept.unwrap().request_id, accept_req.0);
+    assert_eq!(
+        h.k.net_sockets()[&sid].pending_accept.unwrap().request_id,
+        accept_req.0
+    );
     // Repeated listen updates kernel backlog only.
     let pending_before = h.pending().len();
     assert_eq!(h.listen_call(srv, 0).1, 0);
     assert_eq!(h.listen_call(srv, 1000).1, 0);
     assert_eq!(h.k.net_sockets()[&sid].listen_backlog, 127);
     assert_eq!(h.pending().len(), pending_before);
-    assert_eq!(
-        h.k.net_sockets()[&sid].accept_queue.len(),
-        0
-    );
+    assert_eq!(h.k.net_sockets()[&sid].accept_queue.len(), 0);
     assert!(h.k.validate_network_state().is_ok());
     // Listener operations/options.
     assert_eq!(
@@ -545,16 +554,28 @@ fn listen_blocking_backlog_clamp_repeat_and_errors() {
         neg(Errno::IsConn)
     );
     assert_eq!(
-        h.sys(Sysno::Sendto, [srv as u64, addr, 1, MSG_NOSIGNAL as u64, 0, 0]),
+        h.sys(
+            Sysno::Sendto,
+            [srv as u64, addr, 1, MSG_NOSIGNAL as u64, 0, 0]
+        ),
         neg(Errno::Pipe)
     );
     assert_eq!(
         h.sys(Sysno::Recvfrom, [srv as u64, addr, 4, 0, 0, 0]),
         neg(Errno::NotConn)
     );
-    assert_eq!(h.sys(Sysno::Shutdown, [srv as u64, SHUT_RD as u64, 0, 0, 0, 0]), 0);
-    assert_eq!(h.sys(Sysno::Shutdown, [srv as u64, SHUT_WR as u64, 0, 0, 0, 0]), neg(Errno::NotConn));
-    assert_eq!(h.sys(Sysno::Shutdown, [srv as u64, SHUT_RDWR as u64, 0, 0, 0, 0]), neg(Errno::NotConn));
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [srv as u64, SHUT_RD as u64, 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [srv as u64, SHUT_WR as u64, 0, 0, 0, 0]),
+        neg(Errno::NotConn)
+    );
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [srv as u64, SHUT_RDWR as u64, 0, 0, 0, 0]),
+        neg(Errno::NotConn)
+    );
     assert_eq!(
         h.sys(Sysno::Getpeername, [srv as u64, addr, LENPTR, 0, 0, 0]),
         neg(Errno::NotConn)
@@ -582,9 +603,11 @@ fn listen_blocking_backlog_clamp_repeat_and_errors() {
 
 #[test]
 fn listen_failure_is_consumed_once_then_retryable() {
-    let mut h = setup(NetworkPolicy::new()
-        .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8081)
-        .unwrap());
+    let mut h = setup(
+        NetworkPolicy::new()
+            .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8081)
+            .unwrap(),
+    );
     let fd = h.tcp();
     h.bind_ok(fd, &sockaddr_v4([127, 0, 0, 1], 8081));
     let (rid, sid, _, _) = h.start_listen(fd, 2);
@@ -624,12 +647,27 @@ fn accept_queue_flags_options_poll_and_fault_semantics() {
     let mut h = setup(policy(8080));
     let srv = h.tcp();
     h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
-    assert_eq!(h.setsockopt(srv, SOL_SOCKET, SO_KEEPALIVE, &1i32.to_le_bytes()), 0);
-    assert_eq!(h.setsockopt(srv, IPPROTO_TCP, TCP_NODELAY, &1i32.to_le_bytes()), 0);
-    assert_eq!(h.setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &1i32.to_le_bytes()), 0);
+    assert_eq!(
+        h.setsockopt(srv, SOL_SOCKET, SO_KEEPALIVE, &1i32.to_le_bytes()),
+        0
+    );
+    assert_eq!(
+        h.setsockopt(srv, IPPROTO_TCP, TCP_NODELAY, &1i32.to_le_bytes()),
+        0
+    );
+    assert_eq!(
+        h.setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &1i32.to_le_bytes()),
+        0
+    );
     assert_eq!(h.listen_call(srv, 0).0, SyscallOutcome::Blocked);
     let rid = h.tcp_listen_req().unwrap().0;
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(srv, 0).1, 0);
     assert_eq!(h.revents(srv, POLL_MASK), 0);
@@ -640,7 +678,10 @@ fn accept_queue_flags_options_poll_and_fault_semantics() {
     assert_eq!(listener.accept_queue.len(), 1);
     assert_eq!(listener.pending_accept, None);
     assert!(h.tcp_accept_req().is_none());
-    assert_eq!(h.k.net_sockets()[&child_id].state, NetState::AcceptedPending);
+    assert_eq!(
+        h.k.net_sockets()[&child_id].state,
+        NetState::AcceptedPending
+    );
     assert_eq!(h.k.net_sockets()[&child_id].refs, 1);
     assert!(h.k.net_sockets()[&child_id].keepalive);
     assert!(h.k.net_sockets()[&child_id].nodelay);
@@ -699,7 +740,10 @@ fn accept_queue_flags_options_poll_and_fault_semantics() {
     let fl = h.sys(Sysno::Fcntl, [srv as u64, 3, 0, 0, 0, 0]);
     assert!(fl >= 0);
     assert_eq!(
-        h.sys(Sysno::Fcntl, [srv as u64, 4, (fl | O_NONBLOCK as i64) as u64, 0, 0, 0]),
+        h.sys(
+            Sysno::Fcntl,
+            [srv as u64, 4, (fl | O_NONBLOCK as i64) as u64, 0, 0, 0]
+        ),
         0
     );
     assert_eq!(h.accept_sys(srv, 0), neg(Errno::Again));
@@ -713,7 +757,10 @@ fn accept_queue_flags_options_poll_and_fault_semantics() {
     assert_eq!(out, SyscallOutcome::Completed);
     assert!(fd4 >= 0);
     assert_eq!(h.mem.read(cap7, 4).unwrap(), 16u32.to_le_bytes());
-    assert_eq!(&h.mem.read(out7, 7).unwrap()[0..2], &(AF_INET as u16).to_le_bytes());
+    assert_eq!(
+        &h.mem.read(out7, 7).unwrap()[0..2],
+        &(AF_INET as u16).to_le_bytes()
+    );
     assert_eq!(&h.mem.read(out7, 16).unwrap()[7..16], &[0xAAu8; 9]);
     assert!(!h.k.net_sockets()[&child4].nonblock);
     assert_eq!(h.k.net_sockets()[&child3].state, NetState::Connected);
@@ -730,7 +777,13 @@ fn accept_queue_flags_options_poll_and_fault_semantics() {
     assert_eq!(h.setsockopt(srv3, SOL_SOCKET, SO_RCVTIMEO, &tv), 0);
     assert_eq!(h.listen_call(srv3, 4).0, SyscallOutcome::Blocked);
     let rid3 = h.tcp_listen_req().unwrap().0;
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid3, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid3,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(srv3, 4).1, 0);
     // Drain/ignore standing accept? Blocking accept waits with timeout.
@@ -757,22 +810,35 @@ fn accept_completion_validation_cleanup_and_fork_shared_queue() {
     let srv = h.tcp();
     h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
     let (rid, sid, _, _) = h.start_listen(srv, 4);
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(srv, 4).1, 0);
     // Malformed accept completion (wrong local) is rejected without consuming pending.
     let (areq, listener_id, _child_id) = h.tcp_accept_req().unwrap();
     let wrong_local = v4([127, 0, 0, 1], 9999);
-    assert!(h
-        .complete(NetworkCompletion::TcpAccept {
+    assert!(
+        h.complete(NetworkCompletion::TcpAccept {
             request_id: areq,
             result: Ok(AcceptedConnection {
                 local: wrong_local,
                 peer: v4([127, 0, 0, 1], 40001),
             }),
         })
-        .is_err());
-    assert_eq!(h.k.net_sockets()[&listener_id].pending_accept.unwrap().request_id, areq);
+        .is_err()
+    );
+    assert_eq!(
+        h.k.net_sockets()[&listener_id]
+            .pending_accept
+            .unwrap()
+            .request_id,
+        areq
+    );
     assert!(h.k.validate_network_state().is_ok());
     // Queue two children.
     let (_, _, child_a) = h.queued_accept_req();
@@ -789,7 +855,10 @@ fn accept_completion_validation_cleanup_and_fork_shared_queue() {
         .pending()
         .into_iter()
         .filter_map(|r| match r {
-            NetworkRequest::Close { request_id, socket_id } => Some((request_id, socket_id)),
+            NetworkRequest::Close {
+                request_id,
+                socket_id,
+            } => Some((request_id, socket_id)),
             _ => None,
         })
         .collect();
@@ -819,16 +888,28 @@ fn accept_errors_poll_and_so_error_rearm_and_ipv6_names() {
     h.bind_ok(srv, &sockaddr_v6(loop6, 8443));
     assert_eq!(h.i32opt(srv, IPPROTO_IPV6, IPV6_V6ONLY), 1);
     let (rid, sid, _, _) = h.start_listen(srv, 4);
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(srv, 4).1, 0);
     // AcceptError -> listener_error, poll ERR, accept consumes and re-arms Accept.
     let (areq, _, _) = h.tcp_accept_req().unwrap();
-    assert!(h.complete(NetworkCompletion::TcpAccept {
-        request_id: areq,
-        result: Err(NetError::Aborted),
-    }).unwrap());
-    assert_eq!(h.k.net_sockets()[&sid].listener_error, Some(NetError::Aborted));
+    assert!(
+        h.complete(NetworkCompletion::TcpAccept {
+            request_id: areq,
+            result: Err(NetError::Aborted),
+        })
+        .unwrap()
+    );
+    assert_eq!(
+        h.k.net_sockets()[&sid].listener_error,
+        Some(NetError::Aborted)
+    );
     assert!(h.k.net_sockets()[&sid].pending_accept.is_none());
     assert_eq!(h.revents(srv, POLL_MASK), POLLERR);
     assert_eq!(h.accept_sys(srv, 0), neg(Errno::ConnAborted));
@@ -837,10 +918,13 @@ fn accept_errors_poll_and_so_error_rearm_and_ipv6_names() {
     assert!(h.k.validate_network_state().is_ok());
     // SO_ERROR also consumes and re-arms.
     let (areq2, _, _) = h.tcp_accept_req().unwrap();
-    assert!(h.complete(NetworkCompletion::TcpAccept {
-        request_id: areq2,
-        result: Err(NetError::Reset),
-    }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpAccept {
+            request_id: areq2,
+            result: Err(NetError::Reset),
+        })
+        .unwrap()
+    );
     assert_eq!(h.i32opt(srv, SOL_SOCKET, SO_ERROR), Errno::ConnReset as i32);
     assert!(h.tcp_accept_req().is_some());
     // IPv6 accepted names and options.
@@ -875,7 +959,13 @@ fn socket_slot_reservation_and_udp_server_ops_stay_unsupported() {
     let srv = h.tcp(); // 1
     h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
     let (rid, _, _, _) = h.start_listen(srv, 1);
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(srv, 1).1, 0);
     // listener + reserved pending accept child = 2 slots, so one extra socket fits.
@@ -883,7 +973,8 @@ fn socket_slot_reservation_and_udp_server_ops_stay_unsupported() {
     assert!(extra >= 0);
     let count = |h: &H| {
         h.k.net_sockets().len()
-            + h.k.net_sockets()
+            + h.k
+                .net_sockets()
                 .values()
                 .filter(|s| s.pending_accept.is_some())
                 .count()
@@ -893,9 +984,15 @@ fn socket_slot_reservation_and_udp_server_ops_stay_unsupported() {
     // Completing accept inserts the child using the reserved slot.
     h.queued_accept_req();
     assert_eq!(count(&h), 3);
-    assert!(h.tcp_accept_req().is_none(), "no slot for another accept while full");
+    assert!(
+        h.tcp_accept_req().is_none(),
+        "no slot for another accept while full"
+    );
     h.close(extra);
-    assert!(h.tcp_accept_req().is_some(), "closing a socket re-arms accept");
+    assert!(
+        h.tcp_accept_req().is_some(),
+        "closing a socket re-arms accept"
+    );
     assert!(h.k.validate_network_state().is_ok());
     h.close(srv);
 
@@ -921,7 +1018,13 @@ fn accept_blocking_wake_data_path_accept_error_and_dup_listener() {
     let (rid, _, _, _) = h.start_listen(srv, 4);
     // ListenPending reports the same unconnected-like mask until host confirms.
     assert_eq!(h.revents(srv, POLL_MASK), POLLOUT | POLLHUP);
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(srv, 4).1, 0);
     // Blocking accept waits on NetAccept and wakes on TcpAccept completion.
@@ -935,10 +1038,13 @@ fn accept_blocking_wake_data_path_accept_error_and_dup_listener() {
     let listener = h.k.net_sockets()[&listener_id].clone();
     let local = listener.local.unwrap();
     let peer = v4([127, 0, 0, 1], 40010);
-    assert!(h.complete(NetworkCompletion::TcpAccept {
-        request_id: areq,
-        result: Ok(AcceptedConnection { local, peer }),
-    }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpAccept {
+            request_id: areq,
+            result: Ok(AcceptedConnection { local, peer }),
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     let lenptr = h.scratch(&16u32.to_le_bytes());
     let outbuf = DATA + 0x9300;
@@ -955,31 +1061,56 @@ fn accept_blocking_wake_data_path_accept_error_and_dup_listener() {
     // Accepted child reuses the Connected stream data plane.
     let payload = h.scratch(b"hi");
     assert_eq!(
-        h.sys(Sysno::Sendto, [fd as u64, payload, 2, MSG_NOSIGNAL as u64, 0, 0]),
+        h.sys(
+            Sysno::Sendto,
+            [fd as u64, payload, 2, MSG_NOSIGNAL as u64, 0, 0]
+        ),
         2
     );
-    let send_req = h.pending().into_iter().find_map(|r| match r {
-        NetworkRequest::Send { request_id, socket_id, data } => Some((request_id, socket_id, data)),
-        _ => None,
-    }).expect("accepted child Send request");
+    let send_req = h
+        .pending()
+        .into_iter()
+        .find_map(|r| match r {
+            NetworkRequest::Send {
+                request_id,
+                socket_id,
+                data,
+            } => Some((request_id, socket_id, data)),
+            _ => None,
+        })
+        .expect("accepted child Send request");
     assert_eq!(send_req.1, child_id);
     assert_eq!(send_req.2, b"hi");
-    assert!(h.complete(NetworkCompletion::Send {
-        request_id: send_req.0,
-        result: Ok(2),
-    }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::Send {
+            request_id: send_req.0,
+            result: Ok(2),
+        })
+        .unwrap()
+    );
     let recvbuf = DATA + 0x9400;
     let out = h.call(Sysno::Recvfrom, [fd as u64, recvbuf, 4, 0, 0, 0]);
     assert_eq!(out, SyscallOutcome::Blocked);
-    let recv_req = h.pending().into_iter().find_map(|r| match r {
-        NetworkRequest::Recv { request_id, socket_id, max_len } => Some((request_id, socket_id, max_len)),
-        _ => None,
-    }).expect("accepted child Recv request");
+    let recv_req = h
+        .pending()
+        .into_iter()
+        .find_map(|r| match r {
+            NetworkRequest::Recv {
+                request_id,
+                socket_id,
+                max_len,
+            } => Some((request_id, socket_id, max_len)),
+            _ => None,
+        })
+        .expect("accepted child Recv request");
     assert_eq!(recv_req.1, child_id);
-    assert!(h.complete(NetworkCompletion::Recv {
-        request_id: recv_req.0,
-        result: Ok(Some(b"xy".to_vec())),
-    }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::Recv {
+            request_id: recv_req.0,
+            result: Ok(Some(b"xy".to_vec())),
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     let out = h.call(Sysno::Recvfrom, [fd as u64, recvbuf, 4, 0, 0, 0]);
     assert_eq!(out, SyscallOutcome::Completed);
@@ -990,10 +1121,13 @@ fn accept_blocking_wake_data_path_accept_error_and_dup_listener() {
     let (out, _) = h.accept_call(srv, false, 0, 0, 0);
     assert_eq!(out, SyscallOutcome::Blocked);
     let (areq2, _, _) = h.tcp_accept_req().unwrap();
-    assert!(h.complete(NetworkCompletion::TcpAccept {
-        request_id: areq2,
-        result: Err(NetError::Reset),
-    }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpAccept {
+            request_id: areq2,
+            result: Err(NetError::Reset),
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     let (out, r) = h.accept_call(srv, false, 0, 0, 0);
     assert_eq!(out, SyscallOutcome::Completed);
@@ -1017,7 +1151,13 @@ fn accept_emfile_leaves_child_queued_and_pending_child_cleanup() {
     let srv = h.tcp();
     h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
     let (rid, _, _, _) = h.start_listen(srv, 4);
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(srv, 4).1, 0);
     let (_, listener_id, child_id) = h.queued_accept_req();
@@ -1048,9 +1188,11 @@ fn accept_emfile_leaves_child_queued_and_pending_child_cleanup() {
 
 #[test]
 fn listen_failure_consumed_by_so_error_and_listener_close_cleanup() {
-    let mut h = setup(NetworkPolicy::new()
-        .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8081)
-        .unwrap());
+    let mut h = setup(
+        NetworkPolicy::new()
+            .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8081)
+            .unwrap(),
+    );
     let fd = h.tcp();
     h.bind_ok(fd, &sockaddr_v4([127, 0, 0, 1], 8081));
     let (rid, sid, _, _) = h.start_listen(fd, 2);
@@ -1067,7 +1209,13 @@ fn listen_failure_consumed_by_so_error_and_listener_close_cleanup() {
     assert_eq!(h.k.net_sockets()[&sid].state, NetState::Bound);
     // Retry listen succeeds after host completion.
     let (rid2, _, _, _) = h.start_listen(fd, 2);
-    assert!(h.complete(NetworkCompletion::TcpListen { request_id: rid2, result: Ok(()) }).unwrap());
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid2,
+            result: Ok(())
+        })
+        .unwrap()
+    );
     h.k.poll_wakeups();
     assert_eq!(h.listen_call(fd, 2).1, 0);
     // Closing listener cancels its pending TcpAccept and close targets are valid.

@@ -305,9 +305,7 @@ pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecE
                 put_endpoint(&mut out, *endpoint);
                 put_u16(&mut out, *backlog);
                 out.push(
-                    u8::from(*nodelay)
-                        | (u8::from(*keepalive) << 1)
-                        | (u8::from(*reuseaddr) << 2),
+                    u8::from(*nodelay) | (u8::from(*keepalive) << 1) | (u8::from(*reuseaddr) << 2),
                 );
             }
             NetworkRequest::TcpAccept {
@@ -1452,13 +1450,13 @@ mod tests {
         assert_eq!(
             encoded,
             vec![
-                1, 0, 0, 0, // count
+                1, 0, 0, 0,  // count
                 10, // TcpListen
                 1, 0, 0, 0, 0, 0, 0, 0, // request id
                 2, 0, 0, 0, 0, 0, 0, 0, // socket id
                 4, 127, 0, 0, 1, // family + IPv4
                 0x90, 0x1f, // port 8080 LE u16
-                7, 0, // backlog u16 LE
+                7, 0,    // backlog u16 LE
                 0x05, // nodelay | reuseaddr
             ]
         );
@@ -1473,7 +1471,7 @@ mod tests {
         assert_eq!(
             encoded,
             vec![
-                1, 0, 0, 0, // count
+                1, 0, 0, 0,  // count
                 11, // TcpAccept
                 3, 0, 0, 0, 0, 0, 0, 0, // request id
                 2, 0, 0, 0, 0, 0, 0, 0, // listener socket id
@@ -1523,19 +1521,31 @@ mod tests {
         // backlog 128 -> TooLarge
         let mut b = listen_bytes.clone();
         b[header_len..header_len + 2].copy_from_slice(&128u16.to_le_bytes());
-        assert_eq!(decode_bad(b), Err(NetCodecError::TooLarge("tcp listen backlog")));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::TooLarge("tcp listen backlog"))
+        );
         // unsupported flag bit
         let mut b = listen_bytes.clone();
         b[header_len + 2] = 0x08;
-        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen flags")));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Invalid("tcp listen flags"))
+        );
         // trailing byte
         let mut b = listen_bytes.clone();
         b.push(0);
-        assert_eq!(decode_bad(b), Err(NetCodecError::Trailing(listen_bytes.len())));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Trailing(listen_bytes.len()))
+        );
         // wildcard endpoint
         let mut b = listen_bytes.clone();
         b[4 + 1 + 16 + 1..4 + 1 + 16 + 1 + 4].copy_from_slice(&[0, 0, 0, 0]);
-        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen endpoint")));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Invalid("tcp listen endpoint"))
+        );
         // mapped IPv6 endpoint
         let mut b = vec![1, 0, 0, 0, OP_TCP_LISTEN];
         b.extend_from_slice(&[1u8; 16]);
@@ -1544,11 +1554,17 @@ mod tests {
         b.extend_from_slice(&80u16.to_le_bytes());
         b.extend_from_slice(&0u16.to_le_bytes());
         b.push(0);
-        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen endpoint")));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Invalid("tcp listen endpoint"))
+        );
         // port 0 endpoint
         let mut b = listen_bytes.clone();
         b[4 + 1 + 16 + 1 + 4..4 + 1 + 16 + 1 + 4 + 2].copy_from_slice(&0u16.to_le_bytes());
-        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen endpoint")));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Invalid("tcp listen endpoint"))
+        );
         // TcpAccept zero/distinct id checks and trailing
         let accept_bytes = encode_requests(&[NetworkRequest::TcpAccept {
             request_id: 3,
@@ -1558,13 +1574,22 @@ mod tests {
         .unwrap();
         let mut b = accept_bytes.clone();
         b[4 + 1 + 16..4 + 1 + 16 + 8].copy_from_slice(&0u64.to_le_bytes());
-        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp accepted socket id")));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Invalid("tcp accepted socket id"))
+        );
         let mut b = accept_bytes.clone();
         b[4 + 1 + 16..4 + 1 + 16 + 8].copy_from_slice(&2u64.to_le_bytes());
-        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp accepted socket id")));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Invalid("tcp accepted socket id"))
+        );
         let mut b = accept_bytes.clone();
         b.push(0);
-        assert_eq!(decode_bad(b), Err(NetCodecError::Trailing(accept_bytes.len())));
+        assert_eq!(
+            decode_bad(b),
+            Err(NetCodecError::Trailing(accept_bytes.len()))
+        );
 
         // Malformed completions: reserved byte, wrong family, invalid endpoints,
         // bad error codes, trailing bytes.
