@@ -30,6 +30,8 @@ pub const SOCK_CLOEXEC: u32 = O_CLOEXEC;
 pub const IPPROTO_IP: u32 = 0;
 /// `IPPROTO_TCP` transmission control protocol.
 pub const IPPROTO_TCP: u32 = 6;
+/// `IPPROTO_UDP` user datagram protocol.
+pub const IPPROTO_UDP: u32 = 17;
 /// `IPPROTO_IPV6` pseudo protocol for IPv6 socket options.
 pub const IPPROTO_IPV6: u32 = 41;
 
@@ -45,6 +47,8 @@ pub const SO_ERROR: u32 = 4;
 pub const SO_SNDBUF: u32 = 7;
 /// `SO_RCVBUF` (fixed 64 KiB bound).
 pub const SO_RCVBUF: u32 = 8;
+/// `SO_BROADCAST` (stored boolean; broadcast sends are policy-rejected).
+pub const SO_BROADCAST: u32 = 6;
 /// `SO_KEEPALIVE` (stored client-side; probing is host-mediated in M3h2b).
 pub const SO_KEEPALIVE: u32 = 9;
 /// `SO_REUSEPORT` (probed constant; not supported as a client option).
@@ -113,6 +117,8 @@ pub const MSG_DONTWAIT: u32 = 0x40;
 pub const MSG_WAITALL: u32 = 0x100;
 /// Do not raise `SIGPIPE` when a send hits a closed peer.
 pub const MSG_NOSIGNAL: u32 = 0x4000;
+/// Request/return queued socket error information (unsupported for UDP recv -> EAGAIN).
+pub const MSG_ERRQUEUE: u32 = 0x2000;
 
 /// Size of `sockaddr_un::sun_path` bytes.
 pub const SUN_PATH_MAX: usize = 108;

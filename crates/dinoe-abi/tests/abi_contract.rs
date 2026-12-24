@@ -248,6 +248,7 @@ fn socket_constants_match_linux_asm_generic_aarch64() {
     assert_eq!(AF_INET6, 10);
     assert_eq!(IPPROTO_IP, 0);
     assert_eq!(IPPROTO_TCP, 6);
+    assert_eq!(IPPROTO_UDP, 17);
     assert_eq!(IPPROTO_IPV6, 41);
     assert_eq!(SOCK_STREAM, 1);
     assert_eq!(SOCK_DGRAM, 2);
@@ -261,6 +262,7 @@ fn socket_constants_match_linux_asm_generic_aarch64() {
     assert_eq!(SO_ERROR, 4);
     assert_eq!(SO_SNDBUF, 7);
     assert_eq!(SO_RCVBUF, 8);
+    assert_eq!(SO_BROADCAST, 6);
     assert_eq!(SO_KEEPALIVE, 9);
     assert_eq!(SO_REUSEPORT, 15);
     assert_eq!(SO_RCVLOWAT, 18);
@@ -292,6 +294,7 @@ fn socket_constants_match_linux_asm_generic_aarch64() {
     assert_eq!(MSG_TRUNC, 0x20);
     assert_eq!(MSG_DONTWAIT, 0x40);
     assert_eq!(MSG_WAITALL, 0x100);
+    assert_eq!(MSG_ERRQUEUE, 0x2000);
     assert_eq!(MSG_NOSIGNAL, 0x4000);
     assert_eq!(SUN_PATH_MAX, 108);
     assert_eq!(UNIX_SOCKADDR_MAX, 110);
