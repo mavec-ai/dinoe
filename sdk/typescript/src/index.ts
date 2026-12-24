@@ -8,10 +8,12 @@
 import { WASM_BASE64 } from "./wasm.generated";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 4;
+const EXPECTED_ABI = 5;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MODE = 0o7777;
+const MAX_DEVICE_MAJOR = 0xfff;
+const MAX_DEVICE_MINOR = 0xfffff;
 
 /** Default engine RNG seed mirrored from `dinoe_core::DEFAULT_SEED`. */
 export const DEFAULT_SEED = 15_105_088_951_066_558_465n;
@@ -62,6 +64,14 @@ export interface RunResult {
   fault?: GuestFault;
 }
 
+/** Character-device preload specification. */
+export interface DeviceSpec {
+  path: string;
+  major: number;
+  minor: number;
+  mode?: number;
+}
+
 /** Options for the one-shot {@link Sandbox.run} convenience API. */
 export interface SandboxRunOptions {
   program: Uint8Array | ArrayBuffer;
@@ -71,6 +81,7 @@ export interface SandboxRunOptions {
   stdin?: Uint8Array | ArrayBuffer | string;
   files?: Record<string, Uint8Array | ArrayBuffer | string>;
   dirs?: readonly string[];
+  devices?: readonly DeviceSpec[];
   symlinks?: Record<string, string>;
   filesystemImage?: Uint8Array | ArrayBuffer;
   /** Initial guest user ID (real/effective/saved/filesystem, default 1000). */
@@ -135,6 +146,21 @@ interface DinoeExports {
     pathLen: number,
     mode: number,
   ): number;
+  dinoe_sandbox_add_char_device(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    major: number,
+    minor: number,
+  ): number;
+  dinoe_sandbox_add_char_device_with_mode(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    major: number,
+    minor: number,
+    mode: number,
+  ): number;
   dinoe_sandbox_add_symlink(
     handle: number,
     pathPtr: number,
@@ -152,6 +178,8 @@ interface DinoeExports {
   dinoe_sandbox_filesystem_len(handle: number): number;
   dinoe_sandbox_filesystem_copy(handle: number, dst: number, cap: number): number;
   dinoe_fsimage_new(): number;
+  dinoe_fsimage_new_empty(): number;
+  dinoe_fsimage_add_default_devices(handle: number): number;
   dinoe_fsimage_load(ptr: number, len: number): number;
   dinoe_fsimage_add_file(
     handle: number,
@@ -173,6 +201,21 @@ interface DinoeExports {
     handle: number,
     pathPtr: number,
     pathLen: number,
+    mode: number,
+  ): number;
+  dinoe_fsimage_add_char_device(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    major: number,
+    minor: number,
+  ): number;
+  dinoe_fsimage_add_char_device_with_mode(
+    handle: number,
+    pathPtr: number,
+    pathLen: number,
+    major: number,
+    minor: number,
     mode: number,
   ): number;
   dinoe_fsimage_add_symlink(
@@ -262,6 +305,15 @@ function validateMode(value: number, label: string): number {
     throw new DinoeError(`${label} must be an integer between 0 and 07777`);
   }
   return value;
+}
+
+function validateDeviceIds(major: number, minor: number): void {
+  if (!Number.isInteger(major) || major < 0 || major > MAX_DEVICE_MAJOR) {
+    throw new DinoeError(`device major must be an integer between 0 and ${MAX_DEVICE_MAJOR}`);
+  }
+  if (!Number.isInteger(minor) || minor < 0 || minor > MAX_DEVICE_MINOR) {
+    throw new DinoeError(`device minor must be an integer between 0 and ${MAX_DEVICE_MINOR}`);
+  }
 }
 
 function decodeBase64(base64: string): Uint8Array {
@@ -393,6 +445,7 @@ export class SandboxBuilder {
   #stdin: Uint8Array | undefined;
   readonly #files: Array<{ path: string; data: Uint8Array; mode: number | undefined }> = [];
   readonly #dirs: Array<{ path: string; mode: number | undefined }> = [];
+  readonly #devices: Array<{ path: string; major: number; minor: number; mode: number | undefined }> = [];
   readonly #symlinks: Array<{ path: string; target: string }> = [];
   #filesystem: Uint8Array | undefined;
   #uid: number | undefined;
@@ -503,6 +556,14 @@ export class SandboxBuilder {
     }
     flattened.sort((a, b) => a - b);
     this.#groups = flattened;
+    return this;
+  }
+
+  /** Preload a character device at an absolute guest path (default mode 0666). */
+  charDevice(path: string, major: number, minor: number, mode?: number): this {
+    validateDeviceIds(major, minor);
+    if (mode !== undefined) validateMode(mode, "character device mode");
+    this.#devices.push({ path, major, minor, mode });
     return this;
   }
 
@@ -644,6 +705,22 @@ export class SandboxBuilder {
               : ex.dinoe_sandbox_add_dir_with_mode(handle, pathPtr, pathLen, mode)) === 0 && ok;
         });
       }
+      for (const { path, major, minor, mode } of this.#devices) {
+        const pathBytes = encoder.encode(path);
+        engine.withBytes(pathBytes, (pathPtr, pathLen) => {
+          ok =
+            (mode === undefined
+              ? ex.dinoe_sandbox_add_char_device(handle, pathPtr, pathLen, major, minor)
+              : ex.dinoe_sandbox_add_char_device_with_mode(
+                  handle,
+                  pathPtr,
+                  pathLen,
+                  major,
+                  minor,
+                  mode,
+                )) === 0 && ok;
+        });
+      }
       for (const { path, target } of this.#symlinks) {
         const pathBytes = encoder.encode(path);
         const targetBytes = encoder.encode(target);
@@ -711,6 +788,16 @@ export class Sandbox {
     }
     if (options.dirs) {
       for (const dir of options.dirs) builder = builder.dir(dir);
+    }
+    if (options.devices) {
+      for (const device of options.devices) {
+        builder = builder.charDevice(
+          device.path,
+          device.major,
+          device.minor,
+          device.mode,
+        );
+      }
     }
     if (options.symlinks) {
       for (const [path, target] of Object.entries(options.symlinks)) {
@@ -844,10 +931,21 @@ export class FilesystemImage {
     this.#handle = handle;
   }
 
-  /** Create an empty filesystem image (contains the root and `/tmp`). */
+  /** Create an empty image (root, `/tmp` and the standard `/dev` defaults). */
   static async create(): Promise<FilesystemImage> {
     const engine = await getEngine();
     const handle = engine.exports.dinoe_fsimage_new();
+    if (handle === 0) throw new DinoeError("could not allocate a filesystem image handle");
+    return new FilesystemImage(engine, handle);
+  }
+
+  /**
+   * Create an image containing only the root and `/tmp` (no default `/dev`
+   * entries). Call {@link addDefaultDevices} after adding explicit preloads.
+   */
+  static async createEmpty(): Promise<FilesystemImage> {
+    const engine = await getEngine();
+    const handle = engine.exports.dinoe_fsimage_new_empty();
     if (handle === 0) throw new DinoeError("could not allocate a filesystem image handle");
     return new FilesystemImage(engine, handle);
   }
@@ -920,6 +1018,46 @@ export class FilesystemImage {
     );
     if (code !== 0) {
       throw new DinoeError(this.#errorMessage(`filesystem addDir failed (code ${code})`));
+    }
+  }
+
+  /** Add missing standard `/dev` defaults, preserving existing entries. */
+  addDefaultDevices(): void {
+    const handle = this.#requireOpen();
+    const code = this.#engine.exports.dinoe_fsimage_add_default_devices(handle);
+    if (code !== 0) {
+      throw new DinoeError(
+        this.#errorMessage(`filesystem addDefaultDevices failed (code ${code})`),
+      );
+    }
+  }
+
+  /** Add or replace a character device at `path` (default mode 0666). */
+  addCharDevice(path: string, major: number, minor: number, mode?: number): void {
+    validateDeviceIds(major, minor);
+    if (mode !== undefined) validateMode(mode, "character device mode");
+    const handle = this.#requireOpen();
+    const pathBytes = encoder.encode(path);
+    const code = this.#engine.withBytes(pathBytes, (ptr, len) =>
+      mode === undefined
+        ? this.#engine.exports.dinoe_fsimage_add_char_device(
+            handle,
+            ptr,
+            len,
+            major,
+            minor,
+          )
+        : this.#engine.exports.dinoe_fsimage_add_char_device_with_mode(
+            handle,
+            ptr,
+            len,
+            major,
+            minor,
+            mode,
+          ),
+    );
+    if (code !== 0) {
+      throw new DinoeError(this.#errorMessage(`filesystem addCharDevice failed (code ${code})`));
     }
   }
 

@@ -279,6 +279,28 @@ fn rootfs_flag_preloads_tree_and_runs_m1_fixture() {
 }
 
 #[test]
+fn rootfs_with_standard_dev_symlinks_runs() {
+    let root =
+        std::env::temp_dir().join(format!("dinoe-cli-rootfs-dev-links-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("dev")).unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd", root.join("dev/fd")).unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd/0", root.join("dev/stdin")).unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd/1", root.join("dev/stdout")).unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd/2", root.join("dev/stderr")).unwrap();
+    let hello = fixture("hello.elf");
+    let out = dinoe(&[
+        "run",
+        "--rootfs",
+        root.to_str().unwrap(),
+        hello.to_str().unwrap(),
+    ]);
+    let _ = fs::remove_dir_all(&root);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "hello from dinoe\n");
+}
+
+#[test]
 fn multi_process_fixture_runs_over_rootfs_and_deadlock_maps_to_125() {
     let root = std::env::temp_dir().join(format!("dinoe-cli-m2a-{}", std::process::id()));
     let _ = fs::remove_dir_all(&root);
@@ -367,5 +389,49 @@ fn m2b1_fixture_runs_threads_futex_eventfd_and_epoll_via_cli() {
     assert_eq!(
         BASE64.decode(report["stderr"].as_str().unwrap()).unwrap(),
         b"err\n"
+    );
+}
+
+#[test]
+fn run_device_flag_creates_safe_character_nodes() {
+    let procdev = fixture("procdev.elf");
+    let out = dinoe(&[
+        "run",
+        "--device",
+        "/extra/null=1:3:0666",
+        procdev.to_str().unwrap(),
+        "check-extra",
+        "/extra/null",
+    ]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "extra_device=1\n");
+    assert_eq!(stderr(&out), "");
+
+    let out = dinoe(&[
+        "run",
+        "--device",
+        "/extra/zero=1:5:0600",
+        procdev.to_str().unwrap(),
+        "check-extra",
+        "/extra/zero",
+    ]);
+    // /dev/zero reads zeros rather than EOF, so check-extra's EOF probe fails
+    // cleanly while the device still opens and stats as a char node.
+    assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "extra_device=0\n");
+
+    let out = dinoe(&["run", "--device", "/bad=4096:0", procdev.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("invalid --device"),
+        "{}",
+        stderr(&out)
+    );
+    let out = dinoe(&["run", "--device", "not-a-spec", procdev.to_str().unwrap()]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("invalid --device"),
+        "{}",
+        stderr(&out)
     );
 }

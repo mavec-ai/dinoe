@@ -17,6 +17,8 @@ pub enum Errno {
     Intr = 4,
     /// I/O error.
     Io = 5,
+    /// No such device or address.
+    NoXio = 6,
     /// Argument list too long.
     Big = 7,
     /// Exec format error.
@@ -37,6 +39,10 @@ pub enum Errno {
     Busy = 16,
     /// File exists.
     Exists = 17,
+    /// Invalid cross-device link.
+    XDev = 18,
+    /// No such device.
+    NoDev = 19,
     /// Not a directory.
     NotDir = 20,
     /// Is a directory.
@@ -97,6 +103,7 @@ impl Errno {
             3 => Self::Srch,
             4 => Self::Intr,
             5 => Self::Io,
+            6 => Self::NoXio,
             7 => Self::Big,
             8 => Self::NoExec,
             9 => Self::BadF,
@@ -107,6 +114,8 @@ impl Errno {
             14 => Self::Fault,
             16 => Self::Busy,
             17 => Self::Exists,
+            18 => Self::XDev,
+            19 => Self::NoDev,
             20 => Self::NotDir,
             21 => Self::IsDir,
             22 => Self::Inval,
@@ -140,6 +149,7 @@ impl Errno {
             Self::Srch => "ESRCH",
             Self::Intr => "EINTR",
             Self::Io => "EIO",
+            Self::NoXio => "ENXIO",
             Self::Big => "E2BIG",
             Self::NoExec => "ENOEXEC",
             Self::BadF => "EBADF",
@@ -150,6 +160,8 @@ impl Errno {
             Self::Fault => "EFAULT",
             Self::Busy => "EBUSY",
             Self::Exists => "EEXIST",
+            Self::XDev => "EXDEV",
+            Self::NoDev => "ENODEV",
             Self::NotDir => "ENOTDIR",
             Self::IsDir => "EISDIR",
             Self::Inval => "EINVAL",

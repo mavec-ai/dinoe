@@ -2,7 +2,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use dinoe_core::{FileKind, FilesystemImage, Limits, NodeMeta, Timestamp};
+use dinoe_core::{DeviceId, FileKind, FilesystemImage, Limits, NodeMeta, Timestamp};
 use dinoe_oci::OciError;
 use dinoe_oci::layer::apply_oci_layer;
 use dinoe_oci::model::{parse_layer_media_type, sha256_hex};
@@ -63,6 +63,23 @@ fn add_link(
 ) {
     let mut header = make_header(entry_type, mode, uid, gid, mtime);
     builder.append_link(&mut header, path, target).unwrap();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_char(
+    builder: &mut Builder<Vec<u8>>,
+    path: &str,
+    major: u32,
+    minor: u32,
+    mode: u32,
+    uid: u32,
+    gid: u32,
+    mtime: u64,
+) {
+    let mut header = make_header(EntryType::Char, mode, uid, gid, mtime);
+    header.set_device_major(major).unwrap();
+    header.set_device_minor(minor).unwrap();
+    builder.append_data(&mut header, path, &[][..]).unwrap();
 }
 
 fn finish(builder: Builder<Vec<u8>>) -> Vec<u8> {
@@ -281,7 +298,7 @@ fn applies_metadata_whiteouts_hardlinks_replacements_and_implicit_parents() {
         Some(meta(0o700, 1, 1, 230))
     );
 
-    // Result round-trips through canonical DINOEFS v2 unchanged.
+    // Result round-trips through canonical DINOEFS v3 unchanged.
     let encoded = image.encode().unwrap();
     let decoded = FilesystemImage::decode(&encoded).unwrap();
     assert_eq!(decoded, image);
@@ -413,12 +430,6 @@ fn rejects_malformed_unsupported_and_untrusted_layers_atomically() {
         ("bad mode", {
             let mut b = Builder::new(Vec::new());
             add_file(&mut b, "m", b"x", 0o10000, 0, 0, 1);
-            finish(b)
-        }),
-        ("device", {
-            let mut b = Builder::new(Vec::new());
-            let mut h = make_header(EntryType::Char, 0o600, 0, 0, 1);
-            b.append_data(&mut h, "dev", &[][..]).unwrap();
             finish(b)
         }),
         ("block", {
@@ -860,4 +871,132 @@ fn rejects_skippable_zstd_large_window_and_global_pax_headers() {
         "{err}"
     );
     assert_eq!(image, before);
+}
+
+#[test]
+fn applies_character_devices_bounds_whiteouts_and_hardlinks() {
+    let limits = Limits::default();
+    let mut image = FilesystemImage::new();
+    let mut base = Builder::new(Vec::new());
+    add_dir(&mut base, "dev/", meta(0o755, 0, 0, 10));
+    add_char(&mut base, "dev/null", 1, 3, 0o666, 0, 0, 11);
+    add_char(&mut base, "dev/custom", 0xabc, 0x12345, 0o600, 7, 8, 12);
+    add_link(
+        &mut base,
+        EntryType::Link,
+        "dev/custom-link",
+        "dev/custom",
+        0o600,
+        7,
+        8,
+        13,
+    );
+    add_file(&mut base, "swap", b"regular", 0o644, 0, 0, 14);
+    let base_tar = finish(base);
+    apply(&mut image, TAR, &base_tar, &base_tar, &limits).unwrap();
+    assert_eq!(
+        image.device_id("/dev/null"),
+        Some(DeviceId::new(1, 3).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/custom"),
+        Some(DeviceId::new(0xabc, 0x12345).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/custom-link"),
+        Some(DeviceId::new(0xabc, 0x12345).unwrap())
+    );
+    assert_eq!(image.entry_kind("/dev/custom"), Some(FileKind::CharDevice));
+    assert_eq!(image.read_file("/dev/custom"), None);
+    assert_eq!(
+        image.symlink_metadata("/dev/custom"),
+        Some(meta(0o600, 7, 8, 13))
+    );
+    assert_eq!(image.metadata("/dev/null"), Some(meta(0o666, 0, 0, 11)));
+
+    let mut top = Builder::new(Vec::new());
+    add_file(&mut top, "dev/.wh.null", b"", 0o644, 0, 0, 0);
+    add_char(&mut top, "swap", 1, 5, 0o640, 1, 2, 20);
+    add_dir(&mut top, "replace-dir/", meta(0o755, 0, 0, 21));
+    add_file(&mut top, "replace-dir/child", b"x", 0o644, 0, 0, 22);
+    let top_tar = finish(top);
+    apply(&mut image, TAR, &top_tar, &top_tar, &limits).unwrap();
+    assert_eq!(image.device_id("/dev/null"), None);
+    assert_eq!(image.device_id("/swap"), Some(DeviceId::new(1, 5).unwrap()));
+    assert_eq!(image.read_file("/swap"), None);
+    assert_eq!(image.entry_kind("/replace-dir"), Some(FileKind::Dir));
+    let mut replace_dir = Builder::new(Vec::new());
+    add_char(&mut replace_dir, "replace-dir", 1, 7, 0o666, 0, 0, 23);
+    let replace_tar = finish(replace_dir);
+    apply(&mut image, TAR, &replace_tar, &replace_tar, &limits).unwrap();
+    assert_eq!(
+        image.device_id("/replace-dir"),
+        Some(DeviceId::new(1, 7).unwrap())
+    );
+    assert_eq!(image.entry_kind("/replace-dir/child"), None);
+
+    // Replacing a device with a regular file works and round-trips.
+    let mut replace = Builder::new(Vec::new());
+    add_file(&mut replace, "dev/custom", b"file", 0o644, 0, 0, 30);
+    let replace_tar = finish(replace);
+    apply(&mut image, TAR, &replace_tar, &replace_tar, &limits).unwrap();
+    assert_eq!(image.device_id("/dev/custom"), None);
+    assert_eq!(image.read_file("/dev/custom"), Some(b"file".to_vec()));
+    assert_eq!(
+        image.device_id("/dev/custom-link"),
+        Some(DeviceId::new(0xabc, 0x12345).unwrap())
+    );
+    let encoded = image.encode().unwrap();
+    assert_eq!(encoded[8..10], 3u16.to_le_bytes());
+    let decoded = FilesystemImage::decode(&encoded).unwrap();
+    assert_eq!(decoded, image);
+
+    // Invalid character device entries are rejected atomically.
+    let before = image.clone();
+    let invalid_cases: Vec<Vec<u8>> = vec![
+        {
+            let mut b = Builder::new(Vec::new());
+            add_char(&mut b, "./", 0, 0, 0o666, 0, 0, 1);
+            finish(b)
+        },
+        {
+            let mut b = Builder::new(Vec::new());
+            let mut h = make_header(EntryType::Char, 0o666, 0, 0, 1);
+            h.set_device_major(1).unwrap();
+            h.set_device_minor(3).unwrap();
+            h.set_size(1);
+            b.append_data(&mut h, "bad-size", &b"x"[..]).unwrap();
+            finish(b)
+        },
+        {
+            let mut b = Builder::new(Vec::new());
+            let mut h = make_header(EntryType::Char, 0o666, 0, 0, 1);
+            h.set_device_major(0x1000).unwrap();
+            h.set_device_minor(0).unwrap();
+            b.append_data(&mut h, "bad-major", &[][..]).unwrap();
+            finish(b)
+        },
+        {
+            let mut b = Builder::new(Vec::new());
+            let mut h = make_header(EntryType::Char, 0o666, 0, 0, 1);
+            h.set_device_major(0).unwrap();
+            h.set_device_minor(0x10_0000).unwrap();
+            b.append_data(&mut h, "bad-minor", &[][..]).unwrap();
+            finish(b)
+        },
+        {
+            let mut b = Builder::new(Vec::new());
+            let mut h = make_header(EntryType::Char, 0o666, 0, 0, 1);
+            h.set_device_major(1).unwrap();
+            h.set_device_minor(3).unwrap();
+            b.append_data(&mut h, "ok", &[][..]).unwrap();
+            add_link(&mut b, EntryType::Block, "blk", "ok", 0o600, 0, 0, 2);
+            finish(b)
+        },
+    ];
+    for tar in invalid_cases {
+        let err = apply(&mut image, TAR, &tar, &tar, &limits).unwrap_err();
+        assert!(matches!(err, OciError::Layer(_)), "{err:?}");
+        assert_eq!(image, before);
+    }
 }

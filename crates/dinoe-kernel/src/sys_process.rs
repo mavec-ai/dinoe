@@ -11,6 +11,7 @@ use crate::process::{
     BlockReason, CloneOutcome, ExecRequest, ExitStatus, Process, ProcessStatus, Thread, WALL,
     WCONTINUED, WNOHANG, WNOTHREAD, WUNTRACED,
 };
+use crate::procfs::is_proc_path;
 use crate::sys::read_path;
 use crate::vfs::FileKind;
 use crate::{FdEntry, Kernel, MAX_ARG_BYTES, MAX_ARG_STRINGS, MAX_OPEN_FDS, SyscallReply};
@@ -169,6 +170,12 @@ impl Kernel {
                 itimer_prof: crate::timer::IntervalTimer::default(),
                 cpu_time_ns: 0,
                 has_active_cpu_timers: false,
+                exe_path: parent.exe_path.clone(),
+                comm: parent.comm.clone(),
+                cmdline: parent.cmdline.clone(),
+                environ: parent.environ.clone(),
+                start_time_ns: self.clock_ns,
+                vm_regions: parent.vm_regions.clone(),
                 status: ProcessStatus::Running,
                 leader_exit_status: None,
                 exit_credentials: None,
@@ -221,13 +228,16 @@ impl Kernel {
             return Err(Errno::NoEnt);
         }
         let path = self.resolve_at(AT_FDCWD as i32, &raw_path, true)?;
+        if is_proc_path(&path) {
+            return Err(Errno::Acces);
+        }
         let info = match self.fs.node_info(&path) {
             Some(info) => info,
             None => return Err(Errno::NoEnt),
         };
         match info.kind {
             FileKind::File => {}
-            FileKind::Dir => return Err(Errno::Acces),
+            FileKind::Dir | FileKind::CharDevice => return Err(Errno::Acces),
             FileKind::Symlink => return Err(Errno::NoEnt),
         }
         self.require_access_info(&info, crate::credentials::MAY_EXEC)?;

@@ -216,8 +216,12 @@ impl Kernel {
                     // Nested epoll instance graphs are a documented M2b1 gap.
                     return Err(Errno::NoSys);
                 }
-                FdEntry::File(_) | FdEntry::Dir(_) => {
-                    // Files/directories do not support epoll registration (EPERM).
+                FdEntry::File(_)
+                | FdEntry::Dir(_)
+                | FdEntry::CharDevice(_)
+                | FdEntry::ProcFile(_) => {
+                    // Regular files, directories, devices and proc files do not
+                    // support epoll registration (EPERM).
                     return Err(Errno::Perm);
                 }
                 FdEntry::Stdin

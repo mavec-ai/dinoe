@@ -525,6 +525,7 @@ mod tests {
             atime: Timestamp::INITIAL,
             mtime: Timestamp::INITIAL,
             ctime: Timestamp::INITIAL,
+            device: None,
         }
     }
 

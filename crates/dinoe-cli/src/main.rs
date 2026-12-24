@@ -14,12 +14,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand};
 use dinoe_control::{
     ExecOptions, HostTree, IdentityOverrides, SandboxIdentity, SandboxStore,
-    apply_image_extras_with_modes, build_image_with_modes, collect_rootfs,
+    apply_image_extras_with_devices, build_image_with_modes_and_devices, collect_rootfs,
 };
 use dinoe_core::{
-    DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, Limits, RunResult, RunStatus, Sandbox,
+    DEFAULT_SEED, DEFAULT_STEP_LIMIT, DeviceId, FaultKind, Limits, RunResult, RunStatus, Sandbox,
 };
-use dinoe_oci::{LayoutOptions, import_layout};
+use dinoe_oci::{LayoutOptions, import_layout_empty};
 use serde::Serialize;
 
 /// Exit code used when the guest exhausts its instruction budget.
@@ -76,9 +76,12 @@ struct RunArgs {
     /// Preload a host file at a guest path, e.g. --file /etc/motd=./motd.txt (repeatable)
     #[arg(long = "file", value_name = "GUEST=HOST")]
     files: Vec<String>,
-    /// Preload a host directory tree as the guest root filesystem (files, directories, symlinks)
+    /// Preload a host directory tree as the guest root filesystem (files, directories, symlinks, character devices)
     #[arg(long = "rootfs", value_name = "DIR")]
     rootfs: Option<PathBuf>,
+    /// Preload a guest character device GUEST=MAJOR:MINOR[:OCTAL_MODE] (repeatable)
+    #[arg(long = "device", value_name = "GUEST=MAJOR:MINOR[:MODE]")]
+    devices: Vec<String>,
     /// Initial guest user ID (real/effective/saved/filesystem)
     #[arg(long, value_name = "U32", default_value_t = 1000)]
     uid: u32,
@@ -135,6 +138,9 @@ struct CreateArgs {
     /// Create a guest symlink GUEST=TARGET (repeatable)
     #[arg(long = "symlink", value_name = "GUEST=TARGET")]
     symlinks: Vec<String>,
+    /// Preload a guest character device GUEST=MAJOR:MINOR[:OCTAL_MODE] (repeatable)
+    #[arg(long = "device", value_name = "GUEST=MAJOR:MINOR[:MODE]")]
+    devices: Vec<String>,
     /// Initial guest user ID persisted in the manifest (default 1000)
     #[arg(long, value_name = "U32", default_value_t = 1000)]
     uid: u32,
@@ -354,8 +360,10 @@ fn run(args: RunArgs) -> Result<u8, String> {
             dirs,
             files,
             symlinks,
+            devices,
             dir_modes,
             file_modes,
+            device_modes,
             root_mode,
         } = tree;
         if let Some(mode) = root_mode {
@@ -368,6 +376,10 @@ fn run(args: RunArgs) -> Result<u8, String> {
         for (path, data) in files {
             let mode = file_modes.get(&path).copied().unwrap_or(0o644);
             builder = builder.file_with_mode(path, data, mode);
+        }
+        for (path, major, minor) in devices {
+            let mode = device_modes.get(&path).copied().unwrap_or(0o666);
+            builder = builder.char_device_with_mode(path, major, minor, mode);
         }
         for (path, target) in symlinks {
             builder = builder.symlink(path, target);
@@ -382,6 +394,10 @@ fn run(args: RunArgs) -> Result<u8, String> {
     for spec in &args.files {
         let (guest, data, mode) = load_host_file(spec, "--file")?;
         builder = builder.file_with_mode(guest, data, mode);
+    }
+    for spec in &args.devices {
+        let (path, major, minor, mode) = parse_device_spec(spec)?;
+        builder = builder.char_device_with_mode(path, major, minor, mode);
     }
     let stdin = read_stdin(args.stdin, args.stdin_file)?;
     builder = builder.stdin(stdin);
@@ -421,17 +437,29 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
         }
         symlinks.push((path.to_string(), target.to_string()));
     }
+    let mut devices = Vec::with_capacity(args.devices.len());
+    for spec in &args.devices {
+        devices.push(parse_device_spec(spec)?);
+    }
     let image = if let Some(oci) = &args.oci {
         let options = LayoutOptions {
             reference: args.oci_ref.clone(),
         };
-        let mut image = import_layout(oci, &options, &limits).map_err(|err| err.to_string())?;
-        apply_image_extras_with_modes(&mut image, &files, &dirs, &symlinks, &limits)
+        let mut image =
+            import_layout_empty(oci, &options, &limits).map_err(|err| err.to_string())?;
+        apply_image_extras_with_devices(&mut image, &files, &dirs, &devices, &symlinks, &limits)
             .map_err(|err| err.to_string())?;
         image
     } else {
-        build_image_with_modes(tree.as_ref(), &files, &dirs, &symlinks, &limits)
-            .map_err(|err| err.to_string())?
+        build_image_with_modes_and_devices(
+            tree.as_ref(),
+            &files,
+            &dirs,
+            &devices,
+            &symlinks,
+            &limits,
+        )
+        .map_err(|err| err.to_string())?
     };
     let store = open_store(cli_store)?;
     let info = store
@@ -559,6 +587,52 @@ fn parse_env_entries(entries: &[String]) -> Result<Vec<(String, String)>, String
         out.push((key.to_string(), value.to_string()));
     }
     Ok(out)
+}
+
+fn parse_device_spec(spec: &str) -> Result<(String, u32, u32, u32), String> {
+    let (guest, numbers) = spec
+        .split_once('=')
+        .ok_or_else(|| format!("invalid --device {spec:?}: expected GUEST=MAJOR:MINOR[:MODE]"))?;
+    if guest.is_empty() {
+        return Err(format!(
+            "invalid --device {spec:?}: expected GUEST=MAJOR:MINOR[:MODE]"
+        ));
+    }
+    let parts: Vec<&str> = numbers.split(':').collect();
+    if parts.len() != 2 && parts.len() != 3 {
+        return Err(format!(
+            "invalid --device {spec:?}: expected GUEST=MAJOR:MINOR[:MODE]"
+        ));
+    }
+    let major = parts[0]
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --device {spec:?}: major must be a decimal u32"))?;
+    let minor = parts[1]
+        .parse::<u32>()
+        .map_err(|_| format!("invalid --device {spec:?}: minor must be a decimal u32"))?;
+    if DeviceId::new(major, minor).is_none() {
+        return Err(format!(
+            "invalid --device {spec:?}: major must be <= 4095 and minor <= 1048575"
+        ));
+    }
+    let mode = if parts.len() == 3 {
+        if parts[2].is_empty() || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+            return Err(format!(
+                "invalid --device {spec:?}: mode must be an octal mode <= 07777"
+            ));
+        }
+        u32::from_str_radix(parts[2], 8).map_err(|_| {
+            format!("invalid --device {spec:?}: mode must be an octal mode <= 07777")
+        })?
+    } else {
+        0o666
+    };
+    if mode > 0o7777 {
+        return Err(format!(
+            "invalid --device {spec:?}: mode must be an octal mode <= 07777"
+        ));
+    }
+    Ok((guest.to_string(), major, minor, mode))
 }
 
 #[cfg(unix)]

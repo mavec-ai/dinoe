@@ -6,6 +6,8 @@
 //! in these handlers are bounded by `MAX_IO_CHUNK`, the configured limits, and
 //! the maximum iovec count.
 
+use std::collections::VecDeque;
+
 use dinoe_abi::errno::Errno;
 use dinoe_abi::fcntl::{
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_LARGEFILE,
@@ -24,16 +26,19 @@ use dinoe_abi::{
 use dinoe_cpu::CpuState;
 use dinoe_mem::{GuestMemory, MemError, Prot};
 
+use crate::VmRegion;
 use crate::credentials::{
     MAX_SUPPLEMENTARY_GROUPS, MAY_EXEC, MAY_READ, MAY_WRITE, S_ISGID, S_ISUID, S_ISVTX, S_IXGRP,
     may_access,
 };
-use crate::process::{BlockReason, SIGPIPE};
+use crate::process::{BlockReason, SIGPIPE, vm_insert_region, vm_protect_range, vm_remove_range};
+use crate::procfs::{PidFileKind, ProcFollow, ProcTarget, is_proc_path};
 use crate::timer::TimerFd;
-use crate::vfs::{FileKind, FsError, MODE_MASK, NodeInfo, NodeMeta, Timestamp};
+use crate::vfs::{CharDeviceKind, FileKind, FsError, MODE_MASK, NodeInfo, NodeMeta, Timestamp};
 use crate::{
     Access, FdEntry, GUEST_GID, GUEST_UID, Kernel, MAX_IO_CHUNK, MAX_IOVECS, MAX_OPEN_FDS,
-    MAX_RANDOM_CHUNK, MMAP_BASE, MMAP_TOP, OpenDir, OpenFile, PATH_MAX, SyscallReply,
+    MAX_RANDOM_CHUNK, MMAP_BASE, MMAP_TOP, OpenDevice, OpenDir, OpenFile, OpenProcFile, PATH_MAX,
+    SyscallReply,
 };
 
 const STAT_SIZE: usize = 128;
@@ -128,6 +133,7 @@ impl Kernel {
             Sysno::Renameat2 => self.sys_renameat(args, mem, Some(args[4])),
             Sysno::Getgroups => self.sys_getgroups(args, mem),
             Sysno::Setgroups => self.sys_setgroups(args, mem),
+            Sysno::Mknodat => self.sys_mknodat(args, mem),
             Sysno::Mkdirat => self.sys_mkdirat(args, mem),
             Sysno::Unlinkat => self.sys_unlinkat(args, mem),
             Sysno::Ftruncate => self.sys_ftruncate(args),
@@ -257,50 +263,167 @@ impl Kernel {
         follow_final: bool,
         real_access: bool,
     ) -> Result<String, Errno> {
-        if raw.is_empty() {
+        if raw.is_empty() || raw.contains('\0') {
             return Err(Errno::NoEnt);
         }
+        // A trailing slash (other than the root itself) requires the final
+        // resolved object to be a directory and forces a final symlink to be
+        // followed. Model it by appending a virtual `.` component.
+        let trailing_slash = raw_has_trailing_slash(raw);
         let credentials = self.active_credentials();
         let context = if real_access {
             credentials.real_access()
         } else {
             credentials.effective_access()
         };
-        let check_dir = |info: &NodeInfo| {
-            if may_access(info, &context, MAY_EXEC) {
-                Ok(())
+        let mut stack: Vec<String> = Vec::new();
+        if !raw.starts_with('/') {
+            let base = if i64::from(dirfd) == AT_FDCWD {
+                self.active_process().cwd.clone()
             } else {
-                Err(FsError::Access)
+                let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
+                match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
+                    FdEntry::Dir(dir) => dir.path.clone(),
+                    FdEntry::File(_)
+                    | FdEntry::Stdin
+                    | FdEntry::Stdout
+                    | FdEntry::Stderr
+                    | FdEntry::PipeRead { .. }
+                    | FdEntry::PipeWrite { .. }
+                    | FdEntry::EventFd { .. }
+                    | FdEntry::TimerFd { .. }
+                    | FdEntry::Epoll { .. }
+                    | FdEntry::CharDevice(_)
+                    | FdEntry::ProcFile(_) => return Err(Errno::NotDir),
+                }
+            };
+            for part in base.split('/') {
+                if !part.is_empty() && part != "." && part != ".." {
+                    stack.push(part.to_string());
+                }
             }
+        }
+        let mut pending: VecDeque<String> = VecDeque::new();
+        for part in raw.split('/') {
+            if !part.is_empty() {
+                pending.push_back(part.to_string());
+            }
+        }
+        if trailing_slash {
+            pending.push_back(".".to_string());
+        }
+        let mut links = 0usize;
+        while let Some(part) = pending.pop_front() {
+            let dir_path = if stack.is_empty() {
+                "/".to_string()
+            } else {
+                format!("/{}", stack.join("/"))
+            };
+            let dir_info = self.path_node_info(&dir_path)?.ok_or(Errno::NoEnt)?;
+            if dir_info.kind != FileKind::Dir {
+                return Err(Errno::NotDir);
+            }
+            if !may_access(&dir_info, &context, MAY_EXEC) {
+                return Err(Errno::Acces);
+            }
+            match part.as_str() {
+                "." => continue,
+                ".." => {
+                    stack.pop();
+                    continue;
+                }
+                _ => {}
+            }
+            let is_last = pending.is_empty();
+            let child_path = if dir_path == "/" {
+                format!("/{part}")
+            } else {
+                format!("{dir_path}/{part}")
+            };
+            if child_path.len() > PATH_MAX {
+                return Err(Errno::NameTooLong);
+            }
+            let child_info = if is_proc_path(&child_path) {
+                self.proc_node_info(&child_path)?
+            } else {
+                self.fs.node_info(&child_path)
+            };
+            match child_info {
+                Some(info) if info.kind == FileKind::Symlink => {
+                    if follow_final || !is_last {
+                        links += 1;
+                        if links > crate::vfs::MAX_SYMLINK_DEPTH {
+                            return Err(Errno::Loop);
+                        }
+                        let mut non_path = false;
+                        let target = if is_proc_path(&child_path) {
+                            let node = self.proc_lookup(&child_path)?.ok_or(Errno::NoEnt)?;
+                            match self.proc_follow(&node)? {
+                                ProcFollow::Text(target) => target,
+                                ProcFollow::NonPathFd { .. } => {
+                                    non_path = true;
+                                    String::new()
+                                }
+                            }
+                        } else {
+                            self.fs.read_link(&child_path).map_err(fs_errno)?
+                        };
+                        if non_path {
+                            if !is_last {
+                                return Err(Errno::NotDir);
+                            }
+                            stack.push(part);
+                            continue;
+                        }
+                        if target.is_empty() || target.contains('\0') {
+                            return Err(Errno::Inval);
+                        }
+                        if target.starts_with('/') {
+                            stack.clear();
+                        }
+                        if raw_has_trailing_slash(&target) {
+                            pending.push_front(".".to_string());
+                        }
+                        let parts: Vec<String> = target
+                            .split('/')
+                            .filter(|p| !p.is_empty())
+                            .map(str::to_string)
+                            .collect();
+                        for p in parts.into_iter().rev() {
+                            pending.push_front(p);
+                        }
+                    } else {
+                        stack.push(part);
+                    }
+                }
+                Some(info) => {
+                    if !is_last && info.kind != FileKind::Dir {
+                        return Err(Errno::NotDir);
+                    }
+                    stack.push(part);
+                }
+                None => {
+                    if is_last {
+                        stack.push(part);
+                    } else {
+                        return Err(Errno::NoEnt);
+                    }
+                }
+            }
+            let approx = 1 + stack.iter().map(|part| part.len() + 1).sum::<usize>();
+            if approx > PATH_MAX {
+                return Err(Errno::NameTooLong);
+            }
+        }
+        let out = if stack.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", stack.join("/"))
         };
-        if raw.starts_with('/') {
-            return self
-                .fs
-                .resolve_path_with("/", raw, follow_final, check_dir)
-                .map_err(fs_errno);
+        if out.len() > PATH_MAX {
+            return Err(Errno::NameTooLong);
         }
-        if i64::from(dirfd) == AT_FDCWD {
-            return self
-                .fs
-                .resolve_path_with(&self.active_process().cwd, raw, follow_final, check_dir)
-                .map_err(fs_errno);
-        }
-        let fd = u32::try_from(dirfd).map_err(|_| Errno::BadF)?;
-        match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
-            FdEntry::Dir(dir) => self
-                .fs
-                .resolve_path_with(&dir.path, raw, follow_final, check_dir)
-                .map_err(fs_errno),
-            FdEntry::File(_)
-            | FdEntry::Stdin
-            | FdEntry::Stdout
-            | FdEntry::Stderr
-            | FdEntry::PipeRead { .. }
-            | FdEntry::PipeWrite { .. }
-            | FdEntry::EventFd { .. }
-            | FdEntry::TimerFd { .. }
-            | FdEntry::Epoll { .. } => Err(Errno::NotDir),
-        }
+        Ok(out)
     }
 
     fn may_access_info(&self, info: &NodeInfo, mask: u8) -> bool {
@@ -317,7 +440,7 @@ impl Kernel {
 
     /// Check write+execute permission on an existing directory path.
     fn require_dir_modify(&self, dir: &str) -> Result<NodeInfo, Errno> {
-        let info = self.fs.node_info(dir).ok_or(Errno::NoEnt)?;
+        let info = self.path_node_info(dir)?.ok_or(Errno::NoEnt)?;
         if info.kind != FileKind::Dir {
             return Err(Errno::NotDir);
         }
@@ -407,6 +530,8 @@ impl Kernel {
         match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::File(file) => Ok(Some(file.path.clone())),
             FdEntry::Dir(dir) => Ok(Some(dir.path.clone())),
+            FdEntry::CharDevice(device) => Ok(Some(device.path.clone())),
+            FdEntry::ProcFile(_) => Err(Errno::Acces),
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -560,37 +685,7 @@ impl Kernel {
             3 => {
                 // F_GETFL
                 let entry = self.active_process().fds.get(&fd).ok_or(Errno::BadF)?;
-                let flags = match entry {
-                    FdEntry::File(file) => {
-                        let access = match file.access {
-                            Access::ReadOnly => O_RDONLY,
-                            Access::WriteOnly => O_WRONLY,
-                            Access::ReadWrite => O_RDWR,
-                        };
-                        u64::from(access | if file.append { O_APPEND } else { 0 })
-                    }
-                    FdEntry::Dir(_) => u64::from(O_RDONLY | O_DIRECTORY),
-                    FdEntry::PipeRead { nonblock, .. } => {
-                        u64::from(O_RDONLY | if *nonblock { O_NONBLOCK } else { 0 })
-                    }
-                    FdEntry::PipeWrite { nonblock, .. } => {
-                        u64::from(O_WRONLY | if *nonblock { O_NONBLOCK } else { 0 })
-                    }
-                    FdEntry::EventFd { id } => {
-                        let nonblock = self
-                            .eventfds
-                            .get(id)
-                            .is_some_and(|eventfd| eventfd.nonblock);
-                        u64::from(O_RDWR | if nonblock { O_NONBLOCK } else { 0 })
-                    }
-                    FdEntry::TimerFd { id } => {
-                        let nonblock = self.timerfds.get(id).is_some_and(|timer| timer.nonblock);
-                        u64::from(O_RDWR | if nonblock { O_NONBLOCK } else { 0 })
-                    }
-                    FdEntry::Epoll { .. } => u64::from(O_RDWR),
-                    FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => u64::from(O_RDWR),
-                };
-                Ok(flags)
+                Ok(u64::from(self.fd_status_flags(entry)))
             }
             4 => {
                 // F_SETFL: O_NONBLOCK applies to pipes and eventfds; ignored for files/epoll.
@@ -619,6 +714,13 @@ impl Kernel {
                     FdEntry::TimerFd { id } => {
                         if let Some(timer) = self.timerfds.get_mut(&id) {
                             timer.nonblock = nonblock;
+                        }
+                    }
+                    FdEntry::CharDevice(_) => {
+                        if let Some(FdEntry::CharDevice(device)) =
+                            self.active_process_mut().fds.get_mut(&fd)
+                        {
+                            device.nonblock = nonblock;
                         }
                     }
                     _ => {}
@@ -668,10 +770,6 @@ impl Kernel {
             return Err(Errno::NoEnt);
         }
         let flags = args[2] as u32;
-        // Flags that carry no semantics for the in-memory filesystem are
-        // accepted and ignored (O_NOCTTY, O_DSYNC, O_DIRECT, O_LARGEFILE,
-        // O_SYNC), matching how Linux ignores hints it does not need.
-        // O_PATH/O_TMPFILE stay rejected as unimplemented.
         let allowed = O_ACCMODE
             | O_CREAT
             | O_EXCL
@@ -696,15 +794,122 @@ impl Kernel {
             _ => return Err(Errno::Inval),
         };
         let follow = flags & O_NOFOLLOW == 0;
-        let path = self.resolve_at(dirfd, &raw_path, follow)?;
+        let path = match self.resolve_at(dirfd, &raw_path, follow) {
+            Ok(path) => path,
+            Err(err @ Errno::NoEnt)
+                if flags & O_CREAT != 0 && raw_has_trailing_slash(&raw_path) =>
+            {
+                let stripped = raw_path.trim_end_matches('/');
+                if let Ok(candidate) = self.resolve_at(dirfd, stripped, true) {
+                    let parent = parent_of(&candidate);
+                    if self
+                        .path_node_info(parent)?
+                        .is_some_and(|info| info.kind == FileKind::Dir)
+                    {
+                        return Err(Errno::IsDir);
+                    }
+                }
+                return Err(err);
+            }
+            Err(Errno::NotDir) if flags & O_CREAT != 0 && raw_has_trailing_slash(&raw_path) => {
+                return Err(Errno::IsDir);
+            }
+            Err(err) => return Err(err),
+        };
         let now = self.now_timestamp()?;
         let umask = self.active_process().umask & 0o777;
         let requested_mode = (args[3] as u32) & MODE_MASK;
+
+        if is_proc_path(&path) {
+            let Some(node) = self.proc_lookup(&path)? else {
+                return Err(Errno::NoEnt);
+            };
+            if matches!(node.target, ProcTarget::FdLink { .. }) {
+                if !follow {
+                    return Err(Errno::Loop);
+                }
+                return self.open_proc_fd_link(&path, flags);
+            }
+            let info = self.proc_node_info(&path)?.ok_or(Errno::NoEnt)?;
+            match info.kind {
+                FileKind::Dir => {
+                    match node.target {
+                        ProcTarget::FdDir { pid, .. } | ProcTarget::FdinfoDir { pid, .. }
+                            if !self.proc_can_inspect(pid) =>
+                        {
+                            return Err(Errno::Acces);
+                        }
+                        _ => {}
+                    }
+                    if flags & O_CREAT != 0 {
+                        return Err(if flags & O_EXCL != 0 {
+                            Errno::Exists
+                        } else {
+                            Errno::IsDir
+                        });
+                    }
+                    if flags & O_TRUNC != 0 || access != Access::ReadOnly {
+                        return Err(Errno::IsDir);
+                    }
+                    self.require_access_info(&info, MAY_READ)?;
+                    let fd = self.alloc_fd_from(0)?;
+                    let process = self.active_process_mut();
+                    process
+                        .fds
+                        .insert(fd, FdEntry::Dir(OpenDir { path, pos: 0 }));
+                    if flags & O_CLOEXEC != 0 {
+                        process.cloexec.insert(fd);
+                    }
+                    return Ok(u64::from(fd));
+                }
+                FileKind::File => {
+                    if flags & O_DIRECTORY != 0 {
+                        return Err(Errno::NotDir);
+                    }
+                    if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                        return Err(Errno::Exists);
+                    }
+                    if access != Access::ReadOnly || flags & O_TRUNC != 0 {
+                        return Err(Errno::Acces);
+                    }
+                    match node.target {
+                        ProcTarget::PidFile {
+                            pid,
+                            kind: PidFileKind::Maps | PidFileKind::Environ,
+                            ..
+                        }
+                        | ProcTarget::FdinfoFile { pid, .. }
+                            if !self.proc_can_inspect(pid) =>
+                        {
+                            return Err(Errno::Acces);
+                        }
+                        _ => {}
+                    }
+                    self.require_access_info(&info, MAY_READ)?;
+                    let fd = self.alloc_fd_from(0)?;
+                    let process = self.active_process_mut();
+                    process
+                        .fds
+                        .insert(fd, FdEntry::ProcFile(OpenProcFile { path, offset: 0 }));
+                    if flags & O_CLOEXEC != 0 {
+                        process.cloexec.insert(fd);
+                    }
+                    return Ok(u64::from(fd));
+                }
+                FileKind::Symlink => return Err(Errno::Loop),
+                FileKind::CharDevice => return Err(Errno::Inval),
+            }
+        }
+
         let info = self.fs.node_info(&path);
         match info {
             Some(info) if info.kind == FileKind::Dir => {
-                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
-                    return Err(Errno::Exists);
+                if flags & O_CREAT != 0 {
+                    return Err(if flags & O_EXCL != 0 {
+                        Errno::Exists
+                    } else {
+                        Errno::IsDir
+                    });
                 }
                 if flags & O_TRUNC != 0 || access != Access::ReadOnly {
                     return Err(Errno::IsDir);
@@ -745,11 +950,50 @@ impl Kernel {
                 }
                 Ok(fd)
             }
-            Some(_) => {
-                // Only reachable with O_NOFOLLOW: opening a symlink without
-                // following it is ELOOP on Linux (O_PATH is unsupported).
-                Err(Errno::Loop)
+            Some(info) if info.kind == FileKind::CharDevice => {
+                if flags & O_DIRECTORY != 0 {
+                    return Err(Errno::NotDir);
+                }
+                if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+                    return Err(Errno::Exists);
+                }
+                let mut mask = 0u8;
+                if access.can_read() {
+                    mask |= MAY_READ;
+                }
+                if access.can_write() {
+                    mask |= MAY_WRITE;
+                }
+                self.require_access_info(&info, mask)?;
+                let device = info.device.ok_or(Errno::NoXio)?;
+                if !matches!(
+                    device.kind(),
+                    Some(
+                        CharDeviceKind::Null
+                            | CharDeviceKind::Zero
+                            | CharDeviceKind::Full
+                            | CharDeviceKind::Random
+                            | CharDeviceKind::Urandom
+                    )
+                ) {
+                    return Err(Errno::NoXio);
+                }
+                let fd = self.alloc_fd_from(0)?;
+                let process = self.active_process_mut();
+                process.fds.insert(
+                    fd,
+                    FdEntry::CharDevice(OpenDevice {
+                        path,
+                        access,
+                        nonblock: flags & O_NONBLOCK != 0,
+                    }),
+                );
+                if flags & O_CLOEXEC != 0 {
+                    process.cloexec.insert(fd);
+                }
+                Ok(u64::from(fd))
             }
+            Some(_) => Err(Errno::Loop),
             None => {
                 if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 {
                     return Err(Errno::NoEnt);
@@ -772,6 +1016,44 @@ impl Kernel {
                 Ok(fd)
             }
         }
+    }
+
+    fn open_proc_fd_link(&mut self, path: &str, flags: u32) -> Result<u64, Errno> {
+        let node = self.proc_lookup(path)?.ok_or(Errno::NoEnt)?;
+        let ProcTarget::FdLink { pid, fd, .. } = node.target else {
+            return Err(Errno::Loop);
+        };
+        if !self.proc_can_inspect(pid) {
+            return Err(Errno::Acces);
+        }
+        if flags & O_DIRECTORY != 0 {
+            return Err(Errno::NotDir);
+        }
+        if flags & O_CREAT != 0 && flags & O_EXCL != 0 {
+            return Err(Errno::Exists);
+        }
+        let entry = self
+            .processes
+            .get(&pid)
+            .and_then(|process| process.fds.get(&fd))
+            .cloned()
+            .ok_or(Errno::NoEnt)?;
+        if matches!(
+            entry,
+            FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::CharDevice(_) | FdEntry::ProcFile(_)
+        ) {
+            return Err(Errno::NoEnt);
+        }
+        let newfd = self.alloc_fd_from(0)?;
+        let cloned = self.clone_fd_entry(&entry);
+        let process = self.active_process_mut();
+        process.fds.insert(newfd, cloned);
+        if flags & O_CLOEXEC != 0 {
+            process.cloexec.insert(newfd);
+        } else {
+            process.cloexec.remove(&newfd);
+        }
+        Ok(u64::from(newfd))
     }
 
     fn open_file(&mut self, path: String, access: Access, append: bool) -> Result<u64, Errno> {
@@ -799,13 +1081,84 @@ impl Kernel {
         Ok(0)
     }
 
+    fn sys_mknodat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let dirfd = args[0] as u32 as i32;
+        let raw = read_path(mem, args[1])?;
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let trailing_slash = raw_has_trailing_slash(&raw);
+        let resolve_raw = if trailing_slash {
+            raw.trim_end_matches('/')
+        } else {
+            raw.as_str()
+        };
+        let path = self.resolve_at(dirfd, resolve_raw, false)?;
+        if is_proc_path(&path) {
+            return Err(Errno::Acces);
+        }
+        if self.fs.node_info(&path).is_some() {
+            return Err(Errno::Exists);
+        }
+        if trailing_slash {
+            // Trailing-slash creation of a non-directory fails even when the
+            // leaf is absent; existing leaves were handled as EEXIST above.
+            return Err(Errno::NoEnt);
+        }
+        let mode = args[2] as u32;
+        let file_type = mode & 0o170000;
+        let parent = self.require_dir_modify(parent_of(&path))?;
+        let now = self.now_timestamp()?;
+        let umask = self.active_process().umask & 0o777;
+        let requested =
+            self.active_credentials()
+                .strip_create_sgid(mode & MODE_MASK, parent.mode, parent.gid)
+                & !umask;
+        match file_type {
+            0o020000 => {
+                if !self.active_credentials().is_privileged() {
+                    return Err(Errno::Perm);
+                }
+                let raw_dev = u32::try_from(args[3]).map_err(|_| Errno::Inval)?;
+                let device = crate::vfs::DeviceId::decode_rdev(raw_dev);
+                if self.fs.entry_count() >= self.limits.max_files {
+                    return Err(Errno::NoSpc);
+                }
+                let meta = self.new_child_meta(&parent, requested, false, now);
+                self.fs
+                    .create_char_device_at(&path, device, meta, now)
+                    .map_err(fs_errno)?;
+                Ok(0)
+            }
+            0o100000 => {
+                if self.fs.entry_count() >= self.limits.max_files {
+                    return Err(Errno::NoSpc);
+                }
+                let meta = self.new_child_meta(&parent, requested, false, now);
+                self.fs.create_file_at(&path, meta, now).map_err(fs_errno)?;
+                Ok(0)
+            }
+            0o060000 | 0o010000 | 0o140000 => Err(Errno::NotSup),
+            0 => Err(Errno::Inval),
+            _ => Err(Errno::Inval),
+        }
+    }
+
     fn sys_mkdirat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let dirfd = args[0] as u32 as i32;
         let raw = read_path(mem, args[1])?;
         if raw.is_empty() {
             return Err(Errno::NoEnt);
         }
-        let path = self.resolve_at(dirfd, &raw, false)?;
+        let resolve_raw = if raw_has_trailing_slash(&raw) {
+            raw.trim_end_matches('/')
+        } else {
+            raw.as_str()
+        };
+        let path = self.resolve_at(dirfd, resolve_raw, false)?;
+        if is_proc_path(&path) {
+            return Err(Errno::Acces);
+        }
         if self.fs.node_info(&path).is_some() {
             return Err(Errno::Exists);
         }
@@ -835,7 +1188,23 @@ impl Kernel {
         if flags & !AT_REMOVEDIR != 0 {
             return Err(Errno::Inval);
         }
+        let trailing_slash = raw_has_trailing_slash(&raw);
         let path = self.resolve_at(dirfd, &raw, false)?;
+        if is_proc_path(&path) {
+            return Err(Errno::Acces);
+        }
+        if trailing_slash {
+            let stripped = raw.trim_end_matches('/');
+            if let Ok(unfollowed) = self.resolve_at(dirfd, stripped, false) {
+                if self
+                    .fs
+                    .node_info(&unfollowed)
+                    .is_some_and(|info| info.kind == FileKind::Symlink)
+                {
+                    return Err(Errno::NotDir);
+                }
+            }
+        }
         if path == "/" || path == "/tmp" {
             // /tmp is a base directory of the sandbox; keep it present.
             return Err(if flags & AT_REMOVEDIR != 0 {
@@ -872,6 +1241,7 @@ impl Kernel {
                 file.path.clone()
             }
             FdEntry::Dir(_) => return Err(Errno::IsDir),
+            FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => return Err(Errno::Inval),
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -929,7 +1299,16 @@ impl Kernel {
                 flags & AT_EACCESS == 0,
             )?
         };
-        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let info = if is_proc_path(&path) && follow {
+            if let Some(info) = self.proc_fd_link_info(&path)? {
+                info
+            } else {
+                self.proc_node_info(&path)?.ok_or(Errno::NoEnt)?
+            }
+        } else {
+            self.path_node_info(&path)?.ok_or(Errno::NoEnt)?
+        };
         let credentials = self.active_credentials();
         let context = if flags & AT_EACCESS != 0 {
             credentials.effective_access()
@@ -949,7 +1328,7 @@ impl Kernel {
             return Err(Errno::NoEnt);
         }
         let path = self.resolve_at(AT_FDCWD as i32, &raw, true)?;
-        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let info = self.path_node_info(&path)?.ok_or(Errno::NoEnt)?;
         if info.kind != FileKind::Dir {
             return Err(Errno::NotDir);
         }
@@ -967,10 +1346,12 @@ impl Kernel {
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
             | FdEntry::TimerFd { .. }
-            | FdEntry::Epoll { .. } => return Err(Errno::NotDir),
+            | FdEntry::Epoll { .. }
+            | FdEntry::CharDevice(_)
+            | FdEntry::ProcFile(_) => return Err(Errno::NotDir),
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::BadF),
         };
-        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let info = self.path_node_info(&path)?.ok_or(Errno::NoEnt)?;
         if info.kind != FileKind::Dir {
             return Err(Errno::NotDir);
         }
@@ -980,6 +1361,9 @@ impl Kernel {
     }
 
     fn apply_chmod(&mut self, path: &str, requested: u32, now: Timestamp) -> Result<(), Errno> {
+        if is_proc_path(path) {
+            return Err(Errno::Acces);
+        }
         let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
         let credentials = self.active_credentials();
         if !credentials.owns_inode(info.uid) {
@@ -1024,7 +1408,11 @@ impl Kernel {
             }
         } else {
             let path = self.resolve_at(dirfd, &raw, !nofollow)?;
-            if nofollow && matches!(self.fs.kind_direct(&path), Some(FileKind::Symlink)) {
+            if nofollow
+                && self
+                    .path_node_info(&path)?
+                    .is_some_and(|info| info.kind == FileKind::Symlink)
+            {
                 // Linux filesystems do not support changing symlink modes.
                 return Err(Errno::NotSup);
             }
@@ -1069,6 +1457,9 @@ impl Kernel {
         gid: Option<u32>,
         now: Timestamp,
     ) -> Result<(), Errno> {
+        if is_proc_path(path) {
+            return Err(Errno::Acces);
+        }
         let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
         let credentials = self.active_credentials();
         let privileged = credentials.is_privileged();
@@ -1143,6 +1534,8 @@ impl Kernel {
         enum Plan {
             Stdin,
             File { path: String, offset: u64 },
+            ProcFile { path: String, offset: u64 },
+            CharDevice { path: String },
             PipeRead { id: u64, nonblock: bool },
             EventFd { id: u64 },
             TimerFd { id: u64 },
@@ -1164,6 +1557,18 @@ impl Kernel {
             },
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
             FdEntry::TimerFd { id } => Plan::TimerFd { id: *id },
+            FdEntry::ProcFile(file) => Plan::ProcFile {
+                path: file.path.clone(),
+                offset: file.offset,
+            },
+            FdEntry::CharDevice(device) => {
+                if !device.access.can_read() {
+                    return Err(Errno::BadF);
+                }
+                Plan::CharDevice {
+                    path: device.path.clone(),
+                }
+            }
             FdEntry::Dir(_) => return Err(Errno::IsDir),
             FdEntry::Stdout
             | FdEntry::Stderr
@@ -1193,6 +1598,60 @@ impl Kernel {
                     file.offset = offset + data.len() as u64;
                 }
                 Ok(IoOutcome::Done(data.len() as u64))
+            }
+            Plan::ProcFile { path, offset } => {
+                let want = want.min(MAX_IO_CHUNK);
+                let data = self.proc_read_file(&path)?;
+                let offset_usize = usize::try_from(offset).unwrap_or(usize::MAX);
+                let slice = if offset_usize >= data.len() {
+                    &[][..]
+                } else {
+                    &data[offset_usize..offset_usize + want.min(data.len() - offset_usize)]
+                };
+                mem.write(buf, slice).map_err(|_| Errno::Fault)?;
+                if let Some(FdEntry::ProcFile(file)) = self.active_process_mut().fds.get_mut(&fd) {
+                    file.offset = offset.saturating_add(slice.len() as u64);
+                }
+                Ok(IoOutcome::Done(slice.len() as u64))
+            }
+            Plan::CharDevice { path } => {
+                let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+                if info.kind != FileKind::CharDevice {
+                    return Err(Errno::NoDev);
+                }
+                let device = info.device.ok_or(Errno::NoDev)?;
+                match device.kind() {
+                    Some(CharDeviceKind::Null) => Ok(IoOutcome::Done(0)),
+                    Some(CharDeviceKind::Zero | CharDeviceKind::Full) => {
+                        let want = count.min(MAX_IO_CHUNK as u64) as usize;
+                        if want == 0 {
+                            return Ok(IoOutcome::Done(0));
+                        }
+                        let zeros = vec![0u8; want];
+                        mem.write(buf, &zeros).map_err(|_| Errno::Fault)?;
+                        Ok(IoOutcome::Done(want as u64))
+                    }
+                    Some(CharDeviceKind::Random | CharDeviceKind::Urandom) => {
+                        let want =
+                            count.min(MAX_IO_CHUNK as u64).min(MAX_RANDOM_CHUNK as u64) as usize;
+                        if want == 0 {
+                            return Ok(IoOutcome::Done(0));
+                        }
+                        let mut state = self.rng;
+                        let mut bytes = vec![0u8; want];
+                        let mut offset = 0usize;
+                        while offset < want {
+                            let word = splitmix_next(&mut state).to_le_bytes();
+                            let chunk = (want - offset).min(8);
+                            bytes[offset..offset + chunk].copy_from_slice(&word[..chunk]);
+                            offset += chunk;
+                        }
+                        mem.write(buf, &bytes).map_err(|_| Errno::Fault)?;
+                        self.rng = state;
+                        Ok(IoOutcome::Done(want as u64))
+                    }
+                    Some(CharDeviceKind::Tty) | None => Err(Errno::NoXio),
+                }
             }
             Plan::PipeRead { id, nonblock } => {
                 if count == 0 {
@@ -1287,6 +1746,9 @@ impl Kernel {
             EventFd {
                 id: u64,
             },
+            CharDevice {
+                path: String,
+            },
         }
         let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => return Err(Errno::BadF),
@@ -1307,8 +1769,19 @@ impl Kernel {
                 nonblock: *nonblock,
             },
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
+            FdEntry::CharDevice(device) => {
+                if !device.access.can_write() {
+                    return Err(Errno::BadF);
+                }
+                Plan::CharDevice {
+                    path: device.path.clone(),
+                }
+            }
             FdEntry::TimerFd { .. } => return Err(Errno::Inval),
-            FdEntry::Dir(_) | FdEntry::PipeRead { .. } | FdEntry::Epoll { .. } => {
+            FdEntry::ProcFile(_)
+            | FdEntry::Dir(_)
+            | FdEntry::PipeRead { .. }
+            | FdEntry::Epoll { .. } => {
                 return Err(Errno::BadF);
             }
         };
@@ -1362,6 +1835,29 @@ impl Kernel {
                     self.clear_privileged_bits_after_write(&path, now)?;
                 }
                 Ok(IoOutcome::Done(written as u64))
+            }
+            Plan::CharDevice { path } => {
+                let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+                if info.kind != FileKind::CharDevice {
+                    return Err(Errno::NoDev);
+                }
+                let device = info.device.ok_or(Errno::NoDev)?;
+                match device.kind() {
+                    Some(CharDeviceKind::Null | CharDeviceKind::Zero) => {
+                        let want = count.min(MAX_IO_CHUNK as u64);
+                        Ok(IoOutcome::Done(want))
+                    }
+                    Some(CharDeviceKind::Full) => Err(Errno::NoSpc),
+                    Some(CharDeviceKind::Random | CharDeviceKind::Urandom) => {
+                        let want = count.min(MAX_IO_CHUNK as u64) as usize;
+                        if want == 0 {
+                            return Ok(IoOutcome::Done(0));
+                        }
+                        let _ = mem.read(buf, want).map_err(|_| Errno::Fault)?;
+                        Ok(IoOutcome::Done(want as u64))
+                    }
+                    Some(CharDeviceKind::Tty) | None => Err(Errno::NoXio),
+                }
             }
             Plan::PipeWrite { id, nonblock } => {
                 if count == 0 {
@@ -1440,6 +1936,22 @@ impl Kernel {
                     Err(Errno::BadF)
                 } else {
                     Err(Errno::IsDir)
+                }
+            }
+            Some(FdEntry::CharDevice(device)) => {
+                if (for_write && !device.access.can_write())
+                    || (!for_write && !device.access.can_read())
+                {
+                    Err(Errno::BadF)
+                } else {
+                    Ok(())
+                }
+            }
+            Some(FdEntry::ProcFile(_)) => {
+                if for_write {
+                    Err(Errno::BadF)
+                } else {
+                    Ok(())
                 }
             }
             Some(FdEntry::PipeRead { .. }) if for_write => Err(Errno::BadF),
@@ -1566,10 +2078,9 @@ impl Kernel {
 
     fn sys_lseek(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        if matches!(
-            self.active_process().fds.get(&fd),
-            Some(FdEntry::TimerFd { .. })
-        ) {
+        if let Some(FdEntry::TimerFd { .. } | FdEntry::CharDevice(_)) =
+            self.active_process().fds.get(&fd)
+        {
             return Ok(0);
         }
         let offset = args[1] as i64;
@@ -1590,8 +2101,18 @@ impl Kernel {
             }
             return Ok(pos);
         }
-        let (path, current_offset) = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
-            FdEntry::File(file) => (file.path.clone(), file.offset),
+        enum SeekTarget {
+            File { path: String, offset: u64 },
+            ProcFile { offset: u64 },
+        }
+        let target_state = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
+            FdEntry::File(file) => SeekTarget::File {
+                path: file.path.clone(),
+                offset: file.offset,
+            },
+            FdEntry::ProcFile(file) => SeekTarget::ProcFile {
+                offset: file.offset,
+            },
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -1599,22 +2120,47 @@ impl Kernel {
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
             | FdEntry::TimerFd { .. }
-            | FdEntry::Epoll { .. } => return Err(Errno::SPipe),
+            | FdEntry::Epoll { .. }
+            | FdEntry::CharDevice(_) => return Err(Errno::SPipe),
             FdEntry::Dir(_) => unreachable!(),
         };
-        let base: i128 = match whence {
-            0 => 0,
-            1 => i128::from(current_offset),
-            2 => i128::from(self.fs.file_len(&path).ok_or(Errno::NoEnt)?),
-            _ => return Err(Errno::Inval),
+        let (base, is_proc) = match &target_state {
+            SeekTarget::File { path, offset } => {
+                let base = match whence {
+                    0 => 0,
+                    1 => i128::from(*offset),
+                    2 => i128::from(self.fs.file_len(path).ok_or(Errno::NoEnt)?),
+                    _ => return Err(Errno::Inval),
+                };
+                (base, false)
+            }
+            SeekTarget::ProcFile { offset } => {
+                let base = match whence {
+                    0 => 0,
+                    1 => i128::from(*offset),
+                    2 => return Err(Errno::Inval),
+                    _ => return Err(Errno::Inval),
+                };
+                (base, true)
+            }
         };
+        let _ = is_proc;
         let target = base + i128::from(offset);
         if target < 0 {
             return Err(Errno::Inval);
         }
         let target = u64::try_from(target).map_err(|_| Errno::Overflow)?;
-        if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&fd) {
-            file.offset = target;
+        match target_state {
+            SeekTarget::File { .. } => {
+                if let Some(FdEntry::File(file)) = self.active_process_mut().fds.get_mut(&fd) {
+                    file.offset = target;
+                }
+            }
+            SeekTarget::ProcFile { .. } => {
+                if let Some(FdEntry::ProcFile(file)) = self.active_process_mut().fds.get_mut(&fd) {
+                    file.offset = target;
+                }
+            }
         }
         Ok(target)
     }
@@ -1631,17 +2177,22 @@ impl Kernel {
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
             | FdEntry::TimerFd { .. }
-            | FdEntry::Epoll { .. } => {
+            | FdEntry::Epoll { .. }
+            | FdEntry::CharDevice(_)
+            | FdEntry::ProcFile(_) => {
                 return Err(Errno::NotDir);
             }
         };
         let limit = args[2].min(MAX_IO_CHUNK as u64) as usize;
-        let dir_info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
+        let dir_info = self.path_node_info(&path)?.ok_or(Errno::NoEnt)?;
         let parent_ino = self
-            .fs
-            .node_info(parent_of(&path))
+            .path_node_info(parent_of(&path))?
             .map_or(dir_info.ino, |info| info.ino);
-        let children = self.fs.list_dir_with_ino(&path).ok_or(Errno::NoEnt)?;
+        let children = if is_proc_path(&path) {
+            self.proc_list_dir(&path)?.ok_or(Errno::NoEnt)?
+        } else {
+            self.fs.list_dir_with_ino(&path).ok_or(Errno::NoEnt)?
+        };
         // Virtual entries first, then sorted children.
         let total_entries = 2usize.saturating_add(children.len());
         let mut out: Vec<u8> = Vec::new();
@@ -1671,6 +2222,7 @@ impl Kernel {
                 FileKind::Dir => 4,
                 FileKind::File => 8,
                 FileKind::Symlink => 10,
+                FileKind::CharDevice => 2,
             };
             entry[19..19 + name_bytes.len()].copy_from_slice(name_bytes);
             out.extend_from_slice(&entry);
@@ -1701,6 +2253,7 @@ impl Kernel {
                     (file.path.clone(), file.offset)
                 }
                 FdEntry::Dir(_) => return Err(Errno::IsDir),
+                FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => return Err(Errno::Inval),
                 FdEntry::Stdin
                 | FdEntry::Stdout
                 | FdEntry::Stderr
@@ -1749,7 +2302,9 @@ impl Kernel {
             | FdEntry::PipeWrite { .. }
             | FdEntry::EventFd { .. }
             | FdEntry::TimerFd { .. }
-            | FdEntry::Epoll { .. } => return Err(Errno::BadF),
+            | FdEntry::Epoll { .. }
+            | FdEntry::CharDevice(_)
+            | FdEntry::ProcFile(_) => return Err(Errno::BadF),
         };
         let written = match out {
             Out::Stdout => self.write_stream(&data, true)?,
@@ -1823,9 +2378,21 @@ impl Kernel {
         if raw_link.is_empty() {
             return Err(Errno::NoEnt);
         }
-        let path = self.resolve_at(newdirfd, &raw_link, false)?;
+        let trailing_slash = raw_has_trailing_slash(&raw_link);
+        let resolve_raw = if trailing_slash {
+            raw_link.trim_end_matches('/')
+        } else {
+            raw_link.as_str()
+        };
+        let path = self.resolve_at(newdirfd, resolve_raw, false)?;
+        if is_proc_path(&path) {
+            return Err(Errno::Acces);
+        }
         if self.fs.node_info(&path).is_some() {
             return Err(Errno::Exists);
+        }
+        if trailing_slash {
+            return Err(Errno::NoEnt);
         }
         let parent = self.require_dir_modify(parent_of(&path))?;
         if self.fs.entry_count() >= self.limits.max_files {
@@ -1864,7 +2431,23 @@ impl Kernel {
         if new_raw.is_empty() {
             return Err(Errno::NoEnt);
         }
-        let new_path = self.resolve_at(newdirfd, &new_raw, false)?;
+        let new_trailing = raw_has_trailing_slash(&new_raw);
+        let new_path = if new_trailing {
+            let stripped = new_raw.trim_end_matches('/');
+            let stripped_path = self.resolve_at(newdirfd, stripped, false)?;
+            if is_proc_path(&stripped_path) {
+                return Err(Errno::XDev);
+            }
+            if self.fs.node_info(&stripped_path).is_some() {
+                return Err(Errno::Exists);
+            }
+            return Err(Errno::NoEnt);
+        } else {
+            self.resolve_at(newdirfd, &new_raw, false)?
+        };
+        if is_proc_path(&old_path) || is_proc_path(&new_path) {
+            return Err(Errno::XDev);
+        }
         let info = self.fs.node_info(&old_path).ok_or(Errno::NoEnt)?;
         // Linux's filename_create(new) runs before may_linkat(old): an existing
         // destination is EEXIST even when the source is a directory.
@@ -1903,10 +2486,38 @@ impl Kernel {
         if flags & !1 != 0 {
             return Err(Errno::Inval);
         }
+        let old_trailing = raw_has_trailing_slash(&old_raw);
+        let new_trailing = raw_has_trailing_slash(&new_raw);
         let old = self.resolve_at(olddirfd, &old_raw, false)?;
-        let new = self.resolve_at(newdirfd, &new_raw, false)?;
+        let old_final_symlink = old_trailing
+            && self
+                .resolve_at(olddirfd, old_raw.trim_end_matches('/'), false)
+                .ok()
+                .and_then(|path| self.fs.node_info(&path))
+                .is_some_and(|info| info.kind == FileKind::Symlink);
+        let (new, new_missing_trailing) = if new_trailing {
+            match self.resolve_at(newdirfd, &new_raw, false) {
+                Ok(path) => (path, false),
+                Err(Errno::NoEnt) => {
+                    let stripped = new_raw.trim_end_matches('/');
+                    (self.resolve_at(newdirfd, stripped, false)?, true)
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            (self.resolve_at(newdirfd, &new_raw, false)?, false)
+        };
+        if is_proc_path(&old) || is_proc_path(&new) {
+            return Err(Errno::XDev);
+        }
+        if old_final_symlink {
+            return Err(Errno::NotDir);
+        }
         let noreplace = flags & 1 != 0;
         let old_victim = self.fs.node_info(&old).ok_or(Errno::NoEnt)?;
+        if new_missing_trailing && old_victim.kind != FileKind::Dir {
+            return Err(Errno::NotDir);
+        }
         let old_parent = self.require_dir_modify(parent_of(&old))?;
         if self.sticky_forbids(&old_parent, Some(&old_victim)) {
             return Err(Errno::Perm);
@@ -2037,7 +2648,11 @@ impl Kernel {
             return Err(Errno::Inval);
         }
         let path = self.resolve_at(dirfd, &raw, false)?;
-        let target = self.fs.read_link(&path).map_err(fs_errno)?;
+        let target = if is_proc_path(&path) {
+            self.proc_read_link(&path)?
+        } else {
+            self.fs.read_link(&path).map_err(fs_errno)?
+        };
         let bytes = target.as_bytes();
         let take = bytes.len().min(bufsiz);
         mem.write(args[2], &bytes[..take])
@@ -2060,9 +2675,20 @@ impl Kernel {
             }
             return Err(Errno::NoEnt);
         }
-        let path = self.resolve_at(dirfd, &raw, flags & AT_SYMLINK_NOFOLLOW == 0)?;
-        let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
-        let stat = encode_stat(&info);
+        let follow = flags & AT_SYMLINK_NOFOLLOW == 0;
+        let path = self.resolve_at(dirfd, &raw, follow)?;
+        let stat = if is_proc_path(&path) && follow {
+            let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
+            if let Some(stat) = self.proc_fd_link_stat(&path, now)? {
+                stat
+            } else {
+                let info = self.proc_node_info(&path)?.ok_or(Errno::NoEnt)?;
+                encode_stat(&info)
+            }
+        } else {
+            let info = self.path_node_info(&path)?.ok_or(Errno::NoEnt)?;
+            encode_stat(&info)
+        };
         mem.write(args[2], &stat).map_err(|_| Errno::Fault)?;
         Ok(0)
     }
@@ -2074,78 +2700,109 @@ impl Kernel {
 
     fn fstat_fd(&self, fd: u32, buf: u64, mem: &mut GuestMemory) -> Result<u64, Errno> {
         let entry = self.active_process().fds.get(&fd).ok_or(Errno::BadF)?;
-        let path = match entry {
-            FdEntry::File(file) => file.path.as_str(),
-            FdEntry::Dir(dir) => dir.path.as_str(),
-            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
-                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
-                let stat = encode_stat_raw(
-                    S_IFCHR | 0o666,
-                    0x100u64 + u64::from(fd),
-                    1,
-                    GUEST_UID as u32,
-                    GUEST_GID as u32,
-                    0,
-                    now,
-                    now,
-                    now,
-                );
-                mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
-                return Ok(0);
+        let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
+        let stat = match entry {
+            FdEntry::File(file) => encode_stat(&self.fs.node_info(&file.path).ok_or(Errno::NoEnt)?),
+            FdEntry::Dir(dir) => encode_stat(&self.path_node_info(&dir.path)?.ok_or(Errno::NoEnt)?),
+            FdEntry::ProcFile(proc) => {
+                encode_stat(&self.proc_node_info(&proc.path)?.ok_or(Errno::NoEnt)?)
             }
-            FdEntry::PipeRead { id, .. } | FdEntry::PipeWrite { id, .. } => {
-                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
-                let stat = encode_stat_raw(
-                    0o010000 | 0o600,
-                    path_ino(&format!("/pipe/{id}")),
-                    1,
-                    GUEST_UID as u32,
-                    GUEST_GID as u32,
-                    0,
-                    now,
-                    now,
-                    now,
-                );
-                mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
-                return Ok(0);
+            FdEntry::CharDevice(device) => {
+                encode_stat(&self.fs.node_info(&device.path).ok_or(Errno::NoEnt)?)
             }
-            FdEntry::EventFd { id } | FdEntry::Epoll { id } => {
-                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
-                let stat = encode_stat_raw(
-                    S_IFREG | 0o600,
-                    0x200u64 + *id,
-                    1,
-                    GUEST_UID as u32,
-                    GUEST_GID as u32,
-                    0,
-                    now,
-                    now,
-                    now,
-                );
-                mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
-                return Ok(0);
-            }
-            FdEntry::TimerFd { id } => {
-                let now = Timestamp::from_unix_ns(self.clock_value(CLOCK_REALTIME)?);
-                let stat = encode_stat_raw(
-                    S_IFREG | 0o600,
-                    0x300u64 + *id,
-                    1,
-                    GUEST_UID as u32,
-                    GUEST_GID as u32,
-                    0,
-                    now,
-                    now,
-                    now,
-                );
-                mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
-                return Ok(0);
-            }
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => encode_stat_raw(
+                0o010000 | 0o600,
+                0x100u64 + u64::from(fd),
+                1,
+                GUEST_UID as u32,
+                GUEST_GID as u32,
+                0,
+                now,
+                now,
+                now,
+            ),
+            FdEntry::PipeRead { id, .. } | FdEntry::PipeWrite { id, .. } => encode_stat_raw(
+                0o010000 | 0o600,
+                0x500u64 + *id,
+                1,
+                GUEST_UID as u32,
+                GUEST_GID as u32,
+                0,
+                now,
+                now,
+                now,
+            ),
+            FdEntry::EventFd { id } | FdEntry::Epoll { id } => encode_stat_raw(
+                S_IFREG | 0o600,
+                0x200u64 + *id,
+                1,
+                GUEST_UID as u32,
+                GUEST_GID as u32,
+                0,
+                now,
+                now,
+                now,
+            ),
+            FdEntry::TimerFd { id } => encode_stat_raw(
+                S_IFREG | 0o600,
+                0x300u64 + *id,
+                1,
+                GUEST_UID as u32,
+                GUEST_GID as u32,
+                0,
+                now,
+                now,
+                now,
+            ),
         };
-        let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
-        let stat = encode_stat(&info);
         mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
         Ok(0)
+    }
+
+    fn proc_fd_link_stat(
+        &self,
+        path: &str,
+        now: Timestamp,
+    ) -> Result<Option<[u8; STAT_SIZE]>, Errno> {
+        let Some(node) = self.proc_lookup(path)? else {
+            return Ok(None);
+        };
+        let ProcTarget::FdLink { pid, fd, .. } = node.target else {
+            return Ok(None);
+        };
+        if !self.proc_can_inspect(pid) {
+            return Err(Errno::Acces);
+        }
+        let Some(process) = self.processes.get(&pid) else {
+            return Ok(None);
+        };
+        let Some(entry) = process.fds.get(&fd) else {
+            return Ok(None);
+        };
+        let (type_mode, ino) = match entry {
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
+                (0o010000u32, 0x100u64 + u64::from(fd))
+            }
+            FdEntry::PipeRead { id, .. } | FdEntry::PipeWrite { id, .. } => {
+                (0o010000u32, 0x500u64 + *id)
+            }
+            FdEntry::EventFd { id } | FdEntry::Epoll { id } => (S_IFREG, 0x200u64 + *id),
+            FdEntry::TimerFd { id } => (S_IFREG, 0x300u64 + *id),
+            FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => {
+                return Ok(None);
+            }
+        };
+        Ok(Some(encode_stat_raw(
+            type_mode | 0o600,
+            ino,
+            1,
+            node.uid,
+            node.gid,
+            0,
+            now,
+            now,
+            now,
+        )))
     }
 
     fn sys_utimensat(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
@@ -2207,6 +2864,9 @@ impl Kernel {
         let Some(path) = operand else {
             return Ok(0);
         };
+        if is_proc_path(&path) {
+            return Err(Errno::Acces);
+        }
         let any_explicit = matches!(atime_update, TimeUpdate::Set { explicit: true, .. })
             || matches!(mtime_update, TimeUpdate::Set { explicit: true, .. });
         let info = self.fs.node_info(&path).ok_or(Errno::NoEnt)?;
@@ -2270,10 +2930,25 @@ impl Kernel {
                 let Ok(len) = usize::try_from(new_mapped_end - old_mapped) else {
                     return Ok(old);
                 };
+                let mut new_regions = self.active_process().vm_regions.clone();
+                if !vm_insert_region(
+                    &mut new_regions,
+                    VmRegion {
+                        start: old_mapped,
+                        end: new_mapped_end,
+                        prot: Prot::READ_WRITE,
+                        offset: 0,
+                        name: "[heap]".to_string(),
+                    },
+                ) {
+                    return Ok(old);
+                }
                 if mem.map(old_mapped, len, Prot::READ_WRITE).is_err() {
                     return Ok(old);
                 }
-                self.active_process_mut().heap_mapped_end = new_mapped_end;
+                let process = self.active_process_mut();
+                process.vm_regions = new_regions;
+                process.heap_mapped_end = new_mapped_end;
             }
             self.active_process_mut().heap_end = requested;
             return Ok(requested);
@@ -2284,9 +2959,15 @@ impl Kernel {
         let old_mapped = self.active_process().heap_mapped_end;
         if new_mapped_end < old_mapped {
             if let Ok(len) = usize::try_from(old_mapped - new_mapped_end) {
+                let mut new_regions = self.active_process().vm_regions.clone();
+                if !vm_remove_range(&mut new_regions, new_mapped_end, old_mapped) {
+                    return Ok(old);
+                }
                 let _ = mem.unmap(new_mapped_end, len);
+                let process = self.active_process_mut();
+                process.vm_regions = new_regions;
+                process.heap_mapped_end = new_mapped_end;
             }
-            self.active_process_mut().heap_mapped_end = new_mapped_end;
         }
         self.active_process_mut().heap_end = requested;
         Ok(requested)
@@ -2315,9 +2996,14 @@ impl Kernel {
         if prot.contains(Prot::WRITE) && prot.contains(Prot::EXEC) {
             return Err(Errno::Acces);
         }
+        enum Mapping {
+            Anonymous,
+            ZeroDevice,
+            File { path: String, offset: u64 },
+        }
         let anonymous = flags & MAP_ANONYMOUS != 0;
-        let file_data = if anonymous {
-            None
+        let mapping = if anonymous {
+            Mapping::Anonymous
         } else {
             if fd_arg > u64::from(u32::MAX) {
                 return Err(Errno::BadF);
@@ -2326,8 +3012,31 @@ impl Kernel {
             if !offset.is_multiple_of(PAGE_SIZE_U64) {
                 return Err(Errno::Inval);
             }
-            let (path, can_read) = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
-                FdEntry::File(file) => (file.path.clone(), file.access.can_read()),
+            match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
+                FdEntry::File(file) => {
+                    if !file.access.can_read() {
+                        return Err(Errno::Acces);
+                    }
+                    Mapping::File {
+                        path: file.path.clone(),
+                        offset,
+                    }
+                }
+                FdEntry::CharDevice(device) => {
+                    if !device.access.can_read() {
+                        return Err(Errno::Acces);
+                    }
+                    let info = self.fs.node_info(&device.path).ok_or(Errno::NoEnt)?;
+                    if info.kind != FileKind::CharDevice {
+                        return Err(Errno::NoDev);
+                    }
+                    let id = info.device.ok_or(Errno::NoDev)?;
+                    if id.kind() != Some(CharDeviceKind::Zero) {
+                        return Err(Errno::NoDev);
+                    }
+                    Mapping::ZeroDevice
+                }
+                FdEntry::ProcFile(_) => return Err(Errno::NoDev),
                 FdEntry::Dir(_)
                 | FdEntry::Stdin
                 | FdEntry::Stdout
@@ -2339,11 +3048,7 @@ impl Kernel {
                 | FdEntry::Epoll { .. } => {
                     return Err(Errno::BadF);
                 }
-            };
-            if !can_read {
-                return Err(Errno::Acces);
             }
-            Some((path, offset))
         };
         let pages_u64 = length.checked_add(PAGE_SIZE_U64 - 1).ok_or(Errno::NoMem)? / PAGE_SIZE_U64;
         if pages_u64 > self.limits.max_guest_pages as u64 {
@@ -2355,12 +3060,10 @@ impl Kernel {
         }
         let bytes_u64 = pages_u64.checked_mul(PAGE_SIZE_U64).ok_or(Errno::NoMem)?;
         let bytes = usize::try_from(bytes_u64).map_err(|_| Errno::NoMem)?;
-        let map_prot = if file_data.is_some() {
-            Prot::READ_WRITE
-        } else {
-            prot
-        };
-        let addr = if flags & MAP_FIXED != 0 {
+        let file_backed = matches!(mapping, Mapping::File { .. });
+        let map_prot = if file_backed { Prot::READ_WRITE } else { prot };
+        let fixed = flags & MAP_FIXED != 0;
+        let addr = if fixed {
             if hint == 0 || !hint.is_multiple_of(PAGE_SIZE_U64) {
                 return Err(Errno::Inval);
             }
@@ -2368,26 +3071,47 @@ impl Kernel {
             if end > (1u64 << 48) {
                 return Err(Errno::NoMem);
             }
-            mem.unmap(hint, bytes).map_err(|_| Errno::Inval)?;
-            if let Err(err) = mem.map(hint, bytes, map_prot) {
-                return Err(mem_map_errno(err));
-            }
             hint
         } else {
-            let addr = mem
-                .find_free(MMAP_BASE, bytes, MMAP_TOP)
-                .map_err(|_| Errno::NoMem)?;
+            mem.find_free(MMAP_BASE, bytes, MMAP_TOP)
+                .map_err(|_| Errno::NoMem)?
+        };
+        let Some(region_end) = addr.checked_add(bytes_u64) else {
+            return Err(Errno::NoMem);
+        };
+        let (name, region_offset) = match &mapping {
+            Mapping::File { path, offset } => (sanitize_vm_name(path), *offset),
+            Mapping::Anonymous | Mapping::ZeroDevice => (String::new(), 0),
+        };
+        let mut new_regions = self.active_process().vm_regions.clone();
+        if !vm_insert_region(
+            &mut new_regions,
+            VmRegion {
+                start: addr,
+                end: region_end,
+                prot,
+                offset: region_offset,
+                name,
+            },
+        ) {
+            return Err(Errno::NoMem);
+        }
+        if fixed {
+            mem.unmap(addr, bytes).map_err(|_| Errno::Inval)?;
             if let Err(err) = mem.map(addr, bytes, map_prot) {
                 return Err(mem_map_errno(err));
             }
-            addr
-        };
-        if let Some((path, offset)) = file_data {
-            let data = self
-                .fs
-                .read_at(&path, offset, bytes)
-                .ok_or(Errno::NoEnt)?
-                .to_vec();
+        } else if let Err(err) = mem.map(addr, bytes, map_prot) {
+            return Err(mem_map_errno(err));
+        }
+        if let Mapping::File { path, offset } = &mapping {
+            let data = match self.fs.read_at(path, *offset, bytes) {
+                Some(data) => data.to_vec(),
+                None => {
+                    let _ = mem.unmap(addr, bytes);
+                    return Err(Errno::NoEnt);
+                }
+            };
             if let Err(err) = mem.write(addr, &data) {
                 let _ = mem.unmap(addr, bytes);
                 return Err(mem_map_errno(err));
@@ -2397,6 +3121,7 @@ impl Kernel {
                 return Err(mem_map_errno(err));
             }
         }
+        self.active_process_mut().vm_regions = new_regions;
         Ok(addr)
     }
 
@@ -2407,7 +3132,16 @@ impl Kernel {
             return Err(Errno::Inval);
         }
         let len = usize::try_from(length).map_err(|_| Errno::Inval)?;
+        let end = addr
+            .checked_add(length)
+            .and_then(align_up_page)
+            .ok_or(Errno::Inval)?;
+        let mut new_regions = self.active_process().vm_regions.clone();
+        if !vm_remove_range(&mut new_regions, addr, end) {
+            return Err(Errno::NoMem);
+        }
         mem.unmap(addr, len).map_err(|_| Errno::Inval)?;
+        self.active_process_mut().vm_regions = new_regions;
         Ok(0)
     }
 
@@ -2425,10 +3159,19 @@ impl Kernel {
             return Err(Errno::Inval);
         }
         let len = usize::try_from(length).map_err(|_| Errno::Inval)?;
+        let end = addr
+            .checked_add(length)
+            .and_then(align_up_page)
+            .ok_or(Errno::Inval)?;
+        let mut new_regions = self.active_process().vm_regions.clone();
+        if !vm_protect_range(&mut new_regions, addr, end, prot) {
+            return Err(Errno::NoMem);
+        }
         mem.protect(addr, len, prot).map_err(|err| match err {
             MemError::Unmapped(_) => Errno::NoMem,
             _ => Errno::Inval,
         })?;
+        self.active_process_mut().vm_regions = new_regions;
         Ok(0)
     }
 
@@ -2605,14 +3348,16 @@ fn encode_stat(info: &NodeInfo) -> [u8; STAT_SIZE] {
         FileKind::Dir => S_IFDIR,
         FileKind::File => S_IFREG,
         FileKind::Symlink => S_IFLNK,
+        FileKind::CharDevice => S_IFCHR,
     };
-    encode_stat_raw(
+    encode_stat_raw_with_rdev(
         mode_type | (info.mode & MODE_MASK),
         info.ino,
         info.nlink,
         info.uid,
         info.gid,
         info.size,
+        u64::from(info.device.map_or(0, |device| device.encode_rdev())),
         info.atime,
         info.mtime,
         info.ctime,
@@ -2631,6 +3376,22 @@ fn encode_stat_raw(
     mtime: Timestamp,
     ctime: Timestamp,
 ) -> [u8; STAT_SIZE] {
+    encode_stat_raw_with_rdev(mode, ino, nlink, uid, gid, size, 0, atime, mtime, ctime)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_stat_raw_with_rdev(
+    mode: u32,
+    ino: u64,
+    nlink: u32,
+    uid: u32,
+    gid: u32,
+    size: u64,
+    rdev: u64,
+    atime: Timestamp,
+    mtime: Timestamp,
+    ctime: Timestamp,
+) -> [u8; STAT_SIZE] {
     let mut out = [0u8; STAT_SIZE];
     out[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
     out[8..16].copy_from_slice(&ino.to_le_bytes());
@@ -2638,7 +3399,8 @@ fn encode_stat_raw(
     out[20..24].copy_from_slice(&nlink.to_le_bytes());
     out[24..28].copy_from_slice(&uid.to_le_bytes());
     out[28..32].copy_from_slice(&gid.to_le_bytes());
-    // st_rdev (32..40) and pad (40..48) stay zero.
+    out[32..40].copy_from_slice(&rdev.to_le_bytes());
+    // pad (40..48) stays zero.
     out[48..56].copy_from_slice(&(size as i64).to_le_bytes());
     out[56..60].copy_from_slice(&4096i32.to_le_bytes()); // st_blksize
     let blocks = size.div_ceil(512) as i64;
@@ -2650,13 +3412,21 @@ fn encode_stat_raw(
     out
 }
 
-fn path_ino(path: &str) -> u64 {
-    let mut hash = 0xcbf2_9ce4_8422_2325u64;
-    for byte in path.as_bytes() {
-        hash ^= u64::from(*byte);
-        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash | 1
+fn raw_has_trailing_slash(raw: &str) -> bool {
+    raw.ends_with('/') && raw.bytes().any(|b| b != b'/')
+}
+
+fn sanitize_vm_name(path: &str) -> String {
+    path.chars()
+        .map(|ch| {
+            if ch == '\0' || ch == '\n' || ch == '\r' || ch.is_control() {
+                '?'
+            } else {
+                ch
+            }
+        })
+        .take(PATH_MAX)
+        .collect()
 }
 
 fn parent_of(path: &str) -> &str {
@@ -2736,6 +3506,7 @@ pub(crate) fn fs_errno(err: FsError) -> Errno {
         FsError::NameTooLong => Errno::NameTooLong,
         FsError::Perm => Errno::Perm,
         FsError::Access => Errno::Acces,
+        FsError::NotFile => Errno::Inval,
     }
 }
 

@@ -52,6 +52,18 @@ impl Prot {
         self.0 as u64
     }
 
+    /// Raw permission bits (`0..=7`).
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// True when only defined `PROT_*` bits are set (for snapshot validation).
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.0 & !0b111 == 0
+    }
+
     /// True if every permission in `other` is present in `self`.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
@@ -141,7 +153,7 @@ impl GuestMemory {
             if addr == 0 || !addr.is_multiple_of(PAGE_SIZE_U64) {
                 return Err(MemError::CorruptPage(addr));
             }
-            if page.data.len() != PAGE_SIZE_U64 as usize {
+            if !page.prot.is_valid() || page.data.len() != PAGE_SIZE_U64 as usize {
                 return Err(MemError::CorruptPage(addr));
             }
         }
@@ -152,6 +164,25 @@ impl GuestMemory {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.pages.is_empty()
+    }
+
+    /// Coalesced page intervals with one protection value each, in ascending
+    /// address order. Adjacent pages with different protections are split so
+    /// callers can render `/proc/<pid>/maps` or validate VMA metadata.
+    #[must_use]
+    pub fn regions(&self) -> Vec<(u64, u64, Prot)> {
+        let mut out: Vec<(u64, u64, Prot)> = Vec::new();
+        for (&addr, page) in &self.pages {
+            let end = addr.saturating_add(PAGE_SIZE_U64);
+            if let Some(last) = out.last_mut() {
+                if last.1 == addr && last.2 == page.prot {
+                    last.1 = end;
+                    continue;
+                }
+            }
+            out.push((addr, end, page.prot));
+        }
+        out
     }
 
     /// Map `len` bytes (rounded up to whole pages) at `addr` with `prot`.

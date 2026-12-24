@@ -22,6 +22,8 @@ interface TarTestEntry {
   gid?: number;
   mtime?: number;
   linkname?: string;
+  devMajor?: number;
+  devMinor?: number;
 }
 
 function makeTar(entries: TarTestEntry[]): Uint8Array {
@@ -44,6 +46,8 @@ function makeTar(entries: TarTestEntry[]): Uint8Array {
     header.fill(32, 148, 156);
     header[156] = (entry.type ?? "0").charCodeAt(0);
     if (entry.linkname !== undefined) put(header, 157, entry.linkname);
+    if (entry.devMajor !== undefined) put(header, 329, `${entry.devMajor.toString(8).padStart(7, "0")}\0`);
+    if (entry.devMinor !== undefined) put(header, 337, `${entry.devMinor.toString(8).padStart(7, "0")}\0`);
     put(header, 257, "ustar\0");
     put(header, 263, "00");
     let sum = 0;
@@ -551,7 +555,7 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(source).not.toMatch(/from\s+["'](?:fs|path|os|url|buffer|crypto|child_process)["']/);
   });
 
-  test("metadata and hardlink guest syscalls persist through v2 image export", async () => {
+  test("metadata and hardlink guest syscalls persist through v3 image export", async () => {
     const meta = await guest("meta");
     const sandbox = await Sandbox.builder().program(meta).uid(0).gid(0).create();
     let exported: Uint8Array;
@@ -565,7 +569,7 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
       expect(out).toContain("symlink-link-ok=1 lstat-mode=120777");
       expect(out).toContain("mkdir mode=040755 nlink=2 uid=0 gid=0 size=0");
       exported = sandbox.filesystemImage();
-      expect(exported[8]).toBe(2);
+      expect(exported[8]).toBe(3);
     } finally {
       sandbox.close();
     }
@@ -724,6 +728,86 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
       expect(() => badImage.addDir("/d", 0o10000)).toThrow("directory mode");
     } finally {
       badImage.close();
+    }
+  });
+
+  test("character devices cross builder, FilesystemImage, and OCI ABI v5 boundaries", async () => {
+    const procdev = await guest("procdev");
+    expect(() => Sandbox.builder().charDevice("/x", 4096, 0)).toThrow("major");
+    expect(() => Sandbox.builder().charDevice("/x", 1, 0x100000)).toThrow("minor");
+    expect(() => Sandbox.builder().charDevice("/x", 1, 3, 0o10000)).toThrow("mode");
+
+    const sandbox = await Sandbox.builder()
+      .program(procdev)
+      .programName("/bin/procdev")
+      .charDevice("/extra/null", 1, 3, 0o600)
+      .arg("check-extra", "/extra/null")
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(result.stdout)).toBe("extra_device=1\n");
+    } finally {
+      sandbox.close();
+    }
+
+    const image = await FilesystemImage.create();
+    try {
+      image.addCharDevice("/extra/null", 1, 3, 0o600);
+      image.addCharDevice("/tmp/unknown", 66, 77);
+      expect(() => image.addCharDevice("/bad", 4096, 0)).toThrow("major");
+      expect(() => image.addCharDevice("/bad", 1, 0x100000)).toThrow("minor");
+      expect(() => image.addCharDevice("/bad", 1, 3, 0o10000)).toThrow("mode");
+      const encoded = image.toBytes();
+      const loaded = await FilesystemImage.fromBytes(encoded);
+      try {
+        expect(loaded.toBytes()).toEqual(encoded);
+        const sb = await Sandbox.builder()
+          .program(procdev)
+          .programName("/bin/procdev")
+          .filesystemImage(encoded)
+          .arg("check-extra", "/extra/null")
+          .create();
+        try {
+          const result = await sb.run();
+          expect(result.status).toBe("exited");
+          expect(decoder.decode(result.stdout)).toBe("extra_device=1\n");
+        } finally {
+          sb.close();
+        }
+      } finally {
+        loaded.close();
+      }
+    } finally {
+      image.close();
+    }
+
+    const oci = await FilesystemImage.create();
+    try {
+      const tarMedia = "application/vnd.oci.image.layer.v1.tar";
+      const tar = makeTar([
+        { path: "extra/", type: "5", mode: 0o755 },
+        { path: "extra/oci", type: "3", mode: 0o666, devMajor: 1, devMinor: 3 },
+      ]);
+      oci.applyOciLayer(tarMedia, tar, sha256Digest(tar));
+      const sb = await Sandbox.builder()
+        .program(procdev)
+        .programName("/bin/procdev")
+        .filesystemImage(oci.toBytes())
+        .arg("check-extra", "/extra/oci")
+        .create();
+      try {
+        const result = await sb.run();
+        expect(result.status).toBe("exited");
+        expect(decoder.decode(result.stdout)).toBe("extra_device=1\n");
+      } finally {
+        sb.close();
+      }
+      const bad = makeTar([{ path: "bad", type: "3", devMajor: 0x1000, devMinor: 0 }]);
+      expect(() => oci.applyOciLayer(tarMedia, bad, sha256Digest(bad))).toThrow();
+    } finally {
+      oci.close();
     }
   });
 

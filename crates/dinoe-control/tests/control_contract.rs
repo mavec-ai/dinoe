@@ -1031,7 +1031,7 @@ fn store_persists_metadata_hardlinks_and_loads_v1_images() {
 
     let image_path = temp.path.join("store/sandboxes/meta/fs.dinoefs");
     let raw = fs::read(&image_path).unwrap();
-    assert_eq!(raw[8..10], 2u16.to_le_bytes());
+    assert_eq!(raw[8..10], 3u16.to_le_bytes());
     let image = FilesystemImage::decode(&raw).unwrap();
     assert_eq!(image.metadata("/tmp/a").unwrap().mode, 0o644);
     assert_eq!(image.metadata("/tmp/d").unwrap().mode, 0o755);
@@ -1050,7 +1050,7 @@ fn store_persists_metadata_hardlinks_and_loads_v1_images() {
     let copy_verified = store.exec("copy", "/bin/meta", &verify_opts).unwrap();
     assert_eq!(copy_verified.stdout, b"verify-ok=1\n");
 
-    // A legacy v1 store image remains readable; exec re-encodes it as v2.
+    // A legacy v1 store image remains readable; exec re-encodes it as v3.
     store.create("legacy", simple_image(), 7).unwrap();
     let legacy_path = temp.path.join("store/sandboxes/legacy/fs.dinoefs");
     fs::write(&legacy_path, v1_echo_blob(&fixture("echo"))).unwrap();
@@ -1067,11 +1067,97 @@ fn store_persists_metadata_hardlinks_and_loads_v1_images() {
     assert_eq!(legacy.status, RunStatus::Exited(0));
     assert_eq!(legacy.stdout, b"echo:legacy\n");
     let upgraded = fs::read(&legacy_path).unwrap();
-    assert_eq!(upgraded[8..10], 2u16.to_le_bytes());
+    assert_eq!(upgraded[8..10], 3u16.to_le_bytes());
     assert_eq!(
         FilesystemImage::decode(&upgraded)
             .unwrap()
             .metadata("/bin/echo"),
         Some(dinoe_core::NodeMeta::file_default())
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn rootfs_with_standard_dev_symlinks_builds_valid_image() {
+    let temp = TempDir::new("rootfs-dev-links");
+    let root = temp.path.join("root");
+    fs::create_dir_all(root.join("bin")).unwrap();
+    fs::create_dir_all(root.join("dev")).unwrap();
+    fs::write(root.join("bin/echo"), fixture("echo")).unwrap();
+    fs::write(root.join("dev/null"), b"host-null\n").unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd", root.join("dev/fd")).unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd/0", root.join("dev/stdin")).unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd/1", root.join("dev/stdout")).unwrap();
+    std::os::unix::fs::symlink("/proc/self/fd/2", root.join("dev/stderr")).unwrap();
+
+    let limits = Limits::default();
+    let tree = collect_rootfs(&root, &limits).unwrap();
+    assert_eq!(tree.symlinks.len(), 4);
+    let image = build_image(Some(&tree), &[], &[], &[], &limits).unwrap();
+    // Host rootfs symlinks are preserved and the preloaded /dev/null wins over
+    // the built-in character device; missing defaults are still seeded.
+    assert_eq!(image.read_file("/dev/null"), Some(b"host-null\n".to_vec()));
+    assert_eq!(image.device_id("/dev/null"), None);
+    assert_eq!(
+        image.device_id("/dev/zero"),
+        Some(dinoe_core::DeviceId::new(1, 5).unwrap())
+    );
+    assert_eq!(image.symlink_metadata("/dev/fd").unwrap().mode, 0o777);
+    assert_eq!(image.symlink_metadata("/dev/stdin").unwrap().mode, 0o777);
+
+    // Same tree goes through the store creation path used by the CLI/SDK.
+    let store = SandboxStore::new(temp.path.join("store"));
+    let image = build_image(Some(&tree), &[], &[], &[], &limits).unwrap();
+    let info = store.create("with-dev-links", image, 1).unwrap();
+    assert_eq!(info.name, "with-dev-links");
+}
+
+#[test]
+fn hostfs_device_extras_and_default_devices_build_valid_images() {
+    let limits = Limits::default();
+    let image = dinoe_control::build_image_with_modes_and_devices(
+        None,
+        &[("/tmp/file".to_string(), b"x".to_vec(), 0o640)],
+        &[("/tmp/dir".to_string(), Some(0o700))],
+        &[("/tmp/dev".to_string(), 1, 3, 0o600)],
+        &[("/tmp/link".to_string(), "/tmp/file".to_string())],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(
+        image.device_id("/tmp/dev"),
+        Some(dinoe_core::DeviceId::new(1, 3).unwrap())
+    );
+    assert_eq!(image.symlink_metadata("/tmp/dev").unwrap().mode, 0o600);
+    assert_eq!(
+        image.device_id("/dev/zero"),
+        Some(dinoe_core::DeviceId::new(1, 5).unwrap())
+    );
+    image.validate(&limits).unwrap();
+
+    let mut image2 = dinoe_core::FilesystemImage::new();
+    dinoe_control::apply_image_extras_with_devices(
+        &mut image2,
+        &[],
+        &[],
+        &[("/extra/full".to_string(), 1, 7, 0o666)],
+        &[],
+        &limits,
+    )
+    .unwrap();
+    assert_eq!(
+        image2.device_id("/extra/full"),
+        Some(dinoe_core::DeviceId::new(1, 7).unwrap())
+    );
+    assert!(
+        dinoe_control::apply_image_extras_with_devices(
+            &mut image2,
+            &[],
+            &[],
+            &[("/extra/bad".to_string(), 0x1000, 0, 0o666)],
+            &[],
+            &limits,
+        )
+        .is_err()
     );
 }

@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::io::{Cursor, Read};
 
-use dinoe_core::{FileKind, FilesystemImage, Limits, NodeMeta, Timestamp};
+use dinoe_core::{DeviceId, FileKind, FilesystemImage, Limits, NodeMeta, Timestamp};
 use dinoe_kernel::PATH_MAX;
 use tar::{EntryType, Header};
 
@@ -29,6 +29,7 @@ enum EntryBody {
     File(Vec<u8>),
     Symlink(String),
     HardLink(String),
+    CharDevice(DeviceId),
 }
 
 /// One validated layer addition in tar order.
@@ -385,7 +386,11 @@ fn parse_layer_tar(tar: &[u8], limits: &Limits) -> Result<ParsedLayer, OciError>
         };
         if !matches!(
             entry_type,
-            EntryType::Regular | EntryType::Directory | EntryType::Symlink | EntryType::Link
+            EntryType::Regular
+                | EntryType::Directory
+                | EntryType::Symlink
+                | EntryType::Link
+                | EntryType::Char
         ) {
             return Err(OciError::Layer(format!(
                 "unsupported tar entry type {:?} (0x{:02x}) for {}",
@@ -618,6 +623,55 @@ fn parse_layer_tar(tar: &[u8], limits: &Limits) -> Result<ParsedLayer, OciError>
                     body: EntryBody::HardLink(target.path),
                 });
             }
+            EntryType::Char => {
+                if np.name.is_none() {
+                    return Err(OciError::Layer(
+                        "character device cannot be the layer root".to_string(),
+                    ));
+                }
+                if entry.size() != 0 {
+                    return Err(OciError::Layer(format!(
+                        "character device {} has non-zero size {}",
+                        np.path,
+                        entry.size()
+                    )));
+                }
+                let major = entry
+                    .header()
+                    .device_major()
+                    .map_err(|err| {
+                        OciError::Layer(format!("{}: invalid device major: {err}", np.path))
+                    })?
+                    .ok_or_else(|| {
+                        OciError::Layer(format!(
+                            "{}: tar header does not encode a device major number",
+                            np.path
+                        ))
+                    })?;
+                let minor = entry
+                    .header()
+                    .device_minor()
+                    .map_err(|err| {
+                        OciError::Layer(format!("{}: invalid device minor: {err}", np.path))
+                    })?
+                    .ok_or_else(|| {
+                        OciError::Layer(format!(
+                            "{}: tar header does not encode a device minor number",
+                            np.path
+                        ))
+                    })?;
+                let device = DeviceId::new(major, minor).ok_or_else(|| {
+                    OciError::Layer(format!(
+                        "{}: invalid character device {major}:{minor} (major <= 4095, minor <= 1048575)",
+                        np.path
+                    ))
+                })?;
+                parsed.entries.push(LayerEntry {
+                    path: np.path,
+                    meta,
+                    body: EntryBody::CharDevice(device),
+                });
+            }
             _ => {
                 return Err(OciError::Layer(format!(
                     "unsupported tar entry type for {}",
@@ -672,7 +726,7 @@ fn whiteout_parents_are_directories(
                     "{what} {target}: parent {prefix} is a symlink (not a directory, not followed)"
                 )));
             }
-            Some(FileKind::File) => return Ok(false),
+            Some(FileKind::File) | Some(FileKind::CharDevice) => return Ok(false),
             None => return Ok(false),
         }
     }
@@ -702,7 +756,7 @@ fn apply_parsed_layer(
                     continue;
                 }
                 match image.entry_kind(path) {
-                    None | Some(FileKind::File) => {}
+                    None | Some(FileKind::File) | Some(FileKind::CharDevice) => {}
                     Some(FileKind::Symlink) => {
                         return Err(OciError::Layer(format!(
                             "opaque whiteout {path}: path is a symlink (not a directory)"
@@ -755,6 +809,16 @@ fn apply_parsed_layer(
             EntryBody::HardLink(target) => {
                 image
                     .add_hard_link_with_meta(target, &entry.path, entry.meta)
+                    .map_err(|err| map_fs_error(&entry.path, err))?;
+            }
+            EntryBody::CharDevice(device) => {
+                if existing.is_some() {
+                    image
+                        .remove_path(&entry.path)
+                        .map_err(|err| map_fs_error(&entry.path, err))?;
+                }
+                image
+                    .add_char_device_with_meta(&entry.path, device.major, device.minor, entry.meta)
                     .map_err(|err| map_fs_error(&entry.path, err))?;
             }
         }

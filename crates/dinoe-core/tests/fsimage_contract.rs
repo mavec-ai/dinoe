@@ -258,7 +258,7 @@ fn decode_rejects_malformed_images() {
     bad_magic[0] = b'X';
     assert_invalid(&bad_magic, "magic");
     let mut bad_version = valid.clone();
-    bad_version[8] = 3;
+    bad_version[8] = 4;
     assert_invalid(&bad_version, "version");
     let mut bad_checksum = valid.clone();
     let last = bad_checksum.len() - 1;
@@ -451,12 +451,13 @@ fn v2_metadata_hardlinks_roundtrip_and_v1_compat() {
     assert_eq!(image.read_file("/etc/b"), Some(b"shared".to_vec()));
     assert_eq!(image.read_file("/etc/l2"), Some(b"shared".to_vec()));
     assert_eq!(image.total_bytes(), 6);
-    // /tmp, /etc, 8 file links (a,b,a2..a7), 2 symlink links (l,l2)
-    assert_eq!(image.entry_count(), 12);
+    // /tmp + /dev defaults (11), /etc, 8 file links (a,b,a2..a7),
+    // 2 symlink links (l,l2) = 23 entries.
+    assert_eq!(image.entry_count(), 23);
     image.validate(&Limits::default()).unwrap();
 
     let encoded = image.encode().unwrap();
-    assert_eq!(encoded[8..10], 2u16.to_le_bytes());
+    assert_eq!(encoded[8..10], 3u16.to_le_bytes());
     let decoded = FilesystemImage::decode(&encoded).unwrap();
     assert_eq!(decoded, image);
     assert_eq!(decoded.encode().unwrap(), encoded);
@@ -509,7 +510,7 @@ fn v2_metadata_hardlinks_roundtrip_and_v1_compat() {
         Err(Error::Filesystem(_))
     ));
 
-    // Legacy v1 images decode with default metadata and re-encode as v2.
+    // Legacy v1 images decode with default metadata and re-encode as v3.
     let v1 = wire_blob(&wire_payload(
         &[b"/etc", b"/tmp"],
         &[(&b"/etc/motd"[..], &b"hi"[..])],
@@ -528,7 +529,7 @@ fn v2_metadata_hardlinks_roundtrip_and_v1_compat() {
     );
     assert_eq!(from_v1.metadata("/"), Some(NodeMeta::dir_default()));
     let reencoded = from_v1.encode().unwrap();
-    assert_eq!(reencoded[8..10], 2u16.to_le_bytes());
+    assert_eq!(reencoded[8..10], 3u16.to_le_bytes());
     assert_eq!(FilesystemImage::decode(&reencoded).unwrap(), from_v1);
 
     // Replacing one hard-link name detaches a fresh inode while the sibling
@@ -575,7 +576,7 @@ fn decode_rejects_malformed_v2_images() {
     };
 
     let mut bad_version = valid.clone();
-    bad_version[8] = 3;
+    bad_version[8] = 4;
     assert_invalid(&bad_version, "version");
     let mut bad_checksum = valid.clone();
     let last = bad_checksum.len() - 1;
@@ -774,7 +775,7 @@ fn decode_rejects_malformed_v2_images() {
 const META: &[u8] = include_bytes!("../../../guest/fixtures/meta.elf");
 
 #[test]
-fn guest_metadata_hardlinks_and_snapshot_v8_survive_export_restore() {
+fn guest_metadata_hardlinks_and_snapshot_v9_survive_export_restore() {
     let mut first = Sandbox::builder()
         .program(META)
         .credentials(dinoe_core::Credentials::new(0, 0, Vec::new()))
@@ -802,10 +803,10 @@ mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
     assert_eq!(exported.symlink_metadata("/tmp/s2").unwrap().mode, 0o777);
     assert_eq!(exported.read_file("/tmp/t"), Some(Vec::new()));
     let encoded = exported.encode().unwrap();
-    assert_eq!(encoded[8..10], 2u16.to_le_bytes());
+    assert_eq!(encoded[8..10], 3u16.to_le_bytes());
     let decoded = FilesystemImage::decode(&encoded).unwrap();
 
-    // The exported/decoded v2 image retains metadata and hardlink groups: the
+    // The exported/decoded v3 image retains metadata and hardlink groups: the
     // verify mode checks persisted inodes/nlink/modes through raw syscalls.
     let mut second = Sandbox::builder()
         .program(META)
@@ -819,7 +820,7 @@ mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
 
     let snapshot = second.snapshot().unwrap();
     assert_eq!(&snapshot[..8], b"DINOESNP");
-    assert_eq!(snapshot[8..10], 8u16.to_le_bytes());
+    assert_eq!(snapshot[8..10], 9u16.to_le_bytes());
     let restored = Sandbox::restore(&snapshot).unwrap();
     assert_eq!(restored.snapshot().unwrap(), snapshot);
     assert_eq!(
@@ -830,4 +831,196 @@ mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
     old[8] = 7;
     old[9] = 0;
     assert!(matches!(Sandbox::restore(&old), Err(Error::Snapshot(_))));
+}
+
+fn v3_blob(payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(b"DINOEFS\0");
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&fnv1a64(payload).to_le_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+fn v3_with_char_groups(
+    dirs: &[(Vec<u8>, NodeMeta)],
+    char_groups: &[(NodeMeta, u32, u32, Vec<Vec<u8>>)],
+) -> Vec<u8> {
+    let mut out = meta_bytes(&NodeMeta::dir_default());
+    push_u32(&mut out, dirs.len());
+    for (path, meta) in dirs {
+        push_path(&mut out, path);
+        out.extend_from_slice(&meta_bytes(meta));
+    }
+    push_u32(&mut out, 0); // files
+    push_u32(&mut out, 0); // symlinks
+    push_u32(&mut out, char_groups.len());
+    for (meta, major, minor, paths) in char_groups {
+        out.extend_from_slice(&meta_bytes(meta));
+        out.extend_from_slice(&major.to_le_bytes());
+        out.extend_from_slice(&minor.to_le_bytes());
+        push_u32(&mut out, paths.len());
+        for path in paths {
+            push_path(&mut out, path);
+        }
+    }
+    v3_blob(&out)
+}
+
+#[test]
+fn v3_character_devices_defaults_roundtrip_and_malformed_groups() {
+    use dinoe_core::DeviceId;
+
+    let mut image = FilesystemImage::new();
+    assert_eq!(
+        image.device_id("/dev/null"),
+        Some(DeviceId::new(1, 3).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/zero"),
+        Some(DeviceId::new(1, 5).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/full"),
+        Some(DeviceId::new(1, 7).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/random"),
+        Some(DeviceId::new(1, 8).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/urandom"),
+        Some(DeviceId::new(1, 9).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/tty"),
+        Some(DeviceId::new(5, 0).unwrap())
+    );
+    assert_eq!(image.symlink_metadata("/dev/null").unwrap().mode, 0o666);
+    assert_eq!(image.symlink_metadata("/dev/null").unwrap().uid, 0);
+    assert_eq!(image.symlink_metadata("/dev/null").unwrap().gid, 0);
+    assert_eq!(
+        image.entry_kind("/dev/null"),
+        Some(dinoe_core::FileKind::CharDevice)
+    );
+
+    let dev_meta = NodeMeta::new(0o620, 12, 34, Timestamp { sec: 50, nsec: 6 }).with_times(
+        Timestamp { sec: 51, nsec: 7 },
+        Timestamp { sec: 52, nsec: 8 },
+        Timestamp { sec: 53, nsec: 9 },
+    );
+    image
+        .add_char_device_with_meta("/dev/custom", 0xabc, 0x12345, dev_meta)
+        .unwrap();
+    image.add_hard_link("/dev/custom", "/dev/custom2").unwrap();
+    assert_eq!(
+        image.device_id("/dev/custom"),
+        Some(DeviceId::new(0xabc, 0x12345).unwrap())
+    );
+    assert_eq!(
+        image.device_id("/dev/custom2"),
+        Some(DeviceId::new(0xabc, 0x12345).unwrap())
+    );
+    assert_eq!(image.symlink_metadata("/dev/custom2"), Some(dev_meta));
+    assert_eq!(image.read_file("/dev/custom"), None);
+    assert_eq!(image.read_file("/dev/custom2"), None);
+
+    // Replace a regular file with a device and back.
+    image.add_file("/tmp/swap", b"data").unwrap();
+    image
+        .add_char_device_with_mode("/tmp/swap", 1, 3, 0o600)
+        .unwrap();
+    assert_eq!(
+        image.device_id("/tmp/swap"),
+        Some(DeviceId::new(1, 3).unwrap())
+    );
+    assert_eq!(image.read_file("/tmp/swap"), None);
+    image.add_file("/tmp/swap", b"back").unwrap();
+    assert_eq!(image.device_id("/tmp/swap"), None);
+    assert_eq!(image.read_file("/tmp/swap"), Some(b"back".to_vec()));
+
+    // Reject invalid ids/modes/paths.
+    assert!(matches!(
+        image.add_char_device("/bad", 0x1000, 0),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_char_device("/bad", 1, 0x10_0000),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_char_device_with_mode("/bad", 1, 3, 0o10000),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_char_device("/", 1, 3),
+        Err(Error::Filesystem(_))
+    ));
+    assert!(matches!(
+        image.add_char_device("/tmp/swap/child", 1, 3),
+        Err(Error::Filesystem(_))
+    ));
+
+    image.validate(&Limits::default()).unwrap();
+    let encoded = image.encode().unwrap();
+    assert_eq!(encoded[8..10], 3u16.to_le_bytes());
+    let decoded = FilesystemImage::decode(&encoded).unwrap();
+    assert_eq!(decoded, image);
+    assert_eq!(decoded.encode().unwrap(), encoded);
+    assert_eq!(
+        decoded.device_id("/dev/custom2"),
+        Some(DeviceId::new(0xabc, 0x12345).unwrap())
+    );
+    assert_eq!(decoded.symlink_metadata("/dev/custom"), Some(dev_meta));
+    assert_eq!(decoded.read_file("/tmp/swap"), Some(b"back".to_vec()));
+
+    // Minimal valid v3 payload decodes.
+    let meta = NodeMeta::char_default();
+    let valid = v3_with_char_groups(
+        &[(b"/dev".to_vec(), NodeMeta::dir_default())],
+        &[(meta, 1, 3, vec![b"/dev/null".to_vec()])],
+    );
+    let decoded = FilesystemImage::decode(&valid).unwrap();
+    assert_eq!(
+        decoded.device_id("/dev/null"),
+        Some(DeviceId::new(1, 3).unwrap())
+    );
+    assert_eq!(decoded.encode().unwrap()[8..10], 3u16.to_le_bytes());
+
+    // Malformed v3 character groups.
+    let invalid = [
+        v3_with_char_groups(&[], &[(meta, 1, 3, vec![b"/dev/null".to_vec()])]),
+        v3_with_char_groups(
+            &[(b"/dev".to_vec(), NodeMeta::dir_default())],
+            &[(meta, 0x1000, 0, vec![b"/dev/a".to_vec()])],
+        ),
+        v3_with_char_groups(
+            &[(b"/dev".to_vec(), NodeMeta::dir_default())],
+            &[(meta, 1, 0x10_0000, vec![b"/dev/a".to_vec()])],
+        ),
+        v3_with_char_groups(
+            &[(b"/dev".to_vec(), NodeMeta::dir_default())],
+            &[(meta, 1, 3, vec![])],
+        ),
+        v3_with_char_groups(
+            &[(b"/dev".to_vec(), NodeMeta::dir_default())],
+            &[
+                (meta, 1, 3, vec![b"/dev/a".to_vec()]),
+                (meta, 1, 5, vec![b"/dev/a".to_vec()]),
+            ],
+        ),
+        v3_with_char_groups(
+            &[(b"/dev".to_vec(), NodeMeta::dir_default())],
+            &[(meta, 1, 3, vec![b"/dev/../escape".to_vec()])],
+        ),
+    ];
+    for bytes in invalid {
+        let err = FilesystemImage::decode(&bytes).unwrap_err();
+        assert!(matches!(err, Error::FilesystemImage(_)), "{err:?}");
+    }
+    // Truncated v3 payload with recomputed checksum.
+    let valid_payload = &valid[18..];
+    let truncated = &valid_payload[..valid_payload.len() - 1];
+    let err = FilesystemImage::decode(&v3_blob(truncated)).unwrap_err();
+    assert!(matches!(err, Error::FilesystemImage(_)));
 }

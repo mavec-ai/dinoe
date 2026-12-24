@@ -17,8 +17,8 @@ use serde::Serialize;
 use thiserror::Error;
 
 pub use hostfs::{
-    HostTree, apply_image_extras, apply_image_extras_with_modes, build_image,
-    build_image_with_modes, collect_rootfs,
+    HostTree, apply_image_extras, apply_image_extras_with_devices, apply_image_extras_with_modes,
+    build_image, build_image_with_modes, build_image_with_modes_and_devices, collect_rootfs,
 };
 pub use store::SandboxStore;
 

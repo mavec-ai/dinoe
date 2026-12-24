@@ -1,9 +1,9 @@
 //! Versioned, checksummed guest filesystem images used by the control plane
 //! and the WASM ABI.
 //!
-//! Version 2 wire format:
+//! Version 3 wire format:
 //!
-//! * magic `DINOEFS\0` (8 bytes), version `2` (`u16` LE), FNV-1a-64 checksum
+//! * magic `DINOEFS\0` (8 bytes), version `3` (`u16` LE), FNV-1a-64 checksum
 //!   of the payload (`u64` LE)
 //! * payload: 48-byte root metadata, then:
 //!   * `u32 dir_count`, each `u32 path_len + UTF-8 path + 48-byte metadata`
@@ -11,21 +11,26 @@
 //!     path_count * (u32 path_len + path) + u32 data_len + data`
 //!   * `u32 symlink_group_count`, each `48-byte metadata + u32 path_count +
 //!     path_count * (u32 path_len + path) + u32 target_len + target`
+//!   * `u32 char_group_count`, each `48-byte metadata + u32 major + u32 minor
+//!     + u32 path_count + path_count * (u32 path_len + path)`
 //!
-//! A file/symlink group is one inode; multiple paths in a group are hard
+//! A file/symlink/char group is one inode; multiple paths in a group are hard
 //! links. Paths are canonical absolute guest paths, sorted deterministically:
 //! directories by path, groups by their smallest path, and paths within a
 //! group sorted. Metadata is `mode u32, uid u32, gid u32`, then `(sec i64,
 //! nsec u32)` for atime, mtime and ctime (little-endian, no padding).
 //!
-//! Version 1 images (per-kind lists without metadata or inode groups) are
-//! still decoded with deterministic default metadata and one inode per entry;
-//! new images are always encoded as version 2.
+//! Version 2 images (without character-device groups) and the legacy version 1
+//! format (per-kind lists without metadata or inode groups) are still decoded;
+//! new images are always encoded as version 3. New images contain the standard
+//! runtime `/dev` character nodes and symlinks.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use dinoe_kernel::PATH_MAX;
-use dinoe_kernel::vfs::{FileKind, FsError, InodeId, MemFs, NodeMeta, ROOT_INODE, Timestamp};
+use dinoe_kernel::vfs::{
+    DeviceId, FileKind, FsError, InodeId, MemFs, NodeMeta, ROOT_INODE, Timestamp,
+};
 
 use crate::{Error, Limits};
 
@@ -37,7 +42,8 @@ pub const MAX_FILESYSTEM_IMAGE_ENTRIES: usize = 65_536;
 
 const MAGIC: &[u8; 8] = b"DINOEFS\0";
 const VERSION_V1: u16 = 1;
-const VERSION: u16 = 2;
+const VERSION_V2: u16 = 2;
+const VERSION: u16 = 3;
 const HEADER_LEN: usize = 8 + 2 + 8;
 const META_LEN: usize = 48;
 
@@ -55,10 +61,26 @@ impl Default for FilesystemImage {
 }
 
 impl FilesystemImage {
-    /// Create an empty image (contains only the implicit root and `/tmp`).
+    /// Create an empty image (root, `/tmp`, and the standard `/dev` nodes).
     #[must_use]
     pub fn new() -> Self {
+        let mut image = Self::new_empty();
+        image.add_default_devices();
+        image
+    }
+
+    /// Create an image containing only the root directory and `/tmp` (no
+    /// standard `/dev` entries). Used by import/build pipelines that add
+    /// explicit preloads before seeding missing defaults.
+    #[must_use]
+    pub fn new_empty() -> Self {
         Self { fs: MemFs::new() }
+    }
+
+    /// Add missing standard `/dev` character nodes and symlinks with root
+    /// ownership. Existing entries (including explicit preloads) are preserved.
+    pub fn add_default_devices(&mut self) {
+        self.fs.add_default_devices();
     }
 
     pub(crate) fn from_memfs(fs: MemFs) -> Self {
@@ -118,6 +140,72 @@ impl FilesystemImage {
         let mut meta = NodeMeta::file_default();
         meta.mode = mode;
         self.add_file_with_meta(path, data, meta)
+    }
+
+    /// Add or replace a character device at `path` with an explicit
+    /// `major`/`minor` and metadata. Existing non-directory entries are
+    /// detached; other hard links keep their inode.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for invalid metadata/path/device ids or a
+    /// directory conflict.
+    pub fn add_char_device_with_meta(
+        &mut self,
+        path: &str,
+        major: u32,
+        minor: u32,
+        meta: NodeMeta,
+    ) -> Result<(), Error> {
+        let path = normalize_guest_path(path)?;
+        if path == "/" {
+            return Err(Error::Filesystem(
+                "cannot add a character device at /".to_string(),
+            ));
+        }
+        validate_api_meta(&path, &meta)?;
+        let device = DeviceId::new(major, minor).ok_or_else(|| {
+            Error::Filesystem(format!(
+                "{path}: invalid character device {major}:{minor} (major <= 4095, minor <= 1048575)"
+            ))
+        })?;
+        self.fs
+            .add_char_device_with_meta(&path, device, meta)
+            .map_err(|err| fs_error(&path, err))
+    }
+
+    /// Add or replace a character device with an explicit permission mode
+    /// (`mode <= 07777`) and default owner/group/timestamps (mode 0666 when
+    /// using [`FilesystemImage::add_char_device`]).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for an invalid mode/path/device id or
+    /// conflict.
+    pub fn add_char_device_with_mode(
+        &mut self,
+        path: &str,
+        major: u32,
+        minor: u32,
+        mode: u32,
+    ) -> Result<(), Error> {
+        if mode > 0o7777 {
+            return Err(Error::Filesystem(format!(
+                "{path}: character device mode must be at most 07777"
+            )));
+        }
+        let mut meta = NodeMeta::char_default();
+        meta.mode = mode;
+        self.add_char_device_with_meta(path, major, minor, meta)
+    }
+
+    /// Add or replace a character device with default metadata (mode 0666).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Filesystem`] for an invalid path/device id or conflict.
+    pub fn add_char_device(&mut self, path: &str, major: u32, minor: u32) -> Result<(), Error> {
+        self.add_char_device_with_meta(path, major, minor, NodeMeta::char_default())
     }
 
     /// Create an empty directory (parents are created as needed). Existing
@@ -265,6 +353,20 @@ impl FilesystemImage {
         self.fs.kind_direct(&normalized)
     }
 
+    /// Character-device identity at `path` without following a final
+    /// symlink, or `None` when missing/not a character device.
+    #[must_use]
+    pub fn device_id(&self, path: &str) -> Option<DeviceId> {
+        if path.is_empty() || path.contains('\0') || path.len() > PATH_MAX {
+            return None;
+        }
+        let normalized = MemFs::normalize("/", path);
+        if normalized.len() > PATH_MAX {
+            return None;
+        }
+        self.fs.node_info(&normalized)?.device
+    }
+
     /// Recursively remove the entry at `path` (including a directory subtree)
     /// without updating parent metadata. Returns `false` when the path is
     /// already absent. Symlink parents are rejected rather than followed.
@@ -386,7 +488,7 @@ impl FilesystemImage {
         Ok(())
     }
 
-    /// Encode the image into the canonical, checksummed version-2 wire format.
+    /// Encode the image into the canonical, checksummed version-3 wire format.
     ///
     /// # Errors
     ///
@@ -402,9 +504,17 @@ impl FilesystemImage {
         let mut dirs: Vec<(String, NodeMeta)> = Vec::new();
         let mut files: BTreeMap<InodeId, FileGroup> = BTreeMap::new();
         let mut symlinks: BTreeMap<InodeId, SymlinkGroup> = BTreeMap::new();
+        let mut chars: BTreeMap<InodeId, CharGroup> = BTreeMap::new();
         let mut visited_dirs = BTreeSet::new();
         visited_dirs.insert(ROOT_INODE);
-        self.collect("/", &mut visited_dirs, &mut dirs, &mut files, &mut symlinks)?;
+        self.collect(
+            "/",
+            &mut visited_dirs,
+            &mut dirs,
+            &mut files,
+            &mut symlinks,
+            &mut chars,
+        )?;
 
         dirs.sort_by(|a, b| a.0.cmp(&b.0));
         let mut file_groups: Vec<FileGroup> = files.into_values().collect();
@@ -417,6 +527,11 @@ impl FilesystemImage {
             group.paths.sort();
         }
         symlink_groups.sort_by(|a, b| a.paths[0].cmp(&b.paths[0]));
+        let mut char_groups: Vec<CharGroup> = chars.into_values().collect();
+        for group in &mut char_groups {
+            group.paths.sort();
+        }
+        char_groups.sort_by(|a, b| a.paths[0].cmp(&b.paths[0]));
 
         let mut entry_count = dirs.len();
         for group in &file_groups {
@@ -425,13 +540,16 @@ impl FilesystemImage {
         for group in &symlink_groups {
             entry_count = entry_count.saturating_add(group.paths.len());
         }
+        for group in &char_groups {
+            entry_count = entry_count.saturating_add(group.paths.len());
+        }
         if entry_count > MAX_FILESYSTEM_IMAGE_ENTRIES {
             return Err(Error::FilesystemImage(format!(
                 "too many entries ({entry_count})"
             )));
         }
 
-        let mut payload_len = META_LEN + 12usize;
+        let mut payload_len = META_LEN + 16usize;
         for (path, _) in &dirs {
             payload_len = checked_len(payload_len, 4 + path.len() + META_LEN)?;
         }
@@ -446,6 +564,19 @@ impl FilesystemImage {
         for group in &symlink_groups {
             validate_wire_meta(&group.meta)?;
             let mut size = META_LEN + 4 + 4 + group.target.len();
+            for path in &group.paths {
+                size = checked_len(size, 4 + path.len())?;
+            }
+            payload_len = checked_len(payload_len, size)?;
+        }
+        for group in &char_groups {
+            validate_wire_meta(&group.meta)?;
+            if !group.device.is_valid() {
+                return Err(Error::FilesystemImage(
+                    "invalid character device id".to_string(),
+                ));
+            }
+            let mut size = META_LEN + 4 + 4 + 4;
             for path in &group.paths {
                 size = checked_len(size, 4 + path.len())?;
             }
@@ -482,6 +613,16 @@ impl FilesystemImage {
             }
             write_bytes(&mut payload, group.target.as_bytes())?;
         }
+        write_count(&mut payload, char_groups.len())?;
+        for group in &char_groups {
+            write_meta(&mut payload, &group.meta);
+            payload.extend_from_slice(&group.device.major.to_le_bytes());
+            payload.extend_from_slice(&group.device.minor.to_le_bytes());
+            write_count(&mut payload, group.paths.len())?;
+            for path in &group.paths {
+                write_str(&mut payload, path)?;
+            }
+        }
         let mut out = Vec::with_capacity(HEADER_LEN + payload.len());
         out.extend_from_slice(MAGIC);
         out.extend_from_slice(&VERSION.to_le_bytes());
@@ -490,8 +631,8 @@ impl FilesystemImage {
         Ok(out)
     }
 
-    /// Decode and validate an image from [`FilesystemImage::encode`] (v2) or
-    /// the legacy v1 format.
+    /// Decode and validate an image from [`FilesystemImage::encode`] (v3) or
+    /// the legacy v2/v1 formats.
     ///
     /// # Errors
     ///
@@ -513,9 +654,9 @@ impl FilesystemImage {
             return Err(Error::FilesystemImage("bad image magic".to_string()));
         }
         let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != VERSION_V1 && version != VERSION {
+        if version != VERSION_V1 && version != VERSION_V2 && version != VERSION {
             return Err(Error::FilesystemImage(format!(
-                "unsupported image version {version}, expected {VERSION_V1} or {VERSION}"
+                "unsupported image version {version}, expected {VERSION_V1}, {VERSION_V2} or {VERSION}"
             )));
         }
         let expected = u64::from_le_bytes(
@@ -531,7 +672,7 @@ impl FilesystemImage {
         let fs = if version == VERSION_V1 {
             decode_v1(&mut reader)?
         } else {
-            decode_v2(&mut reader)?
+            decode_v2_v3(&mut reader, version)?
         };
         if reader.remaining() != 0 {
             return Err(Error::FilesystemImage(
@@ -548,6 +689,7 @@ impl FilesystemImage {
         dirs: &mut Vec<(String, NodeMeta)>,
         files: &mut BTreeMap<InodeId, FileGroup>,
         symlinks: &mut BTreeMap<InodeId, SymlinkGroup>,
+        chars: &mut BTreeMap<InodeId, CharGroup>,
     ) -> Result<(), Error> {
         let entries = self
             .fs
@@ -585,7 +727,7 @@ impl FilesystemImage {
                         )));
                     }
                     dirs.push((child.clone(), meta));
-                    self.collect(&child, visited_dirs, dirs, files, symlinks)?;
+                    self.collect(&child, visited_dirs, dirs, files, symlinks, chars)?;
                 }
                 FileKind::File => {
                     if let Some(group) = files.get_mut(&ino) {
@@ -637,6 +779,30 @@ impl FilesystemImage {
                         );
                     }
                 }
+                FileKind::CharDevice => {
+                    if let Some(group) = chars.get_mut(&ino) {
+                        group.paths.push(child);
+                    } else {
+                        let device = info.device.ok_or_else(|| {
+                            Error::FilesystemImage(format!(
+                                "missing character device id for {child}"
+                            ))
+                        })?;
+                        if !device.is_valid() {
+                            return Err(Error::FilesystemImage(format!(
+                                "invalid character device id for {child}"
+                            )));
+                        }
+                        chars.insert(
+                            ino,
+                            CharGroup {
+                                meta,
+                                paths: vec![child],
+                                device,
+                            },
+                        );
+                    }
+                }
             }
         }
         Ok(())
@@ -653,6 +819,12 @@ struct SymlinkGroup {
     meta: NodeMeta,
     paths: Vec<String>,
     target: String,
+}
+
+struct CharGroup {
+    meta: NodeMeta,
+    paths: Vec<String>,
+    device: DeviceId,
 }
 
 fn decode_v1(reader: &mut Reader<'_>) -> Result<MemFs, Error> {
@@ -732,7 +904,7 @@ fn decode_v1(reader: &mut Reader<'_>) -> Result<MemFs, Error> {
     Ok(fs)
 }
 
-fn decode_v2(reader: &mut Reader<'_>) -> Result<MemFs, Error> {
+fn decode_v2_v3(reader: &mut Reader<'_>, version: u16) -> Result<MemFs, Error> {
     let root_meta = reader.read_meta("root metadata")?;
     let mut total_entries = 0usize;
     let dir_count = reader.read_count("directories")?;
@@ -781,6 +953,31 @@ fn decode_v2(reader: &mut Reader<'_>) -> Result<MemFs, Error> {
             return Err(Error::FilesystemImage("empty symlink target".to_string()));
         }
         symlink_groups.push((meta, paths, target));
+    }
+    let mut char_groups = Vec::new();
+    if version >= VERSION {
+        let char_group_count = reader.read_count("character device groups")?;
+        char_groups.reserve(char_group_count);
+        for _ in 0..char_group_count {
+            let meta = reader.read_meta("character device metadata")?;
+            let major = reader.read_u32()?;
+            let minor = reader.read_u32()?;
+            let device = DeviceId::new(major, minor).ok_or_else(|| {
+                Error::FilesystemImage(format!("invalid character device id {major}:{minor}"))
+            })?;
+            let path_count = reader.read_count("character device paths")?;
+            if path_count == 0 {
+                return Err(Error::FilesystemImage(
+                    "character device group has no paths".to_string(),
+                ));
+            }
+            total_entries = add_decoded_count(total_entries, path_count)?;
+            let mut paths = Vec::with_capacity(path_count);
+            for _ in 0..path_count {
+                paths.push(reader.read_guest_path()?);
+            }
+            char_groups.push((meta, paths, device));
+        }
     }
     let _ = total_entries;
 
@@ -834,6 +1031,22 @@ fn decode_v2(reader: &mut Reader<'_>) -> Result<MemFs, Error> {
         fs.add_symlink(&first, &target)
             .map_err(|err| image_fs_error(&first, err))?;
         exact_meta.push((first.clone(), meta));
+        for path in iter {
+            require_file_path(&mut seen, &path)?;
+            require_parent_dir(&fs, &path)?;
+            fs.add_hard_link(&first, &path)
+                .map_err(|err| image_fs_error(&path, err))?;
+        }
+    }
+    for (meta, paths, device) in char_groups {
+        let mut iter = paths.into_iter();
+        let first = iter.next().ok_or_else(|| {
+            Error::FilesystemImage("character device group has no paths".to_string())
+        })?;
+        require_file_path(&mut seen, &first)?;
+        require_parent_dir(&fs, &first)?;
+        fs.add_char_device_with_meta(&first, device, meta)
+            .map_err(|err| image_fs_error(&first, err))?;
         for path in iter {
             require_file_path(&mut seen, &path)?;
             require_parent_dir(&fs, &path)?;

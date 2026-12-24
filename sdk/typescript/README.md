@@ -1,36 +1,34 @@
 # `@mavec/dinoe` — TypeScript SDK
 
-Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 4). The engine is
+Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 5). The engine is
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3d scope (SDK/engine 0.9.0, WASM ABI v4): deterministic virtual timers
-> (`timerfd_create`/`timerfd_settime`/`timerfd_gettime`, POSIX
-> `timer_create`/`timer_settime`/`timer_gettime`/`timer_getoverrun`/`timer_delete`,
-> `getitimer`/`setitimer`, process/thread CPU clocks) and blocking signal-interruptible
-> `nanosleep`/`clock_nanosleep` with snapshot v8; snapshot v8 rejects v7 and earlier. AArch64
-> Linux ELF64 guests (static
-> `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a preloaded `PT_INTERP`, and `#!`
-> scripts), guest processes and threads via `clone`/`fork`/`execve`/`wait4`/`exit`/
-> `exit_group`, blocking pipes, `futex`, `eventfd2`, `epoll_create1`/`epoll_ctl`/
-> `epoll_pwait`/`epoll_pwait2`, `ppoll`, thread-aware POSIX signals with AArch64
-> `rt_sigframe`/`rt_sigreturn`, a deterministic round-robin scheduler with `Deadlock`
-> detection, FP/NEON/LSE execution, preloaded files/dirs/symlinks with optional modes,
-> configurable initial credentials (`.uid()`/`.gid()`/`.groups()`/`Sandbox.run` options),
-> enforced DAC permissions with per-thread Linux credentials, setuid/setgid guest exec
-> (transactional credential commit, `AT_SECURE` auxv), file-backed private `mmap`,
-> inode-based filesystem metadata and hard links, `FilesystemImage` export/preload/
-> `addFile`/`addDir` explicit modes/`applyOciLayer` (v2 format, v1 decode compatible, raw
-> tar/gzip/zstd OCI layers with whiteouts/metadata/hardlinks) and a host-side
-> `LocalSandboxStore` (`@mavec/dinoe/control`) for daemonless named sandboxes sharing the
-> CLI store manifest format 2 (create/exec/snap/fork/snapshots/ls/rm) with local OCI image
-> layout import (`ociLayout`/`ociRef`, mutually exclusive with `rootfs`), persisted
-> `uid`/`gid`/`groups`, per-call exec identity overrides and host rootfs mode preservation
-> (including the root directory mode; explicit dirs leave existing metadata untouched).
-> The CLI also ships a dual-era MCP stdio server (`dinoe mcp`). Registry/network OCI pull,
-> OCI runtime config application, networking/sockets, capability sets/user namespaces and
-> guest host-filesystem access are not implemented (see repository README and design doc
-> §16; root capabilities use the documented simplified model).
+> M3e scope (SDK/engine 0.10.0, WASM ABI v5): synthetic read-only `/proc` and safe
+> character device nodes (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+> `/dev/urandom`, `/dev/tty`) with `mknodat`, host/OCI device import
+> (`applyOciLayer` accepts OCI char entries), `DINOEFS` v3 (v1/v2 decode), snapshot v9,
+> 113 syscalls, corrected AArch64 `fcntl` flag values, and additive WASM ABI 5 exports plus
+> `SandboxBuilder.charDevice`/`SandboxRunOptions.devices`/`FilesystemImage.addCharDevice`/
+> `LocalSandboxStore.create({ devices })`. New images/sandboxes include standard `/dev`
+> nodes; `/proc` is generated from live deterministic kernel state (process metadata, VM
+> regions, fds, timers, limits) and is never persisted. It builds on M3d deterministic
+> timers, M3c DAC/credentials/setuid, M3b local OCI layout import and M3a inode metadata:
+> AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a
+> preloaded `PT_INTERP`, `#!` scripts), guest processes/threads via
+> `clone`/`fork`/`execve`/`wait4`/`exit`/`exit_group`, blocking pipes, `futex`,
+> `eventfd2`, `epoll`, `ppoll`, timing/timers and signal-interruptible sleeps, thread-aware
+> POSIX signals with AArch64 `rt_sigframe`/`rt_sigreturn`, deterministic round-robin
+> scheduling with `Deadlock` detection, FP/NEON/LSE execution, preloaded files/dirs/
+> devices/symlinks with optional modes, configurable initial credentials
+> (`.uid()`/`.gid()`/`.groups()`/`Sandbox.run` options), enforced DAC with per-thread
+> Linux credentials, setuid/setgid guest exec, private file-backed `mmap`, and a host-side
+> `LocalSandboxStore` (`@mavec/dinoe/control`) sharing the CLI store manifest format 2 and
+> v3 filesystem images, with local OCI layout import, persisted identity, per-call overrides
+> and host rootfs mode/device preservation. Registry/network OCI pull, OCI runtime config
+> application, networking/sockets, block/FIFO/socket nodes, the full Linux `/proc` schema,
+> capability sets/user namespaces and guest host-filesystem access are not implemented (see
+> repository README and design doc §17; root capabilities use the simplified model).
 
 ## Build and test
 
@@ -65,6 +63,7 @@ const sandbox = await Sandbox.builder()
   .file("/etc/motd", "hi\n")       // in-memory preloaded file (default mode 0644)
   .file("/bin/tool", toolBytes, 0o755) // explicit mode bits (<= 07777)
   .dir("/var/empty")               // in-memory preloaded empty directory
+  .charDevice("/dev/custom", 1, 3, 0o600) // safe char node (major <= 4095, minor <= 1048575)
   .uid(1000)                       // initial guest uid (real/effective/saved/fs)
   .gid(1000)                       // initial guest gid (real/effective/saved/fs)
   .groups([4, 27])                 // up to 64 supplementary groups
@@ -109,10 +108,11 @@ clock, RNG state and limits. `replaceStdin()` rewinds the branch's input stream.
 
 ### Filesystem images and named sandboxes
 
-`FilesystemImage` (browser-safe) encodes guest files/dirs/symlinks for
-`sandbox.filesystemImage()` and builder preloading. The encoded v2 image carries inode
-metadata and hard-link groups created by guest syscalls (the TypeScript builder API creates
-deterministic default metadata); existing v1 images decode with defaults:
+`FilesystemImage` (browser-safe) encodes guest files/dirs/char-devices/symlinks for
+`sandbox.filesystemImage()` and builder preloading. The encoded v3 image carries inode
+metadata, hard-link groups, character-device groups and standard `/dev` defaults (the
+TypeScript builder API creates deterministic default metadata); existing v1/v2 images decode
+with defaults:
 
 ```ts
 import { FilesystemImage, Sandbox } from "@mavec/dinoe";
@@ -122,8 +122,9 @@ image.addFile("/etc/motd", "hello\n");        // default mode 0644
 image.addFile("/bin/tool", toolBytes, 0o755); // explicit mode
 image.addDir("/var/empty");                    // default mode 0755
 image.addDir("/private", 0o700);               // explicit mode
+image.addCharDevice("/dev/custom", 1, 3, 0o600); // char device id/mode validated
 image.addSymlink("/etc/link", "motd");
-const bytes = image.toBytes();          // validated DINOEFS v2 image
+const bytes = image.toBytes();          // validated DINOEFS v3 image
 image.close();
 
 const loaded = await FilesystemImage.fromBytes(bytes);
@@ -158,9 +159,10 @@ import { LocalSandboxStore } from "@mavec/dinoe/control";
 
 const store = new LocalSandboxStore("./store"); // explicit directory; shared with CLI
 await store.create("dev", {
-  rootfs: "./rootfs",                 // optional host rootfs (bounded, regular files only; modes preserved)
+  rootfs: "./rootfs",                 // optional host rootfs (regular files/dirs/symlinks/char devices; modes preserved)
   files: { "/etc/msg": "hello" },     // or inline UTF-8/base64 extra files
   dirs: ["/var/empty"],
+  devices: [{ path: "/dev/custom", major: 1, minor: 3, mode: 0o600 }],
   symlinks: { "/bin/e": "echo" },
   uid: 1000, gid: 1000, groups: [200], // persisted manifest format-2 identity (default 1000/1000/[])
   seed: "7",
@@ -182,6 +184,7 @@ await store.create("oci", {
   ociRef: "3.11-slim",                 // optional ref annotation or descriptor digest
   files: { "/etc/motd": "hi\n" },     // extras apply after imported layers
   dirs: ["/var/empty"],
+  devices: [{ path: "/dev/custom", major: 1, minor: 5, mode: 0o666 }],
   symlinks: { "/etc/alias": "motd" },
 });
 ```
@@ -215,39 +218,58 @@ runs in a browser. The build script, tests, and examples use Bun.
 
 ## Engine ABI
 
-The SDK targets `DINOE_WASM_ABI_VERSION = 4`. The raw exports in `crates/dinoe-wasm` are
+The SDK targets `DINOE_WASM_ABI_VERSION = 5`. The raw exports in `crates/dinoe-wasm` are
 documented at the top of `crates/dinoe-wasm/src/lib.rs`; the TS wrapper is the supported
 interface. Handle lifecycle: `create()`/`FilesystemImage.create()` allocate handles;
 `close()` is idempotent; using a closed sandbox/image throws `DinoeError`. `replaceStdin`,
 `fork`, and `filesystemImage` after close also throw. ABI v2 added filesystem-image handles,
 sandbox filesystem set/export, `programName`/`env`/`seed`/`maxOutputBytes` builder controls,
 and filesystem-image validation; ABI v3 added
-`dinoe_fsimage_apply_oci_layer`; ABI v4 adds additive credential and explicit-mode exports
+`dinoe_fsimage_apply_oci_layer`; ABI v4 added additive credential and explicit-mode exports
 (`dinoe_sandbox_set_uid`, `set_gid`, `add_group`, `add_file_with_mode`,
-`add_dir_with_mode`, `dinoe_fsimage_add_file_with_mode`, `add_dir_with_mode`), with all
-existing symbols preserved and zero imports. ABI v4 is unchanged by M3d (timers work through
-the existing engine/syscall surface; `DEFAULT_LIMITS` now also exposes `maxTimerfds: 64` and
-`maxPosixTimers: 64`). Virtual wall time advances only when all guest tasks block (or an
-already-due timer/sleep is armed); CPU clocks advance 1 ns per retired guest instruction;
-wall timers do not fire during guest busy-loops. See design §16 for the complete M3d timer
-semantics and documented deviations.
+`add_dir_with_mode`, `dinoe_fsimage_add_file_with_mode`, `add_dir_with_mode`); ABI v5 adds
+`dinoe_sandbox_add_char_device`, `dinoe_sandbox_add_char_device_with_mode`,
+`dinoe_fsimage_add_char_device`, `dinoe_fsimage_add_char_device_with_mode`,
+`dinoe_fsimage_new_empty` and `dinoe_fsimage_add_default_devices`, with all existing
+symbols preserved and zero imports. Builder/import paths create an empty image, add
+rootfs/OCI/extras first, then call `addDefaultDevices()` so explicit entries (including
+rootfs `/dev/fd`-style symlinks or a preloaded `/dev/null`) win over defaults;
+`FilesystemImage.create()` includes defaults, while `FilesystemImage.createEmpty()` omits
+them. M3e snapshot v9 serializes process exec/argv/
+comm/VM-region metadata, char-device/proc descriptors and VFS device inodes; `DINOEFS` v3
+carries character-device groups (v1/v2 decode); `DEFAULT_LIMITS` is unchanged (including
+`maxTimerfds: 64` and `maxPosixTimers: 64`). Virtual wall time advances only when all guest
+tasks block (or an already-due timer/sleep is armed); CPU clocks advance 1 ns per retired
+guest instruction; wall timers do not fire during guest busy-loops. `/proc` is synthetic
+read-only (no persisted mutable files; hidden preloaded content is shadowed and never
+executable through `execve`/shebang paths); device nodes
+are virtual with verified null/zero/full/random/urandom/tty behavior, ENXIO for unknown/tty
+opens, private `/dev/zero` mmap and `ENOTTY` ioctl. Proc/device descriptors are path-based
+(device-path unlink/replacement affects later fd I/O/fstat; open proc fds can fail after
+target reaping); cross-uid `fd`/`fdinfo` directories/entries deny access; `fdinfo` reports
+full status flags and pipe/stdio fd-link stat reports `S_IFIFO`. Per-process VM-region
+tracking is capped at 16,384 regions and overflowing splits fail atomically. See design §17 and
+`docs/research/2026-12-24-m3e-proc-devices.md` for complete M3e semantics and deviations.
 
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §16. Defaults: 64 MiB guest pages
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17. Defaults: 64 MiB guest pages
 across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
 4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
 buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), 64 timerfd
-objects, 64 POSIX timers per process, and 10,000,000 steps per `run()` call. `FilesystemImage` blobs are capped at 64 MiB and validated with the
+objects, 64 POSIX timers per process, 16,384 tracked VM regions per process, and 10,000,000
+steps per `run()` call. `FilesystemImage` blobs are capped at 64 MiB and validated with the
 same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
-regular-file-only entries, a 256-level depth cap, and 4096-byte guest path/target lengths.
+regular-file/dir/symlink/char-device entries (block/FIFO/socket rejected), a 256-level depth
+cap, and 4096-byte guest path/target lengths.
 OCI `applyOciLayer` bounds blobs at 64 MiB and decompressed tars at 64 MiB with a 32 MiB
 zstd window; layout import bounds JSON documents to 4 MiB, nested indexes to depth 8,
 index descriptors to 4,096, cumulative JSON metadata to 64 MiB, and validates each layer
 against the default filesystem limits. OCI import is local-layout/filesystem-only (no
-registry pull, runtime config or xattrs; layer modes/owners are enforced by M3c DAC; `/tmp`
-baseline and other deviations are documented in repository README and design doc §14–§16).
+registry pull, runtime config or xattrs; layer modes/owners are enforced by M3c DAC; OCI
+character-device entries are accepted with zero size and 12/20-bit bounds; `/tmp` baseline
+and other deviations are documented in repository README and design doc §14–§17).
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.
 SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
 model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB. `seed` accepts `bigint`, safe integer

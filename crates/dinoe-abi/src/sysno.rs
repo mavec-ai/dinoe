@@ -20,6 +20,8 @@ pub enum Sysno {
     Fcntl = 25,
     /// `ioctl(2)` (terminal probes return `ENOTTY`)
     Ioctl = 29,
+    /// `mknodat(2)` (character and regular nodes)
+    Mknodat = 33,
     /// `mkdirat(2)`
     Mkdirat = 34,
     /// `unlinkat(2)`
@@ -247,6 +249,7 @@ impl Sysno {
             24 => Some(Self::Dup3),
             25 => Some(Self::Fcntl),
             29 => Some(Self::Ioctl),
+            33 => Some(Self::Mknodat),
             34 => Some(Self::Mkdirat),
             35 => Some(Self::Unlinkat),
             46 => Some(Self::Ftruncate),
@@ -373,6 +376,7 @@ impl Sysno {
             Self::Dup3 => "dup3",
             Self::Fcntl => "fcntl",
             Self::Ioctl => "ioctl",
+            Self::Mknodat => "mknodat",
             Self::Mkdirat => "mkdirat",
             Self::Unlinkat => "unlinkat",
             Self::Ftruncate => "ftruncate",

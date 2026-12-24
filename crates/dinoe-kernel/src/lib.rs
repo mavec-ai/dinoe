@@ -17,6 +17,7 @@ pub mod epoll;
 pub mod eventfd;
 pub mod pipe;
 pub mod process;
+pub mod procfs;
 pub mod sys;
 mod sys_event;
 mod sys_futex;
@@ -45,8 +46,9 @@ use crate::process::{
 use crate::timer::TimerFd;
 use crate::vfs::MemFs;
 pub use process::{
-    BlockReason, CloneOutcome, ExecRequest, ExitStatus, ProcessStatus, SignalAction,
-    SignalDelivery, SignalState, SyscallOutcome,
+    BlockReason, CloneOutcome, DEFAULT_MEMFD_EXE, ExecMetadata, ExecRequest, ExitStatus,
+    ProcessInit, ProcessStatus, SignalAction, SignalDelivery, SignalState, SyscallOutcome,
+    VmRegion,
 };
 
 /// Base of the deterministic anonymous-mmap arena.
@@ -75,6 +77,8 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 /// Default scheduling quantum in retired guest instructions per task.
 pub const SCHED_QUANTUM: u32 = 1024;
+/// Maximum bytes returned when generating one synthetic proc file.
+pub const MAX_PROC_FILE_BYTES: usize = 1 << 20;
 
 /// Resource limits enforced by the kernel.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -162,6 +166,26 @@ pub struct OpenFile {
     pub append: bool,
 }
 
+/// An open character-device description (path-based like regular files).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenDevice {
+    /// Canonical absolute path in the sandbox filesystem.
+    pub path: String,
+    /// Access mode requested at open.
+    pub access: Access,
+    /// Whether `O_NONBLOCK` was requested (reported by `F_GETFL`).
+    pub nonblock: bool,
+}
+
+/// An open synthetic proc file description.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenProcFile {
+    /// Canonical proc path (`/proc/...`).
+    pub path: String,
+    /// Current read offset.
+    pub offset: u64,
+}
+
 /// An open directory description (used by `getdents64`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OpenDir {
@@ -213,6 +237,10 @@ pub enum FdEntry {
         /// Timerfd object id in the kernel timerfd table.
         id: u64,
     },
+    /// Character device descriptor.
+    CharDevice(OpenDevice),
+    /// Read-only synthetic proc file descriptor.
+    ProcFile(OpenProcFile),
 }
 
 /// Internal syscall reply used by the dispatch layer.
@@ -280,8 +308,41 @@ impl Kernel {
         seed: u64,
         credentials: Credentials,
     ) -> Self {
+        Self::new_with_initial(
+            fs,
+            stdin,
+            heap_start,
+            limits,
+            seed,
+            credentials,
+            ProcessInit::default(),
+        )
+    }
+
+    /// Create a fresh single-thread kernel with explicit initial process
+    /// metadata (executable path, argv/envp and initial VM regions).
+    #[must_use]
+    pub fn new_with_initial(
+        fs: MemFs,
+        stdin: Vec<u8>,
+        heap_start: u64,
+        limits: Limits,
+        seed: u64,
+        credentials: Credentials,
+        init: ProcessInit<'_>,
+    ) -> Self {
         let mut processes = BTreeMap::new();
-        processes.insert(1, Process::new(1, 0, heap_start));
+        let mut process = Process::new(1, 0, heap_start);
+        let meta = ExecMetadata {
+            exe_path: init
+                .exe_path
+                .unwrap_or_else(|| DEFAULT_MEMFD_EXE.to_string()),
+            argv: init.argv.to_vec(),
+            envp: init.envp.to_vec(),
+            vm_regions: init.vm_regions,
+        };
+        process.set_exec_metadata(&meta);
+        processes.insert(1, process);
         let mut threads = BTreeMap::new();
         threads.insert(1, Thread::new_with_credentials(1, 1, credentials));
         Self {
@@ -616,7 +677,9 @@ impl Kernel {
             | FdEntry::Stdout
             | FdEntry::Stderr
             | FdEntry::File(_)
-            | FdEntry::Dir(_) => {}
+            | FdEntry::Dir(_)
+            | FdEntry::CharDevice(_)
+            | FdEntry::ProcFile(_) => {}
         }
     }
 
@@ -1169,6 +1232,7 @@ impl Kernel {
             process.shared_pending = 0;
             process.shared_signal_info.clear();
             process.leader_exit_status = None;
+            process.clear_for_zombie();
             let entries: Vec<FdEntry> = process.fds.values().cloned().collect();
             process.fds.clear();
             process.cloexec.clear();
@@ -1240,6 +1304,25 @@ impl Kernel {
         mem: &mut GuestMemory,
         credentials: Option<Credentials>,
     ) -> Result<u64, Errno> {
+        let metadata = ExecMetadata {
+            exe_path: DEFAULT_MEMFD_EXE.to_string(),
+            argv: Vec::new(),
+            envp: Vec::new(),
+            vm_regions: Vec::new(),
+        };
+        self.on_exec_success_with_metadata(tid, heap_start, mem, credentials, metadata)
+    }
+
+    /// Complete a successful `execve`, atomically committing credentials and
+    /// the executable/cmdline/environ/VM-region metadata.
+    pub fn on_exec_success_with_metadata(
+        &mut self,
+        tid: u64,
+        heap_start: u64,
+        mem: &mut GuestMemory,
+        credentials: Option<Credentials>,
+        metadata: ExecMetadata,
+    ) -> Result<u64, Errno> {
         let Some(thread) = self.threads.get(&tid) else {
             return Err(Errno::Srch);
         };
@@ -1306,6 +1389,7 @@ impl Kernel {
             process.heap_mapped_end = heap_start;
             process.leader_exit_status = None;
             process.exit_credentials = None;
+            process.set_exec_metadata(&metadata);
         }
         let new_tid = if tid != tgid {
             let mut moved = self.threads.remove(&tid).ok_or(Errno::Srch)?;

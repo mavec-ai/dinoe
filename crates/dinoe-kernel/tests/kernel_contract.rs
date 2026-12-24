@@ -213,7 +213,10 @@ fn open_flags_permissions_and_errors() {
     assert_eq!(h.open("/", O_RDONLY), 4);
     assert_eq!(h.sys(Sysno::Close, [3, 0, 0, 0, 0, 0]), 0);
     assert_eq!(h.sys(Sysno::Close, [4, 0, 0, 0, 0, 0]), 0);
-    assert_eq!(neg(Errno::NotDir), h.open("/etc/motd", O_RDONLY | 0o200000));
+    assert_eq!(
+        neg(Errno::NotDir),
+        h.open("/etc/motd", O_RDONLY | O_DIRECTORY)
+    );
     assert_eq!(h.open("/etc/motd", O_RDONLY), 3);
     assert_eq!(
         neg(Errno::Exists),

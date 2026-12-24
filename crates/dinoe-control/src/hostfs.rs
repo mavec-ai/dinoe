@@ -5,7 +5,9 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use dinoe_core::{Error as CoreError, FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES};
+use dinoe_core::{
+    DeviceId, Error as CoreError, FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES,
+};
 
 #[cfg(unix)]
 fn host_permission_bits(meta: &fs::Metadata) -> u32 {
@@ -16,6 +18,50 @@ fn host_permission_bits(meta: &fs::Metadata) -> u32 {
 #[cfg(not(unix))]
 fn host_permission_bits(meta: &fs::Metadata) -> u32 {
     if meta.is_dir() { 0o755 } else { 0o644 }
+}
+
+#[cfg(unix)]
+fn host_is_char_device(file_type: &fs::FileType) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    file_type.is_char_device()
+}
+
+#[cfg(not(unix))]
+fn host_is_char_device(_file_type: &fs::FileType) -> bool {
+    false
+}
+
+#[cfg(target_os = "linux")]
+fn decode_host_rdev(raw: u64) -> Option<(u32, u32)> {
+    if raw >> 32 != 0 {
+        return None;
+    }
+    let device = DeviceId::decode_rdev(raw as u32);
+    device.is_valid().then_some((device.major, device.minor))
+}
+
+#[cfg(target_os = "macos")]
+fn decode_host_rdev(raw: u64) -> Option<(u32, u32)> {
+    let raw = raw as u32;
+    let major = (raw >> 24) & 0xff;
+    let minor = raw & 0x00ff_ffff;
+    DeviceId::new(major, minor).map(|device| (device.major, device.minor))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn decode_host_rdev(_raw: u64) -> Option<(u32, u32)> {
+    None
+}
+
+#[cfg(unix)]
+fn host_char_rdev(meta: &fs::Metadata) -> Option<(u32, u32)> {
+    use std::os::unix::fs::MetadataExt;
+    decode_host_rdev(meta.rdev())
+}
+
+#[cfg(not(unix))]
+fn host_char_rdev(_meta: &fs::Metadata) -> Option<(u32, u32)> {
+    None
 }
 
 use crate::ControlError;
@@ -36,6 +82,10 @@ pub struct HostTree {
     pub dir_modes: BTreeMap<String, u32>,
     /// Host permission bits (`mode & 07777`) for each guest file.
     pub file_modes: BTreeMap<String, u32>,
+    /// Host character devices collected as `(guest path, major, minor)`.
+    pub devices: Vec<(String, u32, u32)>,
+    /// Host permission bits (`mode & 07777`) for each character device.
+    pub device_modes: BTreeMap<String, u32>,
     /// Host permission bits (`mode & 07777`) for the rootfs root directory.
     pub root_mode: Option<u32>,
 }
@@ -122,7 +172,8 @@ fn walk_rootfs(
                 message: format!("guest path exceeds {MAX_GUEST_PATH} bytes"),
             });
         }
-        let entry_count = tree.dirs.len() + tree.files.len() + tree.symlinks.len();
+        let entry_count =
+            tree.dirs.len() + tree.files.len() + tree.devices.len() + tree.symlinks.len();
         if entry_count >= limits.max_files {
             return Err(ControlError::LimitExceeded(format!(
                 "rootfs exceeds max_files {}",
@@ -228,10 +279,20 @@ fn walk_rootfs(
             tree.file_modes
                 .insert(guest_path.clone(), host_permission_bits(&meta));
             tree.files.push((guest_path, data));
+        } else if host_is_char_device(&file_type) {
+            let Some((major, minor)) = host_char_rdev(&meta) else {
+                return Err(ControlError::HostEntry {
+                    path: host_path,
+                    message: "character device major/minor is out of supported range".to_string(),
+                });
+            };
+            tree.device_modes
+                .insert(guest_path.clone(), host_permission_bits(&meta));
+            tree.devices.push((guest_path, major, minor));
         } else {
             return Err(ControlError::HostEntry {
                 path: host_path,
-                message: "not a regular file, directory, or symlink".to_string(),
+                message: "not a regular file, directory, symlink, or character device".to_string(),
             });
         }
     }
@@ -252,15 +313,14 @@ pub fn apply_image_extras(
     extra_symlinks: &[(String, String)],
     limits: &Limits,
 ) -> Result<(), ControlError> {
-    for dir in extra_dirs {
-        image.add_dir(dir).map_err(map_core)?;
-    }
-    for (path, data) in extra_files {
-        image.add_file(path, data).map_err(map_core)?;
-    }
-    for (path, target) in extra_symlinks {
-        image.add_symlink(path, target).map_err(map_core)?;
-    }
+    let files: Vec<(String, Vec<u8>, u32)> = extra_files
+        .iter()
+        .map(|(path, data)| (path.clone(), data.clone(), 0o644))
+        .collect();
+    let dirs: Vec<(String, Option<u32>)> =
+        extra_dirs.iter().map(|dir| (dir.clone(), None)).collect();
+    apply_image_extras_raw(image, &files, &dirs, &[], extra_symlinks)?;
+    image.add_default_devices();
     image.validate(limits).map_err(map_core)?;
     Ok(())
 }
@@ -278,6 +338,43 @@ pub fn apply_image_extras_with_modes(
     extra_symlinks: &[(String, String)],
     limits: &Limits,
 ) -> Result<(), ControlError> {
+    apply_image_extras_with_devices(image, extra_files, extra_dirs, &[], extra_symlinks, limits)
+}
+
+/// Apply explicit file/dir/device/symlink preloads with modes in
+/// `dirs`, `files`, `devices`, `symlinks` order and validate against `limits`.
+/// Character device entries are `(path, major, minor, mode)`.
+///
+/// # Errors
+///
+/// Returns a core/host validation or limit error.
+pub fn apply_image_extras_with_devices(
+    image: &mut FilesystemImage,
+    extra_files: &[(String, Vec<u8>, u32)],
+    extra_dirs: &[(String, Option<u32>)],
+    extra_devices: &[(String, u32, u32, u32)],
+    extra_symlinks: &[(String, String)],
+    limits: &Limits,
+) -> Result<(), ControlError> {
+    apply_image_extras_raw(
+        image,
+        extra_files,
+        extra_dirs,
+        extra_devices,
+        extra_symlinks,
+    )?;
+    image.add_default_devices();
+    image.validate(limits).map_err(map_core)?;
+    Ok(())
+}
+
+fn apply_image_extras_raw(
+    image: &mut FilesystemImage,
+    extra_files: &[(String, Vec<u8>, u32)],
+    extra_dirs: &[(String, Option<u32>)],
+    extra_devices: &[(String, u32, u32, u32)],
+    extra_symlinks: &[(String, String)],
+) -> Result<(), ControlError> {
     for (dir, mode) in extra_dirs {
         match mode {
             Some(mode) => image.add_dir_with_mode(dir, *mode),
@@ -290,10 +387,14 @@ pub fn apply_image_extras_with_modes(
             .add_file_with_mode(path, data, *mode)
             .map_err(map_core)?;
     }
+    for (path, major, minor, mode) in extra_devices {
+        image
+            .add_char_device_with_mode(path, *major, *minor, *mode)
+            .map_err(map_core)?;
+    }
     for (path, target) in extra_symlinks {
         image.add_symlink(path, target).map_err(map_core)?;
     }
-    image.validate(limits).map_err(map_core)?;
     Ok(())
 }
 
@@ -313,7 +414,7 @@ pub fn build_image(
     extra_symlinks: &[(String, String)],
     limits: &Limits,
 ) -> Result<FilesystemImage, ControlError> {
-    let mut image = FilesystemImage::new();
+    let mut image = FilesystemImage::new_empty();
     if let Some(tree) = tree {
         if let Some(mode) = tree.root_mode {
             image
@@ -330,6 +431,12 @@ pub fn build_image(
             let mode = tree.file_modes.get(path).copied().unwrap_or(0o644);
             image
                 .add_file_with_mode(path, data, mode)
+                .map_err(|err| host_to_control(path, err))?;
+        }
+        for (path, major, minor) in &tree.devices {
+            let mode = tree.device_modes.get(path).copied().unwrap_or(0o666);
+            image
+                .add_char_device_with_mode(path, *major, *minor, mode)
                 .map_err(|err| host_to_control(path, err))?;
         }
         for (path, target) in &tree.symlinks {
@@ -357,7 +464,26 @@ pub fn build_image_with_modes(
     extra_symlinks: &[(String, String)],
     limits: &Limits,
 ) -> Result<FilesystemImage, ControlError> {
-    let mut image = FilesystemImage::new();
+    build_image_with_modes_and_devices(tree, extra_files, extra_dirs, &[], extra_symlinks, limits)
+}
+
+/// Build a validated image from an optional host rootfs tree plus explicit
+/// extras carrying modes and character devices. Extras apply in
+/// `dirs`, `files`, `devices`, `symlinks` order; device entries are
+/// `(path, major, minor, mode)`.
+///
+/// # Errors
+///
+/// Returns a core/host validation or limit error.
+pub fn build_image_with_modes_and_devices(
+    tree: Option<&HostTree>,
+    extra_files: &[(String, Vec<u8>, u32)],
+    extra_dirs: &[(String, Option<u32>)],
+    extra_devices: &[(String, u32, u32, u32)],
+    extra_symlinks: &[(String, String)],
+    limits: &Limits,
+) -> Result<FilesystemImage, ControlError> {
+    let mut image = FilesystemImage::new_empty();
     if let Some(tree) = tree {
         if let Some(mode) = tree.root_mode {
             image
@@ -376,13 +502,26 @@ pub fn build_image_with_modes(
                 .add_file_with_mode(path, data, mode)
                 .map_err(|err| host_to_control(path, err))?;
         }
+        for (path, major, minor) in &tree.devices {
+            let mode = tree.device_modes.get(path).copied().unwrap_or(0o666);
+            image
+                .add_char_device_with_mode(path, *major, *minor, mode)
+                .map_err(|err| host_to_control(path, err))?;
+        }
         for (path, target) in &tree.symlinks {
             image
                 .add_symlink(path, target)
                 .map_err(|err| host_to_control(path, err))?;
         }
     }
-    apply_image_extras_with_modes(&mut image, extra_files, extra_dirs, extra_symlinks, limits)?;
+    apply_image_extras_with_devices(
+        &mut image,
+        extra_files,
+        extra_dirs,
+        extra_devices,
+        extra_symlinks,
+        limits,
+    )?;
     Ok(image)
 }
 
@@ -397,5 +536,33 @@ fn map_core(err: CoreError) -> ControlError {
     match err {
         CoreError::LimitExceeded(message) => ControlError::LimitExceeded(message),
         other => ControlError::Core(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_rdev_decoding_matches_platform_encoding() {
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(decode_host_rdev(0x103), Some((1, 3)));
+            assert_eq!(decode_host_rdev(0x105), Some((1, 5)));
+            assert_eq!(decode_host_rdev(0x500), Some((5, 0)));
+            assert_eq!(decode_host_rdev(0x10012c), Some((1, 300)));
+            assert_eq!(decode_host_rdev(0x0000_0001_0000_0103), None);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(decode_host_rdev(0x0100_0003), Some((1, 3)));
+            assert_eq!(decode_host_rdev(0x0500_0000), Some((5, 0)));
+            assert_eq!(decode_host_rdev(0x0200_0000), Some((2, 0)));
+            assert_eq!(decode_host_rdev(0x0010_0000), None);
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            assert_eq!(decode_host_rdev(0x103), None);
+        }
     }
 }

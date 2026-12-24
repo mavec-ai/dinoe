@@ -7,31 +7,27 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M3d (0.9.0) — deterministic timers.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3d adds
-> deterministic virtual timers and blocking signal-interruptible sleeps: `timerfd_create`/
-> `timerfd_settime`/`timerfd_gettime` (with `ppoll`/`epoll` readiness, blocking reads and
-> 8-byte tick counts), POSIX timers (`timer_create`/`timer_settime`/`timer_gettime`/
-> `timer_getoverrun`/`timer_delete`, `sigevent` signal/NONE/THREAD_ID notifications,
-> `siginfo_t` timer fields, overrun accounting and periodic rearm), `getitimer`/`setitimer`
-> (`ITIMER_REAL`/`VIRTUAL`/`PROF`), deterministic process/thread CPU clocks, and
-> `nanosleep`/`clock_nanosleep` as blocking, `EINTR`-interruptible, snapshotable sleeps with
-> Linux remaining-time semantics. It builds on M3c DAC permissions, per-thread Linux
-> credentials and setuid/setgid execution, M3b local OCI image layout import, and M3a's
-> inode-table filesystem (`DINOEFS\0` v2 with v1 decode). The engine ships 112 AArch64
-> asm-generic syscalls, process/thread/futex/eventfd/epoll/timer semantics, file-backed
-> private `mmap`, scalar FP, an AdvSIMD (NEON) subset, atomics, and the M2b2 daemonless
-> control plane: CLI `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp`, matching TypeScript
-> `LocalSandboxStore`, and a dual-era MCP stdio server (legacy `initialize` + modern
-> `2026-07-28` per-request metadata). State snapshots are version 8; WASM ABI 4 is unchanged.
+> **Status: M3e (0.10.0) — synthetic procfs and device nodes.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3e adds a
+> deterministic read-only synthetic `/proc` (`self`/`thread-self`, global `version`/`uptime`/
+> `stat`/`meminfo`/`cpuinfo`/`mounts`/`sys/kernel`, per-process `cmdline`/`comm`/`status`/
+> `stat`/`statm`/`maps`/`environ`/`limits`/magic `exe`/`cwd`/`root`/`fd`/`fdinfo`/`task`
+> entries) and safe first-class character device nodes (`/dev/null`, `/dev/zero`,
+> `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty` plus `fd`/`std{in,out,err}`
+> symlinks) with `mknodat` (113 syscalls), DAC/stat/getdents/readlink/poll parity, tracked
+> per-process VM regions for `/proc/<pid>/maps`, snapshot v9, `DINOEFS` v3 with char-device
+> groups, host/OCI device import, CLI/SDK `--device`/`charDevice` APIs and WASM ABI 5. It
+> builds on M3d deterministic timers, M3c DAC/credentials/setuid, M3b local OCI image layout
+> import, and M3a's inode-table filesystem. State snapshots are version 9; WASM ABI 5;
+> workspace/SDK version 0.10.0.
 >
 > **Not yet implemented (M3+/M4):** registry/network OCI pull and sockets/networking, live
-> machine snapshots as CLI artifacts, shared/write-back mappings, `/proc` and real device
-> nodes, capability sets/namespaces/ACLs/xattrs, x86-64, KVM/HVF, and hosted/remote
-> backends. Dinoe uses a deliberately simplified root-capabilities model and per-thread raw
-> credentials; see the deviations section below. Dinoe is not yet a drop-in replacement
-> for gVisor, nixvm, microsandbox, or unkernel; it is a clean-room Apache-2.0 engine built
-> to get there.
+> machine snapshots as CLI artifacts, shared/write-back mappings, capability sets/user
+> namespaces/ACLs/xattrs, block/FIFO/socket nodes, the full Linux `/proc` schema, x86-64,
+> KVM/HVF, and hosted/remote backends. Dinoe uses a deliberately simplified root-capabilities
+> model and per-thread raw credentials; see the deviations section below. Dinoe is not yet a
+> drop-in replacement for gVisor, nixvm, microsandbox, or unkernel; it is a clean-room
+> Apache-2.0 engine built to get there.
 ## Quick start
 
 Requirements: Rust (pinned toolchain in `rust-toolchain.toml`; MSRV 1.87), optionally
@@ -60,8 +56,9 @@ your AArch64 musl rootfs (at minimum the program, `lib/ld-musl-aarch64.so.1`, an
 ./target/release/dinoe run --rootfs ./rootfs ./rootfs/bin/busybox -- sh -c 'echo hi | tr a-z A-Z; ls /'
 ```
 
-`--rootfs` copies files, directories, and symlinks from the host directory into the guest's
-private in-memory filesystem before execution; no host path remains reachable from the guest.
+`--rootfs` copies files, directories, symlinks and character devices (regular-file/char-node
+entries) from the host directory into the guest's private in-memory filesystem before
+execution; no host path remains reachable from the guest.
 When the program path is inside the rootfs, its guest path becomes `argv[0]` (so a symlink
 like `bin/ls -> busybox` selects the `${basename(argv[0])}` applet correctly).
 
@@ -106,13 +103,14 @@ bun test
 
 - **Engine (`dinoe-core`)** — `Sandbox::builder()` + `run()` / `run_steps()` / `fork()` /
   `snapshot()` / `restore()` / `replace_stdin()`. Builders preload `.file()`, `.dir()`,
-  `.file_with_mode()`, `.dir_with_mode()` and `.symlink()` entries into the guest root
-  filesystem, and configure initial credentials with `.credentials()`, `.uid()`, `.gid()`
-  and `.groups()` (at most 64 supplementary groups; modes `<= 07777`). A machine owns a
+  `.char_device()`, `.file_with_mode()`, `.dir_with_mode()`, `.char_device_with_mode()` and
+  `.symlink()` entries into the guest root filesystem (new sandboxes/images include the
+  standard `/dev` nodes), and configure initial credentials with `.credentials()`, `.uid()`,
+  `.gid()` and `.groups()` (at most 64 supplementary groups; modes `<= 07777`). A machine owns a
   task table and per-task address spaces, with a deterministic round-robin scheduler
   (`SCHED_QUANTUM=1024`) and explicit `RunStatus::Deadlock` detection.
-- **Linux ABI (112 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
-  `chdir`, `fchdir`, `mkdirat`, `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
+- **Linux ABI (113 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
+  `chdir`, `fchdir`, `mkdirat`, `mknodat` (character/regular nodes), `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
   `symlinkat`, `readlinkat`, `linkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`,
   `stat`-layout metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl`
   (`F_GETFD`/`F_SETFD`/`F_GETFL`/`F_SETFL`/`F_DUPFD`/`F_DUPFD_CLOEXEC`), `lseek`, `read`,
@@ -131,7 +129,9 @@ bun test
   `timer_gettime`, `timer_getoverrun`, `timer_settime`, `timer_delete`, `brk`, `mmap`,
   `munmap`, `mprotect`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`.
   Unknown syscalls and known calls returning `-ENOSYS` (for example thread-clone flags) are
-  recorded in the unsupported-syscall set.
+  recorded in the unsupported-syscall set. M3e also corrected the AArch64 `fcntl` flag values
+  (`O_DIRECTORY=0o40000`, `O_NOFOLLOW=0o100000`, `O_DIRECT=0o200000`,
+  `O_LARGEFILE=0o400000`) to match `arch/arm64` rather than asm-generic.
 - **Guest processes, pipes and signals** — `clone`/fork creates a child process with a
   cloned address space, fd table (pipe refcounts), cwd/umask/heap and signal dispositions;
   `execve` is transactional (failed exec leaves image/fds/RNG/signals/credentials
@@ -245,14 +245,35 @@ bun test
   instruction. Seeded SplitMix64 guest entropy, in-memory filesystem, captured stdout/stderr,
   and plain serializable state; no host clock, RNG, threads, or filesystem are consulted at
   run time.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 8),
+- **Synthetic `/proc` and device nodes** — `/proc` is an always-mounted read-only synthetic
+  filesystem (it shadows preloaded `/proc`; hidden content is never reachable or mutated).
+  Global entries include `version`, `uptime`, `stat`, `cpuinfo`, `meminfo`, `loadavg`,
+  `filesystems`, `devices`, `misc`, `cmdline`, `mounts -> self/mounts`, `self`,
+  `thread-self` and `/proc/sys/kernel/{ostype,osrelease,hostname,version,pid_max}`.
+  Per-process `/proc/<pid>` (and thread `/proc/<pid>/task/<tid>`) entries include read-only
+  `cmdline`, `comm`, `status`, `stat` (52 fields), `statm`, `maps`, `environ`, `mounts`,
+  `mountinfo`, `limits`, `cgroup`, magic links `exe`/`cwd`/`root`, and dynamic `fd`/`fdinfo`
+  directories with numeric symlink files. `self`/magic links resolve across MemFs/procfs;
+  `/dev/fd`, `/proc/self/fd/N` reopening/cloning, `chdir`/`getcwd`, lseek/read, getdents,
+  stat/DAC and cross-uid inspection policy work. Character devices are first-class MemFs
+  inodes (`DeviceId` 12-bit major/20-bit minor, `S_IFCHR` + Linux `st_rdev`, hard links,
+  DAC/metadata, `DT_CHR`) with verified null/zero/full/random/urandom/tty semantics
+  (bad-pointer rules, `/dev/full` `ENOSPC`, deterministic shared SplitMix64 entropy,
+  private `/dev/zero` mmap, poll readiness, `ENXIO` for tty/unknown devices); `mknodat`
+  creates char nodes (root-only) and regular files. New images/builder sandboxes seed
+  `/dev` defaults; explicit preloads override them. `DINOEFS` v3 carries char-device groups
+  (v1/v2 decode preserved); host rootfs and OCI char entries import safely (block/FIFO/
+  socket still rejected); CLI/SDK expose `--device`/`charDevice`/`addCharDevice`.
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 9),
   checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
-  address spaces, process/thread tables, per-thread credentials (validated group bound),
-  signals and pending timer `siginfo` metadata, futex waiters, pipes, eventfds, epoll
-  interests/cursors, timerfd objects/refcounts, POSIX/interval timers, CPU time counters and
-  blocked sleep/timerfd states, inode/metadata/link-count filesystem state and all
-  fd/object refcounts; resumable step budgets (`StepLimit`). Snapshot v8 rejects v7 and
-  earlier.
+  address spaces, process/thread tables, per-process exec/cmdline/environ/comm metadata and
+  tracked VM regions (validated to cover the address space's page protections exactly),
+  per-thread credentials (validated group bound), signals and pending timer `siginfo`
+  metadata, futex waiters, pipes, eventfds, epoll interests/cursors, timerfd objects/
+  refcounts, POSIX/interval timers, CPU time counters and blocked sleep/timerfd states,
+  inode/metadata/link-count/device-node filesystem state, char-device/proc-file descriptors
+  and all fd/object refcounts; resumable step budgets (`StepLimit`). Snapshot v9 rejects v8
+  and earlier.
 - **Resource limits** — total guest pages across all address spaces, processes (64 default,
   zombies included until reaped), threads (256 default), live pipes (64 default, 64 KiB
   buffer each), eventfds (64 default), epolls (64 default, 1024 interests each), timerfd
@@ -267,11 +288,11 @@ bun test
   `{"format":2,"name":"...","seed":"<u64 decimal>","uid":<u32>,"gid":<u32>,"groups":[<u32>,...]}`
   (format 1 remains readable with default identity 1000/1000/empty; new writes are format 2).
   `fs.dinoefs` is a validated,
-  checksummed (`DINOEFS\0`, version 2; version 1 still decodes with default metadata) image of
-  guest inodes/dirs/symlinks with metadata and hard-link groups, bounded by the default limits
+  checksummed (`DINOEFS\0`, version 3; versions 1/2 still decode with default metadata) image of
+  guest inodes/dirs/symlinks/char-devices with metadata and hard-link groups, bounded by the default limits
   (`max_file_bytes`, `max_fs_bytes`, `max_files`, path/target length).
   `create` builds from a local OCI image layout (`--oci [--oci-ref]`), bounded host
-  rootfs/files/dirs/symlinks, or inline extras; `exec` resolves a guest ELF
+  rootfs/files/dirs/char-devices/symlinks, or inline extras (`--device`); `exec` resolves a guest ELF
   path inside the image (symlinks followed, argv[0] = lexical guest path), runs a fresh
   deterministic machine, and atomically persists guest filesystem writes for every terminal
   `RunStatus`; `snap`/`fork` checkpoint and clone filesystem images; `ls`/`rm` manage named
@@ -288,23 +309,25 @@ bun test
   (`mode & 07777`) with deterministic 1000/1000 ownership and timestamps; inline preloads
   without modes stay 0644/0755; explicit `--dir`/`dirs` extras create missing dirs with
   0755 and leave existing directory metadata untouched (CLI/SDK parity).
-- **CLI (`dinoe`)** — `run` (byte-accurate stdio, `--file`/`--rootfs` preloading with host
-  mode bits, env/stdin/seed/limits, base64 JSON reports, shell-style fault exit codes), plus
+- **CLI (`dinoe`)** — `run` (byte-accurate stdio, `--file`/`--rootfs`/`--device` preloading
+  with host/mode/char-device support, env/stdin/seed/limits, base64 JSON reports,
+  shell-style fault exit codes), plus
   global `--store` and `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp` control verbs.
   `--uid`/`--gid`/`--group` configure initial identity for `run` and persist it for
-  `create`; `exec` accepts optional per-call `--uid`/`--gid`/`--group` overrides. `exec`
+  `create` (and `--device` extras); `exec` accepts optional per-call `--uid`/`--gid`/`--group` overrides. `exec`
   forwards streams and guest exit codes like `run`; mutations are silent in human mode and
   structured with `--json`.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.06 MiB (1,111,902 bytes) no-import
-  `wasm32-unknown-unknown` module (ABI v4); typed `Sandbox.builder()` with `program`/
-  `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`symlink`/`filesystemImage`/`seed`/
-  `maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups` and optional file/dir modes;
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.18 MiB (1,240,909 bytes) no-import
+  `wasm32-unknown-unknown` module (ABI v5); typed `Sandbox.builder()` with `program`/
+  `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/`filesystemImage`/
+  `seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups` and optional file/dir/
+  device modes;
   `Sandbox.run()`, `fork()`, `replaceStdin()`, `filesystemImage()`, `close()`;
-  browser-safe `FilesystemImage` create/load/add/read/encode/validate/`applyOciLayer` with
-  optional explicit modes; guest exits, faults, step limits and deadlocks are typed data
+  browser-safe `FilesystemImage` create/load/add/read/encode/validate/`addCharDevice`/
+  `applyOciLayer` with optional explicit modes; guest exits, faults, step limits and deadlocks are typed data
   and configuration errors throw `DinoeError`. `@mavec/dinoe/control` adds
   `LocalSandboxStore` (Bun/Node host adapter) with `create` (`rootfs` or
-  `ociLayout`/`ociRef`, persisted `uid`/`gid`/`groups`)/`exec` (optional overrides)/`snap`/
+  `ociLayout`/`ociRef`, persisted `uid`/`gid`/`groups`, optional `devices`)/`exec` (optional overrides)/`snap`/
   `fork`/`snapshots`/`ls`/`rm` over the same store layout/manifest v2 as the Rust CLI and
   MCP server, preserving host rootfs modes.
 
@@ -313,38 +336,40 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **281 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
-  interpreter, 107 kernel (24 timer/deterministic-clock contract + 16 unit including timer
-  arithmetic/validation and credentials + 11 credential/DAC contract + 25 syscall/VFS/
-  inode-metadata + 18 process/signal/pipe + 13 thread/futex/event/epoll), 66 core (7 timer
-  end-to-end fixture/snapshot/fork contract + 18 M0/M1 + 7 credential/exec/snapshot + 7
-  filesystem-image + 6 process + 6 thread/event + 2 structural-image + 13 unit),
-  20 CLI (11 run + 6 control/MCP/identity + 2 OCI + 1 unit), 8 control-plane store tests
-  (manifest v2/identity/overrides/v1 compat/host modes), 11 MCP (8 contract + 3 unit),
-  14 `dinoe-oci` (10 layer + 4 layout), and 1 WASM ABI v4 unit test.
-- `bun run typecheck` clean; `bun test` — **29 tests pass** against the real WASM module:
-  20 engine SDK tests (including `timer.elf` timerfd/posix/itimer/sleep/exec execution,
-  credential/auxv/mode/setuid-shebang execution, ABI v4 `FilesystemImage`/`applyOciLayer`
-  raw+gzip+zstd layers, builder image/env/programName/seed/limits and export, 64-bit seed
-  crossing into guest `getrandom`, browser-safe entry, and metadata/hardlink persistence
-  across v2 export) and 9 `LocalSandboxStore` control-plane tests (manifest v2 identities/
-  overrides, v1 compat, host rootfs mode parity, CLI↔SDK shared-store interop, metadata
-  fixture, OCI layout import parity with byte-identical `fs.dinoefs`, and byte-identical
-  CLI/SDK rootfs + identity creation).
+- `cargo test --workspace` — **313 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
+  interpreter, 123 kernel (12 proc/device contract including setgid `mknodat`, hidden
+  `/proc` exec, fdinfo/flags/pipe-stat, trailing-slash and numeric-sort regressions + 25
+  syscall/VFS/inode-metadata + 24 timer/deterministic-clock + 18 process/signal/pipe + 13
+  thread/futex/event/epoll + 11 credential/DAC contract + 20 unit), 75 core (6 proc/device
+  contract including staged snapshot split and hidden-shebang/preload regressions + 7 timer
+  + 7 credential/exec/snapshot + 8 filesystem-image + 2 structural-image + 6 process + 6
+  thread/event + 18 M0/M1 + 15 unit), 23 CLI (13 run/rootfs + 7
+  control/MCP/identity/device + 2 OCI + 1 unit), 11 control-plane (10 store/hostfs +
+  1 unit), 11 MCP (8 contract + 3 unit), 15 `dinoe-oci` (11 layer + 4 layout), and 1 WASM
+  ABI v5 unit test.
+- `bun run typecheck` clean; `bun test` — **32 tests pass** against the real WASM module:
+  22 engine SDK tests (including `procdev.elf` device/proc checks, builder/FilesystemImage/
+  OCI char devices, `timer.elf`, credentials, ABI v5 image/OciLayer, and metadata/hardlink
+  persistence across v3 export) and 10 `LocalSandboxStore` control-plane tests (manifest v2,
+  devices/store/CLI byte parity, host rootfs modes including `/dev` symlink imports, OCI
+  parity and shared-store interop).
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,111,902` bytes, ABI version 4.
-- Release CLI `0.9.0` (`dinoe --version`), 112 syscalls; `guest/fixtures/timer.elf`
-  runs its deterministic timerfd/POSIX/itimer/sleep/fork suite with zero unsupported
-  syscalls; real Alpine 3.22 OCI layout smoke verified root/non-root DAC and timer sleeps.
+  `1,240,909` bytes, ABI version 5.
+- Release CLI `0.10.0` (`dinoe --version`), 113 syscalls; `guest/fixtures/procdev.elf`
+  runs its deterministic proc/device/root/mknod/staged/exec-script suite with zero
+  unsupported syscalls; real Alpine 3.22 OCI layout smoke verified `/dev` nodes/stat,
+  `/proc/{version,uptime,mounts,self/{status,stat,maps,fd}}`, BusyBox `ps`/`mount`, device
+  redirections/ENOSPC/zero reads and denied proc mutations.
 - **Control-plane verification:** CLI and `LocalSandboxStore` share the exact same store
   layout/manifest bytes; a committed Bun test runs cross-language CLI↔SDK create/exec/snap/
-  fork/exec in both directions against one store using the release/debug CLI (or `$DINOE_BIN`).
-  MCP contract tests cover both protocol eras (including legacy `_meta.progressToken`),
-  tool schemas, hard budget/create limits, tool execution errors, protocol errors, stdout
-  discipline and EOF shutdown; CLI stdio smoke test runs `dinoe --store ... mcp` end to end.
-  Metadata/hardlink persistence is exercised through the new `meta.elf` fixture across
-  kernel/core/control/CLI/MCP and the TS WASM engine/store; legacy v1 store image decode is
-  covered in core and control tests.
+  fork/exec in both directions against one store using the release/debug CLI (or `$DINOE_BIN`),
+  including byte-identical `--device`/`devices` image creation. MCP contract tests cover both
+  protocol eras (including legacy `_meta.progressToken`), tool schemas, hard budget/create
+  limits, tool execution errors, protocol errors, stdout discipline and EOF shutdown; CLI
+  stdio smoke test runs `dinoe --store ... mcp` end to end. Metadata/hardlink and device
+  persistence are exercised through `meta.elf`/`procdev.elf` across kernel/core/control/CLI/
+  MCP and the TS WASM engine/store; legacy v1/v2 store image decode is covered in core/control
+  tests.
 - **Real-userland check (not committed; third-party binaries are downloaded locally):** musl
   1.2.5 static and dynamic zig-built pthread programs, eventfd/epoll programs, the real
   Alpine `ld-musl-aarch64.so.1` dynamic linker, and Alpine 3.22 dynamic PIE BusyBox shells
@@ -378,7 +403,8 @@ Options:
   --stdin <TEXT>              supply UTF-8 text as guest stdin (conflicts with --stdin-file)
   --stdin-file <PATH>         supply a host file's bytes as guest stdin
   --file <GUEST=HOST>         preload a host file at a guest path (repeatable)
-  --rootfs <DIR>              preload a host directory tree (files, dirs, symlinks) as guest rootfs
+  --rootfs <DIR>              preload a host directory tree (files/dirs/symlinks/devices) as guest rootfs
+  --device <GUEST=MAJOR:MINOR[:OCTAL_MODE]>  preload a character device node (repeatable; default mode 0666)
   --env <KEY=VALUE>           set a guest environment variable (repeatable)
   --seed <U64>                deterministic entropy seed, decimal or 0x hex
   --max-steps <N>             instruction budget (default 10,000,000)
@@ -427,7 +453,7 @@ in human mode and emit structured JSON with `--json`.
 
 | Command | Behavior |
 |---|---|
-| `dinoe create NAME [--oci DIR [--oci-ref REF] \| --rootfs DIR] [--file GUEST=HOST]... [--dir GUEST]... [--symlink GUEST=TARGET]... [--uid U32] [--gid U32] [--group GID]... [--seed U64] [--json]` | Build and atomically persist a named sandbox filesystem image from a local OCI layout (`linux/arm64`, filesystem layers only) or a host rootfs directory, plus extra preloads. `--oci` conflicts with `--rootfs`; `--oci-ref` selects a top-level OCI ref annotation or digest and requires `--oci`. Host rootfs/`--file` mode bits are preserved; `--uid`/`--gid`/`--group` persist the initial identity in manifest format 2 (defaults 1000/1000/empty; at most 64 groups). |
+| `dinoe create NAME [--oci DIR [--oci-ref REF] \| --rootfs DIR] [--file GUEST=HOST]... [--dir GUEST]... [--symlink GUEST=TARGET]... [--device GUEST=MAJOR:MINOR[:OCTAL_MODE]]... [--uid U32] [--gid U32] [--group GID]... [--seed U64] [--json]` | Build and atomically persist a named sandbox filesystem image from a local OCI layout (`linux/arm64`, filesystem layers only) or a host rootfs directory, plus extra preloads. `--oci` conflicts with `--rootfs`; `--oci-ref` selects a top-level OCI ref annotation or digest and requires `--oci`. Host rootfs/`--file` mode bits are preserved; extra files/dirs/devices/symlinks apply in that order and standard `/dev` defaults fill only missing paths; `--uid`/`--gid`/`--group` persist the initial identity in manifest format 2 (defaults 1000/1000/empty; at most 64 groups). |
 | `dinoe exec NAME [--stdin TEXT \| --stdin-file PATH] [--env KEY=VALUE]... [--seed U64] [--uid U32] [--gid U32] [--group GID]... [--max-steps N] [--max-output-bytes BYTES] [--json] PROGRAM [ARGS]...` | Resolve `PROGRAM` (guest path) in the sandbox filesystem, run a fresh guest pid 1 with that image, forward output/exit code like `run`, and persist resulting guest filesystem writes. `--uid`/`--gid`/`--group` override the stored identity for this call only (any `--group` replaces the stored list); `--seed` overrides the manifest seed for this call only. |
 | `dinoe snap NAME SNAPSHOT` / `dinoe snap NAME --list [--json]` | Create an immutable filesystem snapshot (fails if it exists) or list snapshots. `--json` emits `{name, seed, snapshots}`. |
 | `dinoe fork NAME NEW_NAME [--snapshot SNAPSHOT] [--json]` | Create a new sandbox from the current filesystem image or a snapshot; snapshots are not copied. Destination must not exist. |
@@ -485,19 +511,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 - `SandboxBuilder`: `program`, `program_name`, `arg`, `env`, `stdin`, `file`,
-  `file_with_mode`, `dir`, `dir_with_mode`, `symlink`, `filesystem_image`, `credentials`,
-  `uid`, `gid`, `groups`, `seed`, `limits`, `max_steps`, `build`.
+  `file_with_mode`, `dir`, `dir_with_mode`, `char_device`, `char_device_with_mode`,
+  `symlink`, `filesystem_image`, `credentials`, `uid`, `gid`, `groups`, `seed`, `limits`,
+  `max_steps`, `build`.
 - `Sandbox`: `builder`, `run`, `run_steps`, `status`, `exit_code`, `stdout`, `stderr`,
   `unsupported_syscalls`, `replace_stdin`, `fork`, `filesystem_image`, `snapshot`, `restore`.
-- `FilesystemImage`: bounded files/dirs/symlinks image with metadata/hardlinks;
-  `add_file`/`add_file_with_mode`/`add_dir`/`add_dir_with_mode`/`add_symlink` (+`_with_meta`),
-  `add_hard_link`/`add_hard_link_with_meta`, `read_file`, `metadata`/`symlink_metadata`,
-  `entry_kind`, `remove_path`/`clear_dir`/`set_metadata`, `validate`/`encode`/`decode`; used
-  by `dinoe-control`, `dinoe-oci` and WASM ABI v4. `dinoe-oci::import_layout` /
-  `apply_oci_layer` (`apply_layer` alias) implement bounded local OCI layout import and
-  layer application. `dinoe-control` exports `SandboxIdentity`, `IdentityOverrides`,
-  `create_with_identity`/`exec_with_identity` and mode-preserving `HostTree`/
-  `build_image_with_modes`/`apply_image_extras_with_modes`.
+- `FilesystemImage`: bounded files/dirs/symlinks/characters image with metadata/hardlinks;
+  `new`, `new_empty`, `add_default_devices`, `add_file`/`add_file_with_mode`/`add_dir`/
+  `add_dir_with_mode`/`add_symlink`/`add_char_device`/`add_char_device_with_mode`
+  (+`_with_meta`), `add_hard_link`/`add_hard_link_with_meta`, `read_file`,
+  `metadata`/`symlink_metadata`, `entry_kind`, `remove_path`/`clear_dir`/`set_metadata`,
+  `validate`/`encode`/`decode`; used by `dinoe-control`, `dinoe-oci` and WASM ABI v5.
+  `dinoe-oci::import_layout`/`import_layout_empty` and `apply_oci_layer` (`apply_layer`
+  alias) implement bounded local OCI layout import and layer application.
+  `dinoe-control` exports `SandboxIdentity`, `IdentityOverrides`,
+  `create_with_identity`/`exec_with_identity` and mode/device-preserving `HostTree`/
+  `build_image`/`build_image_with_modes`/`build_image_with_modes_and_devices` /
+  `apply_image_extras_with_modes`/`apply_image_extras_with_devices`.
 - `RunResult { status, steps, stdout, stderr, unsupported_syscalls }`;
   `RunStatus::{Exited(i32), StepLimit, Fault(Fault), Deadlock}`;
   `Fault { kind, pc, address, signal }`.
@@ -539,24 +569,27 @@ const result = await Sandbox.run({ program: echo, stdin: "hi\n" });
 
 - `Sandbox.builder()` → `SandboxBuilder` with `program(bytes)`, `programName(name)`,
   `arg(...args)`, `env(key, value)`/`envs(record)`, `stdin(bytes|string)`,
-  `file(path, bytes|string, mode?)`, `dir(path, mode?)`, `symlink(path, target)`,
-  `filesystemImage(bytes)`, `uid(n)`, `gid(n)`, `groups(...ids|array)` (at most 64),
-  `seed(bigint|number|string)`, `maxSteps(n)`, `maxOutputBytes(n)`, `create()`.
+  `file(path, bytes|string, mode?)`, `dir(path, mode?)`, `charDevice(path, major, minor,
+  mode?)`, `symlink(path, target)`, `filesystemImage(bytes)`, `uid(n)`, `gid(n)`,
+  `groups(...ids|array)` (at most 64), `seed(bigint|number|string)`, `maxSteps(n)`,
+  `maxOutputBytes(n)`, `create()`.
 - `Sandbox` with `run()`, `fork()`, `replaceStdin(input)`, `filesystemImage()`, `close()`;
-  static `Sandbox.run(opts)` accepts the same builder options plus `uid`/`gid`/`groups`.
-- `FilesystemImage.create()`/`fromBytes(bytes)` with `addFile(path, data, mode?)`/
-  `addDir(path, mode?)`/`addSymlink`/`applyOciLayer(mediaType, blob, diffId)`,
-  `readFile(path)`, `validate()`, `toBytes()`, `close()`.
+  static `Sandbox.run(opts)` accepts the same builder options plus `uid`/`gid`/`groups` and
+  device preloads (`devices`).
+- `FilesystemImage.create()`/`createEmpty()`/`fromBytes(bytes)` with `addFile(path, data,
+  mode?)`/`addDir(path, mode?)`/`addSymlink`/`addCharDevice(path, major, minor, mode?)`/
+  `addDefaultDevices()`/`applyOciLayer(mediaType, blob, diffId)`, `readFile(path)`,
+  `validate()`, `toBytes()`, `close()`.
 - `RunResult { status, exitCode, steps, stdout: Uint8Array, stderr: Uint8Array,
   unsupportedSyscalls, fault? }`; `DinoeError` for configuration/FFI errors;
   `DEFAULT_LIMITS`/`DEFAULT_SEED` exported for control-plane parity.
 - Control-plane parity (`@mavec/dinoe/control`, Bun/Node host module):
   `new LocalSandboxStore(dir)` with `create(name, options)` (host `rootfs` or local
-  `ociLayout`/`ociRef` plus inline extras, optional persisted `uid`/`gid`/`groups`),
-  `exec(name, program, options?)` (optional per-call identity overrides), `snap(name,
-  snapshot)`, `fork(source, into, options?)`, `snapshots(name)`, `ls()`, `rm(name)` over
-  the same directory layout/manifest v2 as the Rust CLI/MCP store, preserving host rootfs
-  modes with deterministic owner/timestamps.
+  `ociLayout`/`ociRef` plus inline extras including `devices`, optional persisted
+  `uid`/`gid`/`groups`), `exec(name, program, options?)` (optional per-call identity
+  overrides), `snap(name, snapshot)`, `fork(source, into, options?)`, `snapshots(name)`,
+  `ls()`, `rm(name)` over the same directory layout/manifest v2 as the Rust CLI/MCP store,
+  preserving host rootfs modes with deterministic owner/timestamps.
 - Runtime deps: none for the engine entry. The wasm engine is embedded at build time
   (`sdk/typescript/scripts/build.ts`); generated `sdk/typescript/src/wasm.generated.ts` and
   `dinoe_wasm.wasm` are gitignored. The main `@mavec/dinoe` entry uses only `WebAssembly`,
@@ -568,7 +601,7 @@ See [`sdk/typescript/README.md`](sdk/typescript/README.md).
 ## Architecture
 
 ```
-Host (trusted): CLI · Rust API · TS SDK · MCP stdio ── WASM C ABI v4 (dinoe-wasm)
+Host (trusted): CLI · Rust API · TS SDK · MCP stdio ── WASM C ABI v5 (dinoe-wasm)
         │ builder bytes, filesystem images, rootfs files/dirs/symlinks, limits, stdin
         │ host-side control plane: dinoe-control / dinoe-mcp / @mavec/dinoe/control
         │ (daemonless directory store; guest never sees host paths)
@@ -599,7 +632,7 @@ dinoe-abi: Linux asm-generic constants pinned by tests
 | `crates/dinoe-control` | Daemonless named-sandbox store, bounded rootfs collection, control operations |
 | `crates/dinoe-mcp` | Dual-era MCP stdio server over the control plane |
 | `crates/dinoe-cli` | `dinoe` binary (`run` + control verbs + `mcp`) |
-| `crates/dinoe-wasm` | Versioned C ABI (v4) compiled to `wasm32-unknown-unknown` |
+| `crates/dinoe-wasm` | Versioned C ABI (v5) compiled to `wasm32-unknown-unknown` |
 | `sdk/typescript` | `@mavec/dinoe` engine SDK + `@mavec/dinoe/control` store adapter |
 | `guest/` | Our Apache-2.0 AArch64 C test programs + committed ELF fixtures + `build.sh` |
 
@@ -623,11 +656,13 @@ control store, and TS control module; the engine itself never performs a host sy
   all tasks/address spaces, process table, signals, timerfd/POSIX/interval timers, CPU
   counters and blocked sleeps, pipe buffers/refcounts, outputs, clock, RNG and limits. A
   machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version 8 (`u16` LE) · FNV-1a 64 checksum LE ·
+- Snapshot format: `DINOESNP` magic · version 9 (`u16` LE) · FNV-1a 64 checksum LE ·
   postcard payload `{ step_limit, state }` where state includes tasks, shared address
   spaces, scheduler state, kernel processes/threads/signals/pending timer `siginfo`/per-thread
-  credentials/CPU time, timerfd objects and POSIX/interval timers, pipes, eventfds, epoll
-  instances/interests/cursors, inode table/metadata/link counts and stop status.
+  credentials/CPU time, per-process exec/cmdline/environ/comm/start-time and VM regions,
+  timerfd objects and POSIX/interval timers, pipes, eventfds, epoll instances/interests/
+  cursors, inode table/metadata/link counts/char devices, proc/char-device descriptors and
+  stop status.
   Re-snapshotting an untouched restored machine is byte-identical. Restore validates
   magic/version/checksum, page-table invariants and total page limit, task/live-thread
   bijection (zombies own no thread/fds), address-space references/non-emptiness/next-asid,
@@ -640,7 +675,7 @@ control store, and TS control module; the engine itself never performs a host sy
 - The checksum detects corruption only; **snapshots are trusted host artifacts**, not
   authenticated messages. Do not feed untrusted snapshot blobs to `restore()`.
 
-## Security model (M3d)
+## Security model (M3e)
 
 - **Threat model:** the host/embedder and snapshots are trusted; the guest program and its
   syscalls are not. Guests never name host paths, sockets, host processes, env vars, or host
@@ -665,9 +700,13 @@ control store, and TS control module; the engine itself never performs a host sy
   budgets, pipe/eventfd/epoll/timerfd object refcounts including blocked-wait pins and
   epoll interest targets, timer clock/target/pending-signal invariants, pending signal
   metadata, epoll interest masks/exclusive/armed state/cursor, futex keys, retry-flag
-  consistency, blocked-syscall descriptors and all object limits are validated on snapshot
-  restore; per-thread credentials are validated against the 64-group bound on restore.
-- Audit scope M3d: deterministic cooperative execution on a single host thread (no host
+  consistency, blocked-syscall descriptors, process proc metadata and VM-region/address-space
+  protection coverage and all object limits are validated on snapshot restore; per-thread
+  credentials are validated against the 64-group bound on restore. `/proc` is synthetic and
+  read-only (no hidden MemFs access/mutation), device nodes are virtual (never host devices),
+  cross-uid proc inspection is denied for sensitive entries, and default/imported device ids
+  are bounds-checked.
+- Audit scope M3e: deterministic cooperative execution on a single host thread (no host
   concurrency/threads); no networking/sockets or host filesystem access from guests; guest
   threads and processes can block only through modeled kernel objects (pipes, eventfd,
   `wait4`, `ppoll`, `epoll`, `futex`, `rt_sigsuspend`, blocking sleeps and timerfd reads),
@@ -688,7 +727,7 @@ control store, and TS control module; the engine itself never performs a host sy
 
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
 artifacts (M4), sockets/networking, shared or write-back file mappings, capability sets/
-user namespaces, `statx`, `mknodat`, `/proc` and real device/FIFO/socket nodes, xattrs/ACLs,
+user namespaces, `statx`, block/FIFO/socket nodes, the full Linux `/proc` schema, xattrs/ACLs,
 `O_PATH`/`O_TMPFILE`, registry/network OCI pull, x86-64, KVM/HVF,
 wall-clock cancellation, a browser demo page, daemon/remote backends, and hosted services.
 M3b OCI import is **local-layout filesystem import only**: no registry/network pull and no
@@ -713,7 +752,7 @@ Intentional M2b2 deviations and limits:
   Manifests use canonical JSON format 2
   `{"format":2,"name":"...","seed":"<u64 decimal>","uid":<u32>,"gid":<u32>,"groups":[...]}`
   (format 1 remains readable with default identity 1000/1000/empty); filesystem images are
-  `DINOEFS\0` v2 (v1 blobs still decode with default metadata) with FNV-1a-64 checksum
+  `DINOEFS\0` v3 (v1/v2 blobs still decode with default metadata) with FNV-1a-64 checksum
   (corruption detection only, **not authentication**). The store is trusted local
   state; symlinked sandbox/manifest/image/snapshot entries and symlinked `sandboxes/` or
   `snapshots/` directories are rejected rather than followed. Temp files/dirs are
@@ -782,8 +821,9 @@ Intentional M3c deviations and limits (supersedes M3a metadata-only limits):
   setuid bits keeps the bit but its owner remains 1000 unless identity is configured. Inline
   preloads without explicit modes stay 0644/0755; explicit `--dir`/`dirs` extras leave
   existing directory metadata untouched; symlinks stay 0777.
-- **Filesystem limits:** no `statx`, xattrs/ACLs, file capabilities, `mknodat`, device/FIFO/
-  socket nodes or `/proc`; only regular files/dirs/symlinks in MemFs. Protected hardlinks
+- **Filesystem limits (M3c; device/proc/mknodat parts superseded by M3e):** no `statx`,
+  xattrs/ACLs or file capabilities; M3e adds char devices, `mknodat` and synthetic `/proc`
+  (block/FIFO/socket nodes remain absent). Protected hardlinks
   allow root/owner or read+write-accessible non-suidexec regular-file sources. Open
   descriptors remain path-based: access is checked at open/create, later chmod/chown does not
   revoke an existing descriptor, and fd I/O follows the path if replaced (unlinking/renaming
@@ -795,9 +835,9 @@ Intentional M3c deviations and limits (supersedes M3a metadata-only limits):
   unapplied; layer file modes/owners are enforced by guest syscalls and execution identity
   is configured with numeric `--uid`/`--gid`/`--group`, manifest identity, SDK/MCP options
   or builder credentials.
-- **Storage/version:** snapshot version is 8 (M3d; rejects v7 and earlier); `DINOEFS` v2 (v1
-  still decodes with defaults) is unchanged; manifest format 2 (format 1 readable); WASM ABI
-  4; workspace/SDK version `0.9.0`.
+- **Storage/version (at M3c; superseded by M3e):** snapshot version was 7; M3e ships
+  snapshot v9, `DINOEFS` v3 (v1/v2 decode), manifest format 2 (format 1 readable), WASM ABI
+  5, 113 syscalls and workspace/SDK version `0.10.0`.
 
 Intentional M3d timer/clock deviations and limits (supersedes earlier sleep/timer statements):
 
@@ -862,13 +902,59 @@ Intentional M3d timer/clock deviations and limits (supersedes earlier sleep/time
   retries look up the descriptor by number, so closing/reusing it from another thread
   returns `EBADF` or acts on the replacement descriptor rather than completing on the
   original open file description.
-- **Persistence/version:** snapshot v8 serializes timerfds, POSIX/interval timers, CPU time
-  counters, timer `siginfo` metadata and blocked sleep/timerfd waits; restore rejects v7 and
-  earlier and validates clocks, target threads, pending-signal relationships, object limits
-  and reference counts. WASM ABI stays 4 (no new exports; `DEFAULT_LIMITS` mirrors the two
-  new timer limits); `DINOEFS` v2 and manifest format 2 are unchanged. `alarm(2)` is a libc
+- **Persistence/version (at M3d; superseded by M3e):** M3d shipped snapshot v8, WASM ABI 4
+  and `DINOEFS` v2; M3e ships snapshot v9, WASM ABI 5 and `DINOEFS` v3 (v1/v2 decode),
+  manifest format 2 unchanged. `alarm(2)` is a libc
   wrapper over `setitimer(ITIMER_REAL)` (no asm-generic syscall); `signalfd`, `pselect6` and
   `select` remain absent.
+
+Intentional M3e procfs/device deviations and limits:
+
+- **Procfs:** single read-only synthetic `/proc` mount (shadows preloaded content); no mount/
+  namespace/sysfs/net/cgroup configurability, no `/proc/<tid>` root entries, no `smaps`/
+  `numa_maps`/`pagemap`/`kcore`/`mem`, no writable proc files, no `PR_SET_NAME`/comm writes;
+  unsupported names return `ENOENT`. Generated content uses Linux field names/order with
+  deterministic synthetic values (simplified caps, CPU/memory accounting, `SigQ`, statm/data);
+  `cmdline`/`environ` are truncated at 64 KiB and each generated file at 1 MiB; initial
+  builder/host-launch executables without a guest path use `/memfd:dinoe`; initial ELF
+  segments have no path label in maps (guest `mmap` paths, `[heap]`, `[stack]` are shown).
+  Proc write opens return `EACCES` for every file; mutations return `EACCES`/`EXDEV` rather
+  than exact per-file Linux errnos; cross-uid access to `fd`/`fdinfo` directories and their
+  entries is denied (`EACCES`) and fdinfo reports full `F_GETFL` status flags (including
+  `O_LARGEFILE`/`O_NONBLOCK`/`O_APPEND`). `/proc/self/fd/N` and `/dev/std{in,out,err}` stat
+  reports `S_IFIFO|0600` for stdio/pipes matching `fstat`, with shared synthetic inodes.
+  Open proc fds are path-based and can fail after target reaping; device/proc descriptors
+  are path-based too, so unlinking or replacing the path behind an open device fd makes
+  later I/O/fstat fail or observe the replacement. Cross-uid inspection uses a simplified
+  uid+group FSCREDS match (no dumpable/LSM nuances). Preloaded content under `/proc` is
+  shadowed and never executable via `execve` or `#!` interpreters.
+- **Devices:** only `null/zero/full/random/urandom/tty` have behavior; other valid char ids
+  open `ENXIO`; no block/FIFO/socket nodes; `mknodat` supports char and regular nodes only.
+  `ioctl` is `ENOTTY` for all devices; random/urandom share deterministic SplitMix64 with
+  `getrandom` and ignore writes; `/dev/zero` mmap is private-only; no splice/sendfile device
+  fast paths. New images/builder sandboxes seed `/dev` defaults; `MemFs::new()` and old v2
+  images keep their tree until explicit nodes are added; explicit preloads (including
+  host/OCI rootfs symlinks such as `/dev/fd` and preloaded files) win over the built-in
+  defaults, and `/dev` defaults are filled only for missing paths. Device/proc descriptors
+  are path-based (see Procfs above); a preloaded regular `/dev/null` overrides the built-in
+  device.
+- **Images/import/version:** `DINOEFS` v3 adds canonical char-device groups (v1/v2 decode);
+  snapshot v9 adds process exec/cmdline/environ/comm/VM-region and char/proc fd state and
+  rejects v8 and earlier; snapshot validation requires canonical device/proc fd paths
+  (device paths may not name `/proc`), bounded/sorted valid VM regions with canonical
+  labels/offsets, and exact page-protection coverage. Host rootfs char-device decoding
+  supports Linux/macOS only and
+  still rejects block/FIFO/socket entries; OCI accepts char entries with zero size and
+  12/20-bit ids; CLI `--device` mode is octal (default 0666); MCP has no new device-extra
+  arguments (rootfs/OCI carry devices). AArch64 `fcntl` flags now match `arch/arm64`
+  (`O_DIRECTORY`/`O_NOFOLLOW`/`O_DIRECT`/`O_LARGEFILE` corrected); `F_GETFL` reports
+  `O_LARGEFILE` for files/directories/devices/proc files like Linux. VM tracking is capped
+  at 16,384 regions per process: operations that would split beyond the cap fail with
+  `ENOMEM` (`mprotect`/`mmap`/`munmap`; `brk` returns the previous break) without partial
+  state. WASM ABI 5 adds char-device builder/image exports plus
+  `dinoe_fsimage_new_empty`/`dinoe_fsimage_add_default_devices`; manifest format 2 and store
+  layout unchanged; workspace/SDK `0.10.0`, 113 syscalls. See spec §17 and
+  `docs/research/2026-12-24-m3e-proc-devices.md`.
 
 Intentional M2b1 / M2a deviations and limits:
 
@@ -927,9 +1013,10 @@ Intentional M2b1 / M2a deviations and limits:
   `SI_KERNEL` fields (sender pid/uid/fault `si_addr` remain absent);
   `SA_NOCLDSTOP`/`SA_NOCLDWAIT` and `SS_AUTODISARM` are no-ops; handler return relies on
   `sa_restorer`; open-file offsets are copied rather than shared across fork/dup; shebang is
-  single-level; device nodes, `/proc`, shared/write-back mmap, networking and OCI registry
-  pull are absent (local OCI layout import is M3b); `/dev/null` in `--rootfs` is a regular
-  MemFs file. Snapshot version 8 is intentionally incompatible with v7 and earlier blobs.
+  single-level; before M3e device nodes and `/proc` were absent, while shared/write-back
+  mmap, networking, registry OCI pull and sockets remain absent (local OCI layout import is
+  M3b); M3e adds synthetic `/proc`, char device nodes, `mknodat`, snapshot v9 and `DINOEFS`
+  v3. Old snapshot versions are intentionally incompatible.
 
 - W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private and
   read-only/private file mappings by eagerly copying initial bytes; `MAP_SHARED` is rejected,
@@ -971,9 +1058,8 @@ Intentional M2b1 / M2a deviations and limits:
 - Credential syscalls implement per-thread state since M3c (see M3c deviations for the
   simplified capability model); `prlimit64`/`setrlimit` validate but limits stay at configured
   synthetic values. `umask` is applied to newly created file/dir modes under the M3c DAC
-  rules. Device nodes are not modeled:
-  `/dev/null` in a `--rootfs` tree is an ordinary empty regular file whose writes accumulate
-  in the private MemFs and disappear with the sandbox; `/proc` is absent.
+  rules. M3e models standard char devices and synthetic `/proc`; a preloaded regular
+  `/dev/null` still overrides the built-in device and writes accumulate in MemFs.
 - Opening a directory read-only returns a directory descriptor; `O_WRONLY`/`O_RDWR`/
   `O_TRUNC` on a directory returns `EISDIR`. `getdents64` reports real inode numbers
   (hard-linked names share `ino`; `.`/`..` report directory/parent inodes) and `d_type` from
@@ -987,8 +1073,8 @@ Intentional M2b1 / M2a deviations and limits:
   bits as observed by a Linux parent.
 - The ELF loader loads the main image and its `PT_INTERP` interpreter only; the guest dynamic
   linker resolves and maps `DT_NEEDED` libraries itself (through the normal `openat`/`mmap`
-  syscalls and the private rootfs). Snapshot version 8 is intentionally incompatible with
-  v7 and earlier snapshots (restore rejects old versions).
+  syscalls and the private rootfs). Snapshot version 9 is intentionally incompatible with
+  v8 and earlier snapshots (restore rejects old versions).
 
 Intentional M3b OCI-import deviations and limits:
 
@@ -1011,7 +1097,8 @@ Intentional M3b OCI-import deviations and limits:
 - **Layer semantics/limits:** tar archives must be 512-byte aligned with zero
   end-of-archive blocks; non-zero trailing bytes, truncated/malformed archives, duplicate
   normalized paths, absolute/`..`/NUL/non-UTF-8 paths, invalid whiteout markers and
-  device/block/FIFO/socket/continuous/GNU-sparse/unknown entry types are rejected. PAX
+  block/FIFO/socket/continuous/GNU-sparse/unknown entry types are rejected (character-device
+  entries are accepted since M3e with zero size and 12/20-bit ids). PAX
   `path`/`linkpath`/`size`/`uid`/`gid` and GNU long names/links are handled; PAX `mtime` is
   floored to integer seconds; xattrs are ignored; global PAX headers and PAX `GNU.sparse.*`
   are rejected. Whiteouts are validated empty regular files, never materialized, applied
@@ -1030,13 +1117,13 @@ Intentional M3b OCI-import deviations and limits:
 - **Baseline/version:** import starts from Dinoe's standard empty image (root plus `/tmp`);
   a layer root/opaque or `.wh.tmp` whiteout can remove `/tmp`, otherwise `/tmp` remains by
   default, and root metadata uses Dinoe defaults unless a root directory entry sets it.
-  Workspace/SDK version `0.9.0` (M3d); WASM ABI 4; snapshot v8, `DINOEFS` v2 unchanged and
-  manifest format 2 (v1 still readable); store layout stays unchanged.
+  Workspace/SDK version `0.10.0` (M3e); WASM ABI 5; snapshot v9, `DINOEFS` v3 (v1/v2 decode)
+  and manifest format 2 (v1 still readable); store layout stays unchanged.
 
 ## M3 and later (not implemented)
 
-Remaining M3 slices: `/proc` and device nodes, registry/network OCI pull and policy +
-sockets, shared/write-back mappings. M4: x86-64, KVM/HVF, CLI live-snapshot artifacts
+Remaining M3 slices: registry/network OCI pull and policy + sockets, shared/write-back
+mappings. M4: x86-64, KVM/HVF, CLI live-snapshot artifacts
 `.dinoesnap`, daemon/remote backends, browser demo, and differential/fuzz hardening.
 
 ## Development
@@ -1077,7 +1164,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
   testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2, §13 M3a, §14 M3b,
-  §15 M3c and §16 M3d (authoritative current behavior).
+  §15 M3c, §16 M3d (history) and §17 M3e (authoritative current behavior).
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)
@@ -1106,6 +1193,10 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — M3d timer/blocking-sleep research, approach comparison and verified Linux probe facts.
 - [`docs/superpowers/plans/2026-12-24-dinoe-m3d-deterministic-timers.md`](docs/superpowers/plans/2026-12-24-dinoe-m3d-deterministic-timers.md)
   — the M3d deterministic-timer implementation plan and verification record.
+- [`docs/research/2026-12-24-m3e-proc-devices.md`](docs/research/2026-12-24-m3e-proc-devices.md)
+  — M3e synthetic procfs/device-node research, approach comparison and verified Linux probe facts.
+- [`docs/superpowers/plans/2026-12-24-dinoe-m3e-proc-devices.md`](docs/superpowers/plans/2026-12-24-dinoe-m3e-proc-devices.md)
+  — the M3e procfs/device implementation plan and verification record.
 
 ## License
 

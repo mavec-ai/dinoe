@@ -293,6 +293,30 @@ pub fn import_layout(
     options: &LayoutOptions,
     limits: &Limits,
 ) -> Result<FilesystemImage, OciError> {
+    import_layout_inner(root, options, limits, true)
+}
+
+/// Import a local OCI layout without seeding standard `/dev` entries, so
+/// callers can apply explicit preloads before calling
+/// [`dinoe_core::FilesystemImage::add_default_devices`].
+///
+/// # Errors
+///
+/// Returns the same validation/limit/IO errors as [`import_layout`].
+pub fn import_layout_empty(
+    root: &Path,
+    options: &LayoutOptions,
+    limits: &Limits,
+) -> Result<FilesystemImage, OciError> {
+    import_layout_inner(root, options, limits, false)
+}
+
+fn import_layout_inner(
+    root: &Path,
+    options: &LayoutOptions,
+    limits: &Limits,
+    add_defaults: bool,
+) -> Result<FilesystemImage, OciError> {
     // Normalize away trailing separators before `symlink_metadata`: on Unix a
     // trailing slash makes lstat/stat follow a final symlink-to-directory,
     // which would bypass the real-directory check below.
@@ -399,7 +423,7 @@ pub fn import_layout(
             .map_err(|err| OciError::Config(format!("invalid rootfs.diff_ids[{index}]: {err}")))?;
     }
 
-    let mut image = FilesystemImage::new();
+    let mut image = FilesystemImage::new_empty();
     for (index, (layer, diff_id)) in manifest
         .layers
         .iter()
@@ -413,6 +437,9 @@ pub fn import_layout(
                 other => other,
             }
         })?;
+    }
+    if add_defaults {
+        image.add_default_devices();
     }
     image.validate(limits).map_err(|err| match err {
         dinoe_core::Error::LimitExceeded(message) => OciError::LimitExceeded(message),

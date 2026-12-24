@@ -542,7 +542,7 @@ fn control_verbs_preserve_metadata_and_hardlinks() {
     assert_eq!(stdout(&out), "verify-ok=1\n");
 
     let image = fs::read(store.join("sandboxes/dev/fs.dinoefs")).unwrap();
-    assert_eq!(image[8..10], 2u16.to_le_bytes());
+    assert_eq!(image[8..10], 3u16.to_le_bytes());
 }
 
 #[test]
@@ -720,4 +720,48 @@ auxv=321.321.654.654.0\n"
             "{verb} help missing --group: {help}"
         );
     }
+}
+
+#[test]
+fn create_device_flag_persists_character_nodes_and_rejects_bad_specs() {
+    let temp = TempDir::new("devices");
+    let store = temp.path.join("store");
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "create",
+            "devs",
+            "--device",
+            "/extra/null=1:3:0600",
+            "--device",
+            "/extra/zero=1:5",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let raw = fs::read(store.join("sandboxes/devs/fs.dinoefs")).unwrap();
+    assert_eq!(raw[8..10], 3u16.to_le_bytes());
+    let image = dinoe_core::FilesystemImage::decode(&raw).unwrap();
+    assert_eq!(
+        image.device_id("/extra/null"),
+        Some(dinoe_core::DeviceId::new(1, 3).unwrap())
+    );
+    assert_eq!(image.symlink_metadata("/extra/null").unwrap().mode, 0o600);
+    assert_eq!(
+        image.device_id("/extra/zero"),
+        Some(dinoe_core::DeviceId::new(1, 5).unwrap())
+    );
+    assert_eq!(image.symlink_metadata("/extra/zero").unwrap().mode, 0o666);
+    assert_eq!(
+        image.device_id("/dev/null"),
+        Some(dinoe_core::DeviceId::new(1, 3).unwrap())
+    );
+
+    let out = dinoe_with_store(&store, &["create", "baddev", "--device", "/bad=1:1048576"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("invalid --device"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!store.join("sandboxes/baddev").exists());
 }

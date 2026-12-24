@@ -17,7 +17,7 @@ use thiserror::Error;
 
 pub use layer::{apply_layer, apply_oci_layer};
 #[cfg(feature = "layout")]
-pub use layout::{LayoutOptions, import_layout};
+pub use layout::{LayoutOptions, import_layout, import_layout_empty};
 
 /// Maximum size of an OCI JSON metadata document (oci-layout/index/manifest/config).
 pub const MAX_OCI_JSON_BYTES: usize = 4 * 1024 * 1024;

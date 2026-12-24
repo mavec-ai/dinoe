@@ -12,7 +12,7 @@
 #define SYS_newfstatat 79
 #define AT_SYMLINK_NOFOLLOW 0x100
 #define AT_REMOVEDIR 0x200
-#define O_DIRECTORY 0200000
+#define O_DIRECTORY 040000
 
 typedef u32 u32x4 __attribute__((vector_size(16)));
 typedef u8 u8x16 __attribute__((vector_size(16)));

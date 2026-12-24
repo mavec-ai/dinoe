@@ -38,11 +38,13 @@ use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{
     NSIG, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, UNBLOCKABLE_MASK,
 };
-pub use dinoe_kernel::vfs::{FileKind, NodeMeta, Timestamp};
+use dinoe_kernel::procfs::is_proc_path;
+pub use dinoe_kernel::vfs::{DeviceId, FileKind, NodeMeta, Timestamp};
 use dinoe_kernel::vfs::{FsError, MemFs, NodeInfo};
 use dinoe_kernel::{
-    BlockReason, CloneOutcome, ExecRequest, ExitStatus, FdEntry, Kernel, MAX_OPEN_FDS,
-    MAX_POLL_FDS, ProcessStatus, SCHED_QUANTUM, SignalDelivery, SyscallOutcome,
+    BlockReason, CloneOutcome, DEFAULT_MEMFD_EXE, ExecMetadata, ExecRequest, ExitStatus, FdEntry,
+    Kernel, MAX_OPEN_FDS, MAX_POLL_FDS, ProcessInit, ProcessStatus, SCHED_QUANTUM, SignalDelivery,
+    SyscallOutcome, VmRegion,
 };
 use dinoe_mem::{GuestMemory, MemError};
 use serde::{Deserialize, Serialize};
@@ -68,7 +70,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 8;
+const SNAPSHOT_VERSION: u16 = 9;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -226,6 +228,7 @@ pub struct SandboxBuilder {
     stdin: Vec<u8>,
     files: Vec<(String, Vec<u8>, Option<u32>)>,
     dirs: Vec<(String, Option<u32>)>,
+    devices: Vec<(String, u32, u32, Option<u32>)>,
     symlinks: Vec<(String, String)>,
     filesystem_image: Option<FilesystemImage>,
     credentials: Credentials,
@@ -244,6 +247,7 @@ impl Default for SandboxBuilder {
             stdin: Vec::new(),
             files: Vec::new(),
             dirs: Vec::new(),
+            devices: Vec::new(),
             symlinks: Vec::new(),
             filesystem_image: None,
             credentials: Credentials::default(),
@@ -330,6 +334,27 @@ impl SandboxBuilder {
     #[must_use]
     pub fn dir_with_mode(mut self, path: impl Into<String>, mode: u32) -> Self {
         self.dirs.push((path.into(), Some(mode)));
+        self
+    }
+
+    /// Preload a character device at `path` with default mode `0666`.
+    #[must_use]
+    pub fn char_device(mut self, path: impl Into<String>, major: u32, minor: u32) -> Self {
+        self.devices.push((path.into(), major, minor, None));
+        self
+    }
+
+    /// Preload a character device at `path` with explicit permission/special
+    /// bits (`mode <= 07777`).
+    #[must_use]
+    pub fn char_device_with_mode(
+        mut self,
+        path: impl Into<String>,
+        major: u32,
+        minor: u32,
+        mode: u32,
+    ) -> Self {
+        self.devices.push((path.into(), major, minor, Some(mode)));
         self
     }
 
@@ -475,6 +500,21 @@ impl SandboxBuilder {
                 }
             }
         }
+        for (path, major, minor, mode) in &self.devices {
+            if DeviceId::new(*major, *minor).is_none() {
+                return Err(Error::InvalidArgument(format!(
+                    "character device for {path}: major {major} / minor {minor} out of range"
+                )));
+            }
+            if let Some(mode) = mode {
+                if *mode > 0o7777 {
+                    return Err(Error::InvalidArgument(format!(
+                        "character device mode for {path} must be at most 07777"
+                    )));
+                }
+            }
+        }
+        let had_image = self.filesystem_image.is_some();
         let mut fs = match self.filesystem_image {
             Some(image) => image.into_memfs(),
             None => MemFs::new(),
@@ -505,9 +545,30 @@ impl SandboxBuilder {
                     .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?,
             }
         }
+        for (path, major, minor, mode) in &self.devices {
+            let device = DeviceId::new(*major, *minor).ok_or_else(|| {
+                Error::InvalidArgument(format!(
+                    "character device for {path}: major {major} / minor {minor} out of range"
+                ))
+            })?;
+            match mode {
+                Some(mode) => {
+                    let mut meta = NodeMeta::char_default();
+                    meta.mode = *mode;
+                    fs.add_char_device_with_meta(path, device, meta)
+                        .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+                }
+                None => fs
+                    .add_char_device_with_meta(path, device, NodeMeta::char_default())
+                    .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?,
+            }
+        }
         for (path, target) in &self.symlinks {
             fs.add_symlink(path, target)
                 .map_err(|err| Error::Filesystem(format!("{path}: {err}")))?;
+        }
+        if !had_image {
+            fs.add_default_devices();
         }
         if fs.total_bytes() > self.limits.max_fs_bytes {
             return Err(Error::LimitExceeded(
@@ -558,6 +619,20 @@ impl SandboxBuilder {
             )));
         }
 
+        let initial_exe = if self.program_name.starts_with('/') {
+            fs.resolve_path("/", &self.program_name, true)
+                .ok()
+                .filter(|canonical| {
+                    !is_proc_path(canonical)
+                        && fs
+                            .node_info(canonical)
+                            .is_some_and(|info| info.kind == FileKind::File)
+                })
+                .unwrap_or_else(|| DEFAULT_MEMFD_EXE.to_string())
+        } else {
+            DEFAULT_MEMFD_EXE.to_string()
+        };
+        let vm_regions = vm_regions_from_memory(&image.memory);
         let mut tasks = BTreeMap::new();
         tasks.insert(
             GUEST_PID,
@@ -569,13 +644,19 @@ impl SandboxBuilder {
         );
         let mut address_spaces = BTreeMap::new();
         address_spaces.insert(1, image.memory);
-        let kernel = Kernel::new_with_credentials(
+        let kernel = Kernel::new_with_initial(
             fs,
             self.stdin,
             image.brk_floor,
             self.limits,
             self.seed,
             credentials,
+            ProcessInit {
+                exe_path: Some(initial_exe),
+                argv: &argv_bytes,
+                envp: &env_bytes,
+                vm_regions,
+            },
         );
         Ok(Sandbox {
             state: MachineState {
@@ -703,6 +784,12 @@ fn load_image(fs: &MemFs, program: &[u8], spec: &LoadSpec<'_>) -> Result<LoadedI
                 LoadFailure::interpreter(format!("{interp_path}: {err}"), exec_errno)
             })?
         };
+        if is_proc_path(&canonical) {
+            return Err(LoadFailure::interpreter(
+                format!("{interp_path}: hidden /proc interpreter"),
+                Errno::Acces,
+            ));
+        }
         let size = fs.file_len(&canonical).ok_or_else(|| {
             LoadFailure::interpreter(format!("{interp_path}: not a regular file"), Errno::NoEnt)
         })?;
@@ -824,6 +911,9 @@ fn resolve_executable_path(
             }
         })
         .map_err(exec_fs_errno)?;
+    if is_proc_path(&canonical) {
+        return Err(Errno::Acces);
+    }
     let info = fs.node_info(&canonical).ok_or(Errno::NoEnt)?;
     if info.kind != FileKind::File {
         return Err(Errno::Acces);
@@ -841,6 +931,7 @@ fn resolve_executable_path(
 struct PreparedProgram {
     program: Vec<u8>,
     argv: Vec<Vec<u8>>,
+    exe_path: String,
     target: NodeInfo,
 }
 
@@ -849,12 +940,16 @@ fn prepare_exec_program(
     req: &ExecRequest,
     credentials: &Credentials,
 ) -> Result<PreparedProgram, Errno> {
+    if is_proc_path(&req.path) {
+        return Err(Errno::Acces);
+    }
     let bytes = read_guest_file(fs, &req.path)?;
     if !bytes.starts_with(b"#!") {
         let info = fs.node_info(&req.path).ok_or(Errno::NoEnt)?;
         return Ok(PreparedProgram {
             program: bytes,
             argv: req.argv.clone(),
+            exe_path: req.path.clone(),
             target: info,
         });
     }
@@ -893,8 +988,29 @@ fn prepare_exec_program(
     Ok(PreparedProgram {
         program: interp_bytes,
         argv: new_argv,
+        exe_path: interp_path,
         target: interp_info,
     })
+}
+
+fn vm_regions_from_memory(memory: &GuestMemory) -> Vec<VmRegion> {
+    let stack_base = STACK_TOP - STACK_SIZE as u64;
+    let mut out = Vec::new();
+    for (start, end, prot) in memory.regions() {
+        let name = if start >= stack_base && end <= STACK_TOP {
+            "[stack]".to_string()
+        } else {
+            String::new()
+        };
+        out.push(VmRegion {
+            start,
+            end,
+            prot,
+            offset: 0,
+            name,
+        });
+    }
+    out
 }
 
 fn total_mapped_pages(address_spaces: &BTreeMap<u64, GuestMemory>) -> usize {
@@ -1261,6 +1377,7 @@ impl Sandbox {
         let PreparedProgram {
             program,
             argv,
+            exe_path,
             target,
         } = match prepared {
             Ok(prepared) => prepared,
@@ -1311,6 +1428,12 @@ impl Sandbox {
             self.fail_execve(tid, Errno::NoMem);
             return;
         }
+        let metadata = ExecMetadata {
+            exe_path,
+            argv,
+            envp: req.envp.clone(),
+            vm_regions: vm_regions_from_memory(&loaded.memory),
+        };
         let commit = {
             let MachineState {
                 address_spaces,
@@ -1318,11 +1441,12 @@ impl Sandbox {
                 ..
             } = &mut self.state;
             match address_spaces.get_mut(&old_asid) {
-                Some(mem) => kernel.on_exec_success_with_credentials(
+                Some(mem) => kernel.on_exec_success_with_metadata(
                     tid,
                     loaded.brk_floor,
                     mem,
                     Some(next_credentials),
+                    metadata,
                 ),
                 None => Err(Errno::Srch),
             }
@@ -1513,6 +1637,27 @@ impl Sandbox {
             step_limit: envelope.step_limit,
         })
     }
+}
+
+fn is_canonical_guest_path(path: &str) -> bool {
+    path.starts_with('/')
+        && path.len() <= dinoe_kernel::PATH_MAX
+        && !path.contains('\0')
+        && MemFs::normalize("/", path) == path
+}
+
+fn vm_regions_match_memory(regions: &[VmRegion], memory: &GuestMemory) -> bool {
+    let mut coalesced: Vec<(u64, u64, dinoe_mem::Prot)> = Vec::new();
+    for region in regions {
+        if let Some(last) = coalesced.last_mut() {
+            if last.1 == region.start && last.2 == region.prot {
+                last.1 = region.end;
+                continue;
+            }
+        }
+        coalesced.push((region.start, region.end, region.prot));
+    }
+    coalesced == memory.regions()
 }
 
 fn validate_machine(state: &MachineState) -> Result<(), Error> {
@@ -1934,6 +2079,12 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 "process {pid} has invalid exit signal"
             )));
         }
+        proc.validate_proc_metadata().map_err(Error::Snapshot)?;
+        if proc.start_time_ns > state.kernel.clock_ns() {
+            return Err(Error::Snapshot(format!(
+                "process {pid} start time is after the virtual clock"
+            )));
+        }
         if let Some(credentials) = &proc.exit_credentials {
             if !credentials.is_valid() {
                 return Err(Error::Snapshot(format!(
@@ -1992,6 +2143,22 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     }
                     *epoll_refs.entry(*id).or_insert(0) += 1;
                 }
+                FdEntry::CharDevice(device) => {
+                    if !is_canonical_guest_path(&device.path)
+                        || dinoe_kernel::procfs::is_proc_path(&device.path)
+                    {
+                        return Err(Error::Snapshot(format!(
+                            "process {pid} descriptor {fd} has an invalid device path"
+                        )));
+                    }
+                }
+                FdEntry::ProcFile(proc_file) => {
+                    if !dinoe_kernel::procfs::is_proc_file_path(&proc_file.path) {
+                        return Err(Error::Snapshot(format!(
+                            "process {pid} descriptor {fd} has an invalid proc path"
+                        )));
+                    }
+                }
                 FdEntry::TimerFd { .. }
                 | FdEntry::Stdin
                 | FdEntry::Stdout
@@ -2039,6 +2206,26 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         "live process {pid} has inconsistent leader credentials"
                     )));
                 }
+                if proc.exe_path.is_none() {
+                    return Err(Error::Snapshot(format!(
+                        "live process {pid} is missing executable metadata"
+                    )));
+                }
+                let Some(asid) = group_asids.get(&pid).copied() else {
+                    return Err(Error::Snapshot(format!(
+                        "live process {pid} has no address space"
+                    )));
+                };
+                let Some(memory) = state.address_spaces.get(&asid) else {
+                    return Err(Error::Snapshot(format!(
+                        "live process {pid} references missing address space {asid}"
+                    )));
+                };
+                if !vm_regions_match_memory(&proc.vm_regions, memory) {
+                    return Err(Error::Snapshot(format!(
+                        "process {pid} VM regions do not match its address space"
+                    )));
+                }
             }
             ProcessStatus::Zombie { status } => {
                 if thread_refs_by_tgid.get(&pid).copied().unwrap_or(0) != 0 {
@@ -2054,6 +2241,15 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 if proc.exit_credentials.is_none() {
                     return Err(Error::Snapshot(format!(
                         "zombie process {pid} is missing exit credentials"
+                    )));
+                }
+                if proc.exe_path.is_some()
+                    || !proc.cmdline.is_empty()
+                    || !proc.environ.is_empty()
+                    || !proc.vm_regions.is_empty()
+                {
+                    return Err(Error::Snapshot(format!(
+                        "zombie process {pid} still has live proc metadata"
                     )));
                 }
                 if !proc.fds.is_empty() || !proc.cloexec.is_empty() {
@@ -2111,7 +2307,11 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     *eventfd_refs.entry(*id).or_insert(0) += 1;
                 }
                 FdEntry::TimerFd { .. } | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {}
-                FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::Epoll { .. } => {
+                FdEntry::File(_)
+                | FdEntry::Dir(_)
+                | FdEntry::CharDevice(_)
+                | FdEntry::ProcFile(_)
+                | FdEntry::Epoll { .. } => {
                     return Err(Error::Snapshot(format!(
                         "epoll {epoll_id} interest {fd} has unsupported target"
                     )));
@@ -2285,7 +2485,7 @@ mod validation_tests {
             .build()
             .unwrap();
         let mut image = FilesystemImage::new();
-        image.add_file("/f", b"x").unwrap(); // /tmp + /f = 2 entries
+        image.add_file("/f", b"x").unwrap(); // /tmp + /dev defaults + /f = 13 entries
         let limits = Limits {
             max_files: 1,
             ..Limits::default()
@@ -2293,7 +2493,7 @@ mod validation_tests {
         sb.state.kernel = Kernel::new(image.into_memfs(), Vec::new(), 0, limits, 7);
         let err = validate_machine(&sb.state).unwrap_err();
         assert!(
-            matches!(&err, Error::Snapshot(message) if message.contains("filesystem has 2 entries")),
+            matches!(&err, Error::Snapshot(message) if message.contains("filesystem has 13 entries")),
             "unexpected error: {err:?}"
         );
 
@@ -2825,5 +3025,130 @@ fork_timers=1\n";
         );
         let rest = sb.run();
         assert_eq!(rest.status, RunStatus::Exited(0));
+    }
+}
+
+#[cfg(test)]
+mod m3e_validation_tests {
+    use super::*;
+    use dinoe_mem::Prot;
+
+    const M2A: &[u8] = include_bytes!("../../../guest/fixtures/m2a.elf");
+    const HELLO: &[u8] = include_bytes!("../../../guest/fixtures/hello.elf");
+
+    #[test]
+    fn snapshot_path_helpers_are_strict() {
+        assert!(is_canonical_guest_path("/dev/null"));
+        assert!(is_canonical_guest_path("/"));
+        for bad in [
+            "",
+            "relative",
+            "/dev/../dev/null",
+            "/dev/./null",
+            "/dev//null",
+            "/dev/null/",
+            "/dev/\0null",
+        ] {
+            assert!(!is_canonical_guest_path(bad), "{bad:?}");
+        }
+        assert!(dinoe_kernel::procfs::is_proc_file_path("/proc/1/status"));
+        assert!(dinoe_kernel::procfs::is_proc_file_path(
+            "/proc/2/task/3/fdinfo/4"
+        ));
+        for bad in [
+            "/proc",
+            "/proc/1/fd/0",
+            "/proc/1/status/",
+            "/proc/self/status",
+            "/proc/1/../2/status",
+            "/proc/1/status\0",
+        ] {
+            assert!(!dinoe_kernel::procfs::is_proc_file_path(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn snapshot_rejects_vm_region_memory_mismatch_and_restores_clean_zombies() {
+        let sb = Sandbox::builder()
+            .program(M2A)
+            .program_name("/bin/m2a")
+            .build()
+            .unwrap();
+        assert!(validate_machine(&sb.state).is_ok());
+        let blob = sb.snapshot().unwrap();
+        assert_eq!(blob[8..10], 9u16.to_le_bytes());
+        assert!(Sandbox::restore(&blob).is_ok());
+        let proc = sb.state.kernel.process(1).unwrap();
+        assert!(proc.exe_path.is_some());
+        assert!(!proc.vm_regions.is_empty());
+        let region = proc.vm_regions[0].clone();
+        assert!(proc.vm_regions.iter().all(|r| r.is_valid()));
+
+        // Changing an address-space page protection without updating VMA
+        // metadata is rejected.
+        let mut mismatched = sb.state.clone();
+        let flipped = if region.prot == Prot::NONE {
+            Prot::READ
+        } else {
+            Prot::NONE
+        };
+        mismatched
+            .address_spaces
+            .get_mut(&1)
+            .unwrap()
+            .protect(region.start, 4096, flipped)
+            .unwrap();
+        let err = validate_machine(&mismatched).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("VM regions")),
+            "unexpected error: {err:?}"
+        );
+
+        // Unmapping a page covered by a VM region is rejected too.
+        let mut unmapped = sb.state.clone();
+        unmapped
+            .address_spaces
+            .get_mut(&1)
+            .unwrap()
+            .unmap(region.start, 4096)
+            .unwrap();
+        let err = validate_machine(&unmapped).unwrap_err();
+        assert!(matches!(err, Error::Snapshot(_)), "{err:?}");
+        // Extra mapped pages without metadata are rejected as well.
+        let mut extra = sb.state.clone();
+        extra
+            .address_spaces
+            .get_mut(&1)
+            .unwrap()
+            .map(0x7100_0000, 4096, Prot::READ)
+            .unwrap();
+        let err = validate_machine(&extra).unwrap_err();
+        assert!(matches!(err, Error::Snapshot(_)), "{err:?}");
+
+        // A normal pid-1 exit produces a valid zombie snapshot whose live
+        // proc metadata is cleared but comm/stat survive.
+        let mut finished = Sandbox::builder()
+            .program(HELLO)
+            .program_name("/bin/hello")
+            .build()
+            .unwrap();
+        let result = finished.run();
+        assert_eq!(result.status, RunStatus::Exited(0));
+        assert!(validate_machine(&finished.state).is_ok());
+        let zombie = finished.state.kernel.process(1).unwrap();
+        assert!(zombie.is_zombie());
+        assert!(zombie.exe_path.is_none());
+        assert!(zombie.cmdline.is_empty());
+        assert!(zombie.environ.is_empty());
+        assert!(zombie.vm_regions.is_empty());
+        assert!(!zombie.comm.is_empty());
+        let blob = finished.snapshot().unwrap();
+        assert_eq!(blob[8..10], 9u16.to_le_bytes());
+        let restored = Sandbox::restore(&blob).unwrap();
+        assert_eq!(restored.snapshot().unwrap(), blob);
+        let restored_zombie = restored.state.kernel.process(1).unwrap();
+        assert!(restored_zombie.is_zombie());
+        assert!(restored_zombie.exe_path.is_none());
+        assert!(restored_zombie.vm_regions.is_empty());
     }
 }

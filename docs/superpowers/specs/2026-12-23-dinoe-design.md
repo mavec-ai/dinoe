@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c and M3d implemented and verified (0.9.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum and §16 the authoritative M3d addendum, which supersedes earlier sleep/timer/DAC limits and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d and M3e implemented and verified (0.10.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical) and §17 the authoritative M3e addendum, which supersedes earlier proc/devices/DAC/sleep/timer limits and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -382,9 +382,14 @@ Ordered after M0, each as its own design + plan:
      `nanosleep`/`clock_nanosleep`, deterministic CPU clocks, `timerfd_*`, POSIX timers with
      `SI_TIMER` siginfo/overrun/rearm, `getitimer`/`setitimer`, scheduler/CPU expiry
      integration, snapshot v8 and timer limits.
+   - **M3e — Synthetic procfs and device nodes (done; see §17):** synthetic read-only `/proc`
+     (global/per-process/per-thread entries, magic links, maps from tracked VM regions),
+     first-class char device nodes (`/dev/{null,zero,full,random,urandom,tty}` + safe defaults),
+     `mknodat`, per-process exec/cmdline/environ/comm metadata, AArch64 `fcntl` flag fixes,
+     `DINOEFS` v3, snapshot v9, host/OCI/CLI/SDK device parity and WASM ABI 5.
    - **M3 — remaining capabilities (next):** registry/network pull and policy + sockets
-     (WASM host-mediated; no raw host passthrough), shared/write-back mappings, `/proc` and
-     device nodes; each remaining slice gets its own design/plan.
+     (WASM host-mediated; no raw host passthrough), shared/write-back mappings; each remaining
+     slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -1613,3 +1618,151 @@ extends earlier clock/sleep/timer statements.
   snapshot/restore/fork to identical output; exec preserves interval timers/deletes POSIX
   timers; v8 canonical bytes/version rejection/checksum rejection; WASM/TS default+exec
   timer fixture tests; release CLI timer fixture smoke.
+
+
+## 17. M3e addendum — synthetic procfs and character devices (implemented, 0.10.0)
+
+Research, verified Linux probes, option comparison and deviations are in
+`docs/research/2026-12-24-m3e-proc-devices.md`; the step-by-step implementation plan is
+`docs/superpowers/plans/2026-12-24-dinoe-m3e-proc-devices.md`.
+
+### 17.1 Delivered
+
+- **VFS device nodes (`dinoe-kernel::vfs`)** — `DeviceId` (12-bit major / 20-bit minor,
+  Linux `new_encode_dev` encoding/decoding), `Node::CharDevice`, `FileKind::CharDevice`,
+  `NodeInfo.device`, `NodeMeta::char_default`, builder/creation/validation methods and
+  default `/dev` seeding (`/dev` dir, `null 1:3`, `zero 1:5`, `full 1:7`, `random 1:8`,
+  `urandom 1:9`, `tty 5:0` mode 0666 root:root, plus `fd`/`stdin`/`stdout`/`stderr`
+  symlinks to `/proc/self/fd*`). Device nodes support stat `S_IFCHR`/`st_rdev`,
+  `getdents64` `DT_CHR`, hard links, rename/unlink, DAC, chmod/chown/utimensat. New
+  `FilesystemImage::new()` includes the defaults; `MemFs::new()` stays root+`/tmp`.
+- **Synthetic procfs (`dinoe-kernel::procfs`)** — always-mounted read-only `/proc` that
+  shadows preloaded content and never mutates MemFs. Global entries (`uptime`, `version`,
+  `stat`, `cpuinfo`, `meminfo`, `loadavg`, `filesystems`, `devices`, `misc`, `cmdline`,
+  `mounts`, `self`, `thread-self`, `/proc/sys/kernel/{ostype,osrelease,hostname,version,pid_max}`),
+  per-process `/proc/<pid>` and thread `/proc/<pid>/task/<tid>` entries (`cmdline`, `comm`,
+  `status`, `stat`, `statm`, `maps`, `environ`, `mounts`, `mountinfo`, `limits`, `cgroup`,
+  magic links `exe`/`cwd`/`root`, dirs `fd`/`fdinfo` and numeric fd links/files), modes/
+  ownership/ptrace-style inspection policy (cross-uid denies `maps`/`environ`/`exe`/`cwd`/
+  `root`/`fd*`) and `fd`/`fdinfo` directories; `fdinfo` reports the full `F_GETFL` status
+  flags including `O_LARGEFILE`/`O_NONBLOCK`/`O_APPEND`; deterministic path-hash inodes;
+  dynamic generation bounded to 1 MiB per read, and kernel path resolution across
+  MemFs/procfs symlinks (bounded at 40, DAC checked per directory). Proc open writes return
+  `EACCES`; mutations return `EACCES`/`EXDEV` and never touch hidden content; `lseek(END)`
+  on proc files returns `EINVAL`. Preloaded content under `/proc` is never executable
+  (`execve`/`#!` interpreters reject resolved `/proc` paths with `EACCES`).
+- **Process metadata and VM regions** — `Process` gains `exe_path`, `comm`, `cmdline`,
+  `environ` (64 KiB cap each), `start_time_ns` and `vm_regions`; `VmRegion` tracks
+  page-aligned protections/labels/offsets through `mmap`/`munmap`/`mprotect`/`brk`, initial
+  loader mappings (`[stack]` labelled), fork and atomic exec commit (canonical executable
+  path; interpreter path for shebang; adjusted argv; failed exec rolls back). Zombies clear
+  live exe/cmdline/environ/vm metadata while retaining comm; snapshot validation requires
+  exact VM-region/address-space protection coverage plus canonical labels/offsets. VM
+  tracking is capped at 16,384 regions per process; operations that would split beyond the
+  cap fail atomically (`mprotect`/`mmap`/`munmap` `ENOMEM`; `brk` returns the old break).
+- **Syscalls and device semantics** — `mknodat` (AArch64 asm-generic 33; `S_IFCHR` root-only,
+  `S_IFREG` regular creation, block/FIFO/socket `EOPNOTSUPP`, proc `EACCES`) brings the
+  surface to **113 syscalls**. Char devices implement verified null/zero/full/random/urandom/
+  tty behavior (bad-pointer rules, ENOSPC, deterministic shared SplitMix64 entropy, ENXIO for
+  tty/unknown, no-op lseek 0, `ftruncate` EINVAL, private `/dev/zero` mmap, poll readiness,
+  epoll registration `EPERM`), proc files support offset reads, `/proc/self/fd/N` reopens
+  path-backed descriptors at offset 0 and clones non-path descriptors with refcounts, and
+  `/dev/fd` works. `stat`/`lstat` on `/proc/<pid>/fd/N` and `/dev/std{in,out,err}` reports
+  `S_IFIFO|0600` for stdio and pipes with the same synthetic inode as `fstat`; cross-uid
+  `fd`/`fdinfo` directory opens/listings return `EACCES`; `fdinfo` reports full status flags.
+  `mknodat` applies setgid-parent stripping exactly like `open(O_CREAT)`. Path resolution
+  treats a trailing slash as requiring a final directory (following a final symlink and
+  rejecting file creation/deletion/rename with Linux `ENOTDIR`/`EISDIR`/`ENOENT` semantics).
+  Fixed AArch64 `fcntl` flags to the real `arch/arm64` values
+  (`O_DIRECTORY=0o40000`, `O_NOFOLLOW=0o100000`, `O_DIRECT=0o200000`,
+  `O_LARGEFILE=0o400000`), which previously misdecoded musl `O_LARGEFILE` as `O_NOFOLLOW`;
+  `F_GETFL`/`fdinfo` include `O_LARGEFILE` for file/dir/device/proc descriptors like Linux.
+- **Formats and integration** — `DINOEFS` bumps **v2 -> v3** (canonical char-device groups;
+  v1/v2 decode preserved); snapshot bumps **v8 -> v9** (process proc metadata, VM regions,
+  char/proc fd entries, validation); host rootfs collection preserves char devices on
+  Linux/macOS and rejects block/FIFO/socket nodes; OCI layers accept `EntryType::Char`
+  (zero size, 12/20-bit bounds, replacement/whiteouts/hard links) while still rejecting
+  block/FIFO/socket/other types; CLI `run`/`create` add `--device
+  GUEST=MAJOR:MINOR[:OCTAL_MODE]`; control/image extras apply in deterministic
+  dirs/files/devices/symlinks order and all image/rootfs/OCI builders seed `/dev` defaults
+  only for paths still missing after preloads (so host `/dev/fd`-style symlinks and
+  preloaded `/dev/null` files never collide or get overwritten); WASM ABI bumps **4 -> 5**
+  with additive `dinoe_sandbox_add_char_device[_with_mode]`,
+  `dinoe_fsimage_add_char_device[_with_mode]`, `dinoe_fsimage_new_empty` and
+  `dinoe_fsimage_add_default_devices` exports; snapshot v9 validation requires canonical
+  device paths (never `/proc`) and canonical synthetic proc-file paths; TS adds
+  `SandboxBuilder.charDevice`, `SandboxRunOptions.devices`,
+  `FilesystemImage.createEmpty`/`addDefaultDevices`/`addCharDevice`,
+  `LocalSandboxStore.create({devices})` and rootfs device collection; main entry remains
+  Node-free and WASM zero-import.
+- **Fixture/tests/release** — `guest/programs/procdev.c` + `procdev.elf` (default check,
+  `staged` snapshot split, `exec-script`, `show-meta`, `check-extra` modes); new kernel
+  `proc_device_contract` (12 tests including setgid `mknodat`, hidden-`/proc` `execve`,
+  fdinfo/flags/pipe-stat, trailing-slash and numeric-sort regressions + process/vfs/procfs
+  unit tests), core `proc_device_contract` (6 tests + M3e validation unit tests), DINOEFS
+  v3 malformed/roundtrip tests, OCI char layer
+  tests, control/CLI/device tests (including rootfs `/dev/fd` symlink imports), WASM ABI 5
+  unit tests and TS device/OCI/store parity tests; version **0.10.0**. Manifest format 2
+  and store layout unchanged.
+
+### 17.2 Deviations and limits
+
+- **Procfs scope:** one read-only synthetic mount; no configurable mounts/namespaces/cgroups/
+  sysfs/net, no `/proc/<tid>` root entries, `smaps`/`numa_maps`/`pagemap`/`kcore`/`mem`, no
+  writable proc files or `PR_SET_NAME`/comm writes; unsupported names return `ENOENT`.
+  Generated content formats follow Linux field names/order with deterministic synthetic
+  values; caps are simplified to zeros. `cmdline`/`environ` are truncated at 64 KiB;
+  generated files at 1 MiB; builder preloads without a guest executable path use
+  `/memfd:dinoe`; initial ELF/loader segment names are not labelled in maps (guest `mmap`
+  file names, `[heap]`, `[stack]` are). Proc write opens return `EACCES` for all files
+  (Linux some pid files open then fail write with `EINVAL`); mutations return `EACCES` or
+  `EXDEV` rather than exact per-file Linux errnos; cross-uid fd/fdinfo directories and
+  entries return `EACCES`; open proc files are path-based and can
+  fail after the target process/thread is reaped. Cross-uid inspection uses a simplified
+  matching uid+group FSCREDS policy (no dumpable/ptrace LSM nuances, no gid-only matching).
+- **Device model:** only char `null/zero/full/random/urandom/tty` behavior plus metadata-only
+  unknown char ids (open `ENXIO`); no block/FIFO/socket nodes; `mknodat` supports char and
+  regular nodes only; root = effective uid 0 with simplified capabilities. `ioctl` returns
+  `ENOTTY` for every char device (Linux random/full driver-specific errors differ);
+  random/urandom share SplitMix64 with `getrandom` and ignore writes (no entropy pool or
+  blocking); `/dev/zero` mmap supports private mappings only (`MAP_SHARED` absent globally);
+  no splice/sendfile device fast paths; devices/pipes/proc descriptors are path-based where
+  applicable (open file offsets copied on dup/fork as before): unlinking or replacing the
+  path behind an open device fd can make later I/O/fstat fail or observe the replacement.
+  Default `/dev` nodes are
+  seeded in new images and builder sandboxes without an image; `MemFs::new()` and old v2
+  images keep their original tree until explicit nodes are added; explicit preloads win and
+  fill defaults only for missing paths; a preloaded regular `/dev/null` overrides the
+  built-in device and writes accumulate.
+- **VM region table:** per-process VM regions are capped at 16,384 (the default page
+  budget); configurable larger page budgets cannot create more regions, and operations that
+  would exceed the cap fail with `ENOMEM` (or keep the old `brk`) atomically.
+- **Snapshot/format/integration:** snapshot v9 rejects v8 and earlier; `DINOEFS` v3 encodes
+  char groups canonically and decodes v1/v2; old images without defaults gain none
+  implicitly at decode time. Host rootfs decodes host `dev_t` for Linux/macOS only and
+  rejects out-of-range/other special entries; OCI char entries require zero size and
+  12/20-bit ids and reject root paths; `--device` mode is octal and defaults 0666; MCP has
+  no new device-extra args (rootfs/OCI images carry devices; inline MCP extras unchanged).
+- **AArch64 fcntl correction:** `O_DIRECTORY`/`O_NOFOLLOW`/`O_DIRECT`/`O_LARGEFILE` now use
+  the real `arch/arm64` values instead of asm-generic values; compiled guest fixtures using
+  the old constants were rebuilt (`m1.elf`, `procdev.elf`).
+
+### 17.3 Verification
+
+- Full local gates: `cargo fmt --all --check`; native and wasm32 `cargo clippy ... -D
+  warnings`; `cargo test --workspace` (counts in README); release WASM build zero imports
+  ABI 5 (`1,240,909` bytes at M3e); SDK embed/typecheck/Bun tests (32 pass); release CLI
+  `0.10.0`, 113 syscalls; `procdev.elf` default/root/staged/snapshot-split/exec-script modes;
+  hidden `/proc` shebang exec rejected; rootfs `/dev` symlink import verified.
+- Real Alpine 3.22 OCI smoke (root, default limits): `/dev` listing and `stat` show standard
+  char nodes (null/zero/full/random/urandom/tty) and fd symlinks; `cat`/`head` of
+  `/proc/version`, `/proc/uptime`, `/proc/mounts`, `/proc/self/{status,stat,maps,fd}`;
+  readlink `exe` -> `/bin/busybox`, `cwd` -> `/`, fd0/1 pipes (BusyBox `test -p
+  /proc/self/fd/0` succeeds); BusyBox `ps`, `mount`, redirections, `/dev/full` ENOSPC and
+  `dd` from `/dev/zero` work; proc mutations are denied (`EACCES`); shell tooling no longer
+  misreads musl `O_LARGEFILE` as `O_NOFOLLOW`.
+- Malformed-input coverage: v3 char group bounds/empty paths/duplicates/missing
+  parents/truncation, OCI char bounds/root/size/hardlinks/whiteouts/block rejection,
+  snapshot VM-region/address-space mismatch and zombie cleanup, proc path traversal/hidden
+  `/proc` shadowing/DAC/cross-uid/lifecycle, bad device pointers/flags/mmap/mknod privileges,
+  CLI/SDK device bounds and atomic failure behavior.

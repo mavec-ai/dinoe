@@ -222,6 +222,27 @@ async function makeOciLayout(
 }
 
 describe("LocalSandboxStore control plane", () => {
+  test("rootfs with standard /dev symlinks and preloaded /dev/null imports", async () => {
+    const temp = await tempDir("rootfs-dev-links");
+    try {
+      const root = await makeRootfs(temp);
+      await mkdir(join(root, "dev"), { recursive: true });
+      await writeFile(join(root, "dev/null"), "host-null\n");
+      await symlink("/proc/self/fd", join(root, "dev/fd"));
+      await symlink("/proc/self/fd/0", join(root, "dev/stdin"));
+      await symlink("/proc/self/fd/1", join(root, "dev/stdout"));
+      await symlink("/proc/self/fd/2", join(root, "dev/stderr"));
+      const store = new LocalSandboxStore(join(temp, "store"));
+      const info = await store.create("devlinks", { rootfs: root });
+      expect(info.name).toBe("devlinks");
+      const echo = await store.exec("devlinks", "/bin/echo", { stdin: "ok\n" });
+      expect(echo.status).toBe("exited");
+      expect(outText(echo)).toBe("echo:ok\n");
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
   test("create/exec/snap/fork/ls/rm lifecycle matches CLI store format", async () => {
     const temp = await tempDir("lifecycle");
     try {
@@ -1001,6 +1022,54 @@ describe("LocalSandboxStore control plane", () => {
       } finally {
         expected.close();
       }
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("character devices persist in LocalSandboxStore and match CLI bytes", async () => {
+    const cli = findCli();
+    expect(cli).toBeDefined();
+    const run = (storeDir: string, args: string[]) =>
+      spawnSync(cli as string, ["--store", storeDir, ...args], { encoding: "utf8" });
+    const temp = await tempDir("devices");
+    try {
+      const sdkStoreDir = join(temp, "sdk-store");
+      const cliStoreDir = join(temp, "cli-store");
+      const sdk = new LocalSandboxStore(sdkStoreDir);
+      await sdk.create("devs", {
+        devices: [{ path: "/extra/null", major: 1, minor: 3, mode: 0o600 }],
+      });
+      let res = run(cliStoreDir, [
+        "create",
+        "devs",
+        "--device",
+        "/extra/null=1:3:0600",
+      ]);
+      expect(res.status).toBe(0);
+      const sdkImage = await readFile(join(sdkStoreDir, "sandboxes/devs/fs.dinoefs"));
+      const cliImage = await readFile(join(cliStoreDir, "sandboxes/devs/fs.dinoefs"));
+      expect(Buffer.compare(sdkImage, cliImage)).toBe(0);
+
+      const procdev = await guest("procdev");
+      await sdk.create("devrun", {
+        files: { "/bin/procdev": procdev },
+        devices: [{ path: "/extra/null", major: 1, minor: 3 }],
+      });
+      const result = await sdk.exec("devrun", "/bin/procdev", {
+        args: ["check-extra", "/extra/null"],
+      });
+      expect(result.status).toBe("exited");
+      expect(outText(result)).toBe("extra_device=1\n");
+
+      await expect(
+        sdk.create("baddev", {
+          devices: [{ path: "/bad", major: 4096, minor: 0 }],
+        }),
+      ).rejects.toThrow("major");
+      res = run(cliStoreDir, ["create", "baddev", "--device", "/bad=1:1048576"]);
+      expect(res.status).toBe(1);
+      expect(existsSync(join(cliStoreDir, "sandboxes/baddev"))).toBe(false);
     } finally {
       await rm(temp, { recursive: true, force: true });
     }

@@ -130,7 +130,7 @@ fn errno_values_and_negative_encoding_match_linux() {
 }
 
 #[test]
-fn fcntl_and_mman_constants_match_linux_asm_generic() {
+fn fcntl_and_mman_constants_match_linux_aarch64() {
     assert_eq!(fcntl::O_RDONLY, 0);
     assert_eq!(fcntl::O_WRONLY, 1);
     assert_eq!(fcntl::O_RDWR, 2);
@@ -139,7 +139,10 @@ fn fcntl_and_mman_constants_match_linux_asm_generic() {
     assert_eq!(fcntl::O_TRUNC, 0o1000);
     assert_eq!(fcntl::O_APPEND, 0o2000);
     assert_eq!(fcntl::O_NONBLOCK, 0o4000);
-    assert_eq!(fcntl::O_DIRECTORY, 0o200000);
+    assert_eq!(fcntl::O_DIRECTORY, 0o40000);
+    assert_eq!(fcntl::O_NOFOLLOW, 0o100000);
+    assert_eq!(fcntl::O_DIRECT, 0o200000);
+    assert_eq!(fcntl::O_LARGEFILE, 0o400000);
     assert_eq!(fcntl::O_CLOEXEC, 0o2000000);
     assert_eq!(fcntl::AT_FDCWD, -100);
 

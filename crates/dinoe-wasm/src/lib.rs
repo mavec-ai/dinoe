@@ -28,12 +28,12 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use dinoe_core::{
-    Credentials, FaultKind, FilesystemImage, Limits, MAX_SUPPLEMENTARY_GROUPS, RunStatus, Sandbox,
-    SandboxBuilder,
+    Credentials, DeviceId, FaultKind, FilesystemImage, Limits, MAX_SUPPLEMENTARY_GROUPS, RunStatus,
+    Sandbox, SandboxBuilder,
 };
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 4;
+pub const DINOE_WASM_ABI_VERSION: u32 = 5;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -55,6 +55,7 @@ struct BuildSpec {
     stdin: Vec<u8>,
     files: Vec<(String, Vec<u8>, Option<u32>)>,
     dirs: Vec<(String, Option<u32>)>,
+    devices: Vec<(String, u32, u32, Option<u32>)>,
     symlinks: Vec<(String, String)>,
     filesystem: Option<FilesystemImage>,
     credentials: Credentials,
@@ -487,6 +488,80 @@ pub unsafe extern "C" fn dinoe_sandbox_add_dir_with_mode(
     })
 }
 
+/// Preload a character device at `path` with default mode 0666.
+/// Only valid while building.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_char_device(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    major: u32,
+    minor: u32,
+) -> i32 {
+    add_sandbox_char_device(handle, path_ptr, path_len, major, minor, None)
+}
+
+/// Preload a character device with explicit permission bits (`mode <= 07777`).
+/// Only valid while building.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_char_device_with_mode(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    major: u32,
+    minor: u32,
+    mode: u32,
+) -> i32 {
+    add_sandbox_char_device(handle, path_ptr, path_len, major, minor, Some(mode))
+}
+
+fn add_sandbox_char_device(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    major: u32,
+    minor: u32,
+    mode: Option<u32>,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                if DeviceId::new(major, minor).is_none() {
+                    slot.error = Some(format!(
+                        "character device for {path}: major {major} / minor {minor} out of range"
+                    ));
+                    return ERR_INVALID_ARGUMENT;
+                }
+                if let Some(mode) = mode {
+                    if mode > 0o7777 {
+                        slot.error = Some(format!(
+                            "character device mode for {path} must be at most 07777"
+                        ));
+                        return ERR_INVALID_ARGUMENT;
+                    }
+                }
+                spec.devices.push((path, major, minor, mode));
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
 /// Preload a symbolic link at `path` with `target`. Only valid while building.
 ///
 /// # Safety
@@ -735,6 +810,12 @@ fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
         builder = match mode {
             Some(mode) => builder.dir_with_mode(dir, mode),
             None => builder.dir(dir),
+        };
+    }
+    for (path, major, minor, mode) in spec.devices {
+        builder = match mode {
+            Some(mode) => builder.char_device_with_mode(path, major, minor, mode),
+            None => builder.char_device(path, major, minor),
         };
     }
     for (path, target) in spec.symlinks {
@@ -1042,6 +1123,28 @@ pub extern "C" fn dinoe_fsimage_new() -> u32 {
     })
 }
 
+/// Create a new empty filesystem-image handle without standard `/dev` defaults.
+/// Returns 0 only if handles are exhausted.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_fsimage_new_empty() -> u32 {
+    with_state(|state| {
+        state.insert(Slot {
+            phase: Phase::Image(Box::new(FilesystemImage::new_empty())),
+            error: None,
+            last_steps: 0,
+        })
+    })
+}
+
+/// Add missing standard `/dev` entries to a filesystem-image handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_fsimage_add_default_devices(handle: u32) -> i32 {
+    with_image_mut(handle, |image| {
+        image.add_default_devices();
+        Ok(())
+    })
+}
+
 /// Load a filesystem image from encoded bytes. Returns 0 on invalid data.
 ///
 /// # Safety
@@ -1187,6 +1290,62 @@ pub unsafe extern "C" fn dinoe_fsimage_add_dir_with_mode(
         image
             .add_dir_with_mode(&path, mode)
             .map_err(|err| err.to_string())
+    })
+}
+
+/// Add or replace a character device in a filesystem-image handle with default
+/// mode 0666.
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_add_char_device(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    major: u32,
+    minor: u32,
+) -> i32 {
+    add_image_char_device(handle, path_ptr, path_len, major, minor, None)
+}
+
+/// Add or replace a character device in a filesystem-image handle with explicit
+/// permission bits (`mode <= 07777`).
+///
+/// # Safety
+///
+/// `path_ptr..path_ptr+path_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_fsimage_add_char_device_with_mode(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    major: u32,
+    minor: u32,
+    mode: u32,
+) -> i32 {
+    add_image_char_device(handle, path_ptr, path_len, major, minor, Some(mode))
+}
+
+fn add_image_char_device(
+    handle: u32,
+    path_ptr: *const u8,
+    path_len: u32,
+    major: u32,
+    minor: u32,
+    mode: Option<u32>,
+) -> i32 {
+    let path = match utf8_from_raw(path_ptr, path_len) {
+        Ok(path) => path,
+        Err(code) => return code,
+    };
+    with_image_mut(handle, |image| {
+        match mode {
+            Some(mode) => image.add_char_device_with_mode(&path, major, minor, mode),
+            None => image.add_char_device(&path, major, minor),
+        }
+        .map_err(|err| err.to_string())
     })
 }
 
@@ -1438,6 +1597,48 @@ mod tests {
         unsafe { dinoe_fsimage_add_dir_with_mode(handle, path.as_ptr(), path.len() as u32, mode) }
     }
 
+    fn add_char(handle: u32, path: &[u8], major: u32, minor: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe {
+            dinoe_sandbox_add_char_device(handle, path.as_ptr(), path.len() as u32, major, minor)
+        }
+    }
+
+    fn add_char_mode(handle: u32, path: &[u8], major: u32, minor: u32, mode: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe {
+            dinoe_sandbox_add_char_device_with_mode(
+                handle,
+                path.as_ptr(),
+                path.len() as u32,
+                major,
+                minor,
+                mode,
+            )
+        }
+    }
+
+    fn image_char(handle: u32, path: &[u8], major: u32, minor: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe {
+            dinoe_fsimage_add_char_device(handle, path.as_ptr(), path.len() as u32, major, minor)
+        }
+    }
+
+    fn image_char_mode(handle: u32, path: &[u8], major: u32, minor: u32, mode: u32) -> i32 {
+        // SAFETY: test slices are valid readable native memory for the call.
+        unsafe {
+            dinoe_fsimage_add_char_device_with_mode(
+                handle,
+                path.as_ptr(),
+                path.len() as u32,
+                major,
+                minor,
+                mode,
+            )
+        }
+    }
+
     fn slot_error(handle: u32) -> Option<String> {
         with_state(|state| state.get(handle).and_then(|slot| slot.error.clone()))
     }
@@ -1445,8 +1646,8 @@ mod tests {
     const HELLO: &[u8] = include_bytes!("../../../guest/fixtures/hello.elf");
 
     #[test]
-    fn abi_v4_credential_and_mode_exports_validate_errors_and_phases() {
-        assert_eq!(dinoe_abi_version(), 4);
+    fn abi_v5_credential_mode_and_device_exports_validate_errors_and_phases() {
+        assert_eq!(dinoe_abi_version(), 5);
 
         let builder = dinoe_sandbox_new();
         assert_ne!(builder, 0);
@@ -1469,6 +1670,19 @@ mod tests {
             add_dir_mode(builder, b"/bad", 0o10000),
             ERR_INVALID_ARGUMENT
         );
+        assert_eq!(add_char(builder, b"/extra/null", 1, 3), OK);
+        assert_eq!(add_char_mode(builder, b"/extra/zero", 1, 5, 0o600), OK);
+        assert_eq!(add_char(builder, b"/bad", 0x1000, 0), ERR_INVALID_ARGUMENT);
+        assert!(slot_error(builder).unwrap().contains("character device"));
+        assert_eq!(
+            add_char(builder, b"/bad", 1, 0x10_0000),
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            add_char_mode(builder, b"/bad", 1, 3, 0o10000),
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("mode"));
         // SAFETY: HELLO is a valid readable native slice for the call.
         assert_eq!(
             unsafe { dinoe_sandbox_set_program(builder, HELLO.as_ptr(), HELLO.len() as u32) },
@@ -1482,6 +1696,11 @@ mod tests {
         assert_eq!(dinoe_sandbox_add_group(builder, 1), ERR_WRONG_PHASE);
         assert_eq!(add_file_mode(builder, b"/x", b"x", 0o644), ERR_WRONG_PHASE);
         assert_eq!(add_dir_mode(builder, b"/d", 0o755), ERR_WRONG_PHASE);
+        assert_eq!(add_char(builder, b"/extra/x", 1, 3), ERR_WRONG_PHASE);
+        assert_eq!(
+            add_char_mode(builder, b"/extra/y", 1, 3, 0o600),
+            ERR_WRONG_PHASE
+        );
         assert_eq!(dinoe_sandbox_close(builder), OK);
         assert_eq!(dinoe_sandbox_set_uid(builder, 1), ERR_INVALID_HANDLE);
 
@@ -1497,13 +1716,41 @@ mod tests {
         assert_eq!(image_dir_mode(image, b"/d", 0o10000), ERR_INVALID_ARGUMENT);
         assert_eq!(image_file_mode(image, b"/bin/x", b"x", 0o750), OK);
         assert_eq!(image_dir_mode(image, b"/d", 0o700), OK);
+        assert_eq!(image_char(image, b"/extra/null", 1, 3), OK);
+        assert_eq!(image_char_mode(image, b"/extra/zero", 1, 5, 0o600), OK);
+        assert_eq!(
+            image_char(image, b"/extra/bad", 0x1000, 0),
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            image_char_mode(image, b"/extra/bad", 1, 3, 0o10000),
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(dinoe_fsimage_add_default_devices(image), OK);
         assert_eq!(dinoe_fsimage_validate(image), OK);
+        let empty = dinoe_fsimage_new_empty();
+        assert_ne!(empty, 0);
+        assert_eq!(dinoe_fsimage_add_default_devices(empty), OK);
+        assert_eq!(dinoe_fsimage_add_default_devices(empty), OK);
+        assert_eq!(dinoe_fsimage_validate(empty), OK);
+        assert_eq!(dinoe_sandbox_close(empty), OK);
+        assert_eq!(dinoe_fsimage_add_default_devices(empty), ERR_INVALID_HANDLE);
+        assert_eq!(
+            dinoe_fsimage_add_default_devices(builder),
+            ERR_INVALID_HANDLE
+        );
+        assert_eq!(dinoe_fsimage_add_default_devices(image), OK);
         assert_eq!(dinoe_sandbox_close(image), OK);
         assert_eq!(
             image_file_mode(image, b"/x", b"x", 0o644),
             ERR_INVALID_HANDLE
         );
         assert_eq!(image_dir_mode(image, b"/d", 0o755), ERR_INVALID_HANDLE);
+        assert_eq!(image_char(image, b"/extra/x", 1, 3), ERR_INVALID_HANDLE);
+        assert_eq!(
+            image_char_mode(image, b"/extra/y", 1, 3, 0o600),
+            ERR_INVALID_HANDLE
+        );
 
         // Null pointers with nonzero lengths are rejected.
         let fresh = dinoe_sandbox_new();

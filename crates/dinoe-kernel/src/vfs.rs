@@ -19,6 +19,10 @@ use thiserror::Error;
 
 /// Maximum number of symlinks expanded while resolving one path.
 pub const MAX_SYMLINK_DEPTH: usize = 40;
+/// Largest Linux character-device major (`new_encode_dev` 12 bits).
+pub const MAX_DEVICE_MAJOR: u32 = 0x0fff;
+/// Largest Linux character-device minor (`new_encode_dev` 20 bits).
+pub const MAX_DEVICE_MINOR: u32 = 0x000f_ffff;
 /// Mask of the mode bits stored per inode (permission and special bits).
 pub const MODE_MASK: u32 = 0o7777;
 /// Default permission mode for files created without an explicit mode.
@@ -141,6 +145,19 @@ impl NodeMeta {
         }
     }
 
+    /// Default metadata for a character device.
+    #[must_use]
+    pub const fn char_default() -> Self {
+        Self {
+            mode: 0o666,
+            uid: crate::GUEST_UID as u32,
+            gid: crate::GUEST_GID as u32,
+            atime: Timestamp::INITIAL,
+            mtime: Timestamp::INITIAL,
+            ctime: Timestamp::INITIAL,
+        }
+    }
+
     /// Build metadata with all three timestamps equal to `mtime`.
     #[must_use]
     pub const fn new(mode: u32, uid: u32, gid: u32, mtime: Timestamp) -> Self {
@@ -178,6 +195,97 @@ impl NodeMeta {
     }
 }
 
+/// Linux character-device identity (12-bit major, 20-bit minor).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct DeviceId {
+    /// Device major number (`<= 0x0fff`).
+    pub major: u32,
+    /// Device minor number (`<= 0x000f_ffff`).
+    pub minor: u32,
+}
+
+/// Modeled character-device behaviors. Other valid device ids are metadata
+/// only and open with `ENXIO` (matching a device with no driver).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CharDeviceKind {
+    /// `/dev/null` (1:3): read EOF, write discarded.
+    Null,
+    /// `/dev/zero` (1:5): read zeroes, write discarded, private mmap zeroes.
+    Zero,
+    /// `/dev/full` (1:7): read zeroes, write ENOSPC.
+    Full,
+    /// `/dev/random` (1:8): deterministic entropy stream.
+    Random,
+    /// `/dev/urandom` (1:9): deterministic entropy stream.
+    Urandom,
+    /// `/dev/tty` (5:0): no controlling terminal, open ENXIO.
+    Tty,
+}
+
+impl DeviceId {
+    /// Build an in-range device id.
+    #[must_use]
+    pub const fn new(major: u32, minor: u32) -> Option<Self> {
+        if major <= MAX_DEVICE_MAJOR && minor <= MAX_DEVICE_MINOR {
+            Some(Self { major, minor })
+        } else {
+            None
+        }
+    }
+
+    /// True when both ids fit Linux `new_encode_dev`.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        self.major <= MAX_DEVICE_MAJOR && self.minor <= MAX_DEVICE_MINOR
+    }
+
+    /// Decode the low 32 bits of Linux `dev_t` using `new_decode_dev`.
+    #[must_use]
+    pub const fn decode_rdev(rdev: u32) -> Self {
+        let major = (rdev >> 8) & MAX_DEVICE_MAJOR;
+        let minor = (rdev & 0xff) | ((rdev >> 12) & 0x000f_ff00);
+        Self { major, minor }
+    }
+
+    /// Encode in Linux `new_encode_dev` form (stored in `st_rdev`).
+    #[must_use]
+    pub const fn encode_rdev(self) -> u32 {
+        (self.minor & 0xff) | ((self.major & MAX_DEVICE_MAJOR) << 8) | ((self.minor & !0xff) << 12)
+    }
+
+    /// Modeled behavior for this device id, if any.
+    #[must_use]
+    pub const fn kind(self) -> Option<CharDeviceKind> {
+        match (self.major, self.minor) {
+            (1, 3) => Some(CharDeviceKind::Null),
+            (1, 5) => Some(CharDeviceKind::Zero),
+            (1, 7) => Some(CharDeviceKind::Full),
+            (1, 8) => Some(CharDeviceKind::Random),
+            (1, 9) => Some(CharDeviceKind::Urandom),
+            (5, 0) => Some(CharDeviceKind::Tty),
+            _ => None,
+        }
+    }
+}
+
+/// Standard runtime `/dev` character nodes seeded into new images/sandboxes.
+pub const DEFAULT_CHAR_DEVICES: &[(&str, u32, u32)] = &[
+    ("/dev/null", 1, 3),
+    ("/dev/zero", 1, 5),
+    ("/dev/full", 1, 7),
+    ("/dev/random", 1, 8),
+    ("/dev/urandom", 1, 9),
+    ("/dev/tty", 5, 0),
+];
+
+/// Standard runtime `/dev` symlinks seeded into new images/sandboxes.
+pub const DEFAULT_DEV_SYMLINKS: &[(&str, &str)] = &[
+    ("/dev/fd", "/proc/self/fd"),
+    ("/dev/stdin", "/proc/self/fd/0"),
+    ("/dev/stdout", "/proc/self/fd/1"),
+    ("/dev/stderr", "/proc/self/fd/2"),
+];
+
 /// A node payload inside an inode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Node {
@@ -187,6 +295,8 @@ pub enum Node {
     Dir(BTreeMap<String, InodeId>),
     /// Symbolic link target (stored verbatim, relative or absolute).
     Symlink(String),
+    /// Character device node identity.
+    CharDevice(DeviceId),
 }
 
 /// One inode: metadata, payload and hard-link count.
@@ -210,6 +320,8 @@ pub enum FileKind {
     Dir,
     /// Symbolic link.
     Symlink,
+    /// Character device node.
+    CharDevice,
 }
 
 /// Filesystem errors mapped to Linux errno by the syscall layer.
@@ -255,6 +367,9 @@ pub enum FsError {
     /// Access was denied by filesystem permissions.
     #[error("permission denied")]
     Access,
+    /// The operation requires a regular file.
+    #[error("not a regular file")]
+    NotFile,
 }
 
 /// Metadata for one filesystem node (used to build `struct stat`).
@@ -280,6 +395,8 @@ pub struct NodeInfo {
     pub mtime: Timestamp,
     /// Last status-change time.
     pub ctime: Timestamp,
+    /// Character-device identity for character nodes.
+    pub device: Option<DeviceId>,
 }
 
 /// An in-memory filesystem tree stored as an inode table.
@@ -324,6 +441,40 @@ impl MemFs {
             root: ROOT_INODE,
             inodes,
             next_inode: 3,
+        }
+    }
+
+    /// Create a filesystem with the standard runtime `/dev` nodes seeded.
+    /// Existing entries are never replaced.
+    #[must_use]
+    pub fn with_default_devices() -> Self {
+        let mut fs = Self::new();
+        fs.add_default_devices();
+        fs
+    }
+
+    /// Add missing standard `/dev` nodes and symlinks using root ownership.
+    /// Existing entries (including explicit preloads) are preserved.
+    pub fn add_default_devices(&mut self) {
+        let root_dir = NodeMeta::new(0o755, 0, 0, Timestamp::INITIAL);
+        if self.node_info("/dev").is_none() {
+            let _ = self.add_dir_with_meta("/dev", root_dir);
+        } else if self.kind_direct("/dev") != Some(FileKind::Dir) {
+            return;
+        }
+        let root_dev = NodeMeta::new(0o666, 0, 0, Timestamp::INITIAL);
+        for &(path, major, minor) in DEFAULT_CHAR_DEVICES {
+            if self.node_info(path).is_none() {
+                if let Some(device) = DeviceId::new(major, minor) {
+                    let _ = self.add_char_device_with_meta(path, device, root_dev);
+                }
+            }
+        }
+        let root_link = NodeMeta::new(0o777, 0, 0, Timestamp::INITIAL);
+        for &(path, target) in DEFAULT_DEV_SYMLINKS {
+            if self.node_info(path).is_none() {
+                let _ = self.add_symlink_with_meta(path, target, root_link);
+            }
         }
     }
 
@@ -526,6 +677,64 @@ impl MemFs {
         let new_id = self.insert_inode(meta, Node::File(data.to_vec()), 1)?;
         self.insert_dir_entry_structural(parent, leaf.to_string(), new_id)?;
         Ok(())
+    }
+
+    /// Add or replace a character-device node with explicit metadata,
+    /// creating missing parent directories. Existing non-directory entries are
+    /// detached (other hard links keep their inode); replacing a directory
+    /// fails with [`FsError::IsDir`].
+    pub fn add_char_device_with_meta(
+        &mut self,
+        path: &str,
+        device: DeviceId,
+        meta: NodeMeta,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
+        if !device.is_valid() {
+            return Err(FsError::InvalidPath);
+        }
+        let normalized = Self::normalize("/", path);
+        let parts = split_absolute(&normalized).ok_or(FsError::InvalidPath)?;
+        if parts.is_empty() {
+            return Err(FsError::IsDir);
+        }
+        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
+        let parent = self.ensure_parent_dirs(parents)?;
+        if let Some(existing_id) = self.dir_child(parent, leaf)? {
+            let Some(inode) = self.inodes.get(&existing_id) else {
+                return Err(FsError::NotFound);
+            };
+            if matches!(inode.node, Node::Dir(_)) {
+                return Err(FsError::IsDir);
+            }
+            self.detach_entry_structural(parent, leaf, existing_id, false)?;
+        }
+        let new_id = self.insert_inode(meta, Node::CharDevice(device), 1)?;
+        self.insert_dir_entry_structural(parent, leaf.to_string(), new_id)?;
+        Ok(())
+    }
+
+    /// Create a character-device node with explicit metadata at a canonical
+    /// path. Fails if an entry already exists or a parent is missing.
+    pub fn create_char_device_at(
+        &mut self,
+        path: &str,
+        device: DeviceId,
+        meta: NodeMeta,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        validate_meta(&meta)?;
+        if !device.is_valid() {
+            return Err(FsError::InvalidPath);
+        }
+        let parts = split_absolute(path).ok_or(FsError::InvalidPath)?;
+        let (leaf, parents) = parts.split_last().ok_or(FsError::IsDir)?;
+        let parent = self.resolve_dir_direct(parents)?;
+        if self.dir_child(parent, leaf)?.is_some() {
+            return Err(FsError::Exists);
+        }
+        let id = self.insert_inode(meta, Node::CharDevice(device), 1)?;
+        self.insert_dir_entry(parent, leaf.to_string(), id, now)
     }
 
     /// Create a directory (and missing parent directories). Existing
@@ -828,10 +1037,11 @@ impl MemFs {
 
     fn node_info_by_id(&self, id: InodeId) -> Option<NodeInfo> {
         let inode = self.inodes.get(&id)?;
-        let size = match &inode.node {
-            Node::File(data) => data.len() as u64,
-            Node::Dir(_) => 0,
-            Node::Symlink(target) => target.len() as u64,
+        let (size, device) = match &inode.node {
+            Node::File(data) => (data.len() as u64, None),
+            Node::Dir(_) => (0, None),
+            Node::Symlink(target) => (target.len() as u64, None),
+            Node::CharDevice(device) => (0, Some(*device)),
         };
         Some(NodeInfo {
             kind: node_kind(&inode.node),
@@ -844,6 +1054,7 @@ impl MemFs {
             atime: inode.meta.atime,
             mtime: inode.meta.mtime,
             ctime: inode.meta.ctime,
+            device,
         })
     }
 
@@ -1117,7 +1328,9 @@ impl MemFs {
         match &inode.node {
             Node::Dir(children) if children.is_empty() => {}
             Node::Dir(_) => return Err(FsError::NotEmpty),
-            Node::File(_) | Node::Symlink(_) => return Err(FsError::NotDir),
+            Node::File(_) | Node::Symlink(_) | Node::CharDevice(_) => {
+                return Err(FsError::NotDir);
+            }
         }
         let _ = self.remove_dir_entry_raw(parent, leaf)?;
         self.adjust_dir_links(parent, false)?;
@@ -1197,6 +1410,7 @@ impl MemFs {
                 Ok(())
             }
             Node::Dir(_) => Err(FsError::IsDir),
+            Node::CharDevice(_) => Err(FsError::NotFile),
             Node::Symlink(_) => Err(FsError::NotSymlink),
         }
     }
@@ -1321,7 +1535,7 @@ impl MemFs {
             match &inode.node {
                 Node::File(data) => total = total.saturating_add(data.len() as u64),
                 Node::Dir(children) => stack.extend(children.values().copied()),
-                Node::Symlink(_) => {}
+                Node::Symlink(_) | Node::CharDevice(_) => {}
             }
         }
         total
@@ -1343,7 +1557,7 @@ impl MemFs {
             match &inode.node {
                 Node::File(data) => max = max.max(data.len() as u64),
                 Node::Dir(children) => stack.extend(children.values().copied()),
-                Node::Symlink(_) => {}
+                Node::Symlink(_) | Node::CharDevice(_) => {}
             }
         }
         max
@@ -1388,6 +1602,7 @@ impl MemFs {
         let Node::File(file) = &mut inode.node else {
             return Err(match &inode.node {
                 Node::Dir(_) => FsError::IsDir,
+                Node::CharDevice(_) => FsError::NotFile,
                 _ => FsError::NotSymlink,
             });
         };
@@ -1444,6 +1659,7 @@ impl MemFs {
         let Node::File(file) = &mut inode.node else {
             return Err(match &inode.node {
                 Node::Dir(_) => FsError::IsDir,
+                Node::CharDevice(_) => FsError::NotFile,
                 _ => FsError::NotSymlink,
             });
         };
@@ -1511,6 +1727,11 @@ impl MemFs {
                     return Err(format!("inode {id} has an invalid symlink target"));
                 }
             }
+            if let Node::CharDevice(device) = &inode.node {
+                if !device.is_valid() {
+                    return Err(format!("inode {id} has an invalid character device id"));
+                }
+            }
         }
         let mut visited_dirs = BTreeSet::new();
         let mut linked: BTreeMap<InodeId, u32> = BTreeMap::new();
@@ -1558,7 +1779,7 @@ impl MemFs {
                             .ok_or_else(|| "directory link count overflow".to_string())?;
                         stack.push((child_id, child_path));
                     }
-                    Node::File(_) | Node::Symlink(_) => {
+                    Node::File(_) | Node::Symlink(_) | Node::CharDevice(_) => {
                         let count = linked.entry(child_id).or_insert(0);
                         *count = count
                             .checked_add(1)
@@ -1861,6 +2082,7 @@ impl PartialEq for MemFs {
             match (&ai.node, &bi.node) {
                 (Node::File(a_data), Node::File(b_data)) => a_data == b_data,
                 (Node::Symlink(a_target), Node::Symlink(b_target)) => a_target == b_target,
+                (Node::CharDevice(a_device), Node::CharDevice(b_device)) => a_device == b_device,
                 (Node::Dir(a_children), Node::Dir(b_children)) => {
                     if a_children.len() != b_children.len() {
                         return false;
@@ -1893,6 +2115,7 @@ fn node_kind(node: &Node) -> FileKind {
         Node::File(_) => FileKind::File,
         Node::Dir(_) => FileKind::Dir,
         Node::Symlink(_) => FileKind::Symlink,
+        Node::CharDevice(_) => FileKind::CharDevice,
     }
 }
 
@@ -2011,5 +2234,64 @@ mod tests {
         assert!(fs.validate().unwrap_err().contains("root inode"));
         fs.root = ROOT_INODE;
         assert_eq!(fs.validate(), Ok(()));
+    }
+}
+
+#[cfg(test)]
+mod device_tests {
+    use super::*;
+
+    #[test]
+    fn device_ids_encode_decode_and_defaults_preserve_existing_entries() {
+        for (major, minor) in [
+            (1, 3),
+            (1, 5),
+            (1, 7),
+            (1, 8),
+            (1, 9),
+            (5, 0),
+            (0xabc, 0x12345),
+        ] {
+            let device = DeviceId::new(major, minor).unwrap();
+            assert_eq!(DeviceId::decode_rdev(device.encode_rdev()), device);
+        }
+        assert_eq!(DeviceId::new(1, 3).unwrap().encode_rdev(), 0x103);
+        assert_eq!(DeviceId::new(5, 0).unwrap().encode_rdev(), 0x500);
+        assert_eq!(
+            DeviceId::decode_rdev(0x10012c),
+            DeviceId::new(1, 300).unwrap()
+        );
+        assert!(DeviceId::new(0x1000, 0).is_none());
+        assert!(DeviceId::new(0, 0x10_0000).is_none());
+        assert_eq!(
+            DeviceId::new(1, 3).unwrap().kind(),
+            Some(CharDeviceKind::Null)
+        );
+        assert_eq!(DeviceId::new(66, 77).unwrap().kind(), None);
+
+        let fresh = MemFs::new();
+        assert_eq!(fresh.kind("/dev"), None);
+        let fs = MemFs::with_default_devices();
+        fs.validate().unwrap();
+        assert_eq!(fs.kind("/dev"), Some(FileKind::Dir));
+        assert_eq!(fs.kind("/dev/null"), Some(FileKind::CharDevice));
+        assert_eq!(
+            fs.node_info("/dev/null").unwrap().device,
+            Some(DeviceId::new(1, 3).unwrap())
+        );
+        assert_eq!(fs.metadata("/dev/null").unwrap().mode, 0o666);
+        assert_eq!(fs.metadata("/dev/null").unwrap().uid, 0);
+        assert_eq!(fs.read_link("/dev/fd").unwrap(), "/proc/self/fd");
+
+        let mut existing = MemFs::new();
+        existing.add_file("/dev/null", b"override").unwrap();
+        existing.add_default_devices();
+        assert_eq!(existing.kind("/dev/null"), Some(FileKind::File));
+        assert_eq!(
+            existing.read_at("/dev/null", 0, 100),
+            Some(&b"override"[..])
+        );
+        assert_eq!(existing.kind("/dev/zero"), Some(FileKind::CharDevice));
+        existing.validate().unwrap();
     }
 }

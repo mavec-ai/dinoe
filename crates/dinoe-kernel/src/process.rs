@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use dinoe_mem::Prot;
 use serde::{Deserialize, Serialize};
 
 use crate::FdEntry;
@@ -558,6 +559,297 @@ pub enum SignalDelivery {
     Terminated,
 }
 
+/// Synthetic executable path used when the host supplies program bytes without
+/// a corresponding file in the guest filesystem.
+pub const DEFAULT_MEMFD_EXE: &str = "/memfd:dinoe";
+/// Maximum bytes retained for a process's `/proc/<pid>/cmdline`.
+pub const MAX_PROC_CMDLINE_BYTES: usize = 64 * 1024;
+/// Maximum bytes retained for a process's `/proc/<pid>/environ`.
+pub const MAX_PROC_ENVIRON_BYTES: usize = 64 * 1024;
+/// Maximum number of tracked virtual-memory regions per process.
+pub const MAX_VM_REGIONS: usize = 16_384;
+/// Highest valid guest virtual address (exclusive upper bound, 48-bit).
+pub const MAX_VM_ADDRESS: u64 = 1u64 << 48;
+
+/// One synthetic virtual-memory area for `/proc/<pid>/maps` and snapshot
+/// consistency checks. Regions are page-aligned, sorted and non-overlapping.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VmRegion {
+    /// First mapped byte (page aligned).
+    pub start: u64,
+    /// One past the last mapped byte (page aligned).
+    pub end: u64,
+    /// Page permissions.
+    pub prot: Prot,
+    /// File offset in bytes for file-backed mappings (0 for anonymous/heap/stack).
+    pub offset: u64,
+    /// Optional label (`[heap]`, `[stack]`, or a guest file path).
+    pub name: String,
+}
+
+impl VmRegion {
+    /// Length of the region in bytes.
+    #[must_use]
+    pub const fn len(&self) -> u64 {
+        self.end.saturating_sub(self.start)
+    }
+
+    /// True when the region is empty.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.start >= self.end
+    }
+
+    /// True for a file-path-labelled region (guest `mmap` path label).
+    #[must_use]
+    pub fn is_file_backed(&self) -> bool {
+        self.name.starts_with('/')
+    }
+
+    /// Snapshot invariant check.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        let offset_ok = if self.is_file_backed() {
+            self.offset.is_multiple_of(dinoe_abi::PAGE_SIZE_U64)
+        } else {
+            self.offset == 0
+        };
+        let name_ok = if self.is_file_backed() {
+            self.name.len() <= crate::PATH_MAX
+                && crate::vfs::MemFs::normalize("/", &self.name) == self.name
+        } else {
+            self.name.is_empty() || self.name == "[heap]" || self.name == "[stack]"
+        };
+        self.start != 0
+            && self.start < self.end
+            && self.start.is_multiple_of(dinoe_abi::PAGE_SIZE_U64)
+            && self.end.is_multiple_of(dinoe_abi::PAGE_SIZE_U64)
+            && self.end <= MAX_VM_ADDRESS
+            && self.prot.is_valid()
+            && offset_ok
+            && name_ok
+            && !self
+                .name
+                .bytes()
+                .any(|b| b == 0 || b == b'\n' || b == b'\r')
+    }
+}
+
+/// Exec metadata committed atomically by a successful `execve`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExecMetadata {
+    /// Canonical guest path of the executed ELF (interpreter for scripts).
+    pub exe_path: String,
+    /// Final argv strings (already bounded by the syscall parser).
+    pub argv: Vec<Vec<u8>>,
+    /// Environment strings.
+    pub envp: Vec<Vec<u8>>,
+    /// Initial virtual-memory regions for the loaded address space.
+    pub vm_regions: Vec<VmRegion>,
+}
+
+/// Initial process metadata supplied when constructing a sandbox.
+#[derive(Debug, Clone, Default)]
+pub struct ProcessInit<'a> {
+    /// Canonical executable path; defaults to [`DEFAULT_MEMFD_EXE`].
+    pub exe_path: Option<String>,
+    /// Initial argv strings.
+    pub argv: &'a [Vec<u8>],
+    /// Initial environment strings.
+    pub envp: &'a [Vec<u8>],
+    /// Initial virtual-memory regions.
+    pub vm_regions: Vec<VmRegion>,
+}
+
+/// Derive a Linux-style task `comm` (basename, <= 15 bytes, no control chars)
+/// from an executable path. Empty paths fall back to `"dinoe"`.
+#[must_use]
+pub fn derive_comm(exe_path: &str) -> String {
+    let base = exe_path
+        .rsplit('/')
+        .find(|part| !part.is_empty())
+        .unwrap_or("dinoe");
+    let mut out = String::new();
+    for ch in base.chars() {
+        let safe = if ch.is_control() || ch == '\0' {
+            '?'
+        } else {
+            ch
+        };
+        if out.len() + safe.len_utf8() > 15 {
+            break;
+        }
+        out.push(safe);
+    }
+    if out.is_empty() {
+        "dinoe".to_string()
+    } else {
+        out
+    }
+}
+
+/// Encode argv/envp as Linux `/proc` NUL-separated bytes, truncating to
+/// `max_bytes`. Each complete entry is followed by its NUL terminator.
+#[must_use]
+pub fn encode_nul_strings(parts: &[Vec<u8>], max_bytes: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    for part in parts {
+        if out.len() >= max_bytes {
+            break;
+        }
+        let remaining = max_bytes - out.len();
+        if part.len() < remaining {
+            out.extend_from_slice(part);
+            out.push(0);
+        } else {
+            let take = remaining.min(part.len());
+            out.extend_from_slice(&part[..take]);
+            if out.len() < max_bytes {
+                out.push(0);
+            }
+            break;
+        }
+    }
+    out
+}
+
+/// True when `comm` satisfies the stored snapshot invariant.
+#[must_use]
+pub fn is_valid_comm(comm: &str) -> bool {
+    !comm.is_empty() && comm.len() <= 15 && !comm.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f)
+}
+
+/// True when an executable path satisfies the stored metadata invariant.
+#[must_use]
+pub fn is_valid_exe_path(path: &str) -> bool {
+    path.starts_with('/') && path.len() <= crate::PATH_MAX && !path.contains('\0')
+}
+
+/// Remove `[start, end)` from a sorted, non-overlapping VM region list,
+/// splitting boundary regions. Region offsets are advanced for file-backed
+/// splits (`/`-prefixed labels); anonymous heap/stack labels always keep
+/// offset zero.
+pub(crate) fn vm_remove_range(regions: &mut Vec<VmRegion>, start: u64, end: u64) -> bool {
+    if start >= end {
+        return true;
+    }
+    let mut out = Vec::with_capacity(regions.len() + 1);
+    for region in regions.iter().cloned() {
+        if region.end <= start || region.start >= end {
+            out.push(region);
+            continue;
+        }
+        if region.start < start {
+            let mut left = region.clone();
+            left.end = start;
+            out.push(left);
+        }
+        if region.end > end {
+            let mut right = region.clone();
+            right.start = end;
+            if right.is_file_backed() {
+                right.offset = right.offset.saturating_add(end - region.start);
+            }
+            out.push(right);
+        }
+    }
+    if out.len() > MAX_VM_REGIONS {
+        return false;
+    }
+    *regions = out;
+    true
+}
+
+fn merge_regions(regions: &mut Vec<VmRegion>) {
+    regions.sort_by_key(|region| region.start);
+    let mut out: Vec<VmRegion> = Vec::with_capacity(regions.len());
+    for region in regions.drain(..) {
+        if let Some(last) = out.last_mut() {
+            let contiguous = last.end == region.start;
+            let offset_ok = !region.is_file_backed()
+                || last.offset.saturating_add(region.start - last.start) == region.offset;
+            if contiguous && last.prot == region.prot && last.name == region.name && offset_ok {
+                last.end = region.end;
+                continue;
+            }
+        }
+        out.push(region);
+    }
+    *regions = out;
+}
+
+/// Insert a non-overlapping VM region and coalesce compatible neighbors.
+/// Any pre-existing overlapping range is removed first (MAP_FIXED semantics).
+/// Returns false without changing `regions` when the table would exceed
+/// [`MAX_VM_REGIONS`].
+pub(crate) fn vm_insert_region(regions: &mut Vec<VmRegion>, region: VmRegion) -> bool {
+    if region.is_empty() {
+        return true;
+    }
+    let mut out = regions.clone();
+    if !vm_remove_range(&mut out, region.start, region.end) {
+        return false;
+    }
+    out.push(region);
+    merge_regions(&mut out);
+    if out.len() > MAX_VM_REGIONS {
+        return false;
+    }
+    *regions = out;
+    true
+}
+
+/// Change protections for `[start, end)` in a VM region list, splitting and
+/// coalescing boundary regions. Caller ensures the underlying pages are mapped.
+/// Returns false without changing `regions` when the table would exceed
+/// [`MAX_VM_REGIONS`].
+pub(crate) fn vm_protect_range(
+    regions: &mut Vec<VmRegion>,
+    start: u64,
+    end: u64,
+    prot: Prot,
+) -> bool {
+    if start >= end {
+        return true;
+    }
+    let mut out = Vec::with_capacity(regions.len() + 2);
+    for region in regions.iter().cloned() {
+        if region.end <= start || region.start >= end {
+            out.push(region);
+            continue;
+        }
+        if region.start < start {
+            let mut left = region.clone();
+            left.end = start;
+            out.push(left);
+        }
+        let overlap_start = region.start.max(start);
+        let overlap_end = region.end.min(end);
+        let mut middle = region.clone();
+        middle.start = overlap_start;
+        middle.end = overlap_end;
+        middle.prot = prot;
+        if middle.is_file_backed() && overlap_start > region.start {
+            middle.offset = region.offset.saturating_add(overlap_start - region.start);
+        }
+        out.push(middle);
+        if region.end > end {
+            let mut right = region.clone();
+            right.start = end;
+            if right.is_file_backed() {
+                right.offset = right.offset.saturating_add(end - region.start);
+            }
+            out.push(right);
+        }
+    }
+    merge_regions(&mut out);
+    if out.len() > MAX_VM_REGIONS {
+        return false;
+    }
+    *regions = out;
+    true
+}
+
 /// A kernel process (Linux thread group).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Process {
@@ -606,6 +898,18 @@ pub struct Process {
     /// Cached flag: at least one `ITIMER_VIRTUAL`/`ITIMER_PROF` or POSIX CPU
     /// timer is active and must be checked during instruction accounting.
     pub has_active_cpu_timers: bool,
+    /// Canonical executable path for `/proc/<pid>/exe` (None for zombies).
+    pub exe_path: Option<String>,
+    /// Task name (`comm`) for `/proc/<pid>/comm` and `/proc/<pid>/stat`.
+    pub comm: String,
+    /// NUL-separated `/proc/<pid>/cmdline` bytes (empty for zombies).
+    pub cmdline: Vec<u8>,
+    /// NUL-separated `/proc/<pid>/environ` bytes (empty for zombies).
+    pub environ: Vec<u8>,
+    /// Monotonic timestamp when the process was created.
+    pub start_time_ns: u64,
+    /// Tracked virtual-memory regions for `/proc/<pid>/maps`.
+    pub vm_regions: Vec<VmRegion>,
     /// Running or zombie.
     pub status: ProcessStatus,
     /// Exit status recorded when the group leader thread exits before other
@@ -647,10 +951,75 @@ impl Process {
             itimer_prof: IntervalTimer::default(),
             cpu_time_ns: 0,
             has_active_cpu_timers: false,
+            exe_path: Some(DEFAULT_MEMFD_EXE.to_string()),
+            comm: derive_comm(DEFAULT_MEMFD_EXE),
+            cmdline: Vec::new(),
+            environ: Vec::new(),
+            start_time_ns: 0,
+            vm_regions: Vec::new(),
             status: ProcessStatus::Running,
             leader_exit_status: None,
             exit_credentials: None,
         }
+    }
+
+    /// Replace exec metadata (used at construction and atomic exec commit).
+    pub fn set_exec_metadata(&mut self, meta: &ExecMetadata) {
+        self.exe_path = Some(meta.exe_path.clone());
+        self.comm = derive_comm(&meta.exe_path);
+        self.cmdline = encode_nul_strings(&meta.argv, MAX_PROC_CMDLINE_BYTES);
+        self.environ = encode_nul_strings(&meta.envp, MAX_PROC_ENVIRON_BYTES);
+        self.vm_regions = meta.vm_regions.clone();
+    }
+
+    /// Replace executable metadata using the default synthetic exe path and
+    /// empty argv/envp (legacy kernel-test helper).
+    pub fn clear_exec_for_default(&mut self, vm_regions: Vec<VmRegion>) {
+        self.exe_path = Some(DEFAULT_MEMFD_EXE.to_string());
+        self.comm = derive_comm(DEFAULT_MEMFD_EXE);
+        self.cmdline.clear();
+        self.environ.clear();
+        self.vm_regions = vm_regions;
+    }
+
+    /// Clear live per-process proc metadata when becoming a zombie.
+    pub fn clear_for_zombie(&mut self) {
+        self.exe_path = None;
+        self.cmdline.clear();
+        self.environ.clear();
+        self.vm_regions.clear();
+    }
+
+    /// Validate stored proc/VM metadata for snapshots.
+    pub fn validate_proc_metadata(&self) -> Result<(), String> {
+        if !is_valid_comm(&self.comm) {
+            return Err(format!("process {} has invalid comm", self.pid));
+        }
+        if self.cmdline.len() > MAX_PROC_CMDLINE_BYTES {
+            return Err(format!("process {} cmdline is too large", self.pid));
+        }
+        if self.environ.len() > MAX_PROC_ENVIRON_BYTES {
+            return Err(format!("process {} environ is too large", self.pid));
+        }
+        if self.vm_regions.len() > MAX_VM_REGIONS {
+            return Err(format!("process {} has too many VM regions", self.pid));
+        }
+        if let Some(exe) = &self.exe_path {
+            if !is_valid_exe_path(exe) {
+                return Err(format!("process {} has invalid exe path", self.pid));
+            }
+        }
+        let mut previous_end = 0u64;
+        for region in &self.vm_regions {
+            if !region.is_valid() {
+                return Err(format!("process {} has invalid VM region", self.pid));
+            }
+            if region.start < previous_end {
+                return Err(format!("process {} has overlapping VM regions", self.pid));
+            }
+            previous_end = region.end;
+        }
+        Ok(())
     }
 
     /// True when the process is a zombie waiting to be reaped.
@@ -758,3 +1127,212 @@ pub const WCONTINUED: u64 = 8;
 pub const WALL: u64 = 0x4000_0000;
 /// `__WNOTHREAD` option accepted for compatibility.
 pub const WNOTHREAD: u64 = 0x2000_0000;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proc_metadata_validation_and_nul_encoding() {
+        let mut p = Process::new(7, 0, 0x4000);
+        assert!(p.validate_proc_metadata().is_ok());
+        assert_eq!(derive_comm("/bin/tool"), "tool");
+        assert_eq!(derive_comm("/memfd:dinoe"), "memfd:dinoe");
+        assert_eq!(derive_comm("/"), "dinoe");
+        assert_eq!(
+            derive_comm("/a/very-long-executable-name"),
+            "very-long-execu"
+        );
+        assert_eq!(derive_comm("/bad\nname"), "bad?name");
+        assert_eq!(
+            encode_nul_strings(&[b"a".to_vec(), b"bc".to_vec()], 16),
+            b"a\0bc\0"
+        );
+        assert_eq!(
+            encode_nul_strings(&[b"abcdef".to_vec(), b"z".to_vec()], 5),
+            b"abcde"
+        );
+        assert!(encode_nul_strings(&[], 16).is_empty());
+
+        p.comm.clear();
+        assert!(p.validate_proc_metadata().is_err());
+        p.comm = "1234567890123456".to_string();
+        assert!(p.validate_proc_metadata().is_err());
+        p.comm = "bad\n".to_string();
+        assert!(p.validate_proc_metadata().is_err());
+        p.comm = "ok".to_string();
+        p.exe_path = Some("relative".to_string());
+        assert!(p.validate_proc_metadata().is_err());
+        p.exe_path = Some("/bin/ok".to_string());
+        p.cmdline = vec![0; MAX_PROC_CMDLINE_BYTES + 1];
+        assert!(p.validate_proc_metadata().is_err());
+        p.cmdline.clear();
+        p.environ = vec![0; MAX_PROC_ENVIRON_BYTES + 1];
+        assert!(p.validate_proc_metadata().is_err());
+        p.environ.clear();
+        let valid = VmRegion {
+            start: 0x1000,
+            end: 0x3000,
+            prot: Prot::READ_WRITE,
+            offset: 0,
+            name: "[stack]".to_string(),
+        };
+        p.vm_regions = vec![valid.clone()];
+        assert!(p.validate_proc_metadata().is_ok());
+        let mut bad = valid.clone();
+        bad.end = 0x3001;
+        p.vm_regions = vec![bad];
+        assert!(p.validate_proc_metadata().is_err());
+        let mut overlap = valid.clone();
+        overlap.start = 0x2000;
+        overlap.end = 0x4000;
+        p.vm_regions = vec![valid, overlap];
+        assert!(p.validate_proc_metadata().is_err());
+        p.vm_regions.clear();
+        p.clear_for_zombie();
+        assert!(p.exe_path.is_none());
+        assert!(p.cmdline.is_empty());
+        assert!(p.environ.is_empty());
+        assert!(p.vm_regions.is_empty());
+        assert!(p.validate_proc_metadata().is_ok());
+    }
+
+    #[test]
+    fn vm_region_helpers_split_protect_merge_and_remove() {
+        let mut regions = Vec::new();
+        assert!(vm_insert_region(
+            &mut regions,
+            VmRegion {
+                start: 0x1000,
+                end: 0x5000,
+                prot: Prot::READ,
+                offset: 0,
+                name: "[stack]".to_string(),
+            },
+        ));
+        assert_eq!(regions.len(), 1);
+        assert!(vm_protect_range(
+            &mut regions,
+            0x2000,
+            0x4000,
+            Prot::READ_WRITE
+        ));
+        assert_eq!(regions.len(), 3);
+        assert_eq!(regions[0].end, 0x2000);
+        assert_eq!(regions[1].prot, Prot::READ_WRITE);
+        assert_eq!(regions[2].start, 0x4000);
+        assert!(vm_protect_range(&mut regions, 0x2000, 0x4000, Prot::READ));
+        assert_eq!(regions.len(), 1);
+        assert_eq!(regions[0].start, 0x1000);
+        assert_eq!(regions[0].end, 0x5000);
+        assert!(vm_remove_range(&mut regions, 0x2000, 0x3000));
+        assert_eq!(regions.len(), 2);
+        assert_eq!((regions[0].start, regions[0].end), (0x1000, 0x2000));
+        assert_eq!((regions[1].start, regions[1].end), (0x3000, 0x5000));
+        assert!(vm_insert_region(
+            &mut regions,
+            VmRegion {
+                start: 0x1000,
+                end: 0x3000,
+                prot: Prot::READ,
+                offset: 0,
+                name: "new".to_string(),
+            },
+        ));
+        assert_eq!(regions.len(), 2);
+        assert_eq!(regions[0].name, "new");
+        assert_eq!(regions[0].start, 0x1000);
+        assert_eq!(regions[0].end, 0x3000);
+
+        // Region-table growth is bounded: failed splits leave the table
+        // untouched, and anonymous stack/heap labels keep offset zero.
+        let mut full: Vec<VmRegion> = (0..MAX_VM_REGIONS)
+            .map(|index| {
+                let start = (index as u64 + 1) * 0x2000;
+                VmRegion {
+                    start,
+                    end: start + 0x1000,
+                    prot: Prot::READ,
+                    offset: 0,
+                    name: "[heap]".to_string(),
+                }
+            })
+            .collect();
+        let snapshot = full.clone();
+        assert!(!vm_insert_region(
+            &mut full,
+            VmRegion {
+                start: 0x1_0000_0000,
+                end: 0x1_0000_1000,
+                prot: Prot::READ,
+                offset: 0,
+                name: "[heap]".to_string(),
+            },
+        ));
+        assert_eq!(full, snapshot);
+        let mut split = vec![VmRegion {
+            start: 0x1000,
+            end: 0x5000,
+            prot: Prot::READ,
+            offset: 0,
+            name: "[stack]".to_string(),
+        }];
+        assert!(vm_protect_range(
+            &mut split,
+            0x2000,
+            0x4000,
+            Prot::READ_WRITE
+        ));
+        assert!(
+            split
+                .iter()
+                .all(|region| region.offset == 0 && !region.is_file_backed())
+        );
+        let mut file_region = vec![VmRegion {
+            start: 0x1000,
+            end: 0x5000,
+            prot: Prot::READ,
+            offset: 0x1000,
+            name: "/tmp/file".to_string(),
+        }];
+        assert!(vm_remove_range(&mut file_region, 0x1000, 0x2000));
+        assert_eq!(file_region[0].offset, 0x2000);
+        let mut bad_offset = file_region[0].clone();
+        bad_offset.name = "[heap]".to_string();
+        assert!(!bad_offset.is_valid());
+        let mut arbitrary_name = file_region[0].clone();
+        arbitrary_name.name = "not-a-label".to_string();
+        assert!(!arbitrary_name.is_valid());
+        let mut bad_path = file_region[0].clone();
+        bad_path.name = "/tmp/../etc".to_string();
+        assert!(!bad_path.is_valid());
+
+        // A protection split that would exceed the cap is rejected atomically.
+        let mut capped: Vec<VmRegion> = (0..MAX_VM_REGIONS)
+            .map(|index| {
+                let start = if index == 0 {
+                    0x1000
+                } else {
+                    0x1000 + index as u64 * 0x4000
+                };
+                VmRegion {
+                    start,
+                    end: start + if index == 0 { 0x4000 } else { 0x1000 },
+                    prot: Prot::READ,
+                    offset: 0,
+                    name: "[stack]".to_string(),
+                }
+            })
+            .collect();
+        let before = capped.clone();
+        assert!(!vm_protect_range(
+            &mut capped,
+            0x2000,
+            0x3000,
+            Prot::READ_WRITE
+        ));
+        assert_eq!(capped, before);
+        assert!(!vm_remove_range(&mut capped, 0x2000, 0x3000));
+        assert_eq!(capped, before);
+    }
+}

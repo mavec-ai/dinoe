@@ -25,6 +25,7 @@ import {
   DEFAULT_LIMITS,
   DEFAULT_SEED,
   DinoeError,
+  type DeviceSpec,
   FilesystemImage,
   Sandbox,
   type RunResult,
@@ -76,6 +77,8 @@ export interface CreateOptions {
   files?: Record<string, Uint8Array | ArrayBuffer | string>;
   /** Empty guest directories to create. */
   dirs?: readonly string[];
+  /** Guest character devices to create. */
+  devices?: readonly DeviceSpec[];
   /** Guest symlinks as `{ path: target }` (targets resolve inside the guest). */
   symlinks?: Record<string, string>;
   /** Initial guest user ID persisted in the manifest (default 1000). */
@@ -570,9 +573,11 @@ async function readBounded(path: string, max: number): Promise<BoundedRead> {
 interface HostTree {
   dirs: string[];
   files: Array<{ path: string; data: Uint8Array }>;
+  devices: Array<{ path: string; major: number; minor: number }>;
   symlinks: Array<{ path: string; target: string }>;
   dirModes: Map<string, number>;
   fileModes: Map<string, number>;
+  deviceModes: Map<string, number>;
   rootMode: number;
 }
 
@@ -589,9 +594,11 @@ async function collectRootfs(root: string): Promise<HostTree> {
   const tree: HostTree = {
     dirs: [],
     files: [],
+    devices: [],
     symlinks: [],
     dirModes: new Map(),
     fileModes: new Map(),
+    deviceModes: new Map(),
     rootMode: meta.mode & 0o7777,
   };
   let totalBytes = 0;
@@ -625,7 +632,7 @@ async function collectRootfs(root: string): Promise<HostTree> {
           `host path ${join(hostDir, name)}: guest path exceeds ${MAX_GUEST_PATH} bytes`,
         );
       }
-      const count = tree.dirs.length + tree.files.length + tree.symlinks.length;
+      const count = tree.dirs.length + tree.files.length + tree.devices.length + tree.symlinks.length;
       if (count >= limits.maxFiles) {
         throw new DinoeControlError(`limit exceeded: rootfs exceeds max_files ${limits.maxFiles}`);
       }
@@ -698,9 +705,45 @@ async function collectRootfs(root: string): Promise<HostTree> {
         } finally {
           await handle.close();
         }
+      } else if (est.isCharacterDevice()) {
+        let big;
+        try {
+          big = await lstat(hostPath, { bigint: true });
+        } catch (error) {
+          throw new DinoeControlError(`cannot inspect rootfs entry ${hostPath}: ${String(error)}`);
+        }
+        const rdev = big.rdev;
+        const platform = (globalThis as { process?: { platform?: string } }).process?.platform;
+        let major: number;
+        let minor: number;
+        if (platform === "linux") {
+          if (rdev >> 32n !== 0n) {
+            throw new DinoeControlError(
+              `host path ${hostPath}: character device major/minor is out of supported range`,
+            );
+          }
+          const low = Number(rdev & 0xffff_ffffn);
+          major = (low >>> 8) & 0xfff;
+          minor = (low & 0xff) | ((low >>> 12) & 0xfff00);
+        } else if (platform === "darwin") {
+          const raw = Number(rdev & 0xffff_ffffn);
+          major = (raw >>> 24) & 0xff;
+          minor = raw & 0x00ff_ffff;
+        } else {
+          throw new DinoeControlError(
+            `host path ${hostPath}: character devices are unsupported on this platform`,
+          );
+        }
+        if (major > 0xfff || minor > 0xfffff) {
+          throw new DinoeControlError(
+            `host path ${hostPath}: character device major/minor is out of supported range`,
+          );
+        }
+        tree.deviceModes.set(guestPath, est.mode & 0o7777);
+        tree.devices.push({ path: guestPath, major, minor });
       } else {
         throw new DinoeControlError(
-          `host path ${hostPath}: not a regular file, directory, or symlink`,
+          `host path ${hostPath}: not a regular file, directory, symlink, or character device`,
         );
       }
     }
@@ -1246,7 +1289,7 @@ async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
     throw new DinoeControlError("ociRef must be a string");
   }
   const tree = options.rootfs !== undefined ? await collectRootfs(options.rootfs) : undefined;
-  const image = await FilesystemImage.create();
+  const image = await FilesystemImage.createEmpty();
   try {
     if (tree) {
       image.addDir("/", tree.rootMode);
@@ -1255,6 +1298,14 @@ async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
       }
       for (const file of tree.files) {
         image.addFile(file.path, file.data, tree.fileModes.get(file.path) ?? 0o644);
+      }
+      for (const device of tree.devices) {
+        image.addCharDevice(
+          device.path,
+          device.major,
+          device.minor,
+          tree.deviceModes.get(device.path) ?? 0o666,
+        );
       }
       for (const link of tree.symlinks) image.addSymlink(link.path, link.target);
     }
@@ -1269,9 +1320,13 @@ async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
       }
       image.addFile(path, bytes);
     }
+    for (const device of options.devices ?? []) {
+      image.addCharDevice(device.path, device.major, device.minor, device.mode);
+    }
     for (const [path, target] of Object.entries(options.symlinks ?? {})) {
       image.addSymlink(path, target);
     }
+    image.addDefaultDevices();
     image.validate();
     return image;
   } catch (error) {
