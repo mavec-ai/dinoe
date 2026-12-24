@@ -149,7 +149,7 @@ fn legacy_handshake_tools_errors_and_notifications() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
     assert_eq!(init["result"]["serverInfo"]["name"], "dinoe");
-    assert_eq!(init["result"]["serverInfo"]["version"], "0.15.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "0.16.0");
     assert!(init["result"].get("resultType").is_none());
 
     // The previous initialize failed, then succeeded; tools now work.
@@ -319,7 +319,7 @@ fn modern_discover_tools_lifecycle_and_validation() {
     assert_eq!(list["result"]["cacheScope"], "public");
     assert_eq!(
         list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
-        "0.15.0"
+        "0.16.0"
     );
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()

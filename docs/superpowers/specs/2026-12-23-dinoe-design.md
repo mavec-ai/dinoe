@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a and M3h2b implemented and verified (0.15.0). M3h2c (host-mediated TCP server/listener sockets and explicit inbound policy) is designed and planned in §23 and is **not yet implemented**. Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the authoritative M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), and §23 the authoritative planned M3h2c addendum (host-mediated TCP server/listener sockets, inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b and M3h2c implemented and verified (0.16.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), and §23 the authoritative M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -424,13 +424,14 @@ Ordered after M0, each as its own design + plan:
      `UdpTransport` pump, snapshot v13 rejecting live UDP state, UDP fixtures/default-deny
      and real Linux/Alpine root+uid65534 differential verification.
   - **M3h2c — Host-mediated TCP server/listener sockets and explicit inbound policy
-     (planned; see §23, not yet implemented):** guest-visible `AF_INET`/`AF_INET6`
-     `SOCK_STREAM` `bind`/`listen`/`accept`/`accept4` with concrete literal local
-     endpoints, default-deny exact literal inbound policy (combined TCP/UDP TCP-inbound
-     cap 64), bounded deterministic backlog/accept queue with standing `TcpAccept`/
+     (done; see §23):** guest-visible `AF_INET`/`AF_INET6` `SOCK_STREAM`
+     `bind`/`listen`/`accept`/`accept4` with exact concrete literal local endpoints,
+     default-deny exact literal inbound policy (combined max 64 rules with outbound
+     TCP/UDP), bounded deterministic backlog/accept queue with standing `TcpAccept`/
      preallocated child ids, `TcpListen`/`TcpAccept` codec ops and `AddrInUse` error,
-     native/CLI/TS/WASM inbound configuration, snapshot v14 live-state rejection, and
-     Linux/Alpine differential fixtures.
+     native/CLI/TS/WASM inbound configuration (WASM ABI 8, 72 exports, 0 imports),
+     snapshot v14 live-state rejection, and Linux/Alpine root+uid65534 differential
+     fixtures. UDP server sockets remain `EOPNOTSUPP`.
   - **M3h2d+ — Remaining networking and capabilities (later):** UDP server sockets and
      guest UDP `bind`/`listen`/`accept` with the explicit inbound policy model, DNS/hostname
      policy if ever added, raw/ICMP sockets or further transports (no raw host passthrough);
@@ -2589,7 +2590,7 @@ after version bump; Linux differential in Docker arm64 `python:3.11-alpine3.22` 
   tests and docs, TS `validatePort` `EINVAL` code, and stale ABI 7/TCP+UDP docs/codec-bound
   wording. All gates were rerun green after fixes (final counts/size above).
 
-## 23. M3h2c addendum — host-mediated TCP server/listener sockets and explicit inbound policy (authoritative planned design; not yet implemented)
+## 23. M3h2c addendum — host-mediated TCP server/listener sockets and explicit inbound policy (authoritative; implemented in 0.16.0)
 
 ### 23.1 Scope and architecture
 
@@ -2747,7 +2748,7 @@ without adding any host network/socket/path/process/DNS call to the kernel or WA
 - **WASM ABI 8/TypeScript SDK:** ABI version 8 adds
   `dinoe_sandbox_add_net_allow_tcp_inbound(handle, host_ptr, host_len, port)` with the
   existing builder-phase/UTF-8/NULL/error-slot/literal/64-combined-rule semantics; reuses
-  pump/completion/deadline exports, **0 imports**, planned 72 exports. TS codec adds
+  pump/completion/deadline exports, **0 imports**, 72 exports measured. TS codec adds
   `NetErrorCode=13`, `listen`/`accept` request parse (op 10/11) and `listen_ok`/
   `listen_error`/`accept_ok`/`accept_error` completion encode (tags 17..20) with matching
   checks; `NetworkTransport` gains optional `listen(request): Promise<void>` and
@@ -2810,31 +2811,45 @@ without adding any host network/socket/path/process/DNS call to the kernel or WA
   `fork(2)` shares descriptors/queues; named store/MCP remain network-free/default deny.
   Workspace/SDK 0.16.0, snapshot v14, WASM ABI 8, 128 syscalls, `DINOEFS` v3, manifest 2.
 
-### 23.3 Verification (planned; to be updated with final evidence after implementation)
+### 23.3 Verification (implemented 0.16.0)
 
-Planned final gates before push/CI:
+Final gates (all clean before review; rerun after review fixes):
 
-- `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
-  `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings` clean.
-- `cargo test --workspace` includes new kernel server contract tests (policy/codec,
-  bind/listen/accept state machine, sockaddr lengths/families/faults, options/names/poll/
-  epoll, accept timeout/EINTR, queue/backlog bounds, refcounts/budget/pending accept
-  reservations, close/cleanup, stale/malformed completions, snapshot validation), core
-  snapshot v14 tests (policy/unconnected roundtrip, live listener/queued/accepted/
-  blocked waiter rejection, crafted dirty blob/v13 rejection, NetworkWait/deadline/fork),
-  native listener transport/HostTransport contract tests, CLI flag/policy/default-deny/
-  loopback fixture tests; existing M3h2a/M3h2b counts remain green.
-- Bun `bun run typecheck` + `bun test` includes listener codec malformed/roundtrip, mock
-  pump/static options/missing listener method errors, real `node:net` loopback listener
-  tests (queue/policy denial/close-rebind/child reuse), fixture differentials and existing
-  network tests.
-- Release WASM ABI 8 built/embedded: 0 imports, expected 72 exports, exact byte size and
-  snapshot/version/CLI `dinoe 0.16.0` measurements recorded; 128 syscalls; `DINOEFS` v3/
-  manifest 2.
-- Real Linux Alpine 3.22.4 arm64 root+uid65534 differential: new IPv4/IPv6 server fixture
-  output byte-identical to release CLI/native/WASM; default-deny fixture proves `EACCES`
-  with no host requests; existing `net.elf`/`netudp.elf` differentials remain green.
-- Two independent fresh read-only reviews (kernel/security/snapshot; host/CLI/TS/ABI/
-  fixtures/docs) with every concrete finding fixed and regression-tested; final counts,
-  exact WASM size/exports, review findings and CI references are filled in at completion
-  and mirrored in `docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md`.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`
+  and `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`: clean.
+- `cargo test --workspace`: **482 tests pass** across 65 test binaries/doc-test suites
+  (0 failed, 0 ignored): ABI 5; memory 12; ELF 12; CPU 28; kernel 202 (45 unit including
+  policy/codec/batch/state validation, 13 TCP client contract, 10 new
+  `net_server_contract`, 9 UDP contract, 11 credential/DAC, 25 kernel contract, 12
+  proc/device, 18 process, 5 shared-mapping, 17 socket, 13 thread/event/epoll, 24 timer);
+  core 95 (31 unit including snapshot v14 policy/unconnected roundtrip, live listener/
+  queued/accepted/blocked-waiter rejection, crafted dirty blob/v13 rejection and
+  NetworkWait/deadline/fork/cleanup; 18 M0/M1; 7 credential/exec/snapshot; 8 filesystem
+  image; 6 proc/device; 6 process; 2 shared; 2 socket fixture; 2 structural image; 6
+  thread/event; 7 timer); CLI 41 (1 unit; 15 run/rootfs/fixture; 7 control; 14 network
+  including loopback TCP/UDP and new server fixtures; 2 OCI layout; 2 registry); control
+  11; MCP 11; `dinoe-oci` 28; `dinoe-net` 33 (3 unit; 3 net fixture; 4 new TCP server
+  fixture contract; 5 pump/mock/timeout; 11 TCP transport including listener lifecycle;
+  2 UDP fixture; 5 UDP transport/composite); WASM ABI 8 unit 4.
+- Bun: `bun run typecheck` clean; `bun test` **77 tests pass** across 4 files (network 35
+  including listener codec/bounds/roundtrip, mock listener pump with listen+standing
+  accept+close order, missing optional listener method errors, real `node:net` loopback
+  listener lifecycle/queue/policy/IPv6/dispose, and `netserver`/`netserver6`/
+  `netservertimeout`/`netserverfork`/`netserverdeny` fixtures; engine 24; control 11;
+  registry 7).
+- Release WASM ABI 8 rebuilt and embedded (`bun run scripts/build.ts`): **1,545,289
+  bytes**, sha256 `44e2a94ff052ea5c08005f42fd7d09b81d612c891d30896ef863ee1fba03cb4e`,
+  **0 imports**, **72 exports** (69 functions + memory + `__data_end`/`__heap_base`),
+  `dinoe_abi_version() == 8`.
+- Release CLI `dinoe 0.16.0` (`--version`); snapshot v14; 128 syscalls; `DINOEFS` v3/
+  manifest format 2; `DINO_WASM_ABI_VERSION=8`.
+- Real Linux Alpine 3.22.4 arm64 (`python:3.11-alpine3.22`, apparmor unconfined) root and
+  uid 65534 stdout byte-identical to release CLI 0.16.0 and WASM/Bun SDK outputs:
+  `netserver` 106 bytes (`111a966945cfbcc170c90c150823e4ef7fdfe23775fb7401616216b3384891e0`),
+  `netserver6` 34 bytes (`5e6f9859b1923bdeca39fcdd2fa158ff75f59465470b7180a5c8f76e501cac36`),
+  `netservertimeout` 27 bytes (`b837d3de896026276af09f73323ba01bfdea3cb54d189886781ec384e782eb88`),
+  `netserverfork` 14 bytes (`c7cc7688eaee3b2031a520fb66516d00809ec5ffd59f1b0aae72347242fc16ee`).
+  `netserverdeny.elf` prints `deny=1\ndone=1\n` with no policy, outbound-only policy and
+  WASM default deny, issuing zero host requests.
+- Independent read-only reviews: pending final record (findings/fixes mirrored in
+  `docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md` §7).

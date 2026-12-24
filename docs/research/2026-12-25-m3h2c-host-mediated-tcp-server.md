@@ -5,8 +5,9 @@
 M3h2a/M3h2b host-mediated seam: `bind`, `listen`, `accept`/`accept4`, an explicit
 default-deny **inbound** policy model, bounded deterministic accept queues, host protocol
 and transport support, CLI/SDK/WASM configuration, snapshot/fork rejection of live
-listener/accepted state, and real Linux arm64 differential verification. Research and
-design only at this stage; no product code has been written for M3h2c.
+listener/accepted state, and real Linux arm64 differential verification.
+**Status:** implemented and verified in 0.16.0 (snapshot v14, WASM ABI 8); final gate
+evidence is recorded in §6 and independent review results in §7.
 **Environment:** macOS arm64 workspace (Rust 1.96 toolchain, Bun 1.3.14), Docker Desktop
 arm64 container. Linux kernel:
 `6.8.0-117-generic #117-Ubuntu SMP PREEMPT_DYNAMIC Thu May 7 17:26:37 UTC 2026 aarch64`.
@@ -456,29 +457,49 @@ Add to `NetSocket`:
   `DinoeError` when a custom transport lacks the optional method. Builder
   `allowTcpInbound(host, port)`, static option `networkTcpInboundAllows`, WASM builder
   export `dinoe_sandbox_add_net_allow_tcp_inbound` (ABI 8, shared 64-rule/phase/UTF-8/
-  NULL/error semantics, reuses pump/deadline exports, 0 imports, planned 72 exports).
+  NULL/error semantics, reuses pump/deadline exports, 0 imports, 72 exports measured).
 - Version matrix: workspace/SDK 0.16.0; snapshot v14; WASM ABI 8 (0 imports); 128 syscalls;
   `DINOEFS` v3/manifest 2.
 
-## 4. Planned design summary (filled during implementation)
+## 4. Implemented design summary
 
-- **Kernel:** policy direction/inbound rules, `AddrInUse=13`, new request/completion
-  types+codec, kernel-only bind reservation and blocking combined `TcpListen`, listener
-  states/queue/pending accept, standing `TcpAccept`, preallocated child ids, cleanup and
-  reservation invariants, accept timeout/EINTR/poll/options/error semantics; UDP server
-  ops stay `EOPNOTSUPP`.
-- **Core:** snapshot v14, live listener state rejection, blocked NetListen/NetAccept
-  validation, NetworkWait/deadline/fork behavior.
-- **Native/CLI:** listener support in native `TcpTransport`, `HostTransport` routing, CLI
-  `--net-allow-tcp-inbound`, tests including real loopback fixture.
-- **WASM/SDK:** ABI 8 export, TS codec/router/optional `NetworkTransport` methods, built-in
-  `TcpTransport` listener support, `allowTcpInbound`/static option, real loopback fixture
-  and mock pump tests.
-- **Fixtures:** IPv4/IPv6 server fixtures (`netserver.elf`, default-deny
-  `netserverdeny.elf`, helper timeout/fork/cleanup fixtures as needed) with identical
-  output on native core/CLI/WASM and real Linux Alpine 3.22.4 root+uid65534.
-- Final counts, WASM size/exports, test totals and review fixes are recorded here and in
-  spec §23.3 at implementation completion.
+- **Kernel:** `NetworkDirection::{Outbound, Inbound}` and `NetworkPolicy::allow_tcp_inbound`
+  (exact concrete literal endpoint, TCP only, shared 64-rule bound); `NetError::AddrInUse=13`;
+  `TcpListen`/`TcpAccept` requests (ops 10/11) and completions (tags 17..20) with strict
+  codec validation; synchronous kernel-only `bind` reservation (`EACCES` policy denial,
+  `EADDRINUSE` live guest conflict, `EACCES` wildcard/mapped/port0, forced `IPV6_V6ONLY=1`);
+  blocking combined `listen` (`ListenPending`/`Listening`/`ListenFailed`), backlog clamp
+  127/capacity `backlog+1` hard 128, one standing `TcpAccept` with a pre-allocated child id
+  and slot/budget reservations, bounded accept queue, Linux sockaddr copy/cap/fault rules
+  (fault consumes child), `SO_RCVTIMEO` accept deadline, `EINTR` coherence, poll/epoll
+  readiness, `SO_ERROR` one-shot errors, `SO_ACCEPTCONN`, listener/failed-listener
+  operation errors, and cleanup/cancellation of pending/queued children while delivered
+  accepted children stay usable. UDP `bind`/`listen`/`accept` remain `EOPNOTSUPP`.
+- **Core:** `SNAPSHOT_VERSION=14`; snapshot/restore/fork reject all live TCP server states
+  (Bound/ListenPending/Listening/ListenFailed/AcceptedPending, queues/pending accepts/
+  errors, host attachments/requests, blocked `NetListen`/`NetAccept`, close tombstones)
+  and v13/earlier; unconnected sockets + full TCP+UDP policy roundtrip/fork byte-identically;
+  guest `fork(2)` shares listener descriptors/queues; deterministic accept deadlines via
+  `NetworkWait`.
+- **Native/CLI:** native `TcpTransport` listener map (`listen`/`accept`/nonblocking accept
+  progress/close), exact bind + `IPV6_V6ONLY` + backlog/option capture + `EADDRINUSE`
+  mapping, `HostTransport` routing, CLI repeatable `--net-allow-tcp-inbound IP:PORT`
+  (combined 64 with `--net-allow`/`--net-allow-udp`, default deny) and real loopback
+  fixtures.
+- **WASM/SDK:** WASM ABI 8 adds `dinoe_sandbox_add_net_allow_tcp_inbound` (reuses pump/
+  deadline/codec exports; 0 imports, 72 exports); TS codec adds `NetErrorCode=13`, listener
+  request parsers/completion encoders, optional `NetworkTransport.listen?/accept?`, clear
+  missing-method errors, builder `allowTcpInbound`/static `networkTcpInboundAllows`,
+  `TcpTransport.allowedInbound`, per-listener bounded queue (`backlog+1`, excess destroyed),
+  pending accept delivery, accepted sockets in `#sockets`, synchronous listener close
+  leaving delivered streams, and dispose cleanup.
+- **Fixtures:** committed AArch64 freestanding ELFs `netserver.elf` (IPv4 full lifecycle/
+  options/names/errors/FIFO/close-listener), `netserver6.elf` (IPv6 `::1`, forced v6only,
+  names/data, v4 refusal), `netserverdeny.elf` (default-deny `EACCES` with no host
+  requests, unbound listen `EINVAL`, UDP unsupported), `netservertimeout.elf`
+  (`SO_RCVTIMEO` accept `EAGAIN` + option inheritance), `netserverfork.elf` (guest fork
+  shared listener queue), and `netserverwait.elf` (low-level mock pump). Linux 3.22.4 arm64
+  root+uid65534, release CLI and WASM/Bun outputs are byte-identical (§6).
 
 ## 5. Deviations and explicit limits
 
@@ -518,42 +539,48 @@ Add to `NetSocket`:
   Version matrix 0.16.0 / snapshot v14 / WASM ABI 8 / 128 syscalls / `DINOEFS` v3 /
   manifest 2.
 
-## 6. Verification plan
+## 6. Verification (implemented 0.16.0)
 
-All gates will be run on the final tree after implementation:
+All gates were run on the final tree after version bump and release rebuild (and rerun
+after review fixes; final counts mirrored in spec §23.3):
 
-- `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
-  `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`.
-- `cargo test --workspace` including new kernel `net_server_contract` tests, core snapshot
-  v14/pump/wait/fork tests, native `TcpTransport`/`HostTransport` contract tests and CLI
-  network tests; exact counts recorded at completion.
-- Bun `bun run typecheck` and `bun test` including codec/pump mocks, real `node:net`
-  listener loopback tests, policy denial/restart/queue tests and `netserver.elf` /
-  `netserverdeny.elf` differential tests; release WASM rebuilt/embedded, ABI 8, 0 imports,
-  72 exports expected (measure exact size), snapshot v14, CLI `dinoe 0.16.0`.
-- Real Linux Alpine 3.22.4 arm64 root and uid65534 differential: `netserver.elf` IPv4 and
-  IPv6 checks identical to release CLI/native/WASM outputs; `netserverdeny.elf` default-
-  deny no-host-request behavior; existing TCP/UDP fixtures remain green.
-- Two independent fresh read-only reviews (kernel/security/snapshot and
-  host/CLI/TS/ABI/fixtures/docs) with every concrete finding fixed and regression-tested
-  before push/CI.
-
-Task 6 differential evidence (2026-12-25, before final gates):
-
+- `cargo fmt --all -- --check`: clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`: clean.
+- `cargo test --workspace`: **482 tests pass** across 65 test binaries/doc-test suites
+  (0 failed, 0 ignored): ABI 5; memory 12; ELF 12; CPU 28; kernel 202 (unit 45, credential
+  11, kernel contract 25, TCP client contract 13, new `net_server_contract` 10, UDP
+  contract 9, proc/device 12, process 18, shared-mapping 5, socket 17, thread/event 13,
+  timer 24); core 95 (unit 31 including snapshot v14 policy/unconnected roundtrip, live
+  listener/queued/accepted/blocked-waiter rejection, crafted blob/v13 rejection and
+  NetworkWait/deadline/fork/cleanup; plus 18 M0/M1, 7 credential/exec, 8 filesystem image,
+  6 proc/device, 6 process, 2 shared, 2 socket fixture, 2 structural image, 6 thread/event,
+  7 timer); CLI 41 (unit 1, cli 15, control 7, network 14 including real loopback
+  TCP/UDP and new server fixtures, OCI 2, registry 2); control 11; MCP 11; OCI 28;
+  `dinoe-net` 33 (unit 3, net fixture 3, new `tcp_fixture_contract` 4, pump/mock 5, TCP
+  transport 11, UDP fixture 2, UDP transport/composite 5); WASM ABI 8 unit 4.
+- Bun: `bun run typecheck` clean; `bun test`: **77 tests pass** across 4 files
+  (`network.test.ts` 35 including new listener codec/mock pump/missing-method/real
+  `node:net` listener/fixture tests, `sdk.test.ts` 24, `control.test.ts` 11,
+  `oci_registry.test.ts` 7).
+- Release WASM ABI 8 rebuilt/embedded via `bun run scripts/build.ts`: **1,545,289 bytes**,
+  sha256 `44e2a94ff052ea5c08005f42fd7d09b81d612c891d30896ef863ee1fba03cb4e`, **0 imports**,
+  **72 exports** (69 functions + memory + `__data_end`/`__heap_base`),
+  `dinoe_abi_version() == 8`.
+- Release CLI: `dinoe 0.16.0` (`--version`); snapshot v14; 128 syscalls; `DINOEFS` v3;
+  manifest format 2.
 - Real Linux Alpine 3.22.4 arm64 (`python:3.11-alpine3.22`, `--security-opt
-  apparmor=unconfined`) root and uid 65534 outputs, release CLI 0.15.0 outputs and
-  WASM/Bun SDK `TcpTransport` outputs were byte-identical for all four positive fixtures:
+  apparmor=unconfined`) root and uid 65534 stdout byte-identical to release CLI 0.16.0 and
+  WASM/Bun SDK `TcpTransport` outputs for all four positive fixtures:
   `netserver` (106 bytes, sha256 `111a966945cfbcc170c90c150823e4ef7fdfe23775fb7401616216b3384891e0`),
   `netserver6` (34 bytes, `5e6f9859b1923bdeca39fcdd2fa158ff75f59465470b7180a5c8f76e501cac36`),
   `netservertimeout` (27 bytes, `b837d3de896026276af09f73323ba01bfdea3cb54d189886781ec384e782eb88`),
   `netserverfork` (14 bytes, `c7cc7688eaee3b2031a520fb66516d00809ec5ffd59f1b0aae72347242fc16ee`).
-- `netserverdeny.elf` with no policy, outbound-only policy and no host transport exits 0
-  with `deny=1\ndone=1\n` and zero host requests (the fixture's only prints).
-- An extra `netserverwait.elf` fixture drives low-level pump tests for `TcpListen`/`TcpAccept`
-  (mock transport and missing optional listener method errors) without opening host
-  sockets; the recorded mock sequence is listen(id 1), accept(id 2), standing accept(id 3),
-  close child 2, close listener 1, preemptive close pending child 3.
-- Probe outputs and runner scripts remain under git-ignored `target/m3h2c-probe/`.
+  `netserverdeny.elf` with no policy, outbound-only policy and WASM default deny exits 0
+  with `deny=1\ndone=1\n` and zero host requests.
+- Mock transport sequence for `netserverwait.elf`: listen(id 1), accept(id 2), re-armed
+  standing accept(id 3), Close child 2, Close listener 1, preemptive Close pending child 3.
+- Probe outputs, runner scripts and logs remain under git-ignored `target/m3h2c-probe/`.
 
 ## 7. Independent review and fixes
 

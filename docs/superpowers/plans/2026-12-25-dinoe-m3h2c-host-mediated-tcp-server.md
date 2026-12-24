@@ -51,7 +51,7 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   full outbound+inbound policy roundtrip/fork byte-identically; guest `fork(2)` shares
   listener/accepted descriptors/queues.
 - Version matrix: workspace/SDK **0.16.0**, snapshot **v14**, WASM ABI **8** (0 imports,
-  expected 72 exports), 128 syscalls unchanged, `DINOEFS` v3/manifest 2 unchanged.
+  72 exports measured), 128 syscalls unchanged, `DINOEFS` v3/manifest 2 unchanged.
 - Final gates: fmt clean; workspace + wasm clippy `-D warnings`; workspace tests; Bun
   typecheck + tests; release WASM/CLI; real Alpine 3.22.4 root+uid65534 byte-identical
   differential; two independent read-only reviewers' findings fixed with regression tests;
@@ -132,7 +132,7 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   Completions: tag 17 `TcpListenDone` + `u8 0`; 18 `TcpListenError` error body; 19
   `TcpAcceptDone` local endpoint + peer endpoint; 20 `TcpAcceptError` error body.
 
-- [ ] **Step 1: Write failing policy/error/codec tests.**
+- [x] **Step 1: Write failing policy/error/codec tests.**
   Add unit tests asserting:
   - `NetworkPolicy::new().allow_tcp_inbound(127.0.0.1, 8080)` allows inbound only;
     `allows_tcp_inbound` is false for outbound `allow_tcp(127.0.0.1,8080)` and outbound
@@ -156,18 +156,18 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
     code 0/14, nonzero reserved byte, unknown tags; request batch worst-case IPv6 UdpSend
     bound still decodes/encodes as before.
   - Update existing `NetworkRule` literals/tests for the `direction` field.
-- [ ] **Step 2: Run tests to verify failure.**
+- [x] **Step 2: Run tests to verify failure.**
   Run: `cargo test -p dinoe-kernel --lib net::tests net_codec::tests` (or exact module
   filters). Expected: compilation/test failures for missing variants/fields/methods.
-- [ ] **Step 3: Implement policy/error/types/codec.**
+- [x] **Step 3: Implement policy/error/types/codec.**
   Add `NetworkDirection`, extend `NetworkRule`/`NetworkPolicy`, implement
   `allow_tcp_inbound`/`allows_tcp_inbound`/validation, add `AddrInUse=13`,
   `AcceptedConnection`, request/completion variants and accessors, codec ops/tags and
   strict encode/decode validation; update codec module docs to ABI 8/ops 10-11/tags 17-20.
-- [ ] **Step 4: Run tests/clippy.**
+- [x] **Step 4: Run tests/clippy.**
   Run: `cargo test -p dinoe-kernel --lib` and
   `cargo clippy -p dinoe-kernel --all-targets -- -D warnings`. Expected: PASS/clean.
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
   `git add crates/dinoe-kernel/src/net.rs crates/dinoe-kernel/src/net_codec.rs crates/dinoe-kernel/src/lib.rs && git commit -m "M3h2c: add inbound policy, listener protocol types and codec"`
 
 ### Task 2: Kernel TCP server state machine, syscalls, queue, blocking, options and validation
@@ -226,7 +226,7 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   helpers; wire `net.rs` request accessors/validation/release/poll/enqueue/options/
   getsockname/SO_ERROR/SO_ACCEPTCONN/v6only restrictions; wire `lib.rs`
   module/block-ref/wakeup/waiter/deadline/release-fd rescan.
-- [ ] **Step 1: Write failing kernel contract tests.**
+- [x] **Step 1: Write failing kernel contract tests.**
   In `net_server_contract.rs` cover:
   - **Bind parsing/policy/state:** fresh defaults; `bind` NULL/len 0/2/16/129, nonnull
     len 1/2/15/16/17/128/129, page-crossing full declared copy fault; v4/v6 family/length
@@ -272,17 +272,17 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
     accept, fixed buffers, stored/inherited options/timeouts, v6 names; accepted child
     Connected data plane send/recv/shutdown/close; guest fork/dup listener refs/queue;
     UDP bind/listen/accept unchanged `EOPNOTSUPP`; existing TCP client/UDP tests green.
-- [ ] **Step 2: Run failing tests.** Run `cargo test -p dinoe-kernel --test
+- [x] **Step 2: Run failing tests.** Run `cargo test -p dinoe-kernel --test
   net_server_contract`; expected missing methods/compile failures.
-- [ ] **Step 3: Implement state machine in `net_server.rs` and wire hooks.**
+- [x] **Step 3: Implement state machine in `net_server.rs` and wire hooks.**
   Implement in small commits if useful: (a) states/fields/helpers + bind/listen;
   (b) accept queue/completions/validation; (c) blocking/timeouts/poll/options/cleanup.
   Keep `net.rs` exhaustive matches updated and maintain existing comments/docs.
-- [ ] **Step 4: Run kernel/full workspace tests and clippy.**
+- [x] **Step 4: Run kernel/full workspace tests and clippy.**
   Run `cargo test -p dinoe-kernel`, then `cargo clippy -p dinoe-kernel --all-targets --
   -D warnings`. Expected: PASS/clean, including existing `net_contract`,
   `net_udp_contract`, `socket_contract`.
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
   `git add crates/dinoe-kernel/src/net.rs crates/dinoe-kernel/src/net_server.rs crates/dinoe-kernel/src/socket.rs crates/dinoe-kernel/src/process.rs crates/dinoe-kernel/src/lib.rs crates/dinoe-kernel/tests/net_server_contract.rs && git commit -m "M3h2c: add deterministic host-mediated TCP listener sockets and syscalls"`
 
 ### Task 3: Core snapshot v14 and pump/wait/fork behavior
@@ -300,7 +300,7 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   socket state matches (`NetListen` requires `ListenPending`; `NetAccept` requires
   `Listening` or `ListenPending`, deadline optional) and rejects them on snapshot/fork;
   snapshot blob v14; all actions/complete_network_request APIs unchanged.
-- [ ] **Step 1: Write failing core tests.**
+- [x] **Step 1: Write failing core tests.**
   Assert:
   - Unconnected TCP/UDP sockets with stored options + policy containing outbound TCP/UDP
     and inbound TCP rules snapshot/fork roundtrip byte-identically and validate.
@@ -319,15 +319,15 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
     requests via pump without leaks; guest fork(2) sharing listener/accepted descriptors
     shares queue/refcounts (use existing fork fixture pattern or new fixture in Task 6).
   - Existing M3h2a/M3h2b core tests stay green (update snapshot version constants/blobs).
-- [ ] **Step 2: Run failing tests.** `cargo test -p dinoe-core`; expected failures for
+- [x] **Step 2: Run failing tests.** `cargo test -p dinoe-core`; expected failures for
   version/validation.
-- [ ] **Step 3: Implement snapshot v14 and validation mirrors.**
+- [x] **Step 3: Implement snapshot v14 and validation mirrors.**
   Bump constant, re-exports, core validation match arms for new BlockReasons/states,
   ensure fork/snapshot error messages clear; update version assertions.
-- [ ] **Step 4: Run core + workspace tests/clippy.**
+- [x] **Step 4: Run core + workspace tests/clippy.**
   `cargo test -p dinoe-core` and `cargo clippy -p dinoe-core --all-targets -- -D warnings`;
   expected PASS/clean.
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
   `git add crates/dinoe-core/src/lib.rs && git commit -m "M3h2c: add snapshot v14 and listener pump validation"`
 
 ### Task 4: Native `TcpTransport` listeners, `HostTransport` routing and CLI flag
@@ -366,7 +366,7 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   `policy_from_allow_literals_with_inbound` alongside `--net-allow`/`--net-allow-udp`
   (combined cap 64; error messages name flag/endpoint/limit), help text updated,
   HostTransport uses combined policy when non-empty.
-- [ ] **Step 1: Write failing native/CLI tests.**
+- [x] **Step 1: Write failing native/CLI tests.**
   In transport tests assert: denied/unlisted inbound request completes TcpListen
   `Err(Denied)` with no OS listener; wildcard/mapped/port0/wrong-family/backlog-128
   requests fail; valid loopback listener completes Done; std `TcpStream` connects; TcpAccept
@@ -379,18 +379,18 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   parse/help/repeatable/literal IPv4+[IPv6]/port1..65535 rejections, combined 64 cap across
   `--net-allow`/`--net-allow-udp`/`--net-allow-tcp-inbound`, default deny, transport built
   for inbound-only policy; fixture run test added Task 6.
-- [ ] **Step 2: Run failing tests.** `cargo test -p dinoe-net --test
+- [x] **Step 2: Run failing tests.** `cargo test -p dinoe-net --test
   tcp_transport_contract` and `cargo test -p dinoe-cli --test network` (or server test);
   expected compile/assertion failures.
-- [ ] **Step 3: Implement native transport, HostTransport routing and CLI flag.**
+- [x] **Step 3: Implement native transport, HostTransport routing and CLI flag.**
   Use safe `socket2` APIs; no unsafe; map `EADDRINUSE`->`AddrInUse`, `EACCES/EPERM`->
   `Denied`, `EADDRNOTAVAIL`->`AddrNotAvail`; handle `Close` for unknown/pending ids
   idempotently; `Drop` closes map entries. Update exhaustive `NetworkRequest` matches in
   `TcpTransport`/`UdpTransport`/`HostTransport` and tests; CLI parser shares 64-rule
   combined policy limit.
-- [ ] **Step 4: Run tests/clippy.** `cargo test -p dinoe-net -p dinoe-cli` and clippy on
+- [x] **Step 4: Run tests/clippy.** `cargo test -p dinoe-net -p dinoe-cli` and clippy on
   both; expected PASS/clean.
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
   `git add crates/dinoe-net/src/tcp.rs crates/dinoe-net/src/lib.rs crates/dinoe-cli/src/main.rs crates/dinoe-net/tests/tcp_transport_contract.rs crates/dinoe-cli/tests/network.rs && git commit -m "M3h2c: add native TCP listener transport and CLI inbound policy"`
 
 ### Task 5: WASM ABI 8 and TypeScript SDK server transport/pump
@@ -428,7 +428,7 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
     host,port): this`, `SandboxRunOptions.networkTcpInboundAllows?`, builder create sends
     WASM inbound export; `Sandbox.run` tcpDispatch routes listen/accept with clear
     missing-transport/missing-method errors; close draining includes listener/child close.
-- [ ] **Step 1: Write failing WASM/TS tests.**
+- [x] **Step 1: Write failing WASM/TS tests.**
   WASM: ABI version 8 assertion; export exists; phase precedence (after build -> wrong
   phase and error slot unchanged), NULL/UTF-8/port0/hostname/wildcard/mapped/invalid
   endpoint/cap duplicate behavior mirroring UDP tests; combined 64 rule cap with TCP/UDP
@@ -444,19 +444,19 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   with pending accept/queued sockets cleanup, active child survives listener close,
   immediate close/rebind same port, dispose cleanup, `openSockets`/listener diagnostics if
   added.
-- [ ] **Step 2: Run failing tests.** `cargo test -p dinoe-wasm` and, after rebuilding WASM
+- [x] **Step 2: Run failing tests.** `cargo test -p dinoe-wasm` and, after rebuilding WASM
   if needed, `cd sdk/typescript && bun run typecheck && bun test test/network.test.ts`;
   expected compilation/test failures.
-- [ ] **Step 3: Implement WASM export, TS codec/types/router/transport/builder.**
+- [x] **Step 3: Implement WASM export, TS codec/types/router/transport/builder.**
   Keep root browser-safe (no `node:*` imports outside `network.ts`); follow UdpTransport
   pending-token/cancellation patterns to avoid open/close races; close listener does not
   await active child close callback; map Node error codes including EADDRINUSE 13.
-- [ ] **Step 4: Rebuild/embed WASM, run typecheck/tests/clippy.**
+- [x] **Step 4: Rebuild/embed WASM, run typecheck/tests/clippy.**
   Run `cd sdk/typescript && bun run scripts/build.ts` (rebuilds cargo wasm release and
   embeds), `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`,
   `bun run typecheck`, `bun test test/network.test.ts`; expected clean/pass and release
   WASM ABI8/0 imports/72 exports recorded for Task 7.
-- [ ] **Step 5: Commit.**
+- [x] **Step 5: Commit.**
   `git add crates/dinoe-wasm/src/lib.rs sdk/typescript/src/network-types.ts sdk/typescript/src/network.ts sdk/typescript/src/index.ts sdk/typescript/test/network.test.ts && git commit -m "M3h2c: add WASM ABI 8 and TypeScript TCP listener transport"`
 
 ### Task 6: Guest server fixtures and real Linux differential verification
@@ -493,21 +493,21 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   Harness runs real Alpine root+uid65534 and Dinoe core/native transport, release CLI
   (`--net-allow 127.0.0.1:PORT --net-allow-tcp-inbound 127.0.0.1:PORT`; IPv6 equivalent
   `[::1]:PORT`), and WASM/Bun `TcpTransport` with `allowed` + `allowedInbound`.
-- [ ] **Step 1: Write fixtures and failing fixture tests.**
+- [x] **Step 1: Write fixtures and failing fixture tests.**
   Build with `cd guest && ./build.sh` (zig); add Rust tests invoking fixtures under
   core+`NetworkPump(TcpTransport)`/native/CLI and TS tests under Bun `TcpTransport`; add
   default-deny assertions (zero pending requests for empty policy and outbound-only
   rule). For `netserverdeny` with empty policy, assert `deny=1`/`done=1` and no
   unsupported syscalls.
-- [ ] **Step 2: Fix issues found by fixtures; rerun native/CLI/WASM tests.**
+- [x] **Step 2: Fix issues found by fixtures; rerun native/CLI/WASM tests.**
   Run `cargo test -p dinoe-net -p dinoe-cli` and `cd sdk/typescript && bun test`; expected
   PASS. Confirm existing `net.elf`/`netudp.elf` differential/fixture tests remain green.
-- [ ] **Step 3: Run real Linux Alpine differential.**
+- [x] **Step 3: Run real Linux Alpine differential.**
   In Docker arm64 `python:3.11-alpine3.22` with `--security-opt apparmor=unconfined`
   (root and uid 65534), run `netserver.elf` and `netserver6.elf` with free loopback ports
   and compare exact stdout with release CLI and WASM/Bun outputs; `diff` must be empty and
   exit code 0. Record outputs under `target/m3h2c-probe/`.
-- [ ] **Step 4: Update fixture/research notes and commit.**
+- [x] **Step 4: Update fixture/research notes and commit.**
   Commit new sources/ELFs and tests:
   `git add guest/programs/netserver*.c guest/fixtures/netserver*.elf crates/dinoe-net/tests/tcp_fixture_contract.rs sdk/typescript/test/network.test.ts crates/dinoe-cli/tests/network.rs && git commit -m "M3h2c: add TCP server fixtures and Linux differential coverage"`
 
@@ -521,21 +521,21 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
 
 **Interfaces:**
 - Consumes all prior tasks; produces final 0.16.0/snapshot v14/ABI 8 docs and evidence.
-- [ ] **Step 1: Bump workspace/SDK 0.16.0 and version assertions.**
+- [x] **Step 1: Bump workspace/SDK 0.16.0 and version assertions.**
   Update Cargo versions/dependency versions, lockfile, package.json, CLI/MCP/WASM version
   tests, snapshot/ABI references; keep 128 syscalls and DINOEFS v3/manifest 2.
-- [ ] **Step 2: Rebuild release artifacts and run release smokes.**
+- [x] **Step 2: Rebuild release artifacts and run release smokes.**
   `cargo build --release -p dinoe-cli`, `cd sdk/typescript && bun run scripts/build.ts`;
   record release WASM bytes/imports/exports/ABI, CLI `--version`, fixture output for
   native/core/CLI/WASM and Alpine root/uid65534; inspect wasm imports via `wasm-tools`
   or existing count method (0 imports, 72 exports, ABI 8).
-- [ ] **Step 3: Run complete gates.**
+- [x] **Step 3: Run complete gates.**
   `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
   `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`;
   `cargo test --workspace`; `cd sdk/typescript && bun run typecheck && bun test`;
   release CLI/WASM fixture smokes; Alpine differential root+uid65534 byte-identical;
   `git status --short` clean after commit. Fix any failure before proceeding.
-- [ ] **Step 4: Update docs/research/spec §23 verification and plan checkboxes.**
+- [x] **Step 4: Update docs/research/spec §23 verification and plan checkboxes.**
   Replace planned counts/verification language with exact measured test totals, WASM
   bytes, exports, release CLI version, snapshot/ABI, fixture outputs, review findings/fixes
   and CI run references; mark §23 implemented (0.16.0) and roadmap/status lines current;
