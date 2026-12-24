@@ -793,6 +793,7 @@ impl Kernel {
             FdEntry::Epoll { .. } => "anon_inode:[eventpoll]".to_string(),
             FdEntry::TimerFd { .. } => "anon_inode:[timerfd]".to_string(),
             FdEntry::Socket { id } => format!("socket:[{id}]"),
+            FdEntry::NetSocket { id } => format!("socket:[{}]", 0x800u64 + *id),
         }
     }
 
@@ -1426,6 +1427,14 @@ impl Kernel {
             FdEntry::Socket { id } => {
                 O_RDWR | nonblock(self.sockets.get(id).is_some_and(|socket| socket.nonblock))
             }
+            FdEntry::NetSocket { id } => {
+                O_RDWR
+                    | nonblock(
+                        self.net_sockets
+                            .get(id)
+                            .is_some_and(|socket| socket.nonblock),
+                    )
+            }
             FdEntry::CharDevice(device) => {
                 access_bits(device.access) | nonblock(device.nonblock) | O_LARGEFILE
             }
@@ -1500,6 +1509,7 @@ impl Kernel {
             }
             FdEntry::TimerFd { id } => (FileKind::File, 0o600, 0x300u64 + *id, 0),
             FdEntry::Socket { id } => (FileKind::Socket, 0o777, 0x700u64 + *id, 0),
+            FdEntry::NetSocket { id } => (FileKind::Socket, 0o777, 0x800u64 + *id, 0),
             FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => {
                 return Ok(None);
             }

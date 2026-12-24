@@ -150,6 +150,7 @@ fn errno_values_and_negative_encoding_match_linux() {
     assert_eq!(Errno::NotEmpty as i32, 39);
     assert_eq!(Errno::TimedOut as i32, 110);
     for (errno, code, name) in [
+        (Errno::Dom, 33, "EDOM"),
         (Errno::Proto, 71, "EPROTO"),
         (Errno::NotSock, 88, "ENOTSOCK"),
         (Errno::DestAddrReq, 89, "EDESTADDRREQ"),
@@ -251,6 +252,7 @@ fn socket_constants_match_linux_asm_generic_aarch64() {
     assert_eq!(SOCK_STREAM, 1);
     assert_eq!(SOCK_DGRAM, 2);
     assert_eq!(SOCK_SEQPACKET, 5);
+    assert_eq!(SOCK_RAW, 3);
     assert_eq!(SOCK_NONBLOCK, fcntl::O_NONBLOCK);
     assert_eq!(SOCK_CLOEXEC, fcntl::O_CLOEXEC);
     assert_eq!(SOL_SOCKET, 1);

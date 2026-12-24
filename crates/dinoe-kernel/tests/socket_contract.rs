@@ -231,11 +231,14 @@ fn socket_creation_validation_limits_and_socketpair_fd_flags() {
 
     assert_eq!(h.socket(SOCK_STREAM, 2), neg(Errno::ProtoNoSupport));
     assert_eq!(h.socket(SOCK_STREAM, 100), neg(Errno::ProtoNoSupport));
-    assert_eq!(
-        h.sys(Sysno::Socket, [2, u64::from(SOCK_STREAM), 0, 0, 0, 0]),
-        neg(Errno::AddrFamilySupport),
-        "AF_INET is outside M3h1"
-    );
+    // M3h2a adds AF_INET/AF_INET6 TCP client sockets.
+    let inet = h.sys(Sysno::Socket, [2, u64::from(SOCK_STREAM), 0, 0, 0, 0]);
+    assert!(inet >= 0, "AF_INET SOCK_STREAM is supported by M3h2a");
+    h.close(inet);
+    let inet6 = h.sys(Sysno::Socket, [10, u64::from(SOCK_STREAM), 0, 0, 0, 0]);
+    assert!(inet6 >= 0, "AF_INET6 SOCK_STREAM is supported by M3h2a");
+    h.close(inet6);
+
     assert_eq!(
         h.socket(3, 0),
         neg(Errno::SockTypeNoSupport),

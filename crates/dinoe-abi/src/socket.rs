@@ -19,6 +19,8 @@ pub const SOCK_STREAM: u32 = 1;
 pub const SOCK_DGRAM: u32 = 2;
 /// `SOCK_SEQPACKET` sequenced packet stream.
 pub const SOCK_SEQPACKET: u32 = 5;
+/// `SOCK_RAW` raw protocol socket.
+pub const SOCK_RAW: u32 = 3;
 /// Set `O_NONBLOCK` on a new socket descriptor (`SOCK_NONBLOCK`).
 pub const SOCK_NONBLOCK: u32 = O_NONBLOCK;
 /// Set close-on-exec on a new socket descriptor (`SOCK_CLOEXEC`).

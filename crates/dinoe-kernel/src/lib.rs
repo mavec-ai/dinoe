@@ -49,8 +49,9 @@ use crate::process::{
 use crate::timer::TimerFd;
 use crate::vfs::MemFs;
 pub use net::{
-    NetError, NetIp, NetworkAddressError, NetworkCompletion, NetworkEndpoint, NetworkPolicy,
-    NetworkPolicyError, NetworkProtocol, NetworkRequest, NetworkRule,
+    NetDomain, NetError, NetIp, NetSocket, NetState, NetworkAddressError, NetworkCompletion,
+    NetworkEndpoint, NetworkPolicy, NetworkPolicyError, NetworkProtocol, NetworkRequest,
+    NetworkRule,
 };
 pub use net_codec::{
     NetCodecError, decode_completion, decode_requests, encode_completion, encode_requests,
@@ -262,6 +263,11 @@ pub enum FdEntry {
         /// Socket object id in the kernel socket table.
         id: u64,
     },
+    /// Host-mediated AF_INET/AF_INET6 TCP socket descriptor.
+    NetSocket {
+        /// Network socket object id in the kernel network socket table.
+        id: u64,
+    },
 }
 
 /// Internal syscall reply used by the dispatch layer.
@@ -302,6 +308,11 @@ pub struct Kernel {
     pub(crate) sockets: BTreeMap<u64, Socket>,
     pub(crate) next_socket_id: u64,
     pub(crate) next_autobind_id: u64,
+    pub(crate) net_sockets: BTreeMap<u64, NetSocket>,
+    pub(crate) next_net_socket_id: u64,
+    pub(crate) net_requests: BTreeMap<u64, NetworkRequest>,
+    pub(crate) next_net_request_id: u64,
+    pub(crate) network_policy: NetworkPolicy,
     pub(crate) stdin: Vec<u8>,
     pub(crate) stdin_offset: u64,
     pub(crate) stdout: Vec<u8>,
@@ -391,6 +402,11 @@ impl Kernel {
             sockets: BTreeMap::new(),
             next_socket_id: 1,
             next_autobind_id: 1,
+            net_sockets: BTreeMap::new(),
+            next_net_socket_id: 1,
+            net_requests: BTreeMap::new(),
+            next_net_request_id: 1,
+            network_policy: NetworkPolicy::new(),
             stdin,
             stdin_offset: 0,
             stdout: Vec::new(),
@@ -753,6 +769,7 @@ impl Kernel {
                 }
             }
             FdEntry::Socket { id } => self.release_socket_ref(*id),
+            FdEntry::NetSocket { id } => self.release_net_socket_ref(*id),
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -800,6 +817,13 @@ impl Kernel {
                     socket.refs = socket.refs.saturating_add(1);
                 }
             }
+            BlockReason::NetConnect { sock }
+            | BlockReason::NetRead { sock, .. }
+            | BlockReason::NetWrite { sock, .. } => {
+                if let Some(socket) = self.net_sockets.get_mut(sock) {
+                    socket.refs = socket.refs.saturating_add(1);
+                }
+            }
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
             | BlockReason::FutexWait { .. }
@@ -838,6 +862,11 @@ impl Kernel {
             | BlockReason::SocketWrite { sock, .. } => {
                 self.release_fd_entry(&FdEntry::Socket { id: *sock });
             }
+            BlockReason::NetConnect { sock }
+            | BlockReason::NetRead { sock, .. }
+            | BlockReason::NetWrite { sock, .. } => {
+                self.release_fd_entry(&FdEntry::NetSocket { id: *sock });
+            }
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
             | BlockReason::FutexWait { .. }
@@ -855,6 +884,7 @@ impl Kernel {
         thread.blocked = Some(reason);
         thread.retry_timed_out = false;
         thread.futex_woken = false;
+        thread.net_connect_completed = false;
     }
 
     /// Remove a thread's blocked-wait state and release any object pin it held.
@@ -911,6 +941,10 @@ impl Kernel {
             FdEntry::Socket { id } => {
                 self.clone_socket_ref(*id);
                 FdEntry::Socket { id: *id }
+            }
+            FdEntry::NetSocket { id } => {
+                self.clone_net_socket_ref(*id);
+                FdEntry::NetSocket { id: *id }
             }
             other => other.clone(),
         }
@@ -1034,6 +1068,29 @@ impl Kernel {
                 BlockReason::SocketConnect { listener } => {
                     self.socket_connect_wake_ready(*listener)
                 }
+                BlockReason::NetConnect { sock } => self.net_connect_wake_ready(*sock),
+                BlockReason::NetRead { sock, deadline } => {
+                    if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
+                        timed_out = true;
+                        true
+                    } else {
+                        self.net_read_wake_ready(*sock)
+                    }
+                }
+                BlockReason::NetWrite {
+                    sock,
+                    needed,
+                    deadline,
+                } => {
+                    if self.net_write_wake_ready(*sock, *needed) {
+                        true
+                    } else {
+                        if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
+                            timed_out = true;
+                        }
+                        false
+                    }
+                }
                 BlockReason::SignalSuspend { .. } => false,
             };
             let restore_mask = match &blocked {
@@ -1055,6 +1112,9 @@ impl Kernel {
                     }
                     if timed_out {
                         thread.retry_timed_out = true;
+                    }
+                    if matches!(reason, Some(BlockReason::NetConnect { .. })) {
+                        thread.net_connect_completed = true;
                     }
                     reason
                 } else {
@@ -1531,6 +1591,7 @@ impl Kernel {
             thread.retry_timed_out = false;
             thread.futex_woken = false;
             thread.clear_child_tid = 0;
+            thread.net_connect_completed = false;
             if let Some(credentials) = credentials {
                 thread.credentials = credentials;
             }
@@ -1596,6 +1657,9 @@ impl Kernel {
             return self.finish_reply(cpu, Err(Errno::NoSys));
         };
         let reply = self.dispatch(sysno, args, cpu, mem, total_address_space_pages);
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.net_connect_completed = false;
+        }
         match reply {
             Err(errno) => {
                 if errno == Errno::NoSys {
@@ -1663,13 +1727,17 @@ impl Kernel {
     /// Advance the virtual monotonic clock to the earliest pending
     /// `ppoll`/`epoll`/`futex` deadline when every task is blocked. Returns
     /// true if a deadline existed.
-    pub fn advance_next_deadline(&mut self) -> bool {
+    /// Earliest pending virtual-clock wakeup deadline, if any.
+    #[must_use]
+    pub fn next_wake_deadline_ns(&self) -> Option<u64> {
         let mut next: Option<u64> = None;
         for thread in self.threads.values() {
             let deadline = match thread.blocked.as_ref() {
                 Some(BlockReason::Poll { deadline, .. })
                 | Some(BlockReason::EpollWait { deadline, .. })
                 | Some(BlockReason::FutexWait { deadline, .. }) => *deadline,
+                Some(BlockReason::NetRead { deadline, .. })
+                | Some(BlockReason::NetWrite { deadline, .. }) => *deadline,
                 Some(BlockReason::Sleep {
                     clock, deadline, ..
                 }) if clock.is_wall() => Some(*deadline),
@@ -1686,7 +1754,14 @@ impl Kernel {
                 next = Some(timer_deadline);
             }
         }
-        if let Some(deadline) = next {
+        next
+    }
+
+    /// Advance the virtual clock to the earliest pending deadline (poll,
+    /// epoll, futex, network socket timeout, wall sleep or timer). Returns
+    /// true if a deadline existed and was reached.
+    pub fn advance_next_deadline(&mut self) -> bool {
+        if let Some(deadline) = self.next_wake_deadline_ns() {
             self.clock_ns = deadline;
             self.expire_wall_timers();
             true

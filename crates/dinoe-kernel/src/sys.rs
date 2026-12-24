@@ -328,7 +328,8 @@ impl Kernel {
                     | FdEntry::Epoll { .. }
                     | FdEntry::CharDevice(_)
                     | FdEntry::ProcFile(_)
-                    | FdEntry::Socket { .. } => return Err(Errno::NotDir),
+                    | FdEntry::Socket { .. }
+                    | FdEntry::NetSocket { .. } => return Err(Errno::NotDir),
                 }
             };
             for part in base.split('/') {
@@ -574,7 +575,8 @@ impl Kernel {
             | FdEntry::EventFd { .. }
             | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. }
-            | FdEntry::Socket { .. } => Ok(None),
+            | FdEntry::Socket { .. }
+            | FdEntry::NetSocket { .. } => Ok(None),
         }
     }
 
@@ -760,6 +762,11 @@ impl Kernel {
                     }
                     FdEntry::Socket { id } => {
                         if let Some(socket) = self.sockets.get_mut(&id) {
+                            socket.nonblock = nonblock;
+                        }
+                    }
+                    FdEntry::NetSocket { id } => {
+                        if let Some(socket) = self.net_sockets.get_mut(&id) {
                             socket.nonblock = nonblock;
                         }
                     }
@@ -1284,7 +1291,10 @@ impl Kernel {
                 file.path.clone()
             }
             FdEntry::Dir(_) => return Err(Errno::IsDir),
-            FdEntry::CharDevice(_) | FdEntry::ProcFile(_) | FdEntry::Socket { .. } => {
+            FdEntry::CharDevice(_)
+            | FdEntry::ProcFile(_)
+            | FdEntry::Socket { .. }
+            | FdEntry::NetSocket { .. } => {
                 return Err(Errno::Inval);
             }
             FdEntry::Stdin
@@ -1395,7 +1405,8 @@ impl Kernel {
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
             | FdEntry::ProcFile(_)
-            | FdEntry::Socket { .. } => return Err(Errno::NotDir),
+            | FdEntry::Socket { .. }
+            | FdEntry::NetSocket { .. } => return Err(Errno::NotDir),
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => return Err(Errno::BadF),
         };
         let info = self.path_node_info(&path)?.ok_or(Errno::NoEnt)?;
@@ -1587,6 +1598,7 @@ impl Kernel {
             EventFd { id: u64 },
             TimerFd { id: u64 },
             Socket { id: u64 },
+            NetSocket { id: u64 },
         }
         let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => Plan::Stdin,
@@ -1606,6 +1618,7 @@ impl Kernel {
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
             FdEntry::TimerFd { id } => Plan::TimerFd { id: *id },
             FdEntry::Socket { id } => Plan::Socket { id: *id },
+            FdEntry::NetSocket { id } => Plan::NetSocket { id: *id },
             FdEntry::ProcFile(file) => Plan::ProcFile {
                 path: file.path.clone(),
                 offset: file.offset,
@@ -1627,6 +1640,7 @@ impl Kernel {
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
         match plan {
             Plan::Socket { id } => self.socket_recv_io(id, buf, count, 0, 0, 0, mem),
+            Plan::NetSocket { id } => self.net_socket_recv_io(id, buf, count, 0, 0, 0, mem),
             Plan::Stdin => {
                 let start = usize::try_from(self.stdin_offset.min(self.stdin.len() as u64))
                     .unwrap_or(self.stdin.len());
@@ -1802,6 +1816,9 @@ impl Kernel {
             Socket {
                 id: u64,
             },
+            NetSocket {
+                id: u64,
+            },
         }
         let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => return Err(Errno::BadF),
@@ -1823,6 +1840,7 @@ impl Kernel {
             },
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
             FdEntry::Socket { id } => Plan::Socket { id: *id },
+            FdEntry::NetSocket { id } => Plan::NetSocket { id: *id },
             FdEntry::CharDevice(device) => {
                 if !device.access.can_write() {
                     return Err(Errno::BadF);
@@ -1842,6 +1860,7 @@ impl Kernel {
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
         match plan {
             Plan::Socket { id } => self.socket_send_io(id, buf, count, 0, 0, 0, mem),
+            Plan::NetSocket { id } => self.net_socket_send_io(id, buf, count, 0, 0, 0, mem),
             Plan::Stream(is_stdout) => {
                 if count == 0 {
                     return Ok(IoOutcome::Done(0));
@@ -2024,6 +2043,17 @@ impl Kernel {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         self.validate_fd(fd, false)?;
         let count = iovec_count(args[2])?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            let outcome = self.net_socket_readv_io(id, args[1], count, mem)?;
+            return match outcome {
+                IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
+                IoOutcome::Blocked(reason) => {
+                    self.set_blocked_reason(reason);
+                    Ok(SyscallReply::Blocked)
+                }
+            };
+        }
         if let Some(FdEntry::Socket { id }) = self.active_process().fds.get(&fd) {
             let id = *id;
             let packet = self
@@ -2117,6 +2147,17 @@ impl Kernel {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         self.validate_fd(fd, true)?;
         let count = iovec_count(args[2])?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            let outcome = self.net_socket_writev_io(id, args[1], count, mem)?;
+            return match outcome {
+                IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
+                IoOutcome::Blocked(reason) => {
+                    self.set_blocked_reason(reason);
+                    Ok(SyscallReply::Blocked)
+                }
+            };
+        }
         if let Some(FdEntry::Socket { id }) = self.active_process().fds.get(&fd) {
             let id = *id;
             let outcome = self.socket_writev_io(id, args[1], count, mem)?;
@@ -2206,7 +2247,8 @@ impl Kernel {
             | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
-            | FdEntry::Socket { .. } => return Err(Errno::SPipe),
+            | FdEntry::Socket { .. }
+            | FdEntry::NetSocket { .. } => return Err(Errno::SPipe),
             FdEntry::Dir(_) => unreachable!(),
         };
         let (base, is_proc) = match &target_state {
@@ -2265,7 +2307,8 @@ impl Kernel {
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
             | FdEntry::ProcFile(_)
-            | FdEntry::Socket { .. } => {
+            | FdEntry::Socket { .. }
+            | FdEntry::NetSocket { .. } => {
                 return Err(Errno::NotDir);
             }
         };
@@ -2340,7 +2383,10 @@ impl Kernel {
                     (file.path.clone(), file.offset)
                 }
                 FdEntry::Dir(_) => return Err(Errno::IsDir),
-                FdEntry::CharDevice(_) | FdEntry::ProcFile(_) | FdEntry::Socket { .. } => {
+                FdEntry::CharDevice(_)
+                | FdEntry::ProcFile(_)
+                | FdEntry::Socket { .. }
+                | FdEntry::NetSocket { .. } => {
                     return Err(Errno::Inval);
                 }
                 FdEntry::Stdin
@@ -2394,7 +2440,8 @@ impl Kernel {
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
             | FdEntry::ProcFile(_)
-            | FdEntry::Socket { .. } => return Err(Errno::BadF),
+            | FdEntry::Socket { .. }
+            | FdEntry::NetSocket { .. } => return Err(Errno::BadF),
         };
         let written = match out {
             Out::Stdout => self.write_stream(&data, true)?,
@@ -2857,6 +2904,17 @@ impl Kernel {
                 now,
                 now,
             ),
+            FdEntry::NetSocket { id } => encode_stat_raw(
+                S_IFSOCK | 0o777,
+                0x800u64 + *id,
+                1,
+                GUEST_UID as u32,
+                GUEST_GID as u32,
+                0,
+                now,
+                now,
+                now,
+            ),
         };
         mem.write(buf, &stat).map_err(|_| Errno::Fault)?;
         Ok(0)
@@ -2892,6 +2950,7 @@ impl Kernel {
             FdEntry::EventFd { id } | FdEntry::Epoll { id } => (S_IFREG, 0x200u64 + *id),
             FdEntry::TimerFd { id } => (S_IFREG, 0x300u64 + *id),
             FdEntry::Socket { id } => (S_IFSOCK, 0x700u64 + *id),
+            FdEntry::NetSocket { id } => (S_IFSOCK, 0x800u64 + *id),
             FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => {
                 return Ok(None);
             }
@@ -3178,7 +3237,8 @@ impl Kernel {
                 | FdEntry::EventFd { .. }
                 | FdEntry::TimerFd { .. }
                 | FdEntry::Epoll { .. }
-                | FdEntry::Socket { .. } => {
+                | FdEntry::Socket { .. }
+                | FdEntry::NetSocket { .. } => {
                     return Err(Errno::BadF);
                 }
             }

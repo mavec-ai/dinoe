@@ -524,6 +524,27 @@ pub enum BlockReason {
         /// Listening socket object id (not pinned; closing frees it).
         listener: u64,
     },
+    /// Host-mediated TCP connect waiting for its completion.
+    NetConnect {
+        /// Network socket object id (pinned).
+        sock: u64,
+    },
+    /// TCP receive/read waiting for data, EOF, error or timeout.
+    NetRead {
+        /// Network socket object id (pinned).
+        sock: u64,
+        /// Optional virtual-clock deadline for `SO_RCVTIMEO`.
+        deadline: Option<u64>,
+    },
+    /// TCP send/write waiting for send-buffer space or connection state.
+    NetWrite {
+        /// Network socket object id (pinned).
+        sock: u64,
+        /// Minimum free send-buffer bytes required for progress.
+        needed: usize,
+        /// Optional virtual-clock deadline for `SO_SNDTIMEO`.
+        deadline: Option<u64>,
+    },
 }
 
 /// Request returned to core when a guest calls `execve`.
@@ -1136,6 +1157,9 @@ pub struct Thread {
     pub credentials: Credentials,
     /// Deterministic per-thread CPU time in nanoseconds.
     pub cpu_time_ns: u64,
+    /// Set when this thread's blocked TCP connect woke so the retried
+    /// `connect` can report the completed result; cleared after the syscall.
+    pub net_connect_completed: bool,
 }
 
 impl Thread {
@@ -1160,6 +1184,7 @@ impl Thread {
             clear_child_tid: 0,
             credentials,
             cpu_time_ns: 0,
+            net_connect_completed: false,
         }
     }
 }

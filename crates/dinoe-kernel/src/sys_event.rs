@@ -76,6 +76,7 @@ fn same_epoll_target(a: &FdEntry, b: &FdEntry) -> bool {
         (FdEntry::EventFd { id: a }, FdEntry::EventFd { id: b }) => a == b,
         (FdEntry::TimerFd { id: a }, FdEntry::TimerFd { id: b }) => a == b,
         (FdEntry::Socket { id: a }, FdEntry::Socket { id: b }) => a == b,
+        (FdEntry::NetSocket { id: a }, FdEntry::NetSocket { id: b }) => a == b,
         _ => false,
     }
 }
@@ -238,7 +239,8 @@ impl Kernel {
                 | FdEntry::PipeWrite { .. }
                 | FdEntry::EventFd { .. }
                 | FdEntry::TimerFd { .. }
-                | FdEntry::Socket { .. } => {}
+                | FdEntry::Socket { .. }
+                | FdEntry::NetSocket { .. } => {}
             }
             let Some(epoll) = self.epolls.get(&epoll_id) else {
                 return Err(Errno::BadF);

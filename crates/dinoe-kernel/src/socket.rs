@@ -463,11 +463,19 @@ impl Kernel {
 
     pub(crate) fn sys_socket(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
         let domain = args[0] as u32;
+        if domain == dinoe_abi::socket::AF_INET || domain == dinoe_abi::socket::AF_INET6 {
+            return self.net_sys_socket(args);
+        }
         if domain != AF_UNIX {
             return Err(Errno::AddrFamilySupport);
         }
+        self.sys_socket_unix(args)
+    }
+
+    pub(crate) fn sys_socket_unix(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
         let (kind, nonblock, cloexec) = Self::validate_socket_type(args[1] as u32, args[2] as u32)?;
-        if self.sockets.len() >= self.limits.max_sockets {
+        let total = self.sockets.len().saturating_add(self.net_sockets.len());
+        if total >= self.limits.max_sockets {
             return Err(Errno::NFile);
         }
         let fd = self.alloc_fd_from(0)?;
@@ -492,7 +500,12 @@ impl Kernel {
             return Err(Errno::NotSup);
         }
         let (kind, nonblock, cloexec) = Self::validate_socket_type(args[1] as u32, args[2] as u32)?;
-        if self.sockets.len().saturating_add(2) > self.limits.max_sockets {
+        let total = self
+            .sockets
+            .len()
+            .saturating_add(self.net_sockets.len())
+            .saturating_add(2);
+        if total > self.limits.max_sockets {
             return Err(Errno::NFile);
         }
         let (fd_a, fd_b) = self.alloc_two_fds()?;
@@ -572,6 +585,14 @@ impl Kernel {
         args: [u64; 6],
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
+        if let Ok(fd) = u32::try_from(args[0]) {
+            if matches!(
+                self.active_process().fds.get(&fd),
+                Some(FdEntry::NetSocket { .. })
+            ) {
+                return Err(Errno::NotSup);
+            }
+        }
         let id = self.fd_socket_id(args[0])?;
         let parsed = Self::parse_sockaddr(mem, args[1], args[2])?;
         let kind = {
@@ -646,6 +667,14 @@ impl Kernel {
     }
 
     pub(crate) fn sys_listen(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
+        if let Ok(fd) = u32::try_from(args[0]) {
+            if matches!(
+                self.active_process().fds.get(&fd),
+                Some(FdEntry::NetSocket { .. })
+            ) {
+                return Err(Errno::NotSup);
+            }
+        }
         let id = self.fd_socket_id(args[0])?;
         let raw_backlog = args[1] as u32 as i32;
         let backlog = raw_backlog.clamp(0, SOCKET_MAX_BACKLOG as i32) as u32;
@@ -723,6 +752,11 @@ impl Kernel {
         args: [u64; 6],
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            return self.net_sys_connect(id, args, mem);
+        }
         let id = self.fd_socket_id(args[0])?;
         let parsed = Self::parse_sockaddr(mem, args[1], args[2])?;
         if matches!(parsed, ParsedAddress::AutoBind) {
@@ -850,6 +884,14 @@ impl Kernel {
         if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
             return Err(Errno::Inval);
         }
+        if let Ok(fd) = u32::try_from(args[0]) {
+            if matches!(
+                self.active_process().fds.get(&fd),
+                Some(FdEntry::NetSocket { .. })
+            ) {
+                return Err(Errno::NotSup);
+            }
+        }
         let id = self.fd_socket_id(args[0])?;
         let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
         if socket.kind == SocketKind::Dgram {
@@ -894,6 +936,11 @@ impl Kernel {
         mem: &mut GuestMemory,
         peer: bool,
     ) -> Result<SyscallReply, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            return self.net_sys_sockname(id, peer, args[1], args[2], mem);
+        }
         let id = self.fd_socket_id(args[0])?;
         let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
         let address = if peer {
@@ -917,6 +964,11 @@ impl Kernel {
     }
 
     pub(crate) fn sys_shutdown(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            return self.net_sys_shutdown(id, args[1] as u32);
+        }
         let id = self.fd_socket_id(args[0])?;
         let how = args[1] as u32;
         if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
@@ -977,6 +1029,11 @@ impl Kernel {
         args: [u64; 6],
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            return self.net_sys_getsockopt(id, args, mem);
+        }
         let id = self.fd_socket_id(args[0])?;
         let level = args[1] as u32;
         let option = args[2] as u32;
@@ -1026,6 +1083,11 @@ impl Kernel {
         args: [u64; 6],
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            return self.net_sys_setsockopt(id, args, mem);
+        }
         let id = self.fd_socket_id(args[0])?;
         let level = args[1] as u32;
         let option = args[2] as u32;
@@ -1236,7 +1298,11 @@ fn dgram_peer_room(socket: &Socket, needed: usize) -> Option<bool> {
     ))
 }
 
-fn read_iovec_entry(mem: &GuestMemory, iov: u64, index: usize) -> Result<(u64, u64), Errno> {
+pub(crate) fn read_iovec_entry(
+    mem: &GuestMemory,
+    iov: u64,
+    index: usize,
+) -> Result<(u64, u64), Errno> {
     let offset = (index as u64).checked_mul(16).ok_or(Errno::Fault)?;
     let entry = iov.checked_add(offset).ok_or(Errno::Fault)?;
     let base = mem.read_u64(entry).map_err(|_| Errno::Fault)?;
@@ -1246,7 +1312,12 @@ fn read_iovec_entry(mem: &GuestMemory, iov: u64, index: usize) -> Result<(u64, u
     Ok((base, len))
 }
 
-fn gather_iovecs(mem: &GuestMemory, iov: u64, count: usize, max: usize) -> Result<Vec<u8>, Errno> {
+pub(crate) fn gather_iovecs(
+    mem: &GuestMemory,
+    iov: u64,
+    count: usize,
+    max: usize,
+) -> Result<Vec<u8>, Errno> {
     let mut entries = Vec::with_capacity(count);
     let mut total = 0usize;
     for index in 0..count {
@@ -1269,7 +1340,7 @@ fn gather_iovecs(mem: &GuestMemory, iov: u64, count: usize, max: usize) -> Resul
     Ok(out)
 }
 
-fn scatter_to_iovecs(
+pub(crate) fn scatter_to_iovecs(
     mem: &mut GuestMemory,
     iov: u64,
     count: usize,
@@ -1293,7 +1364,7 @@ fn scatter_to_iovecs(
     Ok(written)
 }
 
-fn iovec_total(mem: &GuestMemory, iov: u64, count: usize) -> Result<usize, Errno> {
+pub(crate) fn iovec_total(mem: &GuestMemory, iov: u64, count: usize) -> Result<usize, Errno> {
     let mut total = 0usize;
     for index in 0..count {
         let (_, len) = read_iovec_entry(mem, iov, index)?;
@@ -1774,6 +1845,11 @@ impl Kernel {
         args: [u64; 6],
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            return self.net_sys_sendto(id, args, mem);
+        }
         let id = self.fd_socket_id(args[0])?;
         let outcome =
             self.socket_send_io(id, args[1], args[2], args[3] as u32, args[4], args[5], mem)?;
@@ -1791,6 +1867,11 @@ impl Kernel {
         args: [u64; 6],
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            return self.net_sys_recvfrom(id, args, mem);
+        }
         let id = self.fd_socket_id(args[0])?;
         let outcome =
             self.socket_recv_io(id, args[1], args[2], args[3] as u32, args[4], args[5], mem)?;

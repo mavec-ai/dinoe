@@ -65,7 +65,9 @@ pub enum Errno {
     Rofs = 30,
     /// Broken pipe.
     Pipe = 32,
-    /// Result too large / domain error.
+    /// Domain error.
+    Dom = 33,
+    /// Result too large / range error.
     Range = 34,
     /// File name too long.
     NameTooLong = 36,
@@ -169,6 +171,7 @@ impl Errno {
             29 => Self::SPipe,
             30 => Self::Rofs,
             32 => Self::Pipe,
+            33 => Self::Dom,
             34 => Self::Range,
             36 => Self::NameTooLong,
             38 => Self::NoSys,
@@ -236,6 +239,7 @@ impl Errno {
             Self::SPipe => "ESPIPE",
             Self::Rofs => "EROFS",
             Self::Pipe => "EPIPE",
+            Self::Dom => "EDOM",
             Self::Range => "ERANGE",
             Self::NameTooLong => "ENAMETOOLONG",
             Self::NoSys => "ENOSYS",

@@ -249,6 +249,7 @@ impl Kernel {
             FdEntry::ProcFile(_) => events & (POLLIN | POLLOUT),
             FdEntry::Epoll { .. } => 0,
             FdEntry::Socket { id } => self.socket_poll_revents(*id, events),
+            FdEntry::NetSocket { id } => self.net_socket_poll_revents(*id, events),
         }
     }
 
