@@ -545,7 +545,15 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   cleanup/snapshot; (2) native/TS/CLI/WASM/ABI/fixtures/docs. For every concrete finding,
   fix with a regression test, rerun all gates, record finding/severity/fix in research §7
   and spec §23.3, commit.
-- [ ] **Step 6: Push main and verify CI.**
+- [x] **Step 6: Push main and verify CI.**
   Commit docs/review fixes, push `main`, watch GitHub Actions CI to green (record run id/
   time in docs), update plan delivery checkboxes/final commit/push if docs changed, then
   report concise Indonesian summary with evidence and no unaddressed findings.
+  - Review-fix commit pushed to `main`: `7ae56fe1070bbc982d339363adae0d9a8324c774`.
+  - GitHub Actions CI run `51663031208` (push of `7ae56fe`) completed success at
+    `2026-12-24T20:42:25Z` (2026-12-25 03:42 +07:00):
+    https://github.com/mavec-ai/dinoe/actions/runs/51663031208 — `rust-and-sdk` passed all
+    steps (fmt, native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke,
+    Bun typecheck, SDK tests).
+  - This docs-only follow-up commit records the CI run and is pushed to `main`; its CI run
+    is verified green before final delivery.

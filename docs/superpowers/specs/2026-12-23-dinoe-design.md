@@ -2888,3 +2888,8 @@ Final gates (all clean, including after review fixes):
     IPv6 canonicalizes to IPv4 like the kernel).
   Full finding/fix record with test names is mirrored in
   `docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md` §7.
+- CI: GitHub Actions run `51663031208` for push of review-fix commit `7ae56fe` completed
+  success at `2026-12-24T20:42:25Z` (2026-12-25 03:42 +07:00):
+  https://github.com/mavec-ai/dinoe/actions/runs/51663031208 (`rust-and-sdk`: fmt,
+  native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
+  and SDK tests all green).

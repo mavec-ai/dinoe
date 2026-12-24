@@ -584,6 +584,11 @@ after review fixes; final counts mirrored in spec §23.3):
 - Mock transport sequence for `netserverwait.elf`: listen(id 1), accept(id 2), re-armed
   standing accept(id 3), Close child 2, Close listener 1, preemptive Close pending child 3.
 - Probe outputs, runner scripts and logs remain under git-ignored `target/m3h2c-probe/`.
+- **CI:** GitHub Actions run `51663031208` (push of review-fix commit `7ae56fe`) completed
+  success at `2026-12-24T20:42:25Z` (2026-12-25 03:42 +07:00):
+  https://github.com/mavec-ai/dinoe/actions/runs/51663031208 — `rust-and-sdk` passed fmt,
+  native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
+  and SDK tests.
 
 ## 7. Independent review and fixes
 
