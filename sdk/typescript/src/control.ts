@@ -30,6 +30,19 @@ import {
   Sandbox,
   type RunResult,
 } from "./index";
+import {
+  MAX_OCI_BLOB_BYTES,
+  MAX_OCI_DESCRIPTORS,
+  MAX_OCI_INDEX_DEPTH,
+  MAX_OCI_INDEX_TOTAL_BYTES,
+  MAX_OCI_JSON_BYTES,
+  MAX_OCI_LAYERS,
+  MAX_OCI_TOTAL_LAYER_BYTES,
+  openRegistryImage,
+  type RegistryPolicy,
+} from "./oci-registry";
+
+export type { RegistryPolicy } from "./oci-registry";
 
 const MANIFEST_FORMAT = 2;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
@@ -73,6 +86,13 @@ export interface CreateOptions {
   ociLayout?: string;
   /** OCI top-level reference annotation or manifest digest (requires ociLayout). */
   ociRef?: string;
+  /**
+   * OCI image reference to pull from an explicitly allowlisted registry
+   * (linux/arm64, filesystem only). Mutually exclusive with rootfs/ociLayout/ociRef.
+   */
+  ociImage?: string;
+  /** Required explicit network policy for {@link ociImage}. */
+  registryPolicy?: RegistryPolicy;
   /** Inline guest files (`string` is UTF-8 encoded). */
   files?: Record<string, Uint8Array | ArrayBuffer | string>;
   /** Empty guest directories to create. */
@@ -753,11 +773,6 @@ async function collectRootfs(root: string): Promise<HostTree> {
   return tree;
 }
 
-const MAX_OCI_JSON_BYTES = 4 * 1024 * 1024;
-const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
-const MAX_OCI_INDEX_DEPTH = 8;
-const MAX_OCI_DESCRIPTORS = 4096;
-const MAX_OCI_INDEX_TOTAL_BYTES = 64 * 1024 * 1024;
 const MEDIA_TYPE_INDEX = "application/vnd.oci.image.index.v1+json";
 const MEDIA_TYPE_MANIFEST = "application/vnd.oci.image.manifest.v1+json";
 const MEDIA_TYPE_CONFIG = "application/vnd.oci.image.config.v1+json";
@@ -1219,7 +1234,27 @@ async function applyOciLayout(
   const selected = await selectOciManifest(reader, index, reference);
 
   const manifestBytes = await reader.readMetadataBlob(selected, "image manifest");
+  await applyOciManifestBytes(
+    manifestBytes,
+    (descriptor, what) => reader.readMetadataBlob(descriptor, what),
+    (descriptor, max, what) => reader.readBlob(descriptor, max, what),
+    image,
+  );
+}
+
+async function applyOciManifestBytes(
+  manifestBytes: Uint8Array,
+  readMetadata: (descriptor: OciDescriptor, what: string) => Promise<Uint8Array>,
+  readBlob: (descriptor: OciDescriptor, max: number, what: string) => Promise<Uint8Array>,
+  image: FilesystemImage,
+): Promise<void> {
   const manifest = parseOciManifest(manifestBytes);
+  if (manifest.layers.length > MAX_OCI_LAYERS) {
+    throw ociLimitError(
+      `image manifest has ${manifest.layers.length} layers, limit is ${MAX_OCI_LAYERS}`,
+    );
+  }
+  let totalLayerBytes = 0;
   for (let i = 0; i < manifest.layers.length; i += 1) {
     const layer = manifest.layers[i];
     if (layer === undefined) throw ociManifestError(`missing layer descriptor ${i}`);
@@ -1227,8 +1262,14 @@ async function applyOciLayout(
     if (!LAYER_MEDIA_TYPES.has(layer.mediaType)) {
       throw ociUnsupportedMediaType(layer.mediaType);
     }
+    totalLayerBytes += layer.size;
+    if (!Number.isSafeInteger(totalLayerBytes) || totalLayerBytes > MAX_OCI_TOTAL_LAYER_BYTES) {
+      throw ociLimitError(
+        `total layer blob size ${totalLayerBytes} exceeds limit ${MAX_OCI_TOTAL_LAYER_BYTES} bytes`,
+      );
+    }
   }
-  const configBytes = await reader.readMetadataBlob(manifest.config, "image config");
+  const configBytes = await readMetadata(manifest.config, "image config");
   const config = parseOciConfig(configBytes);
   if (config.architecture !== TARGET_ARCHITECTURE) {
     throw ociConfigError(
@@ -1261,7 +1302,7 @@ async function applyOciLayout(
     if (layer === undefined || diffId === undefined) {
       throw ociConfigError(`missing layer ${i} descriptor or diff_id`);
     }
-    const blob = await reader.readBlob(layer, MAX_OCI_BLOB_BYTES, `layer ${i}`);
+    const blob = await readBlob(layer, MAX_OCI_BLOB_BYTES, `layer ${i}`);
     try {
       image.applyOciLayer(layer.mediaType, blob, diffId);
     } catch (error) {
@@ -1275,9 +1316,123 @@ async function applyOciLayout(
   }
 }
 
+async function applyOciRegistry(
+  reference: string,
+  policy: RegistryPolicy,
+  image: FilesystemImage,
+): Promise<void> {
+  const source = await openRegistryImage(reference, policy);
+  let descriptors = 0;
+  let metadataBytes = 0;
+  const bumpDescriptor = (): void => {
+    descriptors += 1;
+    if (descriptors > MAX_OCI_DESCRIPTORS) {
+      throw ociLimitError(
+        `too many index descriptors examined (limit ${MAX_OCI_DESCRIPTORS})`,
+      );
+    }
+  };
+  const chargeMetadata = (bytes: number): void => {
+    metadataBytes += bytes;
+    if (metadataBytes > MAX_OCI_INDEX_TOTAL_BYTES) {
+      throw ociLimitError(
+        `registry metadata reads exceed ${MAX_OCI_INDEX_TOTAL_BYTES} bytes`,
+      );
+    }
+  };
+  const readManifestMetadata = async (
+    descriptor: OciDescriptor,
+    what: string,
+  ): Promise<Uint8Array> => {
+    const bytes = await source.fetchManifest(descriptor, what);
+    chargeMetadata(bytes.length);
+    return bytes;
+  };
+  const readBlobMetadata = async (
+    descriptor: OciDescriptor,
+    what: string,
+  ): Promise<Uint8Array> => {
+    const bytes = await source.readBlob(descriptor, MAX_OCI_JSON_BYTES, what);
+    chargeMetadata(bytes.length);
+    return bytes;
+  };
+  const indexFail = (message: string): Error =>
+    new Error(`OCI registry pull failed: invalid image index: ${message}`);
+  const searchNested = async (
+    descriptor: OciDescriptor,
+    depth: number,
+  ): Promise<OciDescriptor | undefined> => {
+    if (depth > MAX_OCI_INDEX_DEPTH) {
+      throw ociLimitError(`nested image index depth exceeds ${MAX_OCI_INDEX_DEPTH}`);
+    }
+    const bytes = await readManifestMetadata(descriptor, "nested image index");
+    const index = parseOciIndex(bytes, "nested image index", indexFail);
+    for (const child of index.manifests) {
+      bumpDescriptor();
+      if (child.mediaType === MEDIA_TYPE_INDEX) {
+        const found = await searchNested(child, depth + 1);
+        if (found !== undefined) return found;
+      } else if (child.mediaType === MEDIA_TYPE_MANIFEST && ociPlatformMatches(child)) {
+        return child;
+      }
+    }
+    return undefined;
+  };
+  const selectFromIndex = async (index: OciIndex): Promise<OciDescriptor> => {
+    for (const descriptor of index.manifests) {
+      bumpDescriptor();
+      if (descriptor.mediaType === MEDIA_TYPE_INDEX) {
+        const found = await searchNested(descriptor, 1);
+        if (found !== undefined) return found;
+      } else if (
+        descriptor.mediaType === MEDIA_TYPE_MANIFEST &&
+        ociPlatformMatches(descriptor)
+      ) {
+        return descriptor;
+      }
+    }
+    throw new Error("OCI registry pull failed: no manifest compatible with linux/arm64 found");
+  };
+
+  chargeMetadata(source.root.bytes.length);
+  let manifestBytes: Uint8Array;
+  if (source.root.mediaType === MEDIA_TYPE_INDEX) {
+    const index = parseOciIndex(source.root.bytes, "image index", indexFail);
+    const selected = await selectFromIndex(index);
+    manifestBytes = await readManifestMetadata(selected, "image manifest");
+  } else {
+    manifestBytes = source.root.bytes;
+  }
+  await applyOciManifestBytes(
+    manifestBytes,
+    readBlobMetadata,
+    (descriptor, max, what) => source.readBlob(descriptor, max, what),
+    image,
+  );
+}
+
 async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
   if (options.rootfs !== undefined && options.ociLayout !== undefined) {
     throw new DinoeControlError("options rootfs and ociLayout are mutually exclusive");
+  }
+  if (options.ociImage !== undefined) {
+    if (
+      options.rootfs !== undefined ||
+      options.ociLayout !== undefined ||
+      options.ociRef !== undefined
+    ) {
+      throw new DinoeControlError(
+        "options ociImage and rootfs/ociLayout/ociRef are mutually exclusive",
+      );
+    }
+    if (typeof options.ociImage !== "string" || options.ociImage.length === 0) {
+      throw new DinoeControlError("ociImage must be a non-empty string");
+    }
+    if (options.registryPolicy === undefined) {
+      throw new DinoeControlError("ociImage requires registryPolicy");
+    }
+  } else if (options.registryPolicy !== undefined) {
+    throw new DinoeControlError("registryPolicy requires ociImage");
   }
   if (options.ociRef !== undefined && options.ociLayout === undefined) {
     throw new DinoeControlError("ociRef requires ociLayout");
@@ -1311,6 +1466,9 @@ async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
     }
     if (options.ociLayout !== undefined) {
       await applyOciLayout(options.ociLayout, options.ociRef, image);
+    }
+    if (options.ociImage !== undefined && options.registryPolicy !== undefined) {
+      await applyOciRegistry(options.ociImage, options.registryPolicy, image);
     }
     for (const dir of options.dirs ?? []) image.addDir(dir);
     for (const [path, data] of Object.entries(options.files ?? {})) {

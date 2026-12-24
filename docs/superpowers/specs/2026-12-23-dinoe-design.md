@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e and M3f implemented and verified (0.11.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details) and §18 the authoritative M3f addendum, which supersedes earlier mapping/snapshot/devices limits and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f and M3g implemented and verified (0.12.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details) and §19 the authoritative M3g addendum, which supersedes earlier registry/network limits and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -393,9 +393,16 @@ Ordered after M0, each as its own design + plan:
      flags/alignment/VMA-gap validation (114 syscalls), shared `/proc/maps` `s` markers,
      detached-last-link preservation, snapshot v10 shared-page/backend validation, and
      fixture/SDK/Alpine shared-mapping verification.
-   - **M3 — remaining capabilities (next):** registry/network pull and policy + sockets
-     (WASM host-mediated; no raw host passthrough); each remaining slice gets its own
-     design/plan.
+   - **M3g — Host-mediated registry OCI pull and network policy (done; see §19):**
+     bounded OCI/Docker reference parser, explicit exact-host policy for registry/token/
+     redirect targets, HTTPS with opt-in loopback HTTP, anonymous Bearer challenge/token
+     exchange, manual redirects with cross-origin Authorization stripping, bounded
+     digest/size/Content-Type/body/header/token verification, shared bounded importer with
+     M3b, CLI `create --oci-image`/`--registry-allow...`, TypeScript
+     `LocalSandboxStore.create({ ociImage, registryPolicy })`, optional `ureq` rustls
+     transport, real Docker Hub Alpine 3.22 byte-identical smoke and independent review.
+   - **M3 — remaining capabilities (next):** sockets/networking (host-mediated, no raw
+     host passthrough); each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -1213,6 +1220,8 @@ network access and does not apply OCI runtime configuration.
 
 - **Local filesystem only:** no registry/distribution protocol, authentication, network
   fetch, layer deduplication/cache or pushing; missing blobs are not fetched externally.
+  (M3g adds an explicit host-side registry pull path with policy in §19; the local-layout
+  engine/import rules and content bounds in this addendum are unchanged.)
 - **Filesystem image only:** OCI runtime config fields (`Entrypoint`, `Cmd`, `Env`,
   `WorkingDir`, `User`, `Volumes`, `StopSignal`, labels, history) are not persisted or
   applied; `exec` still requires explicit guest program/args/env and guest credentials remain
@@ -1873,3 +1882,131 @@ earlier; the syscall surface grows to **114** (`msync = 227`).
   detach/inode/anon-id corruption, region-inode mismatch, future detached inode ids,
   anonymous offset-address layout corruption across splits/forks, DINOEFS/OCI unchanged
   cases, CLI/SDK/TS shared fixture.
+
+
+## 19. M3g addendum — host-mediated registry OCI pull and network policy (implemented, 0.12.0)
+
+M3g implements the registry pull/policy slice of the M3 roadmap on top of M3f without
+changing the WASM engine contract or guest ABI: snapshot stays **v10**, WASM ABI **v5**,
+syscalls **114**, `DINOEFS` **v3** and manifest format **2**; workspace/SDK version becomes
+**0.12.0**. Registry access happens only as an explicit host-side `create` action; guests and
+MCP tools remain network-free.
+
+### 19.1 Delivered
+
+- **Reference/policy (`dinoe-oci::reference`, `registry` feature) —** bounded OCI/Docker
+  reference parser `ImageReference::parse` (≤1024 bytes, ASCII, Docker Hub defaults
+  `docker.io`/endpoint `registry-1.docker.io`, legacy `index.docker.io` alias, `library/`
+  normalization, optional tag/digest with digest pull target, repository grammar ≤255,
+  tag ≤128, host/label/port/IPv4/bracketed-IPv6 validation, loopback detection, canonical
+  display). `RegistryPolicy` is deny-all by default with exact validated `host[:port]`
+  allowlist entries (≤64), opt-in `allow_insecure_loopback_http` (permit HTTP loopback
+  URLs), `loopback_http_endpoint` (select HTTP for the initial loopback registry endpoint;
+  requires permission and otherwise endpoints stay HTTPS), and `require_digest`.
+  Every constructed/resolved URL (registry, token realm, redirect) is checked for scheme,
+  exact host/port match (default-port semantics), ASCII/control/userinfo/fragment/length
+  (≤2048) rules before transport.
+- **Shared importer (`dinoe-oci::importer`) —** extracted `BlobSource` trait and
+  `apply_image_manifest` (manifest/schema/mediaType/config-descriptor/layer-mediaType/
+  config architecture/os/rootfs/diff_ids/DiffID validation + bounded layer application)
+  used by both `LayoutReader` and the registry source; existing M3b layout/layer semantics,
+  messages and tests are preserved.
+- **Registry protocol (`dinoe-oci::registry`) —** transport-agnostic pull client over
+  `RegistryTransport` (`GET` request with URL/headers/`max_body`; response status, headers,
+  bounded body). It implements manual redirect handling (301/302/303/307/308, ≤5 hops,
+  absolute/root-relative Location, policy check per hop, permanent Authorization stripping
+  after cross-origin), anonymous Bearer challenge parsing/token exchange
+  (`token`/`access_token`, ≤2 acquisitions per request, token ≤16 KiB, response ≤64 KiB,
+  challenge ≤8 KiB, memory-only per-pull cache, percent-encoded service/scope, no auth on
+  token/cross-origin requests, explicit non-Bearer/malformed errors), status/error
+  sanitization (bounded OCI `errors`/OAuth error extraction, no raw body dump), and
+  Content-Type (`application/vnd.oci.image.index|manifest.v1+json`, parameters ignored)
+  plus strict `Docker-Content-Digest`/requested-digest/descriptor-size/SHA-256 verification.
+  Root index traversal mirrors M3b (first `linux`/`arm64` variant absent/v8, unknown media
+  types skipped, depth ≤8, descriptors ≤4096, metadata ≤64 MiB, JSON ≤4 MiB, layer ≤64 MiB),
+  then applies config/layers through the shared importer and validates the final image
+  against `Limits`. `import_registry`/`import_registry_empty` add defaults or leave them to
+  callers like layout import.
+- **Native transport (`ureq` feature) —** `UreqTransport` using `ureq 3.6` (`rustls` feature,
+  no HTTP gzip feature) with `http_status_as_error(false)`, `max_redirects(0)`, `proxy(None)`,
+  60 s configurable global timeout, 64 KiB response-header cap and
+  `BodyWithConfig::limit(max_body).read_to_vec()` mapping `BodyExceedsLimit` to
+  `ResponseTooLarge`; unrelated obs-text/non-UTF-8 response headers are preserved lossily
+  while protocol-consumed headers are parsed strictly; no TLS bypass/custom-CA or automatic
+  compression; compiled only for native CLI/feature users, never into `dinoe-wasm`.
+- **CLI —** `create` gains `--oci-image REF` (conflicts with `--oci`/`--oci-ref`/`--rootfs`),
+  repeatable `--registry-allow HOST[:PORT]` (requires `--oci-image`),
+  `--registry-allow-insecure-loopback-http` (permit loopback HTTP URLs),
+  `--registry-loopback-http-endpoint` (use HTTP for the initial loopback registry endpoint;
+  requires the permission) and `--registry-require-digest`. Pulled images
+  apply extras (`--file`/`--dir`/`--symlink`/`--device`) in the same order as `--oci`,
+  validate limits, and atomically persist the unchanged manifest format-2 store entry;
+  failed pulls/policy errors create no sandbox/partial state.
+- **TypeScript host SDK —** new `sdk/typescript/src/oci-registry.ts` implements the same
+  reference/policy/URL/redirect/anonymous-Bearer/token/digest/size/streaming-body/header
+  limits with host `fetch` (`redirect: "manual"`, `Accept-Encoding: identity`, manual
+  AbortController timeout, streaming decoder cap, cross-origin Authorization stripping) and
+  exports `parseImageReference`/`openRegistryImage`/`RegistryPolicy`/bounds.
+  `control.ts` adds `CreateOptions.ociImage`/`registryPolicy` (including
+  `loopbackHttpEndpoint` separate from `allowInsecureLoopbackHttp`) with mutual-exclusion
+  and required-policy checks, extracts shared `applyOciManifestBytes` reused by
+  local-layout and registry paths (both enforcing ≤256 layers and ≤256 MiB cumulative
+  declared layer blob size), preserves extras/default-device order, and leaves the main
+  browser WASM entry unchanged.
+- **Versions/tests/docs —** workspace/SDK `0.12.0`; new Rust reference/registry/transport/CLI
+  contract tests and TS registry tests; updated READMEs, research §6 verification, plan and
+  this addendum.
+
+### 19.2 Deviations and limits
+
+- **Pull-only, host-only:** GET manifests/blobs for `linux/arm64` with M3b's six OCI layer
+  media types/digests only; no push, HEAD, Range/resume, tags/referrers/deletion, mirrors,
+  retries, persistent cache/lockfile, descriptor `urls`, OCI runtime config or Docker
+  schema 2 media types. No network path for guests (sockets remain M3h); MCP tools stay
+  host-path/network-free. No registry metadata is persisted; tag pulls are mutable and
+  digest references/`require_digest` pin content.
+- **Explicit policy:** every registry, token-realm and redirect `host[:port]` must be
+  explicitly allowlisted (no wildcards/defaults); HTTPS required except opt-in HTTP for
+  literal loopback hosts, with permission (`allowInsecureLoopbackHttp`/flag) separate from
+  initial-endpoint scheme selection (`loopbackHttpEndpoint`/flag, which requires
+  permission); env proxy disabled; no custom CA/OS trust toggle/TLS bypass; unrelated
+  obs-text response headers are preserved lossily; allowlisted hosts are caller-trusted
+  (no DNS/IP pinning or wildcard suffix entries).
+- **Auth scope:** anonymous Bearer challenge/token exchange and unauthenticated registries
+  only; no Basic/private credentials, secret storage, refresh tokens/hints, push scopes or
+  proxy auth; 401/404/429/5xx are explicit failures without hidden retries.
+- **Bounds:** reference 1024 bytes, repository 255, tag 128, host 253/label 63, allowed hosts
+  64, URL 2048 bytes, redirects 5, auth acquisitions 2, token response 64 KiB, token 16 KiB,
+  challenge 8 KiB, response headers 64 KiB (Rust `ureq` enforces while reading; TS host
+  `fetch` measures UTF-8 header bytes and rejects/cancels after receiving headers, also
+  subject to platform fetch limits), sanitized/truncated errors, one 60 s request timeout,
+  plus M3b JSON 4 MiB/blob 64 MiB/256 layers/256 MiB cumulative declared layer blob size/
+  depth 8/descriptors 4096/metadata 64 MiB/final `Limits`.
+  Snapshot v10, WASM ABI 5, 114 syscalls, `DINOEFS` v3 and manifest format 2 are unchanged.
+
+### 19.3 Verification
+
+- Full gates: `cargo fmt --all --check` clean; `cargo clippy --workspace --all-targets --
+  -D warnings` and wasm32 `dinoe-wasm` clippy clean; `cargo test --workspace` **340 tests
+  pass** (4 ABI, 12 memory, 12 ELF, 28 CPU, 129 kernel, 78 core, 26 CLI, 11 control-plane,
+  11 MCP, 28 `dinoe-oci` [11 layer, 4 layout, 2 reference, 8 registry protocol, 2 `ureq`
+  transport, 1 unit], 1 WASM); Bun **40 tests pass** across 3 files (22 engine, 11
+  `LocalSandboxStore`, 7 registry) with clean typecheck; release WASM **1,273,195 bytes**,
+  **0 imports**, ABI **5**; release CLI `dinoe 0.12.0`.
+- Real registry smoke: release CLI and TS `LocalSandboxStore` pulled Docker Hub
+  `alpine:3.22` using explicit allowed hosts `registry-1.docker.io`, `auth.docker.io`,
+  `production.cloudfront.docker.com`; both produced `fs.dinoefs` byte-identical to M3b
+  local `--oci` layout import and executed BusyBox printing `3.22.8`/`aarch64`. CLI local
+  loopback HTTP auth/token/extras tests pass; redirect/cross-origin Authorization stripping
+  is covered by Rust registry contract and TS loopback tests; policy denial creates no sandbox.
+- Malformed-input/security coverage: reference grammar/defaults/limits, policy denial before
+  transport (default deny, require_digest, allowlist cap, port/scheme/loopback-HTTP/token-
+  realm/redirect restrictions), cross-origin Authorization stripping and same-origin
+  retention, token cache/refresh/acquisition cap, combined Basic+Bearer challenge headers,
+  malformed/oversized challenges/tokens, C1 control sanitization, same-origin redirect auth,
+  `access_token` fallback, response-header byte cap/cancel,
+  sanitized OCI/OAuth error extraction, Content-Type/Docker-Content-Digest/pinned-root/
+  descriptor digest+size/blob mismatch, streaming body caps for manifest/config/layer/token,
+  layer-count/cumulative-layer-size caps, non-ASCII obs-text response headers, decoupled
+  loopback HTTP permission vs initial-endpoint scheme, nested index depth/descriptor/metadata
+  caps, shared layout/registry apply byte parity and failed-create no-partial-state assertions.

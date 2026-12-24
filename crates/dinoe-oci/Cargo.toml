@@ -9,8 +9,10 @@ authors.workspace = true
 description = "Bounded local OCI image layout import and layer application into DINOEFS."
 
 [features]
-default = ["layout"]
+default = ["layout", "registry"]
 layout = []
+registry = []
+ureq = ["registry", "dep:ureq"]
 
 [dependencies]
 dinoe-core = { workspace = true }
@@ -22,3 +24,4 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 tar = { workspace = true }
 thiserror = { workspace = true }
+ureq = { version = "3.6", default-features = false, features = ["rustls"], optional = true }

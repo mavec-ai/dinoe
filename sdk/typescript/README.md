@@ -4,21 +4,21 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 5). The e
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3f scope (SDK/engine 0.11.0, WASM ABI v5): deterministic `MAP_SHARED` file
-> mappings with inode-backed write-back, shared anonymous and `/dev/zero` mappings,
-> cross-mapping/`fork` coherence, `msync` with validated flags/alignment/VMA gaps,
-> snapshot v10 and **114 syscalls**. It builds on M3e's synthetic read-only `/proc` and
-> safe character device nodes (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
-> `/dev/urandom`, `/dev/tty`) with `mknodat`, host/OCI device import
-> (`applyOciLayer` accepts OCI char entries), `DINOEFS` v3 (v1/v2 decode), corrected
-> AArch64 `fcntl` flag values, and additive WASM ABI 5 exports plus
-> `SandboxBuilder.charDevice`/`SandboxRunOptions.devices`/`FilesystemImage.addCharDevice`/
-> `LocalSandboxStore.create({ devices })`. New images/sandboxes include standard `/dev`
-> nodes; `/proc` is generated from live deterministic kernel state (process metadata, VM
-> regions, fds, timers, limits) and is never persisted. Shared pages are reconciled at
-> every CPU/syscall/signal boundary from plain serializable metadata (no host access,
-> no new WASM exports). It builds on M3d deterministic timers, M3c DAC/credentials/setuid,
-> M3b local OCI layout import and M3a inode metadata:
+> M3g scope (SDK/engine 0.12.0, WASM ABI v5): **host-side, policy-gated OCI registry
+> pull** through `LocalSandboxStore.create({ ociImage, registryPolicy })` (and the native
+> CLI `create --oci-image ... --registry-allow HOST...`). The host-only registry module
+> parses/normalizes image references, requires an exact `allowedHosts` allowlist for every
+> registry/token-realm/redirect `host[:port]`, uses HTTPS with opt-in loopback HTTP only,
+> performs anonymous Bearer challenge/token exchange (memory-only, never logged), manually
+> follows bounded redirects while stripping Authorization cross-origin, verifies
+> Content-Type/descriptor sizes/digests (`Docker-Content-Digest` included) and applies
+> layers through the same bounded importer as local layouts. The main `@mavec/dinoe` WASM
+> engine stays no-import and unchanged (snapshot v10, 114 syscalls); guest
+> networking/sockets remain unimplemented. It builds on M3f deterministic shared/write-back
+> mappings (`MAP_SHARED`, `msync`), M3e synthetic read-only `/proc` and character device
+> nodes (`/dev/{null,zero,full,random,urandom,tty}`, `mknodat`, `DINOEFS` v3, additive WASM
+> ABI 5 exports), M3d deterministic timers, M3c DAC/credentials/setuid, M3b local OCI
+> layout import and M3a inode metadata:
 > AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a
 > preloaded `PT_INTERP`, `#!` scripts), guest processes/threads via
 > `clone`/`fork`/`execve`/`wait4`/`exit`/`exit_group`, blocking pipes, `futex`,
@@ -27,14 +27,14 @@ time; the same code path is tested in Bun against real AArch64 Linux ELF fixture
 > scheduling with `Deadlock` detection, FP/NEON/LSE execution, preloaded files/dirs/
 > devices/symlinks with optional modes, configurable initial credentials
 > (`.uid()`/`.gid()`/`.groups()`/`Sandbox.run` options), enforced DAC with per-thread
-> Linux credentials, setuid/setgid guest exec, private and shared file-backed `mmap`, and a
-> host-side `LocalSandboxStore` (`@mavec/dinoe/control`) sharing the CLI store manifest
-> format 2 and v3 filesystem images, with local OCI layout import, persisted identity,
-> per-call overrides and host rootfs mode/device preservation. Registry/network OCI pull,
-> OCI runtime config application, networking/sockets, block/FIFO/socket nodes, the full
-> Linux `/proc` schema, capability sets/user namespaces and guest host-filesystem access
-> are not implemented (see repository README and design doc §17–§18; root capabilities use
-> the simplified model).
+> Linux credentials, setuid/setgid guest exec, private and shared file-backed/`/dev/zero`
+> `mmap`, and a host-side `LocalSandboxStore` (`@mavec/dinoe/control`) sharing the CLI store
+> manifest format 2 and v3 filesystem images with local OCI layout import, host-side
+> registry pull, persisted identity, per-call overrides and host rootfs mode/device
+> preservation. Private registry credentials/auth, OCI runtime config application, guest
+> networking/sockets, block/FIFO/socket nodes, the full Linux `/proc` schema, capability
+> sets/user namespaces and guest host-filesystem access are not implemented (see repository
+> README and design doc §17–§19; root capabilities use the simplified model).
 
 ## Build and test
 
@@ -193,7 +193,34 @@ await store.create("oci", {
   devices: [{ path: "/dev/custom", major: 1, minor: 5, mode: 0o666 }],
   symlinks: { "/etc/alias": "motd" },
 });
+
+// Or pull from an explicitly allowlisted registry (host-only, linux/arm64 filesystem layers):
+await store.create("pulled", {
+  ociImage: "alpine:3.22",
+  registryPolicy: {
+    allowedHosts: [
+      "registry-1.docker.io",              // registry API
+      "auth.docker.io",                    // anonymous Bearer token realm
+      "production.cloudfront.docker.com",  // blob redirect CDN
+    ],
+    // allowInsecureLoopbackHttp: true,   // permit plain HTTP for loopback URLs only
+    // loopbackHttpEndpoint: true,        // use HTTP for initial loopback endpoint (requires permission)
+    // requireDigest: true,               // reject mutable tags before any request
+  },
+  files: { "/etc/motd": "hi\n" },
+});
 ```
+
+`ociImage`/`registryPolicy` are mutually exclusive with `rootfs`/`ociLayout`/`ociRef`;
+`ociImage` requires `registryPolicy` with an explicit exact `allowedHosts` list (an empty
+list denies every host). Every
+registry, token-realm and redirect host must be allowed; proxies, automatic redirects,
+custom CAs and TLS bypasses are not used. Loopback HTTP permission
+(`allowInsecureLoopbackHttp`) is separate from selecting HTTP for an initial loopback
+registry endpoint (`loopbackHttpEndpoint: true`, requires the permission; otherwise HTTPS
+is used while HTTP loopback token realms/redirects remain permitted). Only anonymous Bearer
+challenge exchange is supported (no private registry credentials). Pull runs entirely on the host; the WASM guest
+still has no network path and MCP tools do not accept image references or host paths.
 
 `LocalSandboxStore` persists guest filesystem writes after every terminal guest outcome
 (`exited`, `step_limit`, `deadlock`, `fault`); host/config errors leave the stored image
@@ -245,9 +272,9 @@ them. M3e snapshot v9 (superseded by M3f snapshot v10) serialized process exec/a
 comm/VM-region metadata, char-device/proc descriptors and VFS device inodes; M3f snapshot
 v10 adds shared page metadata/backings, `VmRegion.shared`/backing file inode,
 `Kernel.next_anon_shared_id` and `Kernel.fs_generation` with strict shared/detached/
-inode-layout validation; `DINOEFS` v3
-carries character-device groups (v1/v2 decode); `DEFAULT_LIMITS` is unchanged (including
-`maxTimerfds: 64` and `maxPosixTimers: 64`). Virtual wall time advances only when all guest
+inode-layout validation; M3g adds host-side registry pulls without changing snapshot v10,
+`DINOEFS` v3 (v1/v2 decode), manifest format 2, WASM ABI 5 or the 114-syscall surface.
+`DEFAULT_LIMITS` is unchanged (including `maxTimerfds: 64` and `maxPosixTimers: 64`). Virtual wall time advances only when all guest
 tasks block (or an already-due timer/sleep is armed); CPU clocks advance 1 ns per retired
 guest instruction; wall timers do not fire during guest busy-loops. `/proc` is synthetic
 read-only (no persisted mutable files; hidden preloaded content is shadowed and never
@@ -263,14 +290,20 @@ descriptors are path-based
 (device-path unlink/replacement affects later fd I/O/fstat; open proc fds can fail after
 target reaping); cross-uid `fd`/`fdinfo` directories/entries deny access; `fdinfo` reports
 full status flags and pipe/stdio fd-link stat reports `S_IFIFO`. Per-process VM-region
-tracking is capped at 16,384 regions and overflowing splits fail atomically. See design
-§17–§18 and `docs/research/2026-12-24-m3f-shared-writeback-mappings.md` for complete M3f
-semantics and deviations.
+tracking is capped at 16,384 regions and overflowing splits fail atomically. Registry pulls
+are pull-only OCI Distribution GETs through an explicit host allowlist (HTTPS except opt-in
+loopback HTTP), anonymous Bearer tokens only, with bounded references/URLs/redirects/auth
+attempts/headers/tokens/bodies/timeouts; private credentials, proxies, retries, Range/resume,
+persistent cache/lockfiles, descriptor `urls` and Docker schema 2 media types are absent.
+Tag pulls are mutable; digest references or `requireDigest` pin content. Guest
+networking/sockets remain M3h. See design §17–§19,
+`docs/research/2026-12-24-m3f-shared-writeback-mappings.md` and
+`docs/research/2026-12-24-m3g-registry-oci-pull.md` for complete semantics and deviations.
 
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§18. Defaults: 64 MiB guest pages
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§19. Defaults: 64 MiB guest pages
 across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
 4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
 buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), 64 timerfd
@@ -282,10 +315,19 @@ cap, and 4096-byte guest path/target lengths.
 OCI `applyOciLayer` bounds blobs at 64 MiB and decompressed tars at 64 MiB with a 32 MiB
 zstd window; layout import bounds JSON documents to 4 MiB, nested indexes to depth 8,
 index descriptors to 4,096, cumulative JSON metadata to 64 MiB, and validates each layer
-against the default filesystem limits. OCI import is local-layout/filesystem-only (no
-registry pull, runtime config or xattrs; layer modes/owners are enforced by M3c DAC; OCI
-character-device entries are accepted with zero size and 12/20-bit bounds; `/tmp` baseline
-and other deviations are documented in repository README and design doc §14–§17).
+against the default filesystem limits. Host registry pulls add: reference <= 1024 bytes,
+repository <= 255, tag <= 128, host <= 253/label <= 63, allowed hosts <= 64, URL <= 2048
+bytes, redirects <= 5, Bearer acquisitions <= 2, token <= 16 KiB, token response <= 64 KiB,
+challenge <= 8 KiB, response headers <= 64 KiB (Rust `ureq` enforces this while reading;
+the TS host `fetch` implementation measures UTF-8 header bytes and rejects/cancels after
+the host runtime receives headers, subject to the platform fetch header limit), sanitized
+error text and a 60 s request timeout, plus the same layout metadata/layer bounds and final
+filesystem validation.
+Both sources cap manifests at 256 layers and 256 MiB cumulative declared layer blob size.
+Neither layout nor registry import applies OCI runtime config or xattrs (layer modes/owners
+are enforced by M3c DAC; OCI character-device entries are accepted with zero size and
+12/20-bit bounds; `/tmp` baseline and other deviations are documented in repository README
+and design doc §14–§19).
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.
 SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
 model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB. `seed` accepts `bigint`, safe integer

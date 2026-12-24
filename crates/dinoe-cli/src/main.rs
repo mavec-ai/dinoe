@@ -19,7 +19,9 @@ use dinoe_control::{
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, DeviceId, FaultKind, Limits, RunResult, RunStatus, Sandbox,
 };
-use dinoe_oci::{LayoutOptions, import_layout_empty};
+use dinoe_oci::{
+    LayoutOptions, RegistryPolicy, UreqTransport, import_layout_empty, import_registry_empty,
+};
 use serde::Serialize;
 
 /// Exit code used when the guest exhausts its instruction budget.
@@ -129,6 +131,28 @@ struct CreateArgs {
     /// Select an OCI layout reference name or descriptor digest (requires --oci)
     #[arg(long = "oci-ref", value_name = "REF", requires = "oci")]
     oci_ref: Option<String>,
+    /// Pull an OCI image reference (linux/arm64) from an allowlisted registry
+    #[arg(
+        long = "oci-image",
+        value_name = "REF",
+        conflicts_with_all = ["rootfs", "oci", "oci_ref"]
+    )]
+    oci_image: Option<String>,
+    /// Allow outbound access to an exact registry/token/redirect HOST[:PORT] (repeatable)
+    #[arg(long = "registry-allow", value_name = "HOST", requires = "oci_image")]
+    registry_allow: Vec<String>,
+    /// Permit plain HTTP only for explicit loopback registry/token/redirect URLs
+    #[arg(long = "registry-allow-insecure-loopback-http", requires = "oci_image")]
+    registry_allow_insecure_loopback_http: bool,
+    /// Use plain HTTP for the initial loopback registry endpoint (requires permission)
+    #[arg(
+        long = "registry-loopback-http-endpoint",
+        requires_all = ["oci_image", "registry_allow_insecure_loopback_http"]
+    )]
+    registry_loopback_http_endpoint: bool,
+    /// Require an @sha256:... digest in --oci-image
+    #[arg(long = "registry-require-digest", requires = "oci_image")]
+    registry_require_digest: bool,
     /// Preload a host file at a guest path, e.g. --file /bin/echo=./echo.elf (repeatable)
     #[arg(long = "file", value_name = "GUEST=HOST")]
     files: Vec<String>,
@@ -441,7 +465,21 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
     for spec in &args.devices {
         devices.push(parse_device_spec(spec)?);
     }
-    let image = if let Some(oci) = &args.oci {
+    let image = if let Some(reference) = &args.oci_image {
+        let mut policy = RegistryPolicy::new()
+            .allow_insecure_loopback_http(args.registry_allow_insecure_loopback_http)
+            .loopback_http_endpoint(args.registry_loopback_http_endpoint)
+            .require_digest(args.registry_require_digest);
+        for host in &args.registry_allow {
+            policy = policy.allow_host(host).map_err(|err| err.to_string())?;
+        }
+        let mut transport = UreqTransport::new();
+        let mut image = import_registry_empty(reference, &policy, &mut transport, &limits)
+            .map_err(|err| err.to_string())?;
+        apply_image_extras_with_devices(&mut image, &files, &dirs, &devices, &symlinks, &limits)
+            .map_err(|err| err.to_string())?;
+        image
+    } else if let Some(oci) = &args.oci {
         let options = LayoutOptions {
             reference: args.oci_ref.clone(),
         };

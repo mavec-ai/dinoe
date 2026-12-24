@@ -5,16 +5,15 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use dinoe_core::{FilesystemImage, Limits};
-use serde::de::DeserializeOwned;
 
+use crate::importer::{BlobSource, apply_image_manifest, parse_json};
 use crate::model::{
-    Descriptor, ImageConfig, ImageIndex, ImageManifest, LayoutFile, MEDIA_TYPE_CONFIG,
-    MEDIA_TYPE_INDEX, MEDIA_TYPE_MANIFEST, TARGET_ARCHITECTURE, TARGET_OS, parse_layer_media_type,
-    parse_sha256_digest, sha256_hex,
+    Descriptor, ImageIndex, LayoutFile, MEDIA_TYPE_INDEX, MEDIA_TYPE_MANIFEST, parse_sha256_digest,
+    sha256_hex,
 };
 use crate::{
-    MAX_OCI_BLOB_BYTES, MAX_OCI_DESCRIPTORS, MAX_OCI_INDEX_DEPTH, MAX_OCI_INDEX_TOTAL_BYTES,
-    MAX_OCI_JSON_BYTES, OciError, apply_oci_layer,
+    MAX_OCI_DESCRIPTORS, MAX_OCI_INDEX_DEPTH, MAX_OCI_INDEX_TOTAL_BYTES, MAX_OCI_JSON_BYTES,
+    OciError,
 };
 
 const LAYOUT_VERSION: &str = "1.0.0";
@@ -43,7 +42,9 @@ impl LayoutReader<'_> {
         }
         Ok(())
     }
+}
 
+impl BlobSource for LayoutReader<'_> {
     fn charge_metadata(&mut self, bytes: usize) -> Result<(), OciError> {
         self.metadata_bytes = self.metadata_bytes.saturating_add(bytes);
         if self.metadata_bytes > MAX_OCI_INDEX_TOTAL_BYTES {
@@ -52,16 +53,6 @@ impl LayoutReader<'_> {
             )));
         }
         Ok(())
-    }
-
-    fn read_metadata_blob(
-        &mut self,
-        descriptor: &Descriptor,
-        what: &str,
-    ) -> Result<Vec<u8>, OciError> {
-        let bytes = self.read_blob(descriptor, MAX_OCI_JSON_BYTES, what)?;
-        self.charge_metadata(bytes.len())?;
-        Ok(bytes)
     }
 
     fn read_blob(
@@ -182,10 +173,6 @@ fn read_regular_file(path: &Path, max: usize, what: &str) -> Result<Vec<u8>, Oci
         )));
     }
     Ok(data)
-}
-
-fn parse_json<T: DeserializeOwned>(bytes: &[u8], what: &str) -> Result<T, String> {
-    serde_json::from_slice(bytes).map_err(|err| format!("malformed JSON in {what}: {err}"))
 }
 
 fn search_nested_index(
@@ -357,87 +344,8 @@ fn import_layout_inner(
     let selected = select_manifest(&mut reader, &index, options.reference.as_deref())?;
 
     let manifest_bytes = reader.read_metadata_blob(&selected, "image manifest")?;
-    let manifest: ImageManifest =
-        parse_json(&manifest_bytes, "image manifest").map_err(OciError::Manifest)?;
-    if manifest.schema_version != 2 {
-        return Err(OciError::Manifest(format!(
-            "unsupported schemaVersion {}, expected 2",
-            manifest.schema_version
-        )));
-    }
-    if let Some(media_type) = &manifest.media_type
-        && media_type != MEDIA_TYPE_MANIFEST
-    {
-        return Err(OciError::Manifest(format!(
-            "unexpected mediaType {media_type:?}, expected {MEDIA_TYPE_MANIFEST:?}"
-        )));
-    }
-    if manifest.config.media_type != MEDIA_TYPE_CONFIG {
-        return Err(OciError::Manifest(format!(
-            "config mediaType {:?} is not {MEDIA_TYPE_CONFIG:?}",
-            manifest.config.media_type
-        )));
-    }
-    manifest
-        .config
-        .validate()
-        .map_err(|err| OciError::Manifest(format!("invalid config descriptor: {err}")))?;
-    for (index, layer) in manifest.layers.iter().enumerate() {
-        layer.validate().map_err(|err| {
-            OciError::Manifest(format!("invalid layer descriptor {index}: {err}"))
-        })?;
-        if parse_layer_media_type(&layer.media_type).is_none() {
-            return Err(OciError::UnsupportedMediaType(layer.media_type.clone()));
-        }
-    }
-    let config_bytes = reader.read_metadata_blob(&manifest.config, "image config")?;
-    let config: ImageConfig =
-        parse_json(&config_bytes, "image config").map_err(OciError::Config)?;
-    if config.architecture != TARGET_ARCHITECTURE {
-        return Err(OciError::Config(format!(
-            "unsupported architecture {:?}, expected {TARGET_ARCHITECTURE:?}",
-            config.architecture
-        )));
-    }
-    if config.os != TARGET_OS {
-        return Err(OciError::Config(format!(
-            "unsupported os {:?}, expected {TARGET_OS:?}",
-            config.os
-        )));
-    }
-    if config.rootfs.kind != "layers" {
-        return Err(OciError::Config(format!(
-            "unsupported rootfs.type {:?}, expected \"layers\"",
-            config.rootfs.kind
-        )));
-    }
-    if config.rootfs.diff_ids.len() != manifest.layers.len() {
-        return Err(OciError::Config(format!(
-            "rootfs.diff_ids has {} entries but manifest has {} layers",
-            config.rootfs.diff_ids.len(),
-            manifest.layers.len()
-        )));
-    }
-    for (index, diff_id) in config.rootfs.diff_ids.iter().enumerate() {
-        parse_sha256_digest(diff_id)
-            .map_err(|err| OciError::Config(format!("invalid rootfs.diff_ids[{index}]: {err}")))?;
-    }
-
     let mut image = FilesystemImage::new_empty();
-    for (index, (layer, diff_id)) in manifest
-        .layers
-        .iter()
-        .zip(config.rootfs.diff_ids.iter())
-        .enumerate()
-    {
-        let blob = reader.read_blob(layer, MAX_OCI_BLOB_BYTES, &format!("layer {index}"))?;
-        apply_oci_layer(&mut image, &layer.media_type, &blob, diff_id, limits).map_err(|err| {
-            match err {
-                OciError::Layer(message) => OciError::Layer(format!("layer {index}: {message}")),
-                other => other,
-            }
-        })?;
-    }
+    apply_image_manifest(&mut reader, &manifest_bytes, &mut image, limits)?;
     if add_defaults {
         image.add_default_devices();
     }

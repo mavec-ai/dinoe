@@ -7,25 +7,28 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M3f (0.11.0) — shared and write-back memory mappings.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3f adds
-> deterministic `MAP_SHARED` mappings of regular files (stable inode-backed write-back),
-> anonymous shared memory and shared `/dev/zero`, immediate cross-mapping/`fork` coherence
-> through per-instruction/syscall reconciliation, `msync(2)` with verified flag/alignment/
-> VMA-gap rules (114 syscalls), shared `/proc/<pid>/maps` markers (`s`), and snapshot v10
-> validation for shared/detached backing. It builds on M3e's synthetic read-only `/proc`
-> and first-class character devices (`mknodat`, `/dev/{null,zero,full,random,urandom,tty}`,
-> `DINOEFS` v3, WASM ABI 5), M3d deterministic timers, M3c DAC/credentials/setuid, M3b local
-> OCI image layout import and M3a's inode-table filesystem. State snapshots are version 10;
-> WASM ABI 5; `DINOEFS` v3; manifest format 2; workspace/SDK version 0.11.0.
+> **Status: M3g (0.12.0) — host-mediated registry OCI pull and network policy.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3g adds
+> host-side, explicitly policy-gated registry pulls of `linux/arm64` OCI images (pull-only
+> Distribution subset): bounded reference parsing, exact host allowlists for registry/token/
+> redirect targets, HTTPS with opt-in loopback HTTP, anonymous Bearer challenge/token exchange,
+> manual redirects with cross-origin `Authorization` stripping, digest/size/Content-Type
+> verification and M3b-equivalent bounded layer application. Available through CLI
+> `create --oci-image` and TypeScript `LocalSandboxStore.create({ ociImage, registryPolicy })`;
+> the WASM engine stays no-import and guest networking remains absent. It builds on M3f's
+> shared/write-back mappings (`MAP_SHARED`, `msync`, 114 syscalls, snapshot v10), M3e's
+> synthetic `/proc` and character devices (`DINOEFS` v3, WASM ABI 5), M3d deterministic
+> timers, M3c DAC/credentials/setuid, M3b local OCI layout import and M3a's inode-table
+> filesystem. State snapshots are version 10; WASM ABI 5; `DINOEFS` v3; manifest format 2;
+> workspace/SDK version 0.12.0.
 >
-> **Not yet implemented (M3+/M4):** registry/network OCI pull and sockets/networking, live
+> **Not yet implemented (M3+/M4):** sockets/networking and guest network access, live
 > machine snapshots as CLI artifacts, capability sets/user namespaces/ACLs/xattrs,
-> block/FIFO/socket nodes, the full Linux `/proc` schema, x86-64, KVM/HVF, and hosted/remote
-> backends. Dinoe uses a deliberately simplified root-capabilities model and per-thread raw
-> credentials; see the deviations section below. Dinoe is not yet a drop-in replacement for
-> gVisor, nixvm, microsandbox, or unkernel; it is a clean-room Apache-2.0 engine built to get
-> there.
+> block/FIFO/socket nodes, the full Linux `/proc` schema, private registry credentials/auth,
+> x86-64, KVM/HVF, and hosted/remote backends. Dinoe uses a deliberately simplified
+> root-capabilities model and per-thread raw credentials; see the deviations section below.
+> Dinoe is not yet a drop-in replacement for gVisor, nixvm, microsandbox, or unkernel; it is
+> a clean-room Apache-2.0 engine built to get there.
 ## Quick start
 
 Requirements: Rust (pinned toolchain in `rust-toolchain.toml`; MSRV 1.87), optionally
@@ -75,6 +78,16 @@ keep permission bits while guest `execve` enforces DAC and setuid/setgid rules:
 # Optional: select a top-level org.opencontainers.image.ref.name annotation or digest
 ./target/release/dinoe --store ./store create alpine --oci ./alpine-layout --oci-ref 3.22
 ./target/release/dinoe --store ./store exec alpine -- /bin/busybox echo hello-from-alpine
+```
+
+```sh
+# Pull an OCI image from an explicitly allowlisted registry (Docker Hub example)
+./target/release/dinoe --store ./store create alpine-net \
+  --oci-image alpine:3.22 \
+  --registry-allow registry-1.docker.io \
+  --registry-allow auth.docker.io \
+  --registry-allow production.cloudfront.docker.com
+./target/release/dinoe --store ./store exec alpine-net /bin/busybox -- cat /etc/alpine-release
 ```
 
 
@@ -328,11 +341,15 @@ bun test
   with host/mode/char-device support, env/stdin/seed/limits, base64 JSON reports,
   shell-style fault exit codes), plus
   global `--store` and `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp` control verbs.
+  `create` supports local `--oci [--oci-ref]` layouts and host-side `--oci-image REF` pulls
+  with explicit `--registry-allow HOST[:PORT]` entries (plus
+  `--registry-allow-insecure-loopback-http`, `--registry-loopback-http-endpoint` and
+  `--registry-require-digest`).
   `--uid`/`--gid`/`--group` configure initial identity for `run` and persist it for
   `create` (and `--device` extras); `exec` accepts optional per-call `--uid`/`--gid`/`--group` overrides. `exec`
   forwards streams and guest exit codes like `run`; mutations are silent in human mode and
   structured with `--json`.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.21 MiB (1,272,900 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.21 MiB (1,273,195 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v5); typed `Sandbox.builder()` with `program`/
   `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/`filesystemImage`/
   `seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups` and optional file/dir/
@@ -341,8 +358,10 @@ bun test
   browser-safe `FilesystemImage` create/load/add/read/encode/validate/`addCharDevice`/
   `applyOciLayer` with optional explicit modes; guest exits, faults, step limits and deadlocks are typed data
   and configuration errors throw `DinoeError`. `@mavec/dinoe/control` adds
-  `LocalSandboxStore` (Bun/Node host adapter) with `create` (`rootfs` or
-  `ociLayout`/`ociRef`, persisted `uid`/`gid`/`groups`, optional `devices`)/`exec` (optional overrides)/`snap`/
+  `LocalSandboxStore` (Bun/Node host adapter) with `create` (`rootfs`, `ociLayout`/`ociRef`,
+  or host-side `ociImage` + `registryPolicy` with explicit `allowedHosts` and optional
+  `allowInsecureLoopbackHttp`/`requireDigest`, persisted `uid`/`gid`/`groups`, optional
+  `devices`)/`exec` (optional overrides)/`snap`/
   `fork`/`snapshots`/`ls`/`rm` over the same store layout/manifest v2 as the Rust CLI and
   MCP server, preserving host rootfs modes.
 
@@ -351,7 +370,7 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **325 tests pass**: 4 ABI (including pinned 114-syscall
+- `cargo test --workspace` — **340 tests pass**: 4 ABI (including pinned 114-syscall
   count), 12 memory, 12 ELF, 28 CPU interpreter, 129 kernel (12 proc/device contract
   including setgid `mknodat`, hidden `/proc` exec, fdinfo/flags/pipe-stat, trailing-slash
   and numeric-sort regressions + 25 syscall/VFS/inode-metadata + 24
@@ -360,20 +379,25 @@ bun test
   proc/device contract including staged snapshot split and hidden-shebang/preload
   regressions + 7 timer + 7 credential/exec/snapshot + 8 filesystem-image + 2
   structural-image + 6 process + 2 shared-mapping/staged snapshot contract + 6
-  thread/event + 18 M0/M1 + 16 unit), 24 CLI (14 run/rootfs/shared-fixture + 7
-  control/MCP/identity/device + 2 OCI + 1 unit), 11 control-plane (10 store/hostfs +
-  1 unit), 11 MCP (8 contract + 3 unit), 15 `dinoe-oci` (11 layer + 4 layout), and 1 WASM
+  thread/event + 18 M0/M1 + 16 unit), 26 CLI (14 run/rootfs/shared-fixture + 7
+  control/MCP/identity/device + 4 OCI layout/registry + 1 unit), 11 control-plane
+  (10 store/hostfs + 1 unit), 11 MCP (8 contract + 3 unit), 28 `dinoe-oci` (11 layer + 4
+  layout + 2 reference + 8 registry protocol + 2 `ureq` transport + 1 unit), and 1 WASM
   ABI v5 unit test.
-- `bun run typecheck` clean; `bun test` — **33 tests pass** against the real WASM module:
+- `bun run typecheck` clean; `bun test` — **40 tests pass** against the real WASM module:
   22 engine SDK tests (including `procdev.elf` device/proc checks, `shared.elf`
   shared/write-back/fork/msync checks, builder/FilesystemImage/OCI char devices,
   `timer.elf`, credentials, ABI v5 image/OciLayer, and metadata/hardlink persistence across
-  v3 export) and 11 `LocalSandboxStore` control-plane tests (manifest v2,
+  v3 export), 11 `LocalSandboxStore` control-plane tests (manifest v2,
   devices/store/CLI byte parity, host rootfs modes including `/dev` symlink imports, OCI
-  parity and shared-store interop).
+  parity and shared-store interop) and 7 host registry tests (`ociImage` reference
+  parsing, loopback auth/token/cache with combined Basic+Bearer challenges, same/cross-origin
+  redirect auth handling, `access_token` fallback, acquisition cap, loopback-HTTP policy,
+  policy/conflict/digest pinning, Content-Type/digest/size/streaming/metadata/token/header
+  bounds and sanitized OCI/OAuth errors including C1 controls).
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,272,900` bytes, ABI version 5.
-- Release CLI `0.11.0` (`dinoe --version`), 114 syscalls; `guest/fixtures/procdev.elf`
+  `1,273,195` bytes, ABI version 5.
+- Release CLI `0.12.0` (`dinoe --version`), 114 syscalls; `guest/fixtures/procdev.elf`
   runs its deterministic proc/device/root/mknod/staged/exec-script suite with zero
   unsupported syscalls; `guest/fixtures/shared.elf` passes its default
   file/anon/zero/fork/clear_child_tid/msync/truncate/EOF/unlink/rename/O_TRUNC suite and
@@ -382,6 +406,13 @@ bun test
   nodes/stat, `/proc/{version,uptime,mounts,self/{status,stat,maps,fd}}`, BusyBox `ps`/
   `mount`, device redirections/ENOSPC/zero reads, shared-mmap file/anon/fork/msync/truncate
   coherence and denied proc mutations.
+- Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
+  `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
+  production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the
+  M3b local `--oci` layout import, and BusyBox printed `3.22.8`/`aarch64`. The TypeScript
+  host pull of the same image was also byte-identical, and local loopback servers exercise
+  Bearer auth/token caching, cross-origin CDN redirect auth stripping, policy denial,
+  descriptor/metadata/body/token caps and sanitized errors.
 - **Control-plane verification:** CLI and `LocalSandboxStore` share the exact same store
   layout/manifest bytes; a committed Bun test runs cross-language CLI↔SDK create/exec/snap/
   fork/exec in both directions against one store using the release/debug CLI (or `$DINOE_BIN`),
@@ -475,7 +506,7 @@ in human mode and emit structured JSON with `--json`.
 
 | Command | Behavior |
 |---|---|
-| `dinoe create NAME [--oci DIR [--oci-ref REF] \| --rootfs DIR] [--file GUEST=HOST]... [--dir GUEST]... [--symlink GUEST=TARGET]... [--device GUEST=MAJOR:MINOR[:OCTAL_MODE]]... [--uid U32] [--gid U32] [--group GID]... [--seed U64] [--json]` | Build and atomically persist a named sandbox filesystem image from a local OCI layout (`linux/arm64`, filesystem layers only) or a host rootfs directory, plus extra preloads. `--oci` conflicts with `--rootfs`; `--oci-ref` selects a top-level OCI ref annotation or digest and requires `--oci`. Host rootfs/`--file` mode bits are preserved; extra files/dirs/devices/symlinks apply in that order and standard `/dev` defaults fill only missing paths; `--uid`/`--gid`/`--group` persist the initial identity in manifest format 2 (defaults 1000/1000/empty; at most 64 groups). |
+| `dinoe create NAME [--oci DIR [--oci-ref REF] \| --oci-image REF [--registry-allow HOST[:PORT]]... [--registry-allow-insecure-loopback-http] [--registry-loopback-http-endpoint] [--registry-require-digest] \| --rootfs DIR] [--file GUEST=HOST]... [--dir GUEST]... [--symlink GUEST=TARGET]... [--device GUEST=MAJOR:MINOR[:OCTAL_MODE]]... [--uid U32] [--gid U32] [--group GID]... [--seed U64] [--json]` | Build and atomically persist a named sandbox filesystem image from a local OCI layout, a host-side pulled OCI registry image (`linux/arm64`, filesystem layers only), or a host rootfs directory, plus extra preloads. `--oci`/`--oci-image`/`--rootfs` are mutually exclusive; `--oci-ref` requires `--oci`; `--registry-allow` (repeatable exact `host[:port]`, including token/redirect hosts) requires `--oci-image`; loopback plain HTTP is opt-in (`--registry-allow-insecure-loopback-http`); using HTTP for the initial loopback registry endpoint also requires `--registry-loopback-http-endpoint`; `--registry-require-digest` requires `@sha256:...`. Host rootfs/`--file` mode bits are preserved; extra dirs/files/devices/symlinks apply in that order and standard `/dev` defaults fill only missing paths; `--uid`/`--gid`/`--group` persist the initial identity in manifest format 2 (defaults 1000/1000/empty; at most 64 groups). |
 | `dinoe exec NAME [--stdin TEXT \| --stdin-file PATH] [--env KEY=VALUE]... [--seed U64] [--uid U32] [--gid U32] [--group GID]... [--max-steps N] [--max-output-bytes BYTES] [--json] PROGRAM [ARGS]...` | Resolve `PROGRAM` (guest path) in the sandbox filesystem, run a fresh guest pid 1 with that image, forward output/exit code like `run`, and persist resulting guest filesystem writes. `--uid`/`--gid`/`--group` override the stored identity for this call only (any `--group` replaces the stored list); `--seed` overrides the manifest seed for this call only. |
 | `dinoe snap NAME SNAPSHOT` / `dinoe snap NAME --list [--json]` | Create an immutable filesystem snapshot (fails if it exists) or list snapshots. `--json` emits `{name, seed, snapshots}`. |
 | `dinoe fork NAME NEW_NAME [--snapshot SNAPSHOT] [--json]` | Create a new sandbox from the current filesystem image or a snapshot; snapshots are not copied. Destination must not exist. |
@@ -700,7 +731,7 @@ control store, and TS control module; the engine itself never performs a host sy
 - The checksum detects corruption only; **snapshots are trusted host artifacts**, not
   authenticated messages. Do not feed untrusted snapshot blobs to `restore()`.
 
-## Security model (M3e)
+## Security model (M3g)
 
 - **Threat model:** the host/embedder and snapshots are trusted; the guest program and its
   syscalls are not. Guests never name host paths, sockets, host processes, env vars, or host
@@ -734,7 +765,15 @@ control store, and TS control module; the engine itself never performs a host sy
   read-only (no hidden MemFs access/mutation), device nodes are virtual (never host devices),
   cross-uid proc inspection is denied for sensitive entries, and default/imported device ids
   are bounds-checked.
-- Audit scope M3e: deterministic cooperative execution on a single host thread (no host
+- Host-side registry pulls are explicit, bounded host actions only: every registry, token
+  realm and redirect target host/port must be allowlisted; HTTPS is required except opt-in
+  loopback HTTP; env proxies and automatic redirects are disabled; TLS verification/custom
+  CA bypass is absent; Authorization is stripped cross-origin; anonymous Bearer token
+  exchange only; response headers/bodies/challenges/tokens/redirects/timeouts are bounded;
+  tokens stay in memory for one pull and errors never echo tokens or unbounded bodies.
+  Guest syscalls still have no network path; MCP tools never accept host paths or network
+  image references.
+- Audit scope M3g: deterministic cooperative execution on a single host thread (no host
   concurrency/threads); no networking/sockets or host filesystem access from guests; guest
   threads and processes can block only through modeled kernel objects (pipes, eventfd,
   `wait4`, `ppoll`, `epoll`, `futex`, `rt_sigsuspend`, blocking sleeps and timerfd reads),
@@ -754,13 +793,16 @@ control store, and TS control module; the engine itself never performs a host sy
 ## Known gaps and deviations
 
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
-artifacts (M4), sockets/networking, capability sets/user namespaces, `statx`, block/FIFO/
-socket nodes, the full Linux `/proc` schema, xattrs/ACLs, `O_PATH`/`O_TMPFILE`,
-registry/network OCI pull, x86-64, KVM/HVF, wall-clock cancellation, a browser demo page,
-daemon/remote backends, and hosted services.
-M3b OCI import is **local-layout filesystem import only**: no registry/network pull and no
-OCI runtime config application (layer modes/owners are enforced by guest syscalls; numeric
-identity flags configure execution).
+artifacts (M4), sockets/networking/guest network access, capability sets/user namespaces,
+`statx`, block/FIFO/socket nodes, the full Linux `/proc` schema, xattrs/ACLs,
+`O_PATH`/`O_TMPFILE`, private registry credentials/auth, x86-64, KVM/HVF, wall-clock
+cancellation, a browser demo page, daemon/remote backends, and hosted services.
+M3b OCI import is **local-layout filesystem import**; M3g adds **host-side, policy-gated
+registry pulling** (pull-only OCI Distribution subset, explicit registry/token/redirect
+host allowlist, no guest network) through `create --oci-image` and
+`LocalSandboxStore.create({ ociImage, registryPolicy })`. Neither applies OCI runtime
+config (layer modes/owners are enforced by guest syscalls; numeric identity flags configure
+execution).
 glibc dynamic binaries are untested and not claimed; dynamic userland support is verified for
 AArch64 musl (`ld-musl`, PIE and non-PIE) only.
 
@@ -1024,8 +1066,48 @@ Intentional M3f shared-mapping deviations and limits:
   matching its region inode, attached regular-file kind, detached-inode absence with
   `0 < inode < MemFs::next_inode`, anonymous id bounds, and a constant `offset - page_addr`
   relation per anonymous id across splits and forks (plus contiguous offsets). Snapshot v10
-  rejects v9 and earlier; `DINOEFS` stays v3; manifest format 2; workspace/SDK **0.11.0**;
-  WASM ABI stays **5**; **114 syscalls** (`msync=227`).
+  rejects v9 and earlier; `DINOEFS` stays v3; manifest format 2; workspace/SDK **0.11.0**
+  at M3f (current **0.12.0**); WASM ABI stays **5**; **114 syscalls** (`msync=227`).
+
+Intentional M3g registry-pull deviations and limits:
+
+- **Host-side pull only:** M3g contacts a registry only during explicit host creation
+  (`--oci-image` / `LocalSandboxStore.create({ ociImage, registryPolicy })`). Guests never
+  perform network I/O, sockets remain unimplemented (M3h), and MCP tools remain
+  host-path/network-free. No registry metadata/credentials are persisted in the store,
+  manifest or `fs.dinoefs`; tag pulls are mutable, while digest references and
+  `--registry-require-digest`/`requireDigest` pin content. Pulled images are deterministic
+  for the same verified content and byte-identical to the equivalent local layout import.
+- **Pull-only OCI subset:** GET manifests/blobs for `linux/arm64` with the M3b six OCI layer
+  media types, OCI image index/manifest/config and `sha256` digests only. No push, HEAD,
+  Range/resume, tags/referrers/deletion, mirrors, retries, persistent cache/lockfile,
+  descriptor `urls` fallback, OCI runtime config or Docker schema 2 media types.
+- **Explicit network policy:** every outbound registry, Bearer token realm and redirect
+  `host[:port]` must be explicitly allowlisted (exact entries, no wildcards/defaults;
+  Docker Hub requires `registry-1.docker.io`, `auth.docker.io` and the blob CDN host such as
+  `production.cloudfront.docker.com`). HTTPS is required except opt-in plain HTTP for
+  loopback literals; permitting loopback HTTP URLs (`--registry-allow-insecure-loopback-http`
+  / `allowInsecureLoopbackHttp`) is separate from selecting HTTP for the initial loopback
+  registry endpoint (`--registry-loopback-http-endpoint` / `loopbackHttpEndpoint: true`,
+  which requires the permission; without it the endpoint uses HTTPS while HTTP loopback
+  token realms/redirects remain permitted). Proxy environment variables are disabled,
+  automatic redirects are not followed, redirects are capped at 5 and cross-origin
+  Authorization is stripped permanently. No custom CA, OS trust-store toggle or TLS
+  verification bypass; unrelated non-ASCII/obs-text response headers are preserved lossily
+  while consumed headers are parsed strictly.
+- **Anonymous authentication only:** unauthenticated registries and anonymous Bearer
+  `WWW-Authenticate` challenge/token exchange (`token` or `access_token`; up to 2
+  acquisitions per request, cached in memory per pull only, never logged). Basic-only,
+  private registries, credential storage, token refresh hints, push scopes and proxy-auth
+  are unsupported. HTTP/transport errors surface explicitly (404/429/5xx no hidden retry).
+- **Bounds:** references 1024 bytes, repository 255, tag 128, host 253/label 63, allowed
+  hosts 64, URL 2048 bytes, redirects 5, auth acquisitions 2, token response 64 KiB, token
+  16 KiB, challenge 8 KiB, response headers 64 KiB, error text sanitized/truncated, one
+  60 s request timeout, plus M3b metadata 4 MiB, layer blob 64 MiB, at most 256 layers and
+  256 MiB cumulative declared layer blob size per manifest, depth 8, descriptors 4096,
+  cumulative metadata 64 MiB and final `Limits` validation. Snapshot version 10,
+  `DINOEFS` v3, manifest format 2, WASM ABI 5 and 114 syscalls are unchanged; workspace/SDK
+  version is **0.12.0**.
 
 Intentional M2b1 / M2a deviations and limits:
 
@@ -1085,10 +1167,11 @@ Intentional M2b1 / M2a deviations and limits:
   `SA_NOCLDSTOP`/`SA_NOCLDWAIT` and `SS_AUTODISARM` are no-ops; handler return relies on
   `sa_restorer`; open-file offsets are copied rather than shared across fork/dup; shebang is
   single-level; shared/write-back mappings were absent before M3f (then added in §18), while
-  networking, registry OCI pull and sockets remain absent (local OCI layout import is M3b);
-  M3e added synthetic `/proc`, char device nodes, `mknodat`, snapshot v9 and `DINOEFS` v3;
-  M3f adds shared mappings, `msync`, snapshot v10 and version 0.11.0. Old snapshot versions
-  are intentionally incompatible.
+  networking and sockets remain absent; host-side registry OCI pull with explicit policy
+  was added in M3g (§19) (local OCI layout import is M3b); M3e added synthetic `/proc`,
+  char device nodes, `mknodat`, snapshot v9 and `DINOEFS` v3; M3f added shared mappings,
+  `msync`, snapshot v10 and version 0.11.0; M3g adds registry pull and version 0.12.0.
+  Old snapshot versions are intentionally incompatible.
 
 - W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private,
   private file, shared file, shared anonymous and shared `/dev/zero` mappings. Private and
@@ -1152,8 +1235,9 @@ Intentional M2b1 / M2a deviations and limits:
 Intentional M3b OCI-import deviations and limits:
 
 - **Local layout only, filesystem only:** M3b reads a local OCI image layout directory
-  (`oci-layout`, `index.json`, `blobs/sha256/...`); it never contacts a registry or fetches
-  missing blobs. Only the filesystem layers are imported; OCI `Entrypoint`/`Cmd`/`Env`/
+  (`oci-layout`, `index.json`, `blobs/sha256/...`); the M3b local importer never contacts a
+  registry or fetches missing blobs (M3g adds an explicit host-side registry pull path
+  documented above/§19). Only the filesystem layers are imported; OCI `Entrypoint`/`Cmd`/`Env`/
   `WorkingDir`/`User`/`Volumes`/labels/history are not persisted or applied, and `exec`
   still needs an explicit guest program/args/env. Layer modes/owners are enforced by guest
   DAC in M3c; numeric CLI/SDK/MCP identity configuration selects the execution identity.
@@ -1183,21 +1267,22 @@ Intentional M3b OCI-import deviations and limits:
   metadata while keeping children; all other existing paths are recursively replaced.
   Symlinks store verbatim UTF-8 targets; hardlinks share the target inode and apply entry
   metadata to it; missing parents get deterministic default directory metadata.
-  Bounds: 4 MiB JSON documents, 64 MiB compressed layer blob, 64 MiB decompressed tar,
+  Bounds: 4 MiB JSON documents, 64 MiB compressed layer blob, at most 256 layers and
+  256 MiB cumulative declared layer blob size per manifest, 64 MiB decompressed tar,
   65,536 tar entries, 8 nested index levels, 4,096 index descriptors, 64 MiB cumulative JSON
   metadata and a 32 MiB zstd window (multi-frame standard zstd supported; skippable zstd
   frames rejected). Per-layer final images are validated against the standard sandbox limits.
 - **Baseline/version:** import starts from Dinoe's standard empty image (root plus `/tmp`);
   a layer root/opaque or `.wh.tmp` whiteout can remove `/tmp`, otherwise `/tmp` remains by
   default, and root metadata uses Dinoe defaults unless a root directory entry sets it.
-  Workspace/SDK version `0.11.0` (M3f); WASM ABI 5; snapshot v10, `DINOEFS` v3 (v1/v2 decode)
+  Workspace/SDK version `0.12.0` (M3g); WASM ABI 5; snapshot v10, `DINOEFS` v3 (v1/v2 decode)
   and manifest format 2 (v1 still readable); store layout stays unchanged.
 
 ## M3 and later (not implemented)
 
-Remaining M3 slices: registry/network OCI pull and policy + sockets. M4: x86-64, KVM/HVF,
-CLI live-snapshot artifacts `.dinoesnap`, daemon/remote backends, browser demo, and
-differential/fuzz hardening.
+Remaining M3 slice: sockets/networking (host-mediated, no raw host passthrough). M4:
+x86-64, KVM/HVF, CLI live-snapshot artifacts `.dinoesnap`, daemon/remote backends, browser
+demo, and differential/fuzz hardening.
 
 ## Development
 
@@ -1237,7 +1322,8 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
   testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2, §13 M3a, §14 M3b,
-  §15 M3c, §16 M3d (history), §17 M3e (history) and §18 M3f (authoritative current behavior).
+  §15 M3c, §16 M3d (history), §17 M3e (history), §18 M3f (history) and §19 M3g
+  (authoritative current behavior).
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)
@@ -1274,6 +1360,10 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — M3f shared/write-back mapping research, approach comparison and verified Linux probe facts.
 - [`docs/superpowers/plans/2026-12-24-dinoe-m3f-shared-writeback-mappings.md`](docs/superpowers/plans/2026-12-24-dinoe-m3f-shared-writeback-mappings.md)
   — the M3f shared/write-back mapping implementation plan and verification record.
+- [`docs/research/2026-12-24-m3g-registry-oci-pull.md`](docs/research/2026-12-24-m3g-registry-oci-pull.md)
+  — M3g registry OCI pull/policy research, probes, approach comparison and deviations.
+- [`docs/superpowers/plans/2026-12-24-dinoe-m3g-registry-oci-pull.md`](docs/superpowers/plans/2026-12-24-dinoe-m3g-registry-oci-pull.md)
+  — the M3g host registry pull implementation plan and verification record.
 
 ## License
 
