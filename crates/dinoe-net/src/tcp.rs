@@ -86,10 +86,19 @@ impl TcpTransport {
         nodelay: bool,
     ) {
         let endpoint = endpoint.canonical();
-        if !self.policy.allows(endpoint, NetworkProtocol::Tcp) {
+        // Defense in depth: never trust a request or policy merely because
+        // it came from the engine; fail closed on invalid endpoints/policy.
+        if endpoint.validate_remote().is_err()
+            || self.policy.validate().is_err()
+            || !self.policy.allows(endpoint, NetworkProtocol::Tcp)
+        {
             self.connect_failed(request_id, NetError::Denied);
             return;
         }
+        let Some(connect_deadline) = Instant::now().checked_add(self.connect_timeout) else {
+            self.connect_failed(request_id, NetError::TimedOut);
+            return;
+        };
         // A socket id is single-use in the kernel; if a duplicate appears,
         // replace the stale connection cleanly.
         self.connections.remove(&socket_id);
@@ -124,7 +133,7 @@ impl TcpTransport {
             }
             Err(err) if is_in_progress(&err) => {
                 let stream: TcpStream = socket.into();
-                let deadline = Instant::now() + self.connect_timeout;
+                let deadline = connect_deadline;
                 self.connections.insert(
                     socket_id,
                     Connection {
@@ -406,8 +415,10 @@ impl NetworkTransport for TcpTransport {
                         result: Err(NetError::Other),
                     });
                 }
-                if let Some(conn) = self.connections.get_mut(&socket_id) {
-                    conn.pending_send = pending;
+                if let Some(pending) = pending {
+                    if let Some(conn) = self.connections.get_mut(&socket_id) {
+                        conn.pending_send = Some(pending);
+                    }
                 }
                 if let Some(completion) = outcome {
                     self.complete(completion);
@@ -472,8 +483,10 @@ impl NetworkTransport for TcpTransport {
                         result: Err(NetError::Other),
                     });
                 }
-                if let Some(conn) = self.connections.get_mut(&socket_id) {
-                    conn.pending_recv = pending;
+                if let Some(pending) = pending {
+                    if let Some(conn) = self.connections.get_mut(&socket_id) {
+                        conn.pending_recv = Some(pending);
+                    }
                 }
                 if let Some(completion) = outcome {
                     self.complete(completion);
@@ -600,6 +613,9 @@ fn map_io_error(err: &io::Error) -> NetError {
         if code == libc::EACCES || code == libc::EPERM {
             return NetError::Denied;
         }
+        if code == libc::EPIPE || code == libc::ENOTCONN {
+            return NetError::BrokenPipe;
+        }
     }
     match err.kind() {
         ErrorKind::ConnectionRefused => NetError::Refused,
@@ -608,6 +624,28 @@ fn map_io_error(err: &io::Error) -> NetError {
         ErrorKind::ConnectionAborted => NetError::Aborted,
         ErrorKind::AddrNotAvailable => NetError::AddrNotAvail,
         ErrorKind::PermissionDenied => NetError::Denied,
+        ErrorKind::BrokenPipe | ErrorKind::NotConnected => NetError::BrokenPipe,
         _ => NetError::Other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn io_error_mapping_includes_broken_pipe_and_not_connected() {
+        assert_eq!(
+            map_io_error(&io::Error::from_raw_os_error(libc::EPIPE)),
+            NetError::BrokenPipe
+        );
+        assert_eq!(
+            map_io_error(&io::Error::from_raw_os_error(libc::ENOTCONN)),
+            NetError::BrokenPipe
+        );
+        assert_eq!(
+            map_io_error(&io::Error::from_raw_os_error(libc::ECONNRESET)),
+            NetError::Reset
+        );
     }
 }

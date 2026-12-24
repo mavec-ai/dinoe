@@ -33,6 +33,9 @@ pub const NET_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 pub const NET_MAX_POLICY_ENTRIES: usize = 64;
 /// Maximum number of pending host requests in one encoded batch.
 pub const NET_MAX_PENDING_REQUESTS: usize = 4096;
+/// Slots reserved per live host-attached socket: standing Recv, pending
+/// Send/ShutdownWrite, and the eventual Close tombstone.
+const NET_HOST_SOCKET_RESERVED_REQUESTS: usize = 3;
 /// Maximum single `NetworkRequest` payload (Send/Recv).
 pub const NET_MAX_MESSAGE_BYTES: usize = NET_STREAM_BUFFER_BYTES;
 /// Size of the lowest-level read/write timeout value (`struct timeval`).
@@ -407,10 +410,12 @@ pub enum NetError {
     NoBuffer,
     /// Other transport failure mapped to `EIO`.
     Other,
+    /// Write-side peer close/broken pipe (`EPIPE`).
+    BrokenPipe,
 }
 
 impl NetError {
-    /// Stable wire/codec code (1..=10).
+    /// Stable wire/codec code (1..=11).
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -424,6 +429,7 @@ impl NetError {
             Self::AddrNotAvail => 8,
             Self::NoBuffer => 9,
             Self::Other => 10,
+            Self::BrokenPipe => 11,
         }
     }
 
@@ -441,6 +447,7 @@ impl NetError {
             8 => Some(Self::AddrNotAvail),
             9 => Some(Self::NoBuffer),
             10 => Some(Self::Other),
+            11 => Some(Self::BrokenPipe),
             _ => None,
         }
     }
@@ -459,6 +466,7 @@ impl NetError {
             Self::AddrNotAvail => Errno::AddrNotAvail,
             Self::NoBuffer => Errno::NoBufs,
             Self::Other => Errno::Io,
+            Self::BrokenPipe => Errno::Pipe,
         }
     }
 }
@@ -706,8 +714,10 @@ pub struct NetSocket {
     pub write_shutdown_sent: bool,
     /// Peer closed its write side (EOF received).
     pub peer_closed: bool,
-    /// One-shot connection error (RST/abort) to report from recv/read.
+    /// One-shot read-side connection error (RST/abort) for recv/read.
     pub reset: Option<NetError>,
+    /// Write-side failure reported by send/shutdown completions.
+    pub write_error: Option<NetError>,
     /// POLLHUP latch (RST or full close/shutdown combination).
     pub hup: bool,
     /// `TCP_NODELAY`.
@@ -744,6 +754,7 @@ impl NetSocket {
             write_shutdown_sent: false,
             peer_closed: false,
             reset: None,
+            write_error: None,
             hup: false,
             nodelay: false,
             keepalive: false,
@@ -777,6 +788,7 @@ impl NetSocket {
             && !self.write_shutdown_sent
             && !self.peer_closed
             && self.reset.is_none()
+            && self.write_error.is_none()
             && !self.hup
     }
 }
@@ -855,6 +867,48 @@ impl Kernel {
         }
     }
 
+    /// Count live sockets whose host connection may still need a Close request.
+    fn net_host_attached_count(&self) -> usize {
+        self.net_sockets
+            .values()
+            .filter(|socket| socket.host_attached)
+            .count()
+    }
+
+    /// Budget used by pending requests plus per-host-attached-socket close and
+    /// future operation reservations. Keeps `len(net_requests) <= 4096` even
+    /// when every live host attachment later closes without host progress.
+    fn net_request_capacity_used(&self, extra_host_sockets: usize) -> usize {
+        let hosts = self
+            .net_host_attached_count()
+            .saturating_add(extra_host_sockets);
+        self.net_requests
+            .len()
+            .saturating_add(hosts.saturating_mul(NET_HOST_SOCKET_RESERVED_REQUESTS))
+    }
+
+    /// True when a new host-attached connection can be created and later
+    /// closed without exceeding `NET_MAX_PENDING_REQUESTS`.
+    fn net_can_attach_host_socket(&self) -> bool {
+        self.net_request_capacity_used(1).saturating_add(1) <= NET_MAX_PENDING_REQUESTS
+    }
+
+    /// True when one more non-Close request can be queued without breaking
+    /// the request budget/close reservation invariant.
+    fn net_can_enqueue_request(&self) -> bool {
+        self.net_request_capacity_used(0).saturating_add(1) <= NET_MAX_PENDING_REQUESTS
+    }
+
+    /// Re-arm standing Recv/Send requests for live sockets after capacity is
+    /// freed by a completion (or when an enqueue was skipped at the cap).
+    fn net_enqueue_due_requests(&mut self) {
+        let ids: Vec<u64> = self.net_sockets.keys().copied().collect();
+        for id in ids {
+            self.net_maybe_enqueue_recv(id);
+            self.net_maybe_enqueue_send(id);
+        }
+    }
+
     /// Increment a network socket reference (dup/fork/epoll clone).
     pub(crate) fn clone_net_socket_ref(&mut self, id: u64) {
         if let Some(socket) = self.net_sockets.get_mut(&id) {
@@ -923,6 +977,9 @@ impl Kernel {
             }
             free.min(NET_MAX_MESSAGE_BYTES)
         };
+        if !self.net_can_enqueue_request() {
+            return;
+        }
         let request_id = self.alloc_net_request_id();
         self.net_requests.insert(
             request_id,
@@ -946,6 +1003,7 @@ impl Kernel {
             };
             if !matches!(socket.state, NetState::Connected)
                 || socket.reset.is_some()
+                || socket.write_error.is_some()
                 || socket.send_request.is_some()
             {
                 return;
@@ -964,6 +1022,9 @@ impl Kernel {
         let Some((shutdown, data)) = action else {
             return;
         };
+        if !self.net_can_enqueue_request() {
+            return;
+        }
         let request_id = self.alloc_net_request_id();
         if shutdown {
             self.net_requests.insert(
@@ -998,13 +1059,15 @@ impl Kernel {
             .is_none_or(|socket| !matches!(socket.state, NetState::Connecting { .. }))
     }
 
-    /// Wake condition for a blocked TCP read/recv.
-    pub(crate) fn net_read_wake_ready(&self, sock: u64) -> bool {
+    /// Wake condition for a blocked TCP read/recv. `needed` is 1 for ordinary
+    /// reads and the `MSG_WAITALL` byte target while waiting for a full buffer;
+    /// partial buffered data must not wake a waitall retry into spinning.
+    pub(crate) fn net_read_wake_ready(&self, sock: u64, needed: usize) -> bool {
         self.net_sockets.get(&sock).is_none_or(|socket| {
             if !matches!(socket.state, NetState::Connected) {
                 return true;
             }
-            !socket.recv_buf.is_empty()
+            socket.recv_buf.len() >= needed.max(1)
                 || socket.peer_closed
                 || socket.read_shutdown
                 || socket.reset.is_some()
@@ -1020,6 +1083,7 @@ impl Kernel {
             socket.write_shutdown
                 || socket.peer_closed
                 || socket.reset.is_some()
+                || socket.write_error.is_some()
                 || socket.hup
                 || socket.send_free() >= needed.max(1)
         })
@@ -1093,6 +1157,18 @@ impl Kernel {
                 self.net_requests.len()
             ));
         }
+        if self.threads.values().any(|thread| {
+            matches!(
+                thread.blocked,
+                Some(
+                    BlockReason::NetConnect { .. }
+                        | BlockReason::NetRead { .. }
+                        | BlockReason::NetWrite { .. }
+                )
+            )
+        }) {
+            return Err("snapshot cannot contain blocked network waiters".to_string());
+        }
         for (&id, socket) in &self.net_sockets {
             if !socket.is_snapshotable() {
                 return Err(format!("snapshot cannot contain live network socket {id}"));
@@ -1128,6 +1204,12 @@ impl Kernel {
                 self.net_requests.len()
             ));
         }
+        if self.net_request_capacity_used(0) > NET_MAX_PENDING_REQUESTS {
+            return Err(format!(
+                "network request capacity {} exceeds limit {NET_MAX_PENDING_REQUESTS}",
+                self.net_request_capacity_used(0)
+            ));
+        }
         let mut expected_refs: BTreeMap<u64, u32> = BTreeMap::new();
         for (pid, process) in &self.processes {
             for (&fd, entry) in &process.fds {
@@ -1158,17 +1240,58 @@ impl Kernel {
                 continue;
             };
             let sock = match reason {
-                BlockReason::NetConnect { sock }
-                | BlockReason::NetRead { sock, .. }
-                | BlockReason::NetWrite { sock, .. } => Some(*sock),
+                BlockReason::NetConnect { sock } => {
+                    let Some(socket) = self.net_sockets.get(sock) else {
+                        return Err(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        ));
+                    };
+                    if !matches!(socket.state, NetState::Connecting { .. }) {
+                        return Err(format!(
+                            "thread {tid} network connect wait targets non-connecting socket {sock}"
+                        ));
+                    }
+                    Some(*sock)
+                }
+                BlockReason::NetRead { sock, needed, .. } => {
+                    if *needed == 0 || *needed > NET_STREAM_BUFFER_BYTES {
+                        return Err(format!(
+                            "thread {tid} has invalid network read wait size {needed}"
+                        ));
+                    }
+                    let Some(socket) = self.net_sockets.get(sock) else {
+                        return Err(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        ));
+                    };
+                    if !matches!(socket.state, NetState::Connected) {
+                        return Err(format!(
+                            "thread {tid} network read wait targets non-connected socket {sock}"
+                        ));
+                    }
+                    Some(*sock)
+                }
+                BlockReason::NetWrite { sock, needed, .. } => {
+                    if *needed == 0 || *needed > NET_STREAM_BUFFER_BYTES {
+                        return Err(format!(
+                            "thread {tid} has invalid network write wait size {needed}"
+                        ));
+                    }
+                    let Some(socket) = self.net_sockets.get(sock) else {
+                        return Err(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        ));
+                    };
+                    if !matches!(socket.state, NetState::Connected) {
+                        return Err(format!(
+                            "thread {tid} network write wait targets non-connected socket {sock}"
+                        ));
+                    }
+                    Some(*sock)
+                }
                 _ => None,
             };
             if let Some(sock) = sock {
-                if !self.net_sockets.contains_key(&sock) {
-                    return Err(format!(
-                        "thread {tid} blocks on missing network socket {sock}"
-                    ));
-                }
                 *expected_refs.entry(sock).or_insert(0) += 1;
             }
         }
@@ -1234,6 +1357,7 @@ impl Kernel {
                         || socket.write_shutdown_sent
                         || socket.peer_closed
                         || socket.reset.is_some()
+                        || socket.write_error.is_some()
                         || socket.hup
                     {
                         return Err(format!(
@@ -1257,6 +1381,7 @@ impl Kernel {
                         || socket.write_shutdown
                         || socket.peer_closed
                         || socket.reset.is_some()
+                        || socket.write_error.is_some()
                         || socket.hup
                     {
                         return Err(format!(
@@ -1349,6 +1474,7 @@ impl Kernel {
                         || socket.write_shutdown_sent
                         || socket.peer_closed
                         || socket.reset.is_some()
+                        || socket.write_error.is_some()
                         || socket.hup
                     {
                         return Err(format!(
@@ -1696,6 +1822,9 @@ impl Kernel {
         if !self.network_policy.allows(endpoint, NetworkProtocol::Tcp) {
             return Err(Errno::Acces);
         }
+        if !self.net_can_attach_host_socket() {
+            return Err(Errno::NoBufs);
+        }
         let nonblock = socket.nonblock;
         let nodelay = socket.nodelay;
         let keepalive = socket.keepalive;
@@ -1720,6 +1849,7 @@ impl Kernel {
         socket.write_shutdown_sent = false;
         socket.peer_closed = false;
         socket.reset = None;
+        socket.write_error = None;
         socket.hup = false;
         socket.send_buf.clear();
         socket.recv_buf.clear();
@@ -1948,8 +2078,10 @@ impl Kernel {
         Ok(SyscallReply::Value(0))
     }
 
+    /// Linux TCP `recvfrom` does not return a source address: with a non-null
+    /// address and length pointer it writes a zero address length; a non-null
+    /// address with null length faults; null address succeeds without writes.
     fn net_write_peer_name(
-        socket: &NetSocket,
         mem: &mut GuestMemory,
         src_ptr: u64,
         src_len_ptr: u64,
@@ -1957,8 +2089,10 @@ impl Kernel {
         if src_ptr == 0 {
             return Ok(());
         }
-        let peer = socket.peer.ok_or(Errno::NotConn)?;
-        Kernel::write_net_sockaddr_user(mem, src_ptr, src_len_ptr, socket.domain, peer)
+        if src_len_ptr == 0 {
+            return Err(Errno::Fault);
+        }
+        write_u32_mem(mem, src_len_ptr, 0)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1995,6 +2129,9 @@ impl Kernel {
         }
         if dest_ptr != 0 && dest_len != 0 {
             return Err(Errno::IsConn);
+        }
+        if let Some(error) = socket.write_error {
+            return Err(error.errno());
         }
         if socket.write_shutdown || socket.peer_closed || socket.hup || socket.reset.is_some() {
             return Err(self.net_epipe(no_signal));
@@ -2085,7 +2222,7 @@ impl Kernel {
             return Err(error.errno());
         }
         if socket.read_shutdown {
-            Self::net_write_peer_name(&socket, mem, src_ptr, src_len_ptr)?;
+            Self::net_write_peer_name(mem, src_ptr, src_len_ptr)?;
             return Ok(IoOutcome::Done(0));
         }
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
@@ -2100,12 +2237,13 @@ impl Kernel {
             let deadline = self.net_deadline(socket.recv_timeout_ns);
             return Ok(IoOutcome::Blocked(BlockReason::NetRead {
                 sock: id,
+                needed: wait_target,
                 deadline,
             }));
         }
         if avail == 0 {
             if socket.peer_closed {
-                Self::net_write_peer_name(&socket, mem, src_ptr, src_len_ptr)?;
+                Self::net_write_peer_name(mem, src_ptr, src_len_ptr)?;
                 return Ok(IoOutcome::Done(0));
             }
             if timed_out {
@@ -2118,6 +2256,7 @@ impl Kernel {
             let deadline = self.net_deadline(socket.recv_timeout_ns);
             return Ok(IoOutcome::Blocked(BlockReason::NetRead {
                 sock: id,
+                needed: 1,
                 deadline,
             }));
         }
@@ -2127,7 +2266,7 @@ impl Kernel {
         }
         let data: Vec<u8> = socket.recv_buf.iter().take(take).copied().collect();
         mem.write(buf, &data).map_err(|_| Errno::Fault)?;
-        Self::net_write_peer_name(&socket, mem, src_ptr, src_len_ptr)?;
+        Self::net_write_peer_name(mem, src_ptr, src_len_ptr)?;
         if !peek {
             if let Some(socket) = self.net_sockets.get_mut(&id) {
                 socket.recv_buf.drain(..take);
@@ -2229,6 +2368,7 @@ impl Kernel {
             let deadline = self.net_deadline(socket.recv_timeout_ns);
             return Ok(IoOutcome::Blocked(BlockReason::NetRead {
                 sock: id,
+                needed: 1,
                 deadline,
             }));
         }
@@ -2337,6 +2477,9 @@ impl Kernel {
                         out |= POLLRDHUP;
                     }
                 } else {
+                    if socket.write_error.is_some() {
+                        out |= POLLERR;
+                    }
                     if want_in
                         && (!socket.recv_buf.is_empty()
                             || socket.peer_closed
@@ -2457,8 +2600,8 @@ impl Kernel {
             }
         }
         self.net_requests.remove(&request_id);
-        match (request, completion) {
-            (NetworkRequest::Close { .. }, NetworkCompletion::Close { .. }) => Ok(true),
+        let completed = match (request, completion) {
+            (NetworkRequest::Close { .. }, NetworkCompletion::Close { .. }) => true,
             (
                 NetworkRequest::Connect {
                     socket_id,
@@ -2467,7 +2610,6 @@ impl Kernel {
                 },
                 NetworkCompletion::Connect { result, .. },
             ) => {
-                let attached = result.is_ok();
                 if let Some(socket) = self.net_sockets.get_mut(&socket_id)
                     && matches!(socket.state, NetState::Connecting { request_id: rid } if rid == request_id)
                 {
@@ -2486,10 +2628,7 @@ impl Kernel {
                         }
                     }
                 }
-                if attached {
-                    self.net_maybe_enqueue_recv(socket_id);
-                }
-                Ok(true)
+                true
             }
             (NetworkRequest::Send { socket_id, .. }, NetworkCompletion::Send { result, .. }) => {
                 if let Some(socket) = self.net_sockets.get_mut(&socket_id)
@@ -2502,18 +2641,16 @@ impl Kernel {
                             socket.send_buf.drain(..bytes);
                         }
                         Err(error) => {
-                            socket.reset = Some(error);
-                            socket.hup = true;
-                            socket.peer_closed = true;
+                            // Write-side failures must not poison the read
+                            // side or discard already-delivered recv data.
+                            socket.write_error = Some(error);
                             socket.send_buf.clear();
                         }
                     }
                 }
-                self.net_maybe_enqueue_send(socket_id);
-                Ok(true)
+                true
             }
             (NetworkRequest::Recv { socket_id, .. }, NetworkCompletion::Recv { result, .. }) => {
-                let mut should_enqueue = false;
                 if let Some(socket) = self.net_sockets.get_mut(&socket_id)
                     && socket.recv_request == Some(request_id)
                 {
@@ -2527,7 +2664,6 @@ impl Kernel {
                                 let free = socket.recv_free();
                                 let take = data.len().min(free);
                                 socket.recv_buf.extend(data[..take].iter().copied());
-                                should_enqueue = true;
                             }
                         }
                         Ok(None) => {
@@ -2545,10 +2681,7 @@ impl Kernel {
                         }
                     }
                 }
-                if should_enqueue {
-                    self.net_maybe_enqueue_recv(socket_id);
-                }
-                Ok(true)
+                true
             }
             (
                 NetworkRequest::ShutdownWrite { socket_id, .. },
@@ -2563,15 +2696,19 @@ impl Kernel {
                             socket.write_shutdown_sent = true;
                         }
                         Err(error) => {
-                            socket.reset = Some(error);
+                            socket.write_error = Some(error);
                             socket.hup = true;
                         }
                     }
                 }
-                Ok(true)
+                true
             }
-            _ => Ok(false),
+            _ => false,
+        };
+        if completed {
+            self.net_enqueue_due_requests();
         }
+        Ok(completed)
     }
 }
 
@@ -2597,6 +2734,11 @@ mod tests {
             8080,
         );
         assert_eq!(raw.canonical(), mapped);
+        // Policy construction accepts IPv4-mapped IPv6 input and canonicalizes it.
+        let mapped_policy = NetworkPolicy::new()
+            .allow_tcp(v6("::ffff:127.0.0.1"), 8080)
+            .unwrap();
+        assert!(mapped_policy.allows(mapped, NetworkProtocol::Tcp));
         let policy = NetworkPolicy::new()
             .allow_tcp(v4(127, 0, 0, 1), 8080)
             .unwrap();
@@ -2716,6 +2858,7 @@ mod tests {
             (NetError::AddrNotAvail, 8, Errno::AddrNotAvail),
             (NetError::NoBuffer, 9, Errno::NoBufs),
             (NetError::Other, 10, Errno::Io),
+            (NetError::BrokenPipe, 11, Errno::Pipe),
         ];
         for (err, code, errno) in all {
             assert_eq!(err.code(), code);
@@ -2723,7 +2866,7 @@ mod tests {
             assert_eq!(err.errno(), errno);
         }
         assert_eq!(NetError::from_code(0), None);
-        assert_eq!(NetError::from_code(11), None);
+        assert_eq!(NetError::from_code(12), None);
     }
 
     #[test]
@@ -2837,5 +2980,48 @@ mod tests {
                 .unwrap_err()
                 .contains("retained connection state")
         );
+    }
+
+    #[test]
+    fn blocked_network_waiters_require_matching_socket_state() {
+        use crate::vfs::MemFs;
+        let mut k = Kernel::new(
+            MemFs::with_default_devices(),
+            Vec::new(),
+            0x4_0000,
+            crate::Limits::default(),
+            1,
+        );
+        let socket = NetSocket {
+            refs: 2,
+            ..NetSocket::new(NetDomain::Ipv4, false)
+        };
+        k.net_sockets.insert(1, socket);
+        k.next_net_socket_id = 2;
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .fds
+            .insert(3, FdEntry::NetSocket { id: 1 });
+        for reason in [
+            BlockReason::NetConnect { sock: 1 },
+            BlockReason::NetRead {
+                sock: 1,
+                needed: 1,
+                deadline: None,
+            },
+            BlockReason::NetWrite {
+                sock: 1,
+                needed: 1,
+                deadline: None,
+            },
+        ] {
+            k.threads.get_mut(&1).unwrap().blocked = Some(reason);
+            assert!(
+                k.validate_network_state().is_err(),
+                "blocked wait on unconnected socket must fail validation"
+            );
+            assert!(k.validate_network_snapshotable().is_err());
+        }
     }
 }

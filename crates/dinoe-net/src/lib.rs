@@ -186,6 +186,9 @@ pub fn run_with_network(
     max_steps: u64,
 ) -> Result<RunResult, NetworkDriverError> {
     let mut total_steps = 0u64;
+    // Absolute virtual deadline -> real-time budget remaining across host
+    // completions. Completions must not restart a guest socket timeout.
+    let mut deadline_tracker: Option<(u64, Duration)> = None;
     loop {
         // Always give the transport a nonblocking turn before running.
         pump.pump(sandbox, Duration::ZERO)?;
@@ -194,21 +197,19 @@ pub fn run_with_network(
         let result = sandbox.run_steps(budget);
         total_steps = total_steps.saturating_add(result.steps);
         match result.status {
-            RunStatus::Exited(_) | RunStatus::Fault(_) => {
-                // Drain host Close requests queued by process teardown.
-                for _ in 0..64 {
-                    if sandbox.pending_network_count() == 0 {
-                        break;
-                    }
-                    if pump.pump(sandbox, Duration::ZERO)? == 0 {
+            RunStatus::Exited(_) | RunStatus::Fault(_) | RunStatus::Deadlock => {
+                // Drain host Close requests queued by process teardown/terminal
+                // stops. Require progress so a transport that returns no (or
+                // only stale) completions cannot loop forever.
+                while sandbox.pending_network_count() > 0 {
+                    let before = sandbox.pending_network_count();
+                    let applied = pump.pump(sandbox, Duration::ZERO)?;
+                    if applied == 0 || sandbox.pending_network_count() >= before {
                         break;
                     }
                 }
                 let status = result.status.clone();
                 return Ok(finalize_result(status, total_steps, result));
-            }
-            RunStatus::Deadlock => {
-                return Ok(finalize_result(RunStatus::Deadlock, total_steps, result));
             }
             RunStatus::StepLimit => {
                 if total_steps >= max_steps {
@@ -218,42 +219,58 @@ pub fn run_with_network(
             }
             RunStatus::NetworkWait => {
                 if sandbox.pending_network_count() == 0 {
+                    deadline_tracker = None;
                     // No host request can change state; loop to let the
                     // scheduler report deadlock.
                     continue;
                 }
-                let deadline_remaining_ns = sandbox
-                    .next_wait_deadline_ns()
-                    .map(|deadline| deadline.saturating_sub(sandbox.virtual_time_ns()));
-                let wait_start = Instant::now();
+                let deadline = sandbox.next_wait_deadline_ns();
+                let mut remaining = if let Some(deadline_ns) = deadline {
+                    let virtual_remaining =
+                        Duration::from_nanos(deadline_ns.saturating_sub(sandbox.virtual_time_ns()));
+                    match deadline_tracker {
+                        Some((tracked, rem)) if tracked == deadline_ns => rem,
+                        _ => {
+                            deadline_tracker = Some((deadline_ns, virtual_remaining));
+                            virtual_remaining
+                        }
+                    }
+                } else {
+                    deadline_tracker = None;
+                    Duration::ZERO
+                };
                 loop {
                     if sandbox.pending_network_count() == 0 {
                         break;
                     }
-                    let wait = if let Some(remaining_ns) = deadline_remaining_ns {
-                        let elapsed =
-                            wait_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-                        let left = remaining_ns.saturating_sub(elapsed);
-                        if left == 0 {
-                            sandbox.expire_next_deadline();
-                            break;
-                        }
-                        Duration::from_nanos(left)
+                    if deadline.is_some() && remaining.is_zero() {
+                        sandbox.expire_next_deadline();
+                        deadline_tracker = None;
+                        break;
+                    }
+                    let slice = if deadline.is_some() {
+                        remaining.min(POLL_SLICE)
                     } else {
                         POLL_SLICE
                     };
-                    let slice = wait.min(POLL_SLICE);
+                    let started = Instant::now();
                     let applied = pump.pump(sandbox, slice)?;
+                    let elapsed = started.elapsed();
+                    if let Some(deadline_ns) = deadline {
+                        remaining = remaining.saturating_sub(elapsed);
+                        if let Some((tracked, rem)) = &mut deadline_tracker
+                            && *tracked == deadline_ns
+                        {
+                            *rem = remaining;
+                        }
+                    }
                     if applied > 0 {
                         break;
                     }
-                    if let Some(remaining_ns) = deadline_remaining_ns {
-                        let elapsed =
-                            wait_start.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64;
-                        if elapsed >= remaining_ns {
-                            sandbox.expire_next_deadline();
-                            break;
-                        }
+                    if deadline.is_some() && remaining.is_zero() {
+                        sandbox.expire_next_deadline();
+                        deadline_tracker = None;
+                        break;
                     }
                 }
             }

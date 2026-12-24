@@ -249,3 +249,147 @@ fn tcp_transport_close_cancels_pending_recv_and_closes_socket() {
     release_tx.send(()).unwrap();
     server.join().unwrap();
 }
+
+#[test]
+fn tcp_transport_ipv6_loopback_when_available() {
+    let listener = match TcpListener::bind("[::1]:0") {
+        Ok(listener) => listener,
+        Err(_) => return,
+    };
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 2];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"v6");
+        stream.write_all(b"v6").unwrap();
+    });
+    let policy = NetworkPolicy::new()
+        .allow_tcp("::1".parse().unwrap(), port)
+        .unwrap();
+    let mut transport = TcpTransport::new(policy, Duration::from_secs(2));
+    let endpoint = NetworkEndpoint::from_ip("::1".parse().unwrap(), port);
+    assert!(matches!(endpoint.ip, dinoe_core::NetIp::V6(_)));
+    transport.submit(NetworkRequest::Connect {
+        request_id: 1,
+        socket_id: 4,
+        endpoint,
+        nodelay: false,
+        keepalive: false,
+    });
+    let connect = wait_for(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::Connect { request_id: 1, .. }),
+        Duration::from_secs(2),
+    );
+    match connect {
+        NetworkCompletion::Connect {
+            result: Ok(local), ..
+        } => assert!(matches!(local.ip, dinoe_core::NetIp::V6(_))),
+        other => panic!("unexpected IPv6 connect: {other:?}"),
+    }
+    transport.submit(NetworkRequest::Send {
+        request_id: 2,
+        socket_id: 4,
+        data: b"v6".to_vec(),
+    });
+    let send = wait_for(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::Send { request_id: 2, .. }),
+        Duration::from_secs(2),
+    );
+    assert!(matches!(
+        send,
+        NetworkCompletion::Send { result: Ok(2), .. }
+    ));
+    transport.submit(NetworkRequest::Recv {
+        request_id: 3,
+        socket_id: 4,
+        max_len: 8,
+    });
+    let recv = wait_for(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::Recv { request_id: 3, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        recv,
+        NetworkCompletion::Recv {
+            request_id: 3,
+            result: Ok(Some(b"v6".to_vec()))
+        }
+    );
+    transport.submit(NetworkRequest::Close {
+        request_id: 4,
+        socket_id: 4,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 4 }]
+    );
+    server.join().unwrap();
+}
+
+#[test]
+fn tcp_transport_rejects_invalid_destination_without_host_socket() {
+    let policy = NetworkPolicy::new()
+        .allow_tcp("127.0.0.1".parse().unwrap(), 1)
+        .unwrap();
+    let mut transport = TcpTransport::new(policy, Duration::from_millis(200));
+    // Simulate a malformed/untrusted request bypassing the kernel policy.
+    transport.submit(NetworkRequest::Connect {
+        request_id: 1,
+        socket_id: 9,
+        endpoint: NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), 1),
+        nodelay: false,
+        keepalive: false,
+    });
+    let completion = transport.poll(Duration::ZERO);
+    assert_eq!(
+        completion,
+        vec![NetworkCompletion::Connect {
+            request_id: 1,
+            result: Err(NetError::Denied),
+        }]
+    );
+
+    // An allowed loopback endpoint still fails closed if the destination is
+    // swapped for an unspecified one before submission.
+    transport.submit(NetworkRequest::Connect {
+        request_id: 2,
+        socket_id: 10,
+        endpoint: NetworkEndpoint::new(dinoe_core::NetIp::V6([0; 16]), 1),
+        nodelay: false,
+        keepalive: false,
+    });
+    let completion = transport.poll(Duration::ZERO);
+    assert_eq!(
+        completion,
+        vec![NetworkCompletion::Connect {
+            request_id: 2,
+            result: Err(NetError::Denied),
+        }]
+    );
+}
+
+#[test]
+fn tcp_transport_huge_connect_timeout_fails_closed_without_panic() {
+    let policy = NetworkPolicy::new()
+        .allow_tcp("127.0.0.1".parse().unwrap(), 1)
+        .unwrap();
+    let mut transport = TcpTransport::new(policy, Duration::MAX);
+    transport.submit(NetworkRequest::Connect {
+        request_id: 77,
+        socket_id: 5,
+        endpoint: NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 1),
+        nodelay: false,
+        keepalive: false,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::Connect {
+            request_id: 77,
+            result: Err(NetError::TimedOut),
+        }]
+    );
+}

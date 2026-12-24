@@ -2592,12 +2592,49 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         }
                     }
                 }
-                BlockReason::NetConnect { .. } => {}
-                BlockReason::NetRead { .. } => {}
-                BlockReason::NetWrite { needed, .. } => {
+                BlockReason::NetConnect { sock } => {
+                    let Some(socket) = state.kernel.net_sockets().get(sock) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        )));
+                    };
+                    if !matches!(socket.state, NetState::Connecting { .. }) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} network connect wait targets non-connecting socket {sock}"
+                        )));
+                    }
+                }
+                BlockReason::NetRead { sock, needed, .. } => {
+                    if *needed == 0 || *needed > NET_STREAM_BUFFER_BYTES {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has invalid network read wait size"
+                        )));
+                    }
+                    let Some(socket) = state.kernel.net_sockets().get(sock) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        )));
+                    };
+                    if !matches!(socket.state, NetState::Connected) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} network read wait targets non-connected socket {sock}"
+                        )));
+                    }
+                }
+                BlockReason::NetWrite { sock, needed, .. } => {
                     if *needed == 0 || *needed > NET_STREAM_BUFFER_BYTES {
                         return Err(Error::Snapshot(format!(
                             "thread {tid} has invalid network write wait size"
+                        )));
+                    }
+                    let Some(socket) = state.kernel.net_sockets().get(sock) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        )));
+                    };
+                    if !matches!(socket.state, NetState::Connected) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} network write wait targets non-connected socket {sock}"
                         )));
                     }
                 }
@@ -4548,6 +4585,22 @@ mod net_core_tests {
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, -(dinoe_abi::errno::Errno::InProgress as i64));
         assert_eq!(sb.pending_network_count(), 1);
+        // A crafted v12 blob containing live network state is rejected on restore.
+        let live_envelope = SnapshotEnvelope {
+            step_limit: sb.step_limit,
+            state: sb.state.clone(),
+        };
+        let live_payload = postcard::to_stdvec(&live_envelope).unwrap();
+        let mut live_blob = Vec::new();
+        live_blob.extend_from_slice(SNAPSHOT_MAGIC);
+        live_blob.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        live_blob.extend_from_slice(&fnv1a64(&live_payload).to_le_bytes());
+        live_blob.extend_from_slice(&live_payload);
+        let err = Sandbox::restore(&live_blob).unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg) if msg.contains("pending network") || msg.contains("live network")),
+            "{err:?}"
+        );
         let err = sb.snapshot().unwrap_err();
         assert!(
             matches!(err, Error::Snapshot(ref msg) if msg.contains("pending network")),
@@ -4599,7 +4652,7 @@ mod net_core_tests {
         v11[8..10].copy_from_slice(&11u16.to_le_bytes());
         assert!(matches!(Sandbox::restore(&v11), Err(Error::Snapshot(_))));
 
-        // Crafted v12 envelope containing live network state is rejected.
+        // After live-state cleanup, a fresh v12 envelope round-trips exactly.
         let envelope = SnapshotEnvelope {
             step_limit: sb.step_limit,
             state: sb.state.clone(),
@@ -4658,5 +4711,69 @@ mod net_core_tests {
         assert!(matches!(err, Error::Network(_)));
         assert!(sb.complete_network_bytes(&[0]).is_err());
         assert!(sb.pending_network_bytes().is_ok());
+    }
+
+    #[test]
+    fn waitall_partial_data_yields_network_wait_without_spinning() {
+        const NETWAITALL: &[u8] = include_bytes!("../../../guest/fixtures/netwaitall.elf");
+        let mut sb = Sandbox::builder()
+            .program(NETWAITALL)
+            .program_name("/bin/netwaitall")
+            .network_policy(policy())
+            .build()
+            .unwrap();
+        let result = sb.run_steps(10_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        let connect = sb.pending_network_requests().remove(0);
+        assert!(matches!(connect, NetworkRequest::Connect { .. }));
+        sb.complete_network_request(NetworkCompletion::Connect {
+            request_id: connect.request_id(),
+            result: Ok(NetworkEndpoint::from_ip(
+                "127.0.0.1".parse().unwrap(),
+                40050,
+            )),
+        })
+        .unwrap();
+
+        // The guest issues blocking MSG_WAITALL(5) and blocks on the standing Recv.
+        let result = sb.run_steps(10_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        let recv = sb.pending_network_requests().remove(0);
+        assert!(matches!(recv, NetworkRequest::Recv { .. }));
+        sb.complete_network_request(NetworkCompletion::Recv {
+            request_id: recv.request_id(),
+            result: Ok(Some(b"ab".to_vec())),
+        })
+        .unwrap();
+
+        // Two of five bytes must not wake a blocking retry into a spin; the
+        // rearmed standing Recv keeps the run in NetworkWait with zero steps.
+        let result = sb.run_steps(10_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(result.steps, 0);
+        let recv2 = sb.pending_network_requests().remove(0);
+        assert!(matches!(recv2, NetworkRequest::Recv { .. }));
+        sb.complete_network_request(NetworkCompletion::Recv {
+            request_id: recv2.request_id(),
+            result: Ok(None),
+        })
+        .unwrap();
+
+        // EOF wakes the retry, which returns the two buffered bytes.
+        let result = sb.run_steps(1_000_000);
+        assert_eq!(
+            result.status,
+            RunStatus::Exited(0),
+            "stdout={:?}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(result.stdout, b"recv=2\n");
+        while let Some(request) = sb.pending_network_requests().first().cloned() {
+            assert!(matches!(request, NetworkRequest::Close { .. }));
+            sb.complete_network_request(NetworkCompletion::Close {
+                request_id: request.request_id(),
+            })
+            .unwrap();
+        }
     }
 }

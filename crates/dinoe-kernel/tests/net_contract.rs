@@ -878,6 +878,11 @@ fn send_recv_peek_waitall_readv_writev_partial_and_close() {
     let buf = DATA + 0xa000;
     let src = DATA + 0xa100;
     let srclen = DATA + 0xa200;
+    // Non-null source address with null length pointer faults while data is available.
+    assert_eq!(
+        h.sys(Sysno::Recvfrom, [fd as u64, buf, 5, 0, src, 0]),
+        neg(Errno::Fault)
+    );
     assert_eq!(
         h.sys(
             Sysno::Recvfrom,
@@ -888,18 +893,18 @@ fn send_recv_peek_waitall_readv_writev_partial_and_close() {
     assert_eq!(h.mem.read(buf, 5).unwrap(), b"hello");
     assert_eq!(h.revents(fd, POLL_MASK), POLLIN | POLLOUT);
     h.mem.write(srclen, &16u32.to_le_bytes()).unwrap();
+    h.mem.write(src, &[0xaa; 16]).unwrap();
     assert_eq!(
         h.sys(Sysno::Recvfrom, [fd as u64, buf, 5, 0, src, srclen]),
         5
     );
     assert_eq!(h.mem.read(buf, 5).unwrap(), b"hello");
-    assert_eq!(
-        h.mem.read(src, 16).unwrap(),
-        sockaddr_v4([127, 0, 0, 1], 8080)
-    );
+    // Linux TCP recvfrom reports a zero source address length and leaves the
+    // caller's sockaddr storage untouched.
+    assert_eq!(h.mem.read(src, 16).unwrap(), vec![0xaa; 16]);
     assert_eq!(
         u32::from_le_bytes(h.mem.read(srclen, 4).unwrap().try_into().unwrap()),
-        16
+        0
     );
     assert_eq!(h.revents(fd, POLL_MASK), POLLOUT);
     assert!(!h.pending().is_empty());
@@ -1138,6 +1143,17 @@ fn send_recv_peek_waitall_readv_writev_partial_and_close() {
         h.k.thread(1).unwrap().blocked,
         Some(BlockReason::NetRead {
             sock: 1,
+            needed: 5,
+            deadline: Some(2_000_000_000)
+        })
+    ));
+    // Partial data below the waitall target must not wake the blocked retry.
+    h.k.poll_wakeups();
+    assert!(matches!(
+        h.k.thread(1).unwrap().blocked,
+        Some(BlockReason::NetRead {
+            sock: 1,
+            needed: 5,
             deadline: Some(2_000_000_000)
         })
     ));
@@ -1168,6 +1184,7 @@ fn send_recv_peek_waitall_readv_writev_partial_and_close() {
         h.k.thread(1).unwrap().blocked,
         Some(BlockReason::NetRead {
             sock: 1,
+            needed: 1,
             deadline: Some(3_000_000_000)
         })
     ));
@@ -1732,4 +1749,157 @@ fn descriptors_procfs_dup_cloexec_and_validation_lifecycle() {
         .unwrap()
     );
     assert_eq!(h.k.validate_network_state(), Ok(()));
+}
+
+#[test]
+fn connect_close_loop_requests_stay_bounded_and_exhaust_with_enobufs() {
+    use dinoe_kernel::net::NET_MAX_PENDING_REQUESTS;
+
+    let mut h = setup(policy_v4(8080));
+    let target = sockaddr_v4([127, 0, 0, 1], 8080);
+    let mut hit_cap = false;
+    for _ in 0..5000 {
+        let fd = h.socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        assert!(fd >= 0);
+        let r = h.connect_sys(fd, &target);
+        if r == neg(Errno::NoBufs) {
+            hit_cap = true;
+            h.close(fd);
+            break;
+        }
+        assert_eq!(r, neg(Errno::InProgress));
+        h.close(fd);
+        assert!(
+            h.k.pending_network_requests().len() <= NET_MAX_PENDING_REQUESTS,
+            "pending requests exceeded codec bound"
+        );
+    }
+    assert!(
+        hit_cap,
+        "connect/close loop must fail with ENOBUFS at the cap"
+    );
+    let pending = h.k.pending_network_requests();
+    assert!(pending.len() <= NET_MAX_PENDING_REQUESTS);
+    assert!(pending.len() > 4000, "expected reserved close tombstones");
+    let encoded = dinoe_kernel::encode_requests(&pending).unwrap();
+    assert!(encoded.len() > 4);
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+}
+
+#[test]
+fn write_completion_errors_preserve_read_side_and_deliver_write_errno() {
+    let mut h = setup(policy_v4(8080));
+    let target = sockaddr_v4([127, 0, 0, 1], 8080);
+
+    let fd = h.net_socket();
+    h.connect_ok(fd, &target, v4("127.0.0.1", 40060));
+    let (recv_id, _, _) = h.recv_req();
+    h.complete(NetworkCompletion::Recv {
+        request_id: recv_id,
+        result: Ok(Some(b"keep".to_vec())),
+    })
+    .unwrap();
+    let inbuf = DATA + 0xa000;
+    let outbuf = DATA + 0xa100;
+    h.mem.write(inbuf, b"data").unwrap();
+    h.mem.write(outbuf, &[0u8; 8]).unwrap();
+    assert_eq!(
+        h.sys(
+            Sysno::Sendto,
+            [fd as u64, inbuf, 4, u64::from(MSG_NOSIGNAL), 0, 0]
+        ),
+        4
+    );
+    let (send_id, _) = h.send_req();
+    assert!(
+        h.complete(NetworkCompletion::Send {
+            request_id: send_id,
+            result: Err(NetError::Aborted),
+        })
+        .unwrap()
+    );
+    // The write-side failure must not poison recv or discard buffered bytes.
+    assert_eq!(h.sys(Sysno::Recvfrom, [fd as u64, outbuf, 4, 0, 0, 0]), 4);
+    assert_eq!(h.mem.read(outbuf, 4).unwrap(), b"keep");
+    assert_eq!(
+        h.sys(
+            Sysno::Sendto,
+            [fd as u64, inbuf, 4, u64::from(MSG_NOSIGNAL), 0, 0]
+        ),
+        neg(Errno::ConnAborted)
+    );
+    h.close(fd);
+
+    // ShutdownWrite failure is also write-side only.
+    let fd2 = h.net_socket();
+    h.connect_ok(fd2, &target, v4("127.0.0.1", 40061));
+    let (rid2, _, _) = h.recv_req();
+    h.complete(NetworkCompletion::Recv {
+        request_id: rid2,
+        result: Ok(Some(b"tail".to_vec())),
+    })
+    .unwrap();
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [fd2 as u64, SHUT_WR as u64, 0, 0, 0, 0]),
+        0
+    );
+    let shutdown_id = h
+        .pending()
+        .into_iter()
+        .find_map(|request| match request {
+            NetworkRequest::ShutdownWrite { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("shutdown write request");
+    assert!(
+        h.complete(NetworkCompletion::ShutdownWrite {
+            request_id: shutdown_id,
+            result: Err(NetError::Reset),
+        })
+        .unwrap()
+    );
+    assert_eq!(h.sys(Sysno::Recvfrom, [fd2 as u64, outbuf, 4, 0, 0, 0]), 4);
+    assert_eq!(h.mem.read(outbuf, 4).unwrap(), b"tail");
+    assert_eq!(
+        h.sys(
+            Sysno::Sendto,
+            [fd2 as u64, inbuf, 4, u64::from(MSG_NOSIGNAL), 0, 0]
+        ),
+        neg(Errno::ConnReset)
+    );
+    h.close(fd2);
+}
+
+#[test]
+fn stale_timed_out_marker_clears_across_non_network_dispatch() {
+    let mut h = setup(policy_v4(8080));
+    let target = sockaddr_v4([127, 0, 0, 1], 8080);
+    let fd = h.net_socket();
+    h.connect_ok(fd, &target, v4("127.0.0.1", 40062));
+    let mut tv = [0u8; 16];
+    tv[0..8].copy_from_slice(&1i64.to_le_bytes());
+    assert_eq!(h.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv), 0);
+    let buf = DATA + 0xa200;
+    h.mem.write(buf, &[0u8; 8]).unwrap();
+    assert_eq!(
+        h.call(Sysno::Recvfrom, [fd as u64, buf, 1, 0, 0, 0]),
+        SyscallOutcome::Blocked
+    );
+    assert!(h.k.advance_next_deadline());
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().retry_timed_out);
+    // Close is a non-network dispatch that does not consume the timeout flag.
+    h.close(fd);
+    assert!(!h.k.thread(1).unwrap().retry_timed_out);
+
+    let fd2 = h.net_socket();
+    h.connect_ok(fd2, &target, v4("127.0.0.1", 40063));
+    assert_eq!(
+        h.call(Sysno::Recvfrom, [fd2 as u64, buf, 1, 0, 0, 0]),
+        SyscallOutcome::Blocked
+    );
+    assert!(matches!(
+        h.k.thread(1).unwrap().blocked,
+        Some(BlockReason::NetRead { needed: 1, .. })
+    ));
 }

@@ -1069,12 +1069,16 @@ impl Kernel {
                     self.socket_connect_wake_ready(*listener)
                 }
                 BlockReason::NetConnect { sock } => self.net_connect_wake_ready(*sock),
-                BlockReason::NetRead { sock, deadline } => {
+                BlockReason::NetRead {
+                    sock,
+                    needed,
+                    deadline,
+                } => {
                     if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
                         timed_out = true;
                         true
                     } else {
-                        self.net_read_wake_ready(*sock)
+                        self.net_read_wake_ready(*sock, *needed)
                     }
                 }
                 BlockReason::NetWrite {
@@ -1659,6 +1663,10 @@ impl Kernel {
         let reply = self.dispatch(sysno, args, cpu, mem, total_address_space_pages);
         if let Some(thread) = self.threads.get_mut(&tid) {
             thread.net_connect_completed = false;
+            // Any timed-out retry marker is only valid for the immediate
+            // retried syscall; discard it if dispatch did not consume it
+            // (for example EBADF on a closed/replaced descriptor).
+            thread.retry_timed_out = false;
         }
         match reply {
             Err(errno) => {

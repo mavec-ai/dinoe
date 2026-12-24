@@ -27,19 +27,22 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+use std::net::IpAddr;
+
 use dinoe_core::{
-    Credentials, DeviceId, FaultKind, FilesystemImage, Limits, MAX_SUPPLEMENTARY_GROUPS, RunStatus,
-    Sandbox, SandboxBuilder,
+    Credentials, DeviceId, FaultKind, FilesystemImage, Limits, MAX_SUPPLEMENTARY_GROUPS,
+    NetworkPolicy, RunStatus, Sandbox, SandboxBuilder,
 };
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 5;
+pub const DINOE_WASM_ABI_VERSION: u32 = 6;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
 const ERR_WRONG_PHASE: i32 = -2;
 const ERR_INVALID_ARGUMENT: i32 = -3;
 const ERR_NULL_POINTER: i32 = -4;
+const ERR_NETWORK: i32 = -5;
 
 const STATUS_EXITED: i32 = 0;
 const STATUS_STEP_LIMIT: i32 = 1;
@@ -63,6 +66,7 @@ struct BuildSpec {
     seed: Option<u64>,
     max_steps: Option<u32>,
     max_output_bytes: Option<usize>,
+    network_policy: NetworkPolicy,
 }
 
 enum Phase {
@@ -172,7 +176,7 @@ pub unsafe extern "C" fn dinoe_free(ptr: *mut u8, len: u32) {
     drop(unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) });
 }
 
-/// ABI version of this module (currently 5).
+/// ABI version of this module (currently 6).
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_abi_version() -> u32 {
     DINOE_WASM_ABI_VERSION
@@ -746,6 +750,226 @@ pub unsafe extern "C" fn dinoe_sandbox_set_filesystem(
     })
 }
 
+/// Allow one exact literal TCP destination (`IP` plus `port`) for sandboxes
+/// built from this handle. Only valid while building. The policy remains
+/// default-deny unless entries are added; hostnames/ports 0 are rejected.
+///
+/// # Safety
+///
+/// `host_ptr..host_ptr+host_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_net_allow(
+    handle: u32,
+    host_ptr: *const u8,
+    host_len: u32,
+    port: u32,
+) -> i32 {
+    with_state(|state| {
+        let Some(slot) = state.get_mut(handle) else {
+            return ERR_INVALID_HANDLE;
+        };
+        // Phase precedence: never read/validate caller memory or overwrite
+        // slot error state once the builder has left the Building phase.
+        if !matches!(slot.phase, Phase::Building(_)) {
+            return ERR_WRONG_PHASE;
+        }
+        let host = match utf8_from_raw(host_ptr, host_len) {
+            Ok(host) => host,
+            Err(code) => {
+                slot.error = Some(if code == ERR_NULL_POINTER {
+                    "network allow host pointer must not be null".to_string()
+                } else {
+                    "network allow host must be valid UTF-8".to_string()
+                });
+                return code;
+            }
+        };
+        let Ok(port) = u16::try_from(port) else {
+            slot.error = Some(format!("network port {port} must be 1..65535"));
+            return ERR_INVALID_ARGUMENT;
+        };
+        pending_net_allow(slot, &host, port)
+    })
+}
+
+fn pending_net_allow(slot: &mut Slot, host: &str, port: u16) -> i32 {
+    let ip: IpAddr = match host.parse() {
+        Ok(ip) => ip,
+        Err(_) => {
+            slot.error = Some(format!(
+                "network allow host {host:?} must be a literal IP address"
+            ));
+            return ERR_INVALID_ARGUMENT;
+        }
+    };
+    let Phase::Building(spec) = &mut slot.phase else {
+        return ERR_WRONG_PHASE;
+    };
+    match spec.network_policy.clone().allow_tcp(ip, port) {
+        Ok(policy) => {
+            spec.network_policy = policy;
+            slot.error = None;
+            OK
+        }
+        Err(err) => {
+            slot.error = Some(format!("network allow {host}:{port}: {err}"));
+            ERR_INVALID_ARGUMENT
+        }
+    }
+}
+
+/// Length of the encoded pending host network requests, or a negative error.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_network_pending_len(handle: u32) -> i32 {
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => match sandbox.pending_network_bytes() {
+                Ok(bytes) => match i32::try_from(bytes.len()) {
+                    Ok(len) => len,
+                    Err(_) => {
+                        slot.error = Some("pending network request encoding too large".to_string());
+                        ERR_NETWORK
+                    }
+                },
+                Err(err) => {
+                    slot.error = Some(err.to_string());
+                    ERR_NETWORK
+                }
+            },
+            Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Copy the encoded pending host network requests into `dst` (capacity `cap`).
+/// Returns bytes copied or a negative error code.
+///
+/// # Safety
+///
+/// `dst..dst+cap` must be a writable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_network_pending_copy(
+    handle: u32,
+    dst: *mut u8,
+    cap: u32,
+) -> i32 {
+    let bytes = with_state(|state| match state.get_mut(handle) {
+        None => Err(ERR_INVALID_HANDLE),
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => match sandbox.pending_network_bytes() {
+                Ok(bytes) => Ok(bytes),
+                Err(err) => {
+                    slot.error = Some(err.to_string());
+                    Err(ERR_NETWORK)
+                }
+            },
+            Phase::Building(_) | Phase::Image(_) => Err(ERR_WRONG_PHASE),
+        },
+    });
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    // SAFETY: caller upholds the FFI pointer contract.
+    unsafe { copy_bytes_out(dst, cap, &bytes) }
+}
+
+/// Decode and apply one binary [`dinoe_core::NetworkCompletion`] blob.
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_network_complete(
+    handle: u32,
+    ptr: *const u8,
+    len: u32,
+) -> i32 {
+    let bytes = match unsafe { bytes_from_raw(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => match sandbox.complete_network_bytes(bytes) {
+                Ok(()) => {
+                    slot.error = None;
+                    OK
+                }
+                Err(err) => {
+                    slot.error = Some(err.to_string());
+                    ERR_NETWORK
+                }
+            },
+            Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Run a built sandbox for at most `max_steps` guest instructions. Returns
+/// `0` exited, `1` step limit, `2` fault, `3` deadlock, `4` network wait, or
+/// a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_run_steps(handle: u32, max_steps: u32) -> i32 {
+    with_state(|state| {
+        let Some(slot) = state.get_mut(handle) else {
+            return ERR_INVALID_HANDLE;
+        };
+        let Slot {
+            phase,
+            error,
+            last_steps,
+        } = slot;
+        let Phase::Built(sandbox) = phase else {
+            return ERR_WRONG_PHASE;
+        };
+        let result = sandbox.run_steps(u64::from(max_steps));
+        *last_steps = result.steps;
+        *error = None;
+        match result.status {
+            RunStatus::Exited(_) => STATUS_EXITED,
+            RunStatus::StepLimit => STATUS_STEP_LIMIT,
+            RunStatus::Fault(_) => STATUS_FAULT,
+            RunStatus::Deadlock => STATUS_DEADLOCK,
+            RunStatus::NetworkWait => STATUS_NETWORK_WAIT,
+        }
+    })
+}
+
+/// Remaining virtual nanoseconds until the earliest pending wake deadline, or
+/// `-1` when there is no pending deadline/invalid handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_next_wait_timeout_ns(handle: u32) -> f64 {
+    with_state(|state| match state.get(handle).map(|slot| &slot.phase) {
+        Some(Phase::Built(sandbox)) => match sandbox.next_wait_deadline_ns() {
+            Some(deadline) => deadline.saturating_sub(sandbox.virtual_time_ns()) as f64,
+            None => -1.0,
+        },
+        _ => -1.0,
+    })
+}
+
+/// Advance the virtual clock to the earliest pending wake deadline. Returns
+/// `1` when a deadline was applied, `0` when none existed, or a negative error.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_expire_next_deadline(handle: u32) -> i32 {
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => {
+                if sandbox.expire_next_deadline() {
+                    1
+                } else {
+                    0
+                }
+            }
+            Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
 /// Finalize a builder into a ready-to-run sandbox. Returns 0 on success.
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_sandbox_build(handle: u32) -> i32 {
@@ -825,6 +1049,7 @@ fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
     if let Some(steps) = spec.max_steps {
         builder = builder.max_steps(u64::from(steps));
     }
+    builder = builder.network_policy(spec.network_policy);
     builder.build().map_err(|err| err.to_string())
 }
 
@@ -1657,8 +1882,8 @@ mod tests {
     const HELLO: &[u8] = include_bytes!("../../../guest/fixtures/hello.elf");
 
     #[test]
-    fn abi_v5_credential_mode_and_device_exports_validate_errors_and_phases() {
-        assert_eq!(dinoe_abi_version(), 5);
+    fn abi_v6_credential_mode_and_device_exports_validate_errors_and_phases() {
+        assert_eq!(dinoe_abi_version(), 6);
 
         let builder = dinoe_sandbox_new();
         assert_ne!(builder, 0);
@@ -1776,5 +2001,204 @@ mod tests {
         };
         assert_eq!(null_file, ERR_NULL_POINTER);
         assert_eq!(dinoe_sandbox_close(fresh), OK);
+    }
+    #[test]
+    fn abi_v6_network_policy_pump_codec_and_wait_exports() {
+        const NETWAIT: &[u8] = include_bytes!("../../../guest/fixtures/netwait.elf");
+        let mut host = b"127.0.0.1".to_vec();
+        let mut port = 8080u32;
+        let builder = dinoe_sandbox_new();
+        assert_ne!(builder, 0);
+        // SAFETY: test slices/pointers are valid native memory for FFI calls.
+        assert_eq!(
+            unsafe { dinoe_sandbox_set_program(builder, NETWAIT.as_ptr(), NETWAIT.len() as u32) },
+            OK
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, host.as_ptr(), host.len() as u32, port) },
+            OK
+        );
+        // Invalid hostname/port/phase are rejected with an error message.
+        let mut bad_host = b"localhost".to_vec();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow(builder, bad_host.as_ptr(), bad_host.len() as u32, port)
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        bad_host.clear();
+        assert!(slot_error(builder).unwrap().contains("IP address"));
+        let bad_utf8 = [0xffu8];
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, bad_utf8.as_ptr(), 1, port) },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("UTF-8"));
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, std::ptr::null(), 1, port) },
+            ERR_NULL_POINTER
+        );
+        assert!(slot_error(builder).unwrap().contains("null"));
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, host.as_ptr(), host.len() as u32, 0,) },
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, std::ptr::null(), 0, port,) },
+            ERR_INVALID_ARGUMENT
+        );
+        // Re-add valid rule after the transient errors because the builder keeps
+        // its previous policy and clears the error on success.
+        host.truncate(9);
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, host.as_ptr(), host.len() as u32, port) },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_build(builder), OK);
+        let error_before = slot_error(builder);
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, host.as_ptr(), host.len() as u32, port) },
+            ERR_WRONG_PHASE
+        );
+        // Phase errors take precedence over argument validation and leave the
+        // slot's error state untouched.
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, bad_utf8.as_ptr(), 1, 0) },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow(builder, std::ptr::null(), 1, 0) },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(slot_error(builder), error_before);
+
+        // Blocking connect yields network_wait (status code 4).
+        assert_eq!(dinoe_sandbox_run(builder), STATUS_NETWORK_WAIT);
+        let len = dinoe_sandbox_network_pending_len(builder);
+        assert!(len > 0);
+        let mut encoded = vec![0u8; len as usize];
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32)
+            },
+            len
+        );
+        let requests = dinoe_core::decode_requests(&encoded).unwrap();
+        assert_eq!(requests.len(), 1);
+        let request = &requests[0];
+        assert!(matches!(
+            request,
+            dinoe_core::NetworkRequest::Connect { endpoint, .. }
+                if *endpoint == dinoe_core::NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080)
+        ));
+        // Partial copy cap and null destination error handling.
+        let mut small = vec![0u8; 4];
+        assert_eq!(
+            unsafe { dinoe_sandbox_network_pending_copy(builder, small.as_mut_ptr(), 4) },
+            4
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_network_pending_copy(builder, std::ptr::null_mut(), 4) },
+            ERR_NULL_POINTER
+        );
+
+        // Invalid completion bytes are rejected.
+        assert_eq!(
+            unsafe { dinoe_sandbox_network_complete(builder, b"x".as_ptr(), 1) },
+            ERR_NETWORK
+        );
+        assert!(slot_error(builder).is_some());
+        // Valid connect completion resumes the guest to exit 0.
+        let completion = dinoe_core::encode_completion(&dinoe_core::NetworkCompletion::Connect {
+            request_id: request.request_id(),
+            result: Ok(dinoe_core::NetworkEndpoint::from_ip(
+                "127.0.0.1".parse().unwrap(),
+                40000,
+            )),
+        })
+        .unwrap();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_complete(
+                    builder,
+                    completion.as_ptr(),
+                    completion.len() as u32,
+                )
+            },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_run_steps(builder, 100_000), STATUS_EXITED);
+        assert_eq!(dinoe_sandbox_exit_code(builder), 0);
+        // Guest close leaves one host Close request to drain.
+        let close_len = dinoe_sandbox_network_pending_len(builder);
+        assert!(close_len > 0);
+        let mut close_encoded = vec![0u8; close_len as usize];
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_pending_copy(
+                    builder,
+                    close_encoded.as_mut_ptr(),
+                    close_len as u32,
+                )
+            },
+            close_len
+        );
+        let close_requests = dinoe_core::decode_requests(&close_encoded).unwrap();
+        let close_id = match &close_requests[..] {
+            [dinoe_core::NetworkRequest::Close { request_id, .. }] => *request_id,
+            other => panic!("unexpected close requests: {other:?}"),
+        };
+        let close_completion =
+            dinoe_core::encode_completion(&dinoe_core::NetworkCompletion::Close {
+                request_id: close_id,
+            })
+            .unwrap();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_complete(
+                    builder,
+                    close_completion.as_ptr(),
+                    close_completion.len() as u32,
+                )
+            },
+            OK
+        );
+        let empty_len = dinoe_sandbox_network_pending_len(builder);
+        assert!(empty_len >= 4);
+        let mut empty = vec![0u8; empty_len as usize];
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_pending_copy(builder, empty.as_mut_ptr(), empty_len as u32)
+            },
+            empty_len
+        );
+        assert!(dinoe_core::decode_requests(&empty).unwrap().is_empty());
+        assert_eq!(dinoe_sandbox_next_wait_timeout_ns(builder), -1.0);
+        assert_eq!(dinoe_sandbox_expire_next_deadline(builder), 0);
+        assert_eq!(dinoe_sandbox_close(builder), OK);
+
+        // Live network wait makes fork fail with a descriptive error.
+        let builder2 = dinoe_sandbox_new();
+        assert_eq!(
+            unsafe { dinoe_sandbox_set_program(builder2, NETWAIT.as_ptr(), NETWAIT.len() as u32) },
+            OK
+        );
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow(builder2, host.as_ptr(), host.len() as u32, port)
+            },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_build(builder2), OK);
+        assert_eq!(dinoe_sandbox_run(builder2), STATUS_NETWORK_WAIT);
+        assert_eq!(dinoe_sandbox_fork(builder2), 0);
+        assert!(
+            slot_error(builder2)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("network")
+        );
+        assert_eq!(dinoe_sandbox_close(builder2), OK);
+        let _ = &mut port;
     }
 }

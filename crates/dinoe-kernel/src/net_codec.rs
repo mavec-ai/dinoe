@@ -262,6 +262,9 @@ pub fn decode_requests(bytes: &[u8]) -> Result<Vec<NetworkRequest>, NetCodecErro
         let request = match op {
             OP_CONNECT => {
                 let endpoint = r.endpoint()?;
+                if endpoint.canonical() != endpoint {
+                    return Err(NetCodecError::Invalid("connect endpoint"));
+                }
                 endpoint
                     .validate_remote()
                     .map_err(|_| NetCodecError::Invalid("connect endpoint"))?;
@@ -435,6 +438,9 @@ pub fn decode_completion(bytes: &[u8]) -> Result<NetworkCompletion, NetCodecErro
     let completion = match tag {
         TAG_CONNECT_DONE => {
             let local = r.endpoint()?;
+            if local.canonical() != local {
+                return Err(NetCodecError::Invalid("local endpoint"));
+            }
             local
                 .validate_local()
                 .map_err(|_| NetCodecError::Invalid("local endpoint"))?;
@@ -727,7 +733,7 @@ mod tests {
         );
         let mut bad_err = vec![TAG_SEND_ERROR];
         bad_err.extend_from_slice(&[1u8; 8]);
-        bad_err.extend_from_slice(&[11, 0]);
+        bad_err.extend_from_slice(&[12, 0]);
         assert_eq!(
             decode_completion(&bad_err),
             Err(NetCodecError::Invalid("network error code"))
@@ -767,6 +773,33 @@ mod tests {
         bad_local.extend_from_slice(&50000u16.to_le_bytes());
         assert_eq!(
             decode_completion(&bad_local),
+            Err(NetCodecError::Invalid("local endpoint"))
+        );
+    }
+
+    #[test]
+    fn decode_rejects_noncanonical_mapped_endpoints() {
+        let mut request = Vec::new();
+        put_u32(&mut request, 1);
+        request.push(OP_CONNECT);
+        put_u64(&mut request, 1);
+        put_u64(&mut request, 2);
+        request.push(6);
+        request.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
+        put_u16(&mut request, 8080);
+        request.push(0);
+        assert_eq!(
+            decode_requests(&request),
+            Err(NetCodecError::Invalid("connect endpoint"))
+        );
+
+        let mut completion = vec![TAG_CONNECT_DONE];
+        completion.extend_from_slice(&1u64.to_le_bytes());
+        completion.push(6);
+        completion.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
+        completion.extend_from_slice(&40000u16.to_le_bytes());
+        assert_eq!(
+            decode_completion(&completion),
             Err(NetCodecError::Invalid("local endpoint"))
         );
     }

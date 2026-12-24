@@ -6,9 +6,49 @@
 // inside the WASM engine and never touch host files, sockets, or environment.
 
 import { WASM_BASE64 } from "./wasm.generated";
+import {
+  encodeNetworkCompletion,
+  parseNetworkRequests,
+  type NetErrorCode,
+  type NetworkAllowEntry,
+  type NetworkCompletion,
+  type NetworkConnectRequest,
+  type NetworkConnectResult,
+  type NetworkRecvRequest,
+  type NetworkRecvResult,
+  type NetworkRequest,
+  type NetworkSendRequest,
+  type NetworkShutdownWriteRequest,
+  type NetworkCloseRequest,
+  type NetworkTransport,
+} from "./network-types";
+
+export {
+  NetworkCodecError,
+  encodeNetworkCompletion,
+  formatIpAddress,
+  localEndpointViolation,
+  parseIpLiteral,
+  parseNetworkRequests,
+  remoteEndpointViolation,
+} from "./network-types";
+export type {
+  NetErrorCode,
+  NetworkAllowEntry,
+  NetworkCompletion,
+  NetworkConnectRequest,
+  NetworkConnectResult,
+  NetworkRecvRequest,
+  NetworkRecvResult,
+  NetworkRequest,
+  NetworkSendRequest,
+  NetworkShutdownWriteRequest,
+  NetworkCloseRequest,
+  NetworkTransport,
+} from "./network-types";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 5;
+const EXPECTED_ABI = 6;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MODE = 0o7777;
@@ -36,7 +76,17 @@ export const DEFAULT_LIMITS = Object.freeze({
 });
 
 /** Status returned by `Sandbox.run()`. */
-export type RunStatus = "exited" | "step_limit" | "fault" | "deadlock";
+export type RunStatus =
+  | "exited"
+  | "step_limit"
+  | "fault"
+  | "deadlock"
+  | "network_wait";
+
+/** Default instruction budget for one sandbox run (mirrors core). */
+export const DEFAULT_MAX_STEPS = 10_000_000;
+const MAX_NETWORK_SLICE_STEPS = 100_000;
+const NETWORK_SLICE_STEPS = 50_000;
 
 /** Fault categories reported by the interpreter/kernel. */
 export type FaultKind =
@@ -94,6 +144,20 @@ export interface SandboxRunOptions {
   seed?: bigint | number | string;
   maxSteps?: number;
   maxOutputBytes?: number;
+  /** Explicit exact literal TCP destinations to allow (default deny). */
+  networkAllows?: readonly NetworkAllowEntry[];
+  /** Host network transport used when the guest blocks on network I/O. */
+  networkTransport?: NetworkTransport;
+  /** Guest instruction slice between cooperative transport pumps (1..=100000). */
+  networkSliceSteps?: number;
+}
+
+/** Options for running an existing {@link Sandbox} instance. */
+export interface SandboxRunRuntimeOptions {
+  /** Host transport used to pump pending network requests. */
+  networkTransport?: NetworkTransport;
+  /** Guest instruction slice between cooperative transport pumps. */
+  networkSliceSteps?: number;
 }
 
 /** Error thrown for invalid usage, build failures, or closed handles. */
@@ -173,8 +237,20 @@ interface DinoeExports {
   dinoe_sandbox_set_seed(handle: number, lo: number, hi: number): number;
   dinoe_sandbox_set_max_steps(handle: number, steps: number): number;
   dinoe_sandbox_set_max_output_bytes(handle: number, limit: number): number;
+  dinoe_sandbox_add_net_allow(
+    handle: number,
+    hostPtr: number,
+    hostLen: number,
+    port: number,
+  ): number;
   dinoe_sandbox_build(handle: number): number;
   dinoe_sandbox_run(handle: number): number;
+  dinoe_sandbox_run_steps(handle: number, maxSteps: number): number;
+  dinoe_sandbox_network_pending_len(handle: number): number;
+  dinoe_sandbox_network_pending_copy(handle: number, dst: number, cap: number): number;
+  dinoe_sandbox_network_complete(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_next_wait_timeout_ns(handle: number): number;
+  dinoe_sandbox_expire_next_deadline(handle: number): number;
   dinoe_sandbox_fork(handle: number): number;
   dinoe_sandbox_filesystem_len(handle: number): number;
   dinoe_sandbox_filesystem_copy(handle: number, dst: number, cap: number): number;
@@ -341,6 +417,118 @@ function faultKindFromCode(code: number): FaultKind {
   }
 }
 
+function netErrorCodeFromError(error: unknown): NetErrorCode {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String((error as { code?: unknown }).code)
+      : "";
+  switch (code) {
+    case "EACCES":
+    case "EPERM":
+      return 1;
+    case "ECONNREFUSED":
+      return 2;
+    case "ETIMEDOUT":
+      return 3;
+    case "ENETUNREACH":
+    case "ENETDOWN":
+      return 4;
+    case "EHOSTUNREACH":
+    case "EHOSTDOWN":
+      return 5;
+    case "ECONNRESET":
+      return 6;
+    case "ECONNABORTED":
+      return 7;
+    case "EADDRNOTAVAIL":
+      return 8;
+    case "ENOBUFS":
+    case "ENOMEM":
+      return 9;
+    case "EPIPE":
+    case "ENOTCONN":
+      return 11;
+    default:
+      return 10;
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+const MAX_TIMER_DELAY_MS = 0x7fff_ffff;
+
+function monotonicMs(): number {
+  const perf = (globalThis as { performance?: { now?: () => number } }).performance;
+  return perf !== undefined && typeof perf.now === "function" ? perf.now() : Date.now();
+}
+
+interface CancellableTimeout {
+  promise: Promise<"timeout">;
+  cancel: () => void;
+}
+
+/**
+ * Create a cancellable timer that tolerates delays larger than the host's
+ * 32-bit setTimeout limit by waiting in bounded chunks and tracking real
+ * elapsed time. Cancelling clears the pending host timer so settled races do
+ * not keep the event loop alive.
+ */
+function createTimeout(totalMs: number): CancellableTimeout {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancelled = false;
+  let resolvePromise: (value: "timeout") => void = () => {};
+  const promise = new Promise<"timeout">((resolve) => {
+    resolvePromise = resolve;
+  });
+  const startedAt = monotonicMs();
+  const tick = (): void => {
+    if (cancelled) return;
+    const remaining = totalMs - (monotonicMs() - startedAt);
+    if (remaining <= 0) {
+      resolvePromise("timeout");
+      return;
+    }
+    timer = setTimeout(tick, Math.max(1, Math.min(remaining, MAX_TIMER_DELAY_MS)));
+  };
+  if (totalMs <= 0) {
+    resolvePromise("timeout");
+  } else {
+    tick();
+  }
+  return {
+    promise,
+    cancel: () => {
+      cancelled = true;
+      if (timer !== undefined) clearTimeout(timer);
+    },
+  };
+}
+
+function yieldToHost(): Promise<void> {
+  return delay(0);
+}
+
+function statusFromCode(code: number): RunStatus {
+  switch (code) {
+    case 0:
+      return "exited";
+    case 1:
+      return "step_limit";
+    case 2:
+      return "fault";
+    case 3:
+      return "deadlock";
+    case 4:
+      return "network_wait";
+    default:
+      throw new DinoeError(`engine returned unknown run status code ${code}`);
+  }
+}
+
 class Engine {
   readonly #exports: DinoeExports;
 
@@ -455,6 +643,7 @@ export class SandboxBuilder {
   #seed: bigint | undefined;
   #maxSteps: number | undefined;
   #maxOutputBytes: number | undefined;
+  readonly #netAllows: NetworkAllowEntry[] = [];
 
   /** Supply the AArch64 Linux ELF64 guest executable. Required. */
   program(bytes: Uint8Array | ArrayBuffer): this {
@@ -604,6 +793,21 @@ export class SandboxBuilder {
     return this;
   }
 
+  /**
+   * Allow outbound TCP to one exact literal `host:port` destination. The
+   * default policy denies all network egress; hostnames/wildcards are rejected.
+   */
+  allowTcp(host: string, port: number): this {
+    if (typeof host !== "string" || host.length === 0 || host.includes("\0")) {
+      throw new DinoeError("network allow host must be a non-empty literal IP");
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new DinoeError("network allow port must be an integer between 1 and 65535");
+    }
+    this.#netAllows.push({ host, port });
+    return this;
+  }
+
   /** Build the sandbox. No guest instruction has executed yet. */
   async create(): Promise<Sandbox> {
     const program = this.#program;
@@ -741,6 +945,18 @@ export class SandboxBuilder {
       if (this.#maxSteps !== undefined) {
         ok = ex.dinoe_sandbox_set_max_steps(handle, this.#maxSteps) === 0 && ok;
       }
+      for (const { host, port } of this.#netAllows) {
+        const hostBytes = encoder.encode(host);
+        const code = engine.withBytes(hostBytes, (ptr, len) =>
+          ex.dinoe_sandbox_add_net_allow(handle, ptr, len, port),
+        );
+        if (code !== 0) {
+          const message = readError(engine, handle);
+          throw new DinoeError(
+            message === "" ? "invalid network allow entry" : message,
+          );
+        }
+      }
       if (!ok) {
         const message = readError(engine, handle);
         throw new DinoeError(
@@ -757,7 +973,7 @@ export class SandboxBuilder {
       ex.dinoe_sandbox_close(handle);
       throw error;
     }
-    return new Sandbox(engine, handle);
+    return new Sandbox(engine, handle, this.#maxSteps ?? DEFAULT_MAX_STEPS);
   }
 }
 
@@ -765,11 +981,13 @@ export class SandboxBuilder {
 export class Sandbox {
   readonly #engine: Engine;
   #handle: number;
+  readonly #maxSteps: number;
 
   /** @internal Sandboxes are created by {@link SandboxBuilder.create}. */
-  constructor(engine: Engine, handle: number) {
+  constructor(engine: Engine, handle: number, maxSteps = DEFAULT_MAX_STEPS) {
     this.#engine = engine;
     this.#handle = handle;
+    this.#maxSteps = maxSteps;
   }
 
   /** Start building a sandbox. */
@@ -816,9 +1034,26 @@ export class Sandbox {
     if (options.maxOutputBytes !== undefined) {
       builder = builder.maxOutputBytes(options.maxOutputBytes);
     }
+    if (options.networkAllows) {
+      for (const entry of options.networkAllows) {
+        builder = builder.allowTcp(entry.host, entry.port);
+      }
+    }
     const sandbox = await builder.create();
     try {
-      return await sandbox.run();
+      const runtimeOptions: SandboxRunRuntimeOptions = {};
+      if (options.networkTransport !== undefined) {
+        runtimeOptions.networkTransport = options.networkTransport;
+      }
+      if (options.networkSliceSteps !== undefined) {
+        runtimeOptions.networkSliceSteps = options.networkSliceSteps;
+      }
+      return await sandbox.run(
+        runtimeOptions.networkTransport !== undefined ||
+          runtimeOptions.networkSliceSteps !== undefined
+          ? runtimeOptions
+          : undefined,
+      );
     } finally {
       sandbox.close();
     }
@@ -839,12 +1074,18 @@ export class Sandbox {
     if (code !== 0) throw new DinoeError(`replaceStdin failed (code ${code})`);
   }
 
-  /** Clone the complete sandbox. Both copies continue independently. */
+  /**
+   * Clone the complete sandbox. Both copies continue independently.
+   * Throws when live host-mediated network state cannot be cloned faithfully.
+   */
   fork(): Sandbox {
     const handle = this.#requireOpen();
     const child = this.#engine.exports.dinoe_sandbox_fork(handle);
-    if (child === 0) throw new DinoeError("fork failed");
-    return new Sandbox(this.#engine, child);
+    if (child === 0) {
+      const message = readError(this.#engine, handle);
+      throw new DinoeError(message === "" ? "fork failed" : `fork failed: ${message}`);
+    }
+    return new Sandbox(this.#engine, child, this.#maxSteps);
   }
 
   /** Export the guest filesystem as encoded image bytes. */
@@ -858,22 +1099,15 @@ export class Sandbox {
     );
   }
 
-  /** Run until the guest exits, faults, or exhausts its step budget. */
-  async run(): Promise<RunResult> {
-    const handle = this.#requireOpen();
+  #resultError(handle: number, statusCode: number, prefix: string): DinoeError {
+    const message = readError(this.#engine, handle);
+    return new DinoeError(
+      message === "" ? `${prefix} (code ${statusCode})` : `${prefix}: ${message}`,
+    );
+  }
+
+  #readRunResult(handle: number, status: RunStatus, steps: number): RunResult {
     const ex = this.#engine.exports;
-    const statusCode = ex.dinoe_sandbox_run(handle);
-    if (statusCode < 0) {
-      const message = readError(this.#engine, handle);
-      throw new DinoeError(
-        message === "" ? `sandbox run failed (code ${statusCode})` : `sandbox run failed: ${message}`,
-      );
-    }
-    if (statusCode !== 0 && statusCode !== 1 && statusCode !== 2 && statusCode !== 3) {
-      throw new DinoeError(`engine returned unknown run status code ${statusCode}`);
-    }
-    const status: RunStatus =
-      statusCode === 0 ? "exited" : statusCode === 1 ? "step_limit" : statusCode === 2 ? "fault" : "deadlock";
     const stdout = this.#engine.readBuffer(
       handle,
       (h) => ex.dinoe_sandbox_stdout_len(h),
@@ -887,7 +1121,6 @@ export class Sandbox {
     const count = ex.dinoe_sandbox_unsupported_count(handle);
     const unsupportedSyscalls: number[] = [];
     for (let i = 0; i < count; i++) unsupportedSyscalls.push(ex.dinoe_sandbox_unsupported_at(handle, i));
-
     let exitCode: number | null = null;
     let fault: GuestFault | undefined;
     if (status === "exited") {
@@ -901,16 +1134,359 @@ export class Sandbox {
         ...(address >= 0 ? { address } : {}),
       };
     }
-    const base: RunResult = {
+    return {
       status,
       exitCode,
-      steps: ex.dinoe_sandbox_steps(handle),
+      steps,
       stdout,
       stderr,
       unsupportedSyscalls,
       ...(fault ? { fault } : {}),
     };
-    return base;
+  }
+
+  /** Run for at most `maxSteps` instructions and return the current result. */
+  runSteps(maxSteps: number): RunResult {
+    if (!Number.isInteger(maxSteps) || maxSteps < 0 || maxSteps > MAX_U32) {
+      throw new DinoeError("maxSteps must be an integer between 0 and 2^32-1");
+    }
+    const handle = this.#requireOpen();
+    const ex = this.#engine.exports;
+    const statusCode = ex.dinoe_sandbox_run_steps(handle, maxSteps);
+    if (statusCode < 0) {
+      throw this.#resultError(handle, statusCode, "sandbox run failed");
+    }
+    const status = statusFromCode(statusCode);
+    return this.#readRunResult(handle, status, ex.dinoe_sandbox_steps(handle));
+  }
+
+  /** Decode pending kernel network requests for host mediation. */
+  pendingNetworkRequests(): NetworkRequest[] {
+    const handle = this.#requireOpen();
+    const ex = this.#engine.exports;
+    const length = ex.dinoe_sandbox_network_pending_len(handle);
+    if (length < 0) {
+      throw this.#resultError(handle, length, "pending network requests failed");
+    }
+    if (length === 0) return [];
+    const { ptr, len } = this.#engine.allocBytes(new Uint8Array(length));
+    try {
+      const copied = ex.dinoe_sandbox_network_pending_copy(handle, ptr, len);
+      if (copied < 0) {
+        throw this.#resultError(handle, copied, "pending network request copy failed");
+      }
+      if (copied !== length) {
+        throw new DinoeError(`pending network request copy truncated (${copied}/${length})`);
+      }
+      const bytes = new Uint8Array(ex.memory.buffer, ptr, length).slice();
+      try {
+        return parseNetworkRequests(bytes);
+      } catch (error) {
+        throw new DinoeError(
+          `invalid pending network request encoding: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    } finally {
+      this.#engine.freeBytes(ptr, len);
+    }
+  }
+
+  /** Deliver one host transport completion to the kernel. */
+  completeNetworkRequest(completion: NetworkCompletion): void {
+    const handle = this.#requireOpen();
+    let bytes: Uint8Array;
+    try {
+      bytes = encodeNetworkCompletion(completion);
+    } catch (error) {
+      throw new DinoeError(
+        `invalid network completion: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    const code = this.#engine.withBytes(bytes, (ptr, len) =>
+      this.#engine.exports.dinoe_sandbox_network_complete(handle, ptr, len),
+    );
+    if (code !== 0) {
+      throw this.#resultError(handle, code, "network completion failed");
+    }
+  }
+
+  /**
+   * Run until the guest exits, faults, exhausts its step budget, deadlocks, or
+   * reaches a network wait.
+   *
+   * Without a `networkTransport`, the engine's built-in run entry is used and
+   * a guest blocked on network I/O returns status `"network_wait"` while
+   * remaining resumable. With a transport, requests are pumped cooperatively
+   * until completion or the instruction budget is exhausted.
+   */
+  async run(options?: SandboxRunRuntimeOptions): Promise<RunResult> {
+    const handle = this.#requireOpen();
+    if (options?.networkTransport === undefined) {
+      const ex = this.#engine.exports;
+      const statusCode = ex.dinoe_sandbox_run(handle);
+      if (statusCode < 0) {
+        throw this.#resultError(handle, statusCode, "sandbox run failed");
+      }
+      const status = statusFromCode(statusCode);
+      return this.#readRunResult(handle, status, ex.dinoe_sandbox_steps(handle));
+    }
+    return await this.#runWithNetwork(
+      handle,
+      options.networkTransport,
+      options.networkSliceSteps ?? NETWORK_SLICE_STEPS,
+    );
+  }
+
+  async #runWithNetwork(
+    handle: number,
+    transport: NetworkTransport,
+    sliceSteps: number,
+  ): Promise<RunResult> {
+    if (!Number.isInteger(sliceSteps) || sliceSteps < 1 || sliceSteps > MAX_NETWORK_SLICE_STEPS) {
+      throw new DinoeError(
+        `networkSliceSteps must be an integer between 1 and ${MAX_NETWORK_SLICE_STEPS}`,
+      );
+    }
+    const ex = this.#engine.exports;
+    const maxSteps = this.#maxSteps;
+    let totalSteps = 0;
+    let waitDeadline: { key: number; remainingMs: number } | null = null;
+    const started = new Set<number>();
+    const active = new Map<number, Promise<void>>();
+    const completionQueue: NetworkCompletion[] = [];
+    let failure: unknown;
+    let failed = false;
+    const recordFailure = (error: unknown): void => {
+      if (!failed) {
+        failed = true;
+        failure = error;
+      }
+    };
+    const throwIfFailed = (): void => {
+      if (!failed) return;
+      throw failure instanceof DinoeError
+        ? failure
+        : new DinoeError(failure instanceof Error ? failure.message : String(failure));
+    };
+    const dispatch = async (request: NetworkRequest): Promise<NetworkCompletion> => {
+      try {
+        switch (request.kind) {
+          case "connect": {
+            const result = await transport.connect(request);
+            return {
+              type: "connect_ok",
+              requestId: request.requestId,
+              localAddress: result.localAddress,
+              localPort: result.localPort,
+            };
+          }
+          case "send": {
+            const bytes = await transport.send(request);
+            return { type: "send_ok", requestId: request.requestId, bytes };
+          }
+          case "recv": {
+            const result = await transport.recv(request);
+            if ("eof" in result) {
+              return { type: "recv_eof", requestId: request.requestId };
+            }
+            return { type: "recv_data", requestId: request.requestId, data: result.data };
+          }
+          case "shutdown_write":
+            await transport.shutdownWrite(request);
+            return { type: "shutdown_ok", requestId: request.requestId };
+          case "close":
+            try {
+              await transport.close(request);
+            } catch {
+              // Guest close never reports host cleanup errors; acknowledge close.
+            }
+            return { type: "close_ok", requestId: request.requestId };
+        }
+      } catch (error) {
+        const code = netErrorCodeFromError(error);
+        switch (request.kind) {
+          case "connect":
+            return { type: "connect_error", requestId: request.requestId, error: code };
+          case "send":
+            return { type: "send_error", requestId: request.requestId, error: code };
+          case "recv":
+            return { type: "recv_error", requestId: request.requestId, error: code };
+          case "shutdown_write":
+            return { type: "shutdown_error", requestId: request.requestId, error: code };
+          case "close":
+            return { type: "close_ok", requestId: request.requestId };
+        }
+      }
+    };
+    const applyCompletions = (): void => {
+      while (completionQueue.length > 0) {
+        const completion = completionQueue.shift()!;
+        started.delete(completion.requestId);
+        active.delete(completion.requestId);
+        try {
+          this.completeNetworkRequest(completion);
+        } catch (error) {
+          recordFailure(error);
+        }
+      }
+    };
+    const startPending = (): void => {
+      let requests: NetworkRequest[];
+      try {
+        requests = this.pendingNetworkRequests();
+      } catch (error) {
+        recordFailure(error);
+        return;
+      }
+      const ids = new Set(requests.map((request) => request.requestId));
+      for (const id of Array.from(started)) {
+        if (!ids.has(id)) started.delete(id);
+      }
+      for (const id of Array.from(active.keys())) {
+        if (!ids.has(id)) active.delete(id);
+      }
+      for (const request of requests) {
+        const id = request.requestId;
+        if (started.has(id)) continue;
+        started.add(id);
+        const promise = Promise.resolve()
+          .then(() => dispatch(request))
+          .then(
+            (completion) => {
+              completionQueue.push(completion);
+            },
+            (error: unknown) => {
+              recordFailure(error);
+            },
+          );
+        active.set(id, promise);
+        void promise.then(() => {
+          if (active.get(id) === promise) active.delete(id);
+        });
+      }
+    };
+    const waitForAny = async (timeoutMs: number | null): Promise<"settled" | "timeout"> => {
+      if (active.size === 0) return "timeout";
+      const settlement = Promise.race(
+        Array.from(active.values()).map((promise) =>
+          promise.then(() => "settled" as const),
+        ),
+      );
+      if (timeoutMs === null) {
+        await settlement;
+        return "settled";
+      }
+      const timer = createTimeout(timeoutMs);
+      try {
+        return await Promise.race([settlement, timer.promise]);
+      } finally {
+        timer.cancel();
+      }
+    };
+    const drainCloseRequests = async (): Promise<void> => {
+      for (;;) {
+        applyCompletions();
+        startPending();
+        applyCompletions();
+        throwIfFailed();
+        const closes = this.pendingNetworkRequests().filter(
+          (request) => request.kind === "close",
+        );
+        if (closes.length === 0) return;
+        const waits = closes
+          .map((request) => active.get(request.requestId))
+          .filter((promise): promise is Promise<void> => promise !== undefined);
+        if (waits.length > 0) {
+          await Promise.race(waits);
+        } else {
+          await yieldToHost();
+        }
+      }
+    };
+
+    while (true) {
+      applyCompletions();
+      throwIfFailed();
+      startPending();
+      applyCompletions();
+      throwIfFailed();
+      const remaining = maxSteps - totalSteps;
+      const budget = Math.min(sliceSteps, remaining);
+      const result = this.runSteps(budget);
+      totalSteps += result.steps;
+      // Requests created by the just-executed slice (for example a Send after
+      // connect completion or a Close after guest exit) must be dispatched
+      // before waiting for transport progress.
+      applyCompletions();
+      startPending();
+      applyCompletions();
+      throwIfFailed();
+      if (
+        result.status === "exited" ||
+        result.status === "fault" ||
+        result.status === "deadlock"
+      ) {
+        // Drain Close requests queued by process teardown/terminal stops.
+        await drainCloseRequests();
+        return { ...result, steps: totalSteps };
+      }
+      if (result.status === "step_limit") {
+        if (totalSteps >= maxSteps) {
+          return { ...result, steps: totalSteps };
+        }
+        await yieldToHost();
+        throwIfFailed();
+        continue;
+      }
+      // network_wait
+      throwIfFailed();
+      if (this.pendingNetworkRequests().length === 0) {
+        await yieldToHost();
+        continue;
+      }
+      if (active.size === 0) {
+        await yieldToHost();
+        throwIfFailed();
+        continue;
+      }
+      const timeoutNs = ex.dinoe_sandbox_next_wait_timeout_ns(handle);
+      if (timeoutNs < 0) {
+        waitDeadline = null;
+        await waitForAny(null);
+      } else {
+        let remainingMs: number =
+          waitDeadline !== null && waitDeadline.key === timeoutNs
+            ? waitDeadline.remainingMs
+            : timeoutNs <= 0
+              ? 0
+              : Math.max(1, Math.ceil(timeoutNs / 1_000_000));
+        waitDeadline = { key: timeoutNs, remainingMs };
+        let expiredDeadline = false;
+        if (remainingMs <= 0) {
+          expiredDeadline = true;
+        } else {
+          const waitStartedAt = monotonicMs();
+          const outcome = await waitForAny(remainingMs);
+          const elapsed = Math.max(0, monotonicMs() - waitStartedAt);
+          remainingMs = Math.max(0, remainingMs - elapsed);
+          if (waitDeadline !== null && waitDeadline.key === timeoutNs) {
+            waitDeadline.remainingMs = remainingMs;
+          }
+          if (outcome === "timeout" && remainingMs <= 0) {
+            expiredDeadline = true;
+          }
+        }
+        if (expiredDeadline) {
+          const expired = ex.dinoe_sandbox_expire_next_deadline(handle);
+          waitDeadline = null;
+          if (expired < 0) {
+            throw this.#resultError(handle, expired, "network deadline expiry failed");
+          }
+        }
+      }
+      applyCompletions();
+      throwIfFailed();
+    }
   }
 
   /** Release the engine handle. Using the sandbox afterwards throws. */

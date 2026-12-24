@@ -533,6 +533,8 @@ pub enum BlockReason {
     NetRead {
         /// Network socket object id (pinned).
         sock: u64,
+        /// Minimum buffered bytes needed to wake (`MSG_WAITALL` target or 1).
+        needed: usize,
         /// Optional virtual-clock deadline for `SO_RCVTIMEO`.
         deadline: Option<u64>,
     },
