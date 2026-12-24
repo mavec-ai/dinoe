@@ -3011,5 +3011,215 @@ describe("UDP server codec, builder policy and UdpTransport binds", () => {
       transport.dispose();
     }
   }, 15_000);
-});
 
+  test("udpserver fixture passes over real loopback UDP via UdpTransport", async () => {
+    const port = await freeUdpPort();
+    const transport = new UdpTransport({
+      allowed: [`127.0.0.1:${port}`],
+      allowedInbound: [`127.0.0.1:${port}`],
+    });
+    try {
+      const program = await fixture("udpserver");
+      const result = await Sandbox.run({
+        program,
+        args: [String(port)],
+        networkUdpAllows: [{ host: "127.0.0.1", port }],
+        networkUdpInboundAllows: [{ host: "127.0.0.1", port }],
+        datagramTransport: transport,
+      });
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(result.stderr.length).toBe(0);
+      expect(new TextDecoder().decode(result.stdout)).toBe(
+        "socket=1\nmalformed=1\nbind=1\nconflict=1\nsource=1\nreply=1\nzero=1\nmeta=1\npoll=1\nepoll=1\ntimeout=1\nconnect=1\nrebind=1\ndone=1\n",
+      );
+      expect(transport.openSockets).toBe(0);
+    } finally {
+      transport.dispose();
+    }
+  });
+
+  test("udpserver6 fixture passes over real loopback UDP when IPv6 is available", async () => {
+    let port: number;
+    try {
+      port = await freeUdpPort("::1");
+    } catch {
+      return;
+    }
+    const transport = new UdpTransport({
+      allowed: [`[::1]:${port}`],
+      allowedInbound: [`[::1]:${port}`],
+    });
+    try {
+      const program = await fixture("udpserver6");
+      const result = await Sandbox.run({
+        program,
+        args: [String(port)],
+        networkUdpAllows: [{ host: "::1", port }],
+        networkUdpInboundAllows: [{ host: "::1", port }],
+        datagramTransport: transport,
+      });
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(result.stderr.length).toBe(0);
+      expect(new TextDecoder().decode(result.stdout)).toBe(
+        "malformed=1\nsocket=1\nbind=1\nconflict=1\nsource=1\nreply=1\nrebind=1\ndone=1\n",
+      );
+      expect(transport.openSockets).toBe(0);
+    } finally {
+      transport.dispose();
+    }
+  });
+
+  test("udpserverdeny fixture default-denies inbound across policies without host requests", async () => {
+    const program = await fixture("udpserverdeny");
+    for (const options of [
+      { program },
+      { program, networkTcpInboundAllows: [{ host: "127.0.0.1", port: 8080 }] },
+      { program, networkUdpAllows: [{ host: "127.0.0.1", port: 8080 }] },
+      { program, networkAllows: [{ host: "127.0.0.1", port: 8080 }] },
+    ]) {
+      const result = await Sandbox.run(options);
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      expect(new TextDecoder().decode(result.stdout)).toBe("deny=1\ndone=1\n");
+    }
+  });
+
+  test("mock transport pumps udp_bind/recv/send and reports missing bind clearly", async () => {
+    const program = await fixture("udpserverwait");
+    const calls: NetworkRequest[] = [];
+    let releaseSecondRecv: (() => void) | undefined;
+    let recvCount = 0;
+    const transport: DatagramTransport = {
+      bind: async (request) => {
+        calls.push(request);
+      },
+      open: async () => {
+        throw new Error("unexpected udp open");
+      },
+      send: async (request) => {
+        calls.push(request);
+        // Let the guest's second blocking receive complete only after the
+        // first queued reply has reached the host transport.
+        releaseSecondRecv?.();
+        releaseSecondRecv = undefined;
+      },
+      recv: async (request) => {
+        calls.push(request);
+        const index = recvCount++;
+        if (index > 0) {
+          await new Promise<void>((resolveRecv) => {
+            const fallback = setTimeout(() => {
+              releaseSecondRecv = undefined;
+              resolveRecv();
+            }, 250);
+            releaseSecondRecv = () => {
+              clearTimeout(fallback);
+              resolveRecv();
+            };
+          });
+        }
+        return {
+          sourceAddress: "127.0.0.1",
+          sourcePort: 40000,
+          data: new TextEncoder().encode(index === 0 ? "hi" : "yo"),
+        };
+      },
+      close: async (request) => {
+        calls.push(request);
+      },
+    };
+    const result = await Sandbox.run({
+      program,
+      args: ["8080"],
+      networkUdpInboundAllows: [{ host: "127.0.0.1", port: 8080 }],
+      datagramTransport: transport,
+    });
+    expect(result.status).toBe("exited");
+    expect(result.exitCode).toBe(0);
+    expect(result.unsupportedSyscalls).toEqual([]);
+    expect(new TextDecoder().decode(result.stdout)).toBe(
+      "recv=2 data=hi send=2\nrecv=2 data=yo send=2\n",
+    );
+    const kinds = calls.map((call) => call.kind);
+    expect(kinds[0]).toBe("udp_bind");
+    expect(kinds).toContain("udp_recv");
+    expect(kinds).toContain("udp_send");
+    expect(kinds.at(-1)).toBe("udp_close");
+    const bind = calls[0];
+    if (bind?.kind !== "udp_bind") throw new Error("expected udp_bind");
+    expect(bind).toMatchObject({
+      family: 4,
+      address: "127.0.0.1",
+      port: 8080,
+    });
+    expect(bind.requestId).toBeGreaterThan(0);
+    expect(bind.socketId).toBeGreaterThan(0);
+    const recv = calls.find(
+      (call): call is Extract<NetworkRequest, { kind: "udp_recv" }> =>
+        call.kind === "udp_recv",
+    );
+    expect(recv).toMatchObject({ maxLen: 65_536 });
+    const send = calls.find(
+      (call): call is Extract<NetworkRequest, { kind: "udp_send" }> =>
+        call.kind === "udp_send",
+    );
+    expect(send).toMatchObject({
+      family: 4,
+      address: "127.0.0.1",
+      port: 40000,
+    });
+    expect(send === undefined ? [] : Array.from(send.data)).toEqual(
+      Array.from(new TextEncoder().encode("hi")),
+    );
+
+    const missingBind: DatagramTransport = {
+      open: async () => {
+        throw new Error("unexpected udp open");
+      },
+      send: async () => {
+        throw new Error("unexpected udp send");
+      },
+      recv: async () => {
+        throw new Error("unexpected udp recv");
+      },
+      close: async () => {},
+    };
+    await expect(
+      Sandbox.run({
+        program,
+        args: ["8080"],
+        networkUdpInboundAllows: [{ host: "127.0.0.1", port: 8080 }],
+        datagramTransport: missingBind,
+      }),
+    ).rejects.toThrow(/datagramTransport\.bind/);
+
+    const tcpStub: NetworkTransport = {
+      connect: async () => {
+        throw new Error("unexpected connect");
+      },
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      recv: async () => {
+        throw new Error("unexpected recv");
+      },
+      shutdownWrite: async () => {
+        throw new Error("unexpected shutdown");
+      },
+      close: async () => {},
+    };
+    await expect(
+      Sandbox.run({
+        program,
+        args: ["8080"],
+        networkUdpInboundAllows: [{ host: "127.0.0.1", port: 8080 }],
+        networkTransport: tcpStub,
+      }),
+    ).rejects.toThrow(/datagramTransport/);
+  });
+});

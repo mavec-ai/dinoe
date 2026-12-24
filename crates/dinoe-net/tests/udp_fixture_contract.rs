@@ -96,3 +96,104 @@ fn native_default_deny_udp_fixture_gets_eacces_without_transport() {
     assert!(result.stderr.is_empty());
     assert!(result.unsupported_syscalls.is_empty());
 }
+
+const UDPSERVER_EXPECTED: &str = "socket=1\nmalformed=1\nbind=1\nconflict=1\nsource=1\nreply=1\nzero=1\nmeta=1\npoll=1\nepoll=1\ntimeout=1\nconnect=1\nrebind=1\ndone=1\n";
+const UDPSERVER6_EXPECTED: &str =
+    "malformed=1\nsocket=1\nbind=1\nconflict=1\nsource=1\nreply=1\nrebind=1\ndone=1\n";
+
+fn free_udp_port(host: &str) -> Option<u16> {
+    let socket = UdpSocket::bind((host, 0)).ok()?;
+    Some(socket.local_addr().ok()?.port())
+}
+
+fn assert_udp_fixture_output(name: &str, result: &dinoe_core::RunResult, expected: &str) {
+    assert_eq!(
+        result.status,
+        RunStatus::Exited(0),
+        "{name}: stdout={}\nstderr={}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&result.stdout),
+        expected,
+        "{name}: stdout mismatch"
+    );
+    assert!(result.stderr.is_empty(), "{name} stderr");
+    assert!(
+        result.unsupported_syscalls.is_empty(),
+        "{name} unsupported: {:?}",
+        result.unsupported_syscalls
+    );
+}
+
+fn run_udp_server_fixture(
+    name: &str,
+    port: u16,
+    policy: NetworkPolicy,
+) -> (dinoe_core::RunResult, Sandbox) {
+    let mut sandbox = Sandbox::builder()
+        .program(fixture(name))
+        .program_name(format!("/bin/{name}"))
+        .arg(port.to_string())
+        .network_policy(policy.clone())
+        .build()
+        .unwrap();
+    let transport = UdpTransport::new(policy);
+    let mut pump = NetworkPump::new(transport);
+    let result = run_with_network(&mut sandbox, &mut pump, 5_000_000).unwrap();
+    (result, sandbox)
+}
+
+#[test]
+fn native_udpserver_fixture_matches_expected_differential_output() {
+    let Some(port) = free_udp_port("127.0.0.1") else {
+        return;
+    };
+    let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let policy = NetworkPolicy::new()
+        .allow_udp(host, port)
+        .unwrap()
+        .allow_udp_inbound(host, port)
+        .unwrap();
+    let (result, sandbox) = run_udp_server_fixture("udpserver", port, policy);
+    assert_udp_fixture_output("udpserver.elf", &result, UDPSERVER_EXPECTED);
+    assert_eq!(sandbox.pending_network_count(), 0);
+}
+
+#[test]
+fn native_udpserver6_fixture_matches_expected_differential_output_when_available() {
+    let Some(port) = free_udp_port("::1") else {
+        return;
+    };
+    let host: std::net::IpAddr = "::1".parse().unwrap();
+    let policy = NetworkPolicy::new()
+        .allow_udp(host, port)
+        .unwrap()
+        .allow_udp_inbound(host, port)
+        .unwrap();
+    let (result, sandbox) = run_udp_server_fixture("udpserver6", port, policy);
+    assert_udp_fixture_output("udpserver6.elf", &result, UDPSERVER6_EXPECTED);
+    assert_eq!(sandbox.pending_network_count(), 0);
+}
+
+#[test]
+fn native_udpserverdeny_fixture_defaults_deny_inbound_without_requests() {
+    let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    for policy in [
+        NetworkPolicy::new(),
+        NetworkPolicy::new().allow_tcp(host, 8080).unwrap(),
+        NetworkPolicy::new().allow_tcp_inbound(host, 8080).unwrap(),
+        NetworkPolicy::new().allow_udp(host, 8080).unwrap(),
+    ] {
+        let mut sandbox = Sandbox::builder()
+            .program(fixture("udpserverdeny"))
+            .program_name("/bin/udpserverdeny")
+            .network_policy(policy)
+            .build()
+            .unwrap();
+        let result = sandbox.run();
+        assert_udp_fixture_output("udpserverdeny.elf", &result, "deny=1\ndone=1\n");
+        assert_eq!(sandbox.pending_network_count(), 0);
+    }
+}

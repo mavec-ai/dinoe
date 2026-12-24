@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use dinoe_core::{
     NetworkCompletion, NetworkEndpoint, NetworkPolicy, NetworkRequest, RunStatus, Sandbox,
+    UdpDatagram,
 };
 use dinoe_net::{NetworkPump, NetworkTransport, run_with_network};
 
@@ -356,5 +357,153 @@ fn run_with_network_drains_close_on_deadlock() {
     assert_eq!(
         state.submitted.iter().map(kind_name).collect::<Vec<_>>(),
         vec!["connect", "recv", "close"]
+    );
+}
+
+#[derive(Default)]
+struct UdpMockState {
+    submitted: Vec<NetworkRequest>,
+    completions: VecDeque<NetworkCompletion>,
+    recv_count: u32,
+    pending_recv: Option<u64>,
+}
+
+struct UdpMockTransport {
+    state: Arc<Mutex<UdpMockState>>,
+}
+
+impl UdpMockTransport {
+    fn new() -> (Self, Arc<Mutex<UdpMockState>>) {
+        let state = Arc::new(Mutex::new(UdpMockState::default()));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+
+    fn datagram(port: u16, data: &[u8]) -> UdpDatagram {
+        UdpDatagram {
+            source: NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), port),
+            data: data.to_vec(),
+        }
+    }
+}
+
+impl NetworkTransport for UdpMockTransport {
+    fn submit(&mut self, request: NetworkRequest) {
+        let mut state = self.state.lock().unwrap();
+        state.submitted.push(request);
+        let request = state.submitted.last().unwrap().clone();
+        match request {
+            NetworkRequest::UdpBind { request_id, .. } => {
+                state.completions.push_back(NetworkCompletion::UdpBind {
+                    request_id,
+                    result: Ok(()),
+                });
+            }
+            NetworkRequest::UdpRecv { request_id, .. } => {
+                state.recv_count += 1;
+                if state.recv_count == 1 {
+                    state.completions.push_back(NetworkCompletion::UdpRecv {
+                        request_id,
+                        result: Ok(Self::datagram(40000, b"hi")),
+                    });
+                } else {
+                    state.pending_recv = Some(request_id);
+                }
+            }
+            NetworkRequest::UdpSend { request_id, .. } => {
+                if let Some(recv_id) = state.pending_recv.take() {
+                    state.completions.push_back(NetworkCompletion::UdpRecv {
+                        request_id: recv_id,
+                        result: Ok(Self::datagram(40001, b"yo")),
+                    });
+                }
+                state.completions.push_back(NetworkCompletion::UdpSend {
+                    request_id,
+                    result: Ok(()),
+                });
+            }
+            NetworkRequest::UdpClose { request_id, .. } => {
+                state.pending_recv = None;
+                state
+                    .completions
+                    .push_back(NetworkCompletion::Close { request_id });
+            }
+            other => panic!("unexpected request {other:?}"),
+        }
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Vec<NetworkCompletion> {
+        let mut state = self.state.lock().unwrap();
+        if state.completions.is_empty() && !timeout.is_zero() {
+            std::thread::sleep(timeout.min(Duration::from_millis(5)));
+        }
+        state.completions.drain(..).collect()
+    }
+}
+
+#[test]
+fn run_with_network_mock_datagram_transport_pumps_udp_bind_recv_send() {
+    let mut sandbox = Sandbox::builder()
+        .program(fixture("udpserverwait"))
+        .program_name("/bin/udpserverwait")
+        .arg("8080")
+        .network_policy(
+            NetworkPolicy::new()
+                .allow_udp_inbound("127.0.0.1".parse().unwrap(), 8080)
+                .unwrap(),
+        )
+        .build()
+        .unwrap();
+    let (transport, state) = UdpMockTransport::new();
+    let mut pump = NetworkPump::new(transport);
+    let result = run_with_network(&mut sandbox, &mut pump, 100_000).unwrap();
+    assert_eq!(
+        result.status,
+        RunStatus::Exited(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert_eq!(
+        result.stdout,
+        b"recv=2 data=hi send=2\nrecv=2 data=yo send=2\n"
+    );
+    assert!(result.stderr.is_empty());
+    assert_eq!(sandbox.pending_network_count(), 0);
+    assert_eq!(pump.in_flight(), 0);
+    let state = state.lock().unwrap();
+    let kinds: Vec<&str> = state.submitted.iter().map(kind_name).collect();
+    assert_eq!(kinds[0], "udp_bind");
+    assert_eq!(kinds.last().copied(), Some("udp_close"));
+    assert!(kinds.contains(&"udp_recv"));
+    assert!(kinds.contains(&"udp_send"));
+    match &state.submitted[0] {
+        NetworkRequest::UdpBind {
+            socket_id,
+            endpoint,
+            ..
+        } => {
+            assert_eq!(
+                *endpoint,
+                NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080)
+            );
+            assert!(*socket_id > 0);
+        }
+        other => panic!("expected udp_bind, got {other:?}"),
+    }
+    let send = state.submitted.iter().find_map(|request| match request {
+        NetworkRequest::UdpSend { endpoint, data, .. } => Some((*endpoint, data.as_slice())),
+        _ => None,
+    });
+    assert_eq!(
+        send,
+        Some((
+            NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 40000),
+            b"hi".as_slice(),
+        ))
     );
 }

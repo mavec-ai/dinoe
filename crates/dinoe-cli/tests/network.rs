@@ -27,6 +27,11 @@ fn refused_port() -> u16 {
     port
 }
 
+fn free_udp_port(host: &str) -> Option<u16> {
+    let socket = UdpSocket::bind((host, 0)).ok()?;
+    Some(socket.local_addr().ok()?.port())
+}
+
 fn start_echo_server() -> (u16, thread::JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -612,5 +617,80 @@ fn run_netserverdeny_fixture_defaults_deny_inbound() {
         assert!(out.status.success(), "{args:?}");
         assert_eq!(String::from_utf8(out.stdout).unwrap(), "deny=1\ndone=1\n");
         assert!(out.stderr.is_empty());
+    }
+}
+
+const UDPSERVER_EXPECTED: &str = "socket=1\nmalformed=1\nbind=1\nconflict=1\nsource=1\nreply=1\nzero=1\nmeta=1\npoll=1\nepoll=1\ntimeout=1\nconnect=1\nrebind=1\ndone=1\n";
+const UDPSERVER6_EXPECTED: &str =
+    "malformed=1\nsocket=1\nbind=1\nconflict=1\nsource=1\nreply=1\nrebind=1\ndone=1\n";
+
+#[test]
+fn run_udpserver_fixture_with_explicit_inbound_policy() {
+    let Some(port) = free_udp_port("127.0.0.1") else {
+        return;
+    };
+    let server = fixture("udpserver");
+    let allow = format!("127.0.0.1:{port}");
+    let out = dinoe(&[
+        "run",
+        "--net-allow-udp",
+        &allow,
+        "--net-allow-udp-inbound",
+        &allow,
+        server.to_str().unwrap(),
+        "--",
+        &port.to_string(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), UDPSERVER_EXPECTED);
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn run_udpserver6_fixture_with_explicit_inbound_policy_when_available() {
+    let Some(port) = free_udp_port("::1") else {
+        return;
+    };
+    let server = fixture("udpserver6");
+    let allow6 = format!("[::1]:{port}");
+    let out = dinoe(&[
+        "run",
+        "--net-allow-udp",
+        &allow6,
+        "--net-allow-udp-inbound",
+        &allow6,
+        server.to_str().unwrap(),
+        "--",
+        &port.to_string(),
+    ]);
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), UDPSERVER6_EXPECTED);
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn run_udpserverdeny_fixture_defaults_deny_inbound() {
+    let deny = fixture("udpserverdeny");
+    let path = deny.to_str().unwrap();
+    for args in [
+        vec!["run", path],
+        vec!["run", "--net-allow", "127.0.0.1:8080", path],
+        vec!["run", "--net-allow-udp", "127.0.0.1:8080", path],
+        vec!["run", "--net-allow-tcp-inbound", "127.0.0.1:8080", path],
+    ] {
+        let out = dinoe(&args);
+        assert!(out.status.success(), "{args:?}");
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), "deny=1\ndone=1\n");
+        assert!(out.stderr.is_empty(), "{args:?}");
     }
 }
