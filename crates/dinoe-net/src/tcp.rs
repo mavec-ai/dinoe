@@ -580,6 +580,24 @@ impl TcpTransport {
     fn take_ready(&mut self) -> Vec<NetworkCompletion> {
         self.ready.drain(..).collect()
     }
+
+    fn close_socket_state(&mut self, socket_id: u64) {
+        if let Some(listener) = self.listeners.remove(&socket_id) {
+            if let Some(pending) = listener.pending_accept {
+                self.connections.remove(&pending.accepted_socket_id);
+            }
+        } else {
+            self.connections.remove(&socket_id);
+            for listener in self.listeners.values_mut() {
+                if listener
+                    .pending_accept
+                    .is_some_and(|pending| pending.accepted_socket_id == socket_id)
+                {
+                    listener.pending_accept = None;
+                }
+            }
+        }
+    }
 }
 
 impl NetworkTransport for TcpTransport {
@@ -745,21 +763,7 @@ impl NetworkTransport for TcpTransport {
                 request_id,
                 socket_id,
             } => {
-                if let Some(listener) = self.listeners.remove(&socket_id) {
-                    if let Some(pending) = listener.pending_accept {
-                        self.connections.remove(&pending.accepted_socket_id);
-                    }
-                } else {
-                    self.connections.remove(&socket_id);
-                    for listener in self.listeners.values_mut() {
-                        if listener
-                            .pending_accept
-                            .is_some_and(|pending| pending.accepted_socket_id == socket_id)
-                        {
-                            listener.pending_accept = None;
-                        }
-                    }
-                }
+                self.close_socket_state(socket_id);
                 self.complete(NetworkCompletion::Close { request_id });
             }
             NetworkRequest::TcpListen {
@@ -800,7 +804,13 @@ impl NetworkTransport for TcpTransport {
                     result: Err(NetError::Other),
                 });
             }
-            NetworkRequest::UdpClose { request_id, .. } => {
+            NetworkRequest::UdpClose {
+                request_id,
+                socket_id,
+            } => {
+                // Wrong-protocol UdpClose still releases a live TCP socket or
+                // listener so it cannot pin ports/resources after ack.
+                self.close_socket_state(socket_id);
                 self.complete(NetworkCompletion::Close { request_id });
             }
             NetworkRequest::UdpBind { request_id, .. } => {

@@ -808,3 +808,136 @@ fn host_transport_routes_tcp_listeners() {
         vec![NetworkCompletion::Close { request_id: 2 }]
     );
 }
+
+#[test]
+fn tcp_transport_wrong_protocol_close_releases_live_socket_and_listener() {
+    let connect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let connect_port = connect_listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = connect_listener.accept().unwrap();
+        let mut buf = [0u8; 1];
+        let _ = stream.read(&mut buf);
+    });
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listen_port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let policy = NetworkPolicy::new()
+        .allow_tcp("127.0.0.1".parse().unwrap(), connect_port)
+        .unwrap()
+        .allow_tcp_inbound("127.0.0.1".parse().unwrap(), listen_port)
+        .unwrap();
+    let mut transport = TcpTransport::new(policy, Duration::from_secs(2));
+    transport.submit(NetworkRequest::Connect {
+        request_id: 1,
+        socket_id: 50,
+        endpoint: localhost(connect_port),
+        nodelay: false,
+        keepalive: false,
+    });
+    assert!(matches!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Connect { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Connect {
+            request_id: 1,
+            result: Ok(_),
+        }
+    ));
+    // Wrong-protocol UdpClose releases the live connection.
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 2,
+        socket_id: 50,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 2 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 2 }
+    );
+    server.join().unwrap();
+    transport.submit(NetworkRequest::Send {
+        request_id: 3,
+        socket_id: 50,
+        data: b"x".to_vec(),
+    });
+    assert!(matches!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Send { request_id: 3, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Send {
+            request_id: 3,
+            result: Err(NetError::Other),
+        }
+    ));
+    // A live listener is removed as well, releasing its port for a new listen.
+    transport.submit(NetworkRequest::TcpListen {
+        request_id: 4,
+        socket_id: 60,
+        endpoint: localhost(listen_port),
+        backlog: 4,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert!(matches!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::TcpListen { request_id: 4, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::TcpListen {
+            request_id: 4,
+            result: Ok(()),
+        }
+    ));
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 5,
+        socket_id: 60,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 5 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 5 }
+    );
+    transport.submit(NetworkRequest::TcpListen {
+        request_id: 6,
+        socket_id: 61,
+        endpoint: localhost(listen_port),
+        backlog: 4,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert!(matches!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::TcpListen { request_id: 6, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::TcpListen {
+            request_id: 6,
+            result: Ok(()),
+        }
+    ));
+    transport.submit(NetworkRequest::Close {
+        request_id: 7,
+        socket_id: 61,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 7 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 7 }
+    );
+}

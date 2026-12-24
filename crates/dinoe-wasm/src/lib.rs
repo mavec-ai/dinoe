@@ -809,8 +809,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_net_allow_tcp_inbound(
 /// Allow one exact literal UDP inbound server endpoint (`IP` plus `port`)
 /// for sandboxes built from this handle. Only valid while building. Shares the
 /// combined 64-rule policy limit with outbound TCP/UDP and inbound TCP rules;
-/// hostnames, wildcards, mapped IPv6/multicast/broadcast/link-local and port 0
-/// are rejected.
+/// hostnames, wildcards, multicast/broadcast/link-local and port 0 are
+/// rejected. IPv4-mapped IPv6 policy literals canonicalize to IPv4 like the
+/// other network allow helpers (guest UDP bind endpoints still reject mapped
+/// literals).
 ///
 /// # Safety
 ///
@@ -2508,6 +2510,19 @@ mod tests {
                     builder,
                     host.as_ptr(),
                     host.len() as u32,
+                    port,
+                )
+            },
+            OK
+        );
+        // IPv4-mapped IPv6 policy literals canonicalize to the same IPv4 rule.
+        let mapped = b"::ffff:127.0.0.1".to_vec();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_udp_inbound(
+                    builder,
+                    mapped.as_ptr(),
+                    mapped.len() as u32,
                     port,
                 )
             },

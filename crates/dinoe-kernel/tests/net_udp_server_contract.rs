@@ -832,6 +832,13 @@ fn udp_bound_learned_peers_are_bounded_and_connected_peer_filtered() {
     // peer datagram is queued; send/sendto behavior; disconnect keeps local.
     let peer = v4(1, 40001);
     assert_eq!(h.connect_raw(fd, &sockaddr_v4([127, 0, 0, 1], 40001)), 0);
+    // Connect clears stale learned reply peers; connected replies follow
+    // outbound policy/peer rules rather than pre-connect learned sources.
+    assert!(h.k.net_sockets()[&sid].learned_peers.is_empty());
+    assert_eq!(
+        h.send_to(fd, b"old", Some(&sockaddr_v4([127, 0, 0, 1], 40000))),
+        neg(Errno::Acces)
+    );
     let local_before = h.getname(fd, false).unwrap().0;
     let peer_name = h.getname(fd, true).unwrap().0;
     assert_eq!(peer_name, sockaddr_v4([127, 0, 0, 1], 40001));
@@ -979,4 +986,387 @@ fn udp_bound_recv_copy_rules_timeout_poll_shutdown_and_close() {
         r,
         NetworkRequest::UdpClose { .. } | NetworkRequest::Close { .. }
     )));
+}
+
+#[test]
+fn udp_bind_rejects_pending_open_error_and_allows_after_consume() {
+    let pipe_policy = NetworkPolicy::new()
+        .allow_udp("127.0.0.1".parse().unwrap(), 8080)
+        .unwrap()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), 5353)
+        .unwrap();
+    let mut h = setup(pipe_policy);
+    let fd = h.udp();
+    let outbound = sockaddr_v4([127, 0, 0, 1], 8080);
+    assert_eq!(h.send_to(fd, b"x", Some(&outbound)), 1);
+    let open_id = h
+        .pending()
+        .into_iter()
+        .find_map(|request| match request {
+            NetworkRequest::UdpOpen { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("UdpOpen request");
+    assert!(
+        h.complete(NetworkCompletion::UdpOpen {
+            request_id: open_id,
+            result: Err(NetError::NoBuffer),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert!(h.k.validate_network_state().is_ok());
+    let bind_raw = sockaddr_v4([127, 0, 0, 1], 5353);
+    assert_eq!(h.bind_sys(fd, &bind_raw), neg(Errno::Inval));
+    assert!(
+        h.pending()
+            .iter()
+            .all(|request| !matches!(request, NetworkRequest::UdpBind { .. }))
+    );
+    assert!(h.k.validate_network_state().is_ok());
+
+    // SO_ERROR consumes the one-shot open error, after which bind succeeds.
+    let value = h.scratch(&[0u8; 4]);
+    let len = h.scratch(&4u32.to_le_bytes());
+    assert_eq!(
+        h.sys(
+            Sysno::Getsockopt,
+            [fd as u64, SOL_SOCKET as u64, SO_ERROR as u64, value, len, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        i32::from_le_bytes(h.mem.read(value, 4).unwrap().try_into().unwrap()),
+        -(Errno::NoBufs.return_value() as i32)
+    );
+    h.bind_ok(fd, &bind_raw);
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(fd);
+}
+
+#[test]
+fn udp_bind_error_is_consumed_when_non_bind_operation_opens_socket() {
+    let policy = NetworkPolicy::new()
+        .allow_udp("127.0.0.1".parse().unwrap(), 8080)
+        .unwrap()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), 5353)
+        .unwrap();
+    let mut h = setup(policy);
+    let fd = h.udp();
+    let bind_raw = sockaddr_v4([127, 0, 0, 1], 5353);
+    let (_, _, _, _addr) = h.start_bind(fd, &bind_raw);
+    let (bind_id, _, _) = h.bind_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpBind {
+            request_id: bind_id,
+            result: Err(NetError::AddrInUse),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+
+    // A non-bind operation advances the socket instead of retrying bind. The
+    // stale bind error must not poison the UdpOpen request/state validation or
+    // resurface on a later bind after connect.
+    assert_eq!(h.connect_raw(fd, &sockaddr_v4([127, 0, 0, 1], 8080)), 0);
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    let open_id = h
+        .pending()
+        .into_iter()
+        .find_map(|request| match request {
+            NetworkRequest::UdpOpen { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("UdpOpen request");
+    assert!(
+        h.complete(NetworkCompletion::UdpOpen {
+            request_id: open_id,
+            result: Ok(v4_bytes([0, 0, 0, 0], 40000)),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    let addr2 = h.scratch(&bind_raw);
+    let (out, r) = h.bind_call(fd, addr2, bind_raw.len() as u64);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(r, neg(Errno::Inval));
+    h.close(fd);
+}
+
+#[test]
+fn udp_bind_pending_rejects_second_bind_without_duplicate_request() {
+    let mut h = setup(policy_udp_in(5353));
+    let fd = h.udp();
+    let raw = sockaddr_v4([127, 0, 0, 1], 5353);
+    let (_, sid, endpoint, addr) = h.start_bind(fd, &raw);
+    let (out, r) = h.bind_call(fd, addr, raw.len() as u64);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(r, neg(Errno::Inval));
+    assert_eq!(
+        h.pending()
+            .iter()
+            .filter(|request| matches!(request, NetworkRequest::UdpBind { .. }))
+            .count(),
+        1
+    );
+    // Complete the original wait; the pending bind remains valid and bound.
+    let (bind_id, _, _) = h.bind_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpBind {
+            request_id: bind_id,
+            result: Ok(()),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert!(h.k.net_sockets()[&sid].bind_request.is_none());
+    assert!(h.k.net_sockets()[&sid].inbound_bound);
+    assert_eq!(h.k.net_sockets()[&sid].local, Some(endpoint));
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(fd);
+}
+
+#[test]
+fn udp_bound_learned_peer_eviction_preserves_pending_send_destination() {
+    let mut h = setup(policy_udp_in(5353));
+    let fd = h.udp();
+    let (sid, _) = h.bind_ok(fd, &sockaddr_v4([127, 0, 0, 1], 5353));
+    for port in 40000..(40000 + NET_UDP_MAX_LEARNED_PEERS as u16) {
+        h.deliver(sid, v4(1, port), b"d");
+        assert_eq!(h.recv_from(fd, 4, 0, false).0, 1);
+    }
+    assert_eq!(
+        h.k.net_sockets()[&sid].learned_peers.len(),
+        NET_UDP_MAX_LEARNED_PEERS
+    );
+    let first = sockaddr_v4([127, 0, 0, 1], 40000);
+    let second = sockaddr_v4([127, 0, 0, 1], 40001);
+    assert_eq!(h.send_to(fd, b"r", Some(&first)), 1);
+    assert_eq!(h.send_to(fd, b"q", Some(&second)), 1);
+    let (_, _, dest, _) = h.send_req();
+    assert_eq!(dest, v4(1, 40000));
+
+    // Overflow evicts the oldest non-referenced peer (40002) rather than the
+    // destinations of the queued/in-flight replies.
+    h.deliver(sid, v4(1, 40100), b"new");
+    let socket = &h.k.net_sockets()[&sid];
+    assert_eq!(socket.learned_peers.len(), NET_UDP_MAX_LEARNED_PEERS);
+    assert!(socket.learned_peers.contains(&v4(1, 40000)));
+    assert!(socket.learned_peers.contains(&v4(1, 40001)));
+    assert!(socket.learned_peers.contains(&v4(1, 40100)));
+    assert!(!socket.learned_peers.contains(&v4(1, 40002)));
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+
+    let (send_id, _, _, _) = h.send_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpSend {
+            request_id: send_id,
+            result: Ok(()),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    let (_, _, next_dest, _) = h.send_req();
+    assert_eq!(next_dest, v4(1, 40001));
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    let (next_id, _, _, _) = h.send_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpSend {
+            request_id: next_id,
+            result: Ok(()),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(
+        h.send_to(fd, b"x", Some(&sockaddr_v4([127, 0, 0, 1], 40002))),
+        neg(Errno::Acces)
+    );
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(fd);
+}
+
+#[test]
+fn udp_bound_connect_retains_only_queued_learned_destinations_until_send_completion() {
+    let policy = NetworkPolicy::new()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), 5353)
+        .unwrap()
+        .allow_udp("127.0.0.1".parse().unwrap(), 40001)
+        .unwrap();
+    let mut h = setup(policy);
+    let fd = h.udp();
+    let (sid, _) = h.bind_ok(fd, &sockaddr_v4([127, 0, 0, 1], 5353));
+    let q = v4(1, 40000);
+    let stale = v4(1, 40002);
+    h.deliver(sid, q, b"q");
+    assert_eq!(h.recv_from(fd, 4, 0, false).0, 1);
+    h.deliver(sid, stale, b"r");
+    assert_eq!(h.recv_from(fd, 4, 0, false).0, 1);
+    assert_eq!(
+        h.send_to(fd, b"r", Some(&sockaddr_v4([127, 0, 0, 1], 40000))),
+        1
+    );
+    assert_eq!(
+        h.send_to(fd, b"q", Some(&sockaddr_v4([127, 0, 0, 1], 40000))),
+        1
+    );
+    let (_, _, first_dest, _) = h.send_req();
+    assert_eq!(first_dest, q);
+
+    assert_eq!(h.connect_raw(fd, &sockaddr_v4([127, 0, 0, 1], 40001)), 0);
+    let socket = &h.k.net_sockets()[&sid];
+    assert!(socket.learned_peers.contains(&q));
+    assert!(!socket.learned_peers.contains(&stale));
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    // Connected explicit sendto cannot use retained learned-only destinations.
+    assert_eq!(
+        h.send_to(fd, b"x", Some(&sockaddr_v4([127, 0, 0, 1], 40000))),
+        neg(Errno::Acces)
+    );
+
+    let (first_id, _, _, _) = h.send_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpSend {
+            request_id: first_id,
+            result: Ok(()),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert!(h.k.net_sockets()[&sid].learned_peers.contains(&q));
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    let (second_id, _, second_dest, _) = h.send_req();
+    assert_eq!(second_dest, q);
+    assert!(
+        h.complete(NetworkCompletion::UdpSend {
+            request_id: second_id,
+            result: Ok(()),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert!(h.k.net_sockets()[&sid].learned_peers.is_empty());
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    assert_eq!(
+        h.send_to(fd, b"x", Some(&sockaddr_v4([127, 0, 0, 1], 40000))),
+        neg(Errno::Acces)
+    );
+    // Connected send to the outbound-allowed peer still works.
+    assert_eq!(h.send_to(fd, b"p", None), 1);
+    let (peer_send, _, dest, _) = h.send_req();
+    assert_eq!(dest, v4(1, 40001));
+    assert!(
+        h.complete(NetworkCompletion::UdpSend {
+            request_id: peer_send,
+            result: Ok(()),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(fd);
+}
+
+#[test]
+fn udp_stale_bind_error_survives_budget_failure() {
+    let policy = NetworkPolicy::new()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), 5353)
+        .unwrap()
+        .allow_udp("127.0.0.1".parse().unwrap(), 8080)
+        .unwrap()
+        .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
+        .unwrap();
+    let mut h = setup(policy);
+    let udp_fd = h.udp();
+    let udp_sid = *h.k.net_sockets().keys().max().unwrap();
+    let bind_raw = sockaddr_v4([127, 0, 0, 1], 5353);
+    let (_, _, _, _addr) = h.start_bind(udp_fd, &bind_raw);
+    let (bind_id, _, _) = h.bind_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpBind {
+            request_id: bind_id,
+            result: Err(NetError::AddrInUse),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+
+    let target = sockaddr_v4([127, 0, 0, 1], 8080);
+    let mut hit_cap = false;
+    for _ in 0..5000 {
+        let fd = h.socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        assert!(fd >= 0);
+        let r = h.connect_raw(fd, &target);
+        if r == neg(Errno::NoBufs) {
+            hit_cap = true;
+            h.close(fd);
+            break;
+        }
+        assert_eq!(r, neg(Errno::InProgress));
+        h.close(fd);
+    }
+    assert!(hit_cap);
+    assert_eq!(
+        h.connect_raw(udp_fd, &sockaddr_v4([127, 0, 0, 1], 8080)),
+        neg(Errno::NoBufs)
+    );
+    assert!(h.k.net_sockets()[&udp_sid].udp_bind_error.is_some());
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(udp_fd);
+}
+
+#[test]
+fn udp_bound_disconnect_before_queued_send_completion_prunes_retained_peer() {
+    let policy = NetworkPolicy::new()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), 5353)
+        .unwrap()
+        .allow_udp("127.0.0.1".parse().unwrap(), 40001)
+        .unwrap();
+    let mut h = setup(policy);
+    let fd = h.udp();
+    let (sid, _) = h.bind_ok(fd, &sockaddr_v4([127, 0, 0, 1], 5353));
+    let q = v4(1, 40000);
+    let legitimate = v4(1, 41002);
+    h.deliver(sid, q, b"q");
+    assert_eq!(h.recv_from(fd, 4, 0, false).0, 1);
+    assert_eq!(
+        h.send_to(fd, b"r", Some(&sockaddr_v4([127, 0, 0, 1], 40000))),
+        1
+    );
+    assert_eq!(h.connect_raw(fd, &sockaddr_v4([127, 0, 0, 1], 40001)), 0);
+    let mut unspec = vec![0u8; 16];
+    unspec[0..2].copy_from_slice(&(AF_UNSPEC as u16).to_le_bytes());
+    assert_eq!(h.connect_raw(fd, &unspec), 0);
+    // A legitimate new source learned after disconnect must survive queue
+    // completion pruning, while the connect-retained old peer is dropped.
+    h.deliver(sid, legitimate, b"new");
+    assert_eq!(h.k.net_sockets()[&sid].learned_peers.len(), 2);
+    assert_eq!(h.k.net_sockets()[&sid].queued_learned_peers.len(), 1);
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    let (send_id, _, dest, _) = h.send_req();
+    assert_eq!(dest, q);
+    assert!(
+        h.complete(NetworkCompletion::UdpSend {
+            request_id: send_id,
+            result: Ok(()),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    let socket = &h.k.net_sockets()[&sid];
+    assert!(!socket.learned_peers.contains(&q));
+    assert!(socket.learned_peers.contains(&legitimate));
+    assert!(socket.queued_learned_peers.is_empty());
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    assert_eq!(
+        h.send_to(fd, b"x", Some(&sockaddr_v4([127, 0, 0, 1], 40000))),
+        neg(Errno::Acces)
+    );
+    assert_eq!(
+        h.send_to(fd, b"r", Some(&sockaddr_v4([127, 0, 0, 1], 41002))),
+        1
+    );
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(fd);
 }

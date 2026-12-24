@@ -1055,6 +1055,9 @@ pub struct NetSocket {
     pub inbound_bound: bool,
     /// Bounded recently received remote peers allowed as replies (FIFO-unique).
     pub learned_peers: VecDeque<NetworkEndpoint>,
+    /// Subset of `learned_peers` retained only for queued/in-flight sends after
+    /// `connect` narrowed authorization; pruned as those sends complete.
+    pub queued_learned_peers: VecDeque<NetworkEndpoint>,
     /// One-shot host bind error awaiting the blocked bind retry.
     pub udp_bind_error: Option<NetError>,
     /// Queued outbound UDP datagrams (head may be in flight via `send_request`).
@@ -1125,6 +1128,7 @@ impl NetSocket {
             bind_request: None,
             inbound_bound: false,
             learned_peers: VecDeque::new(),
+            queued_learned_peers: VecDeque::new(),
             udp_bind_error: None,
             udp_send_queue: VecDeque::new(),
             udp_recv_queue: VecDeque::new(),
@@ -1185,6 +1189,7 @@ impl NetSocket {
             && self.bind_request.is_none()
             && !self.inbound_bound
             && self.learned_peers.is_empty()
+            && self.queued_learned_peers.is_empty()
             && self.udp_bind_error.is_none()
             && self.udp_send_queue.is_empty()
             && self.udp_recv_queue.is_empty()
@@ -4350,6 +4355,59 @@ mod tests {
                 data: vec![1],
             });
         assert_eq!(k.validate_network_state(), Ok(()));
+        // Retained learned peers must be a unique subset of learned peers
+        // referenced by the current send queue.
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .queued_learned_peers
+            .push_back(peer);
+        assert_eq!(k.validate_network_state(), Ok(()));
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .queued_learned_peers
+            .push_back(peer);
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("queued retained learned peer")
+        );
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .queued_learned_peers
+            .pop_back();
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .queued_learned_peers
+            .front_mut()
+            .unwrap()
+            .port = 40002;
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .queued_learned_peers
+            .front_mut()
+            .unwrap()
+            .port = 40001;
+        k.net_sockets.get_mut(&1).unwrap().udp_send_queue.clear();
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .queued_learned_peers
+            .clear();
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .udp_send_queue
+            .push_back(UdpOutbound {
+                endpoint: peer,
+                data: vec![1],
+            });
         k.net_sockets
             .get_mut(&1)
             .unwrap()

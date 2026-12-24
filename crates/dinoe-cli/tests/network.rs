@@ -626,9 +626,7 @@ const UDPSERVER6_EXPECTED: &str =
 
 #[test]
 fn run_udpserver_fixture_with_explicit_inbound_policy() {
-    let Some(port) = free_udp_port("127.0.0.1") else {
-        return;
-    };
+    let port = free_udp_port("127.0.0.1").expect("bind IPv4 loopback UDP probe");
     let server = fixture("udpserver");
     let allow = format!("127.0.0.1:{port}");
     let out = dinoe(&[

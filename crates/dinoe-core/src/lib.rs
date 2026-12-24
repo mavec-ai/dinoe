@@ -4556,6 +4556,7 @@ mod net_core_tests {
     const NETUDPDEADLINE: &[u8] = include_bytes!("../../../guest/fixtures/netudpdeadline.elf");
     const NETUDPSENDQUEUE: &[u8] = include_bytes!("../../../guest/fixtures/netudpsendqueue.elf");
     const NETUDPFORK: &[u8] = include_bytes!("../../../guest/fixtures/netudpfork.elf");
+    const UDPSERVERFORK: &[u8] = include_bytes!("../../../guest/fixtures/udpserverfork.elf");
     const NETUDPFRESHRECV: &[u8] = include_bytes!("../../../guest/fixtures/netudpfreshrecv.elf");
     const CODE: u64 = 0x1_0000;
     const DATA: u64 = 0x4_0000;
@@ -5514,6 +5515,63 @@ mod net_core_tests {
         assert!(result.unsupported_syscalls.is_empty());
         drain_udp_close(&mut sb);
         assert!(sb.state.kernel.validate_network_state().is_ok());
+    }
+
+    #[test]
+    fn udp_server_guest_fork_shares_bound_descriptor_and_learned_peers() {
+        let policy = NetworkPolicy::new()
+            .allow_udp_inbound("127.0.0.1".parse().unwrap(), 8080)
+            .unwrap();
+        let mut sb = sandbox_with(UDPSERVERFORK, "/bin/udpserverfork", policy);
+        let result = sb.run_steps(100_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        let bind_id = sb
+            .pending_network_requests()
+            .into_iter()
+            .find_map(|request| match request {
+                NetworkRequest::UdpBind { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .expect("UdpBind request");
+        sb.complete_network_request(NetworkCompletion::UdpBind {
+            request_id: bind_id,
+            result: Ok(()),
+        })
+        .unwrap();
+        sb.state.kernel.poll_wakeups();
+        let result = sb.run_steps(100_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        let recv_id = sb
+            .pending_network_requests()
+            .into_iter()
+            .find_map(|request| match request {
+                NetworkRequest::UdpRecv { request_id, .. } => Some(request_id),
+                _ => None,
+            })
+            .expect("UdpRecv request");
+        let source = NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 40000);
+        sb.complete_network_request(NetworkCompletion::UdpRecv {
+            request_id: recv_id,
+            result: Ok(UdpDatagram {
+                source,
+                data: b"hi".to_vec(),
+            }),
+        })
+        .unwrap();
+        sb.state.kernel.poll_wakeups();
+        let result = sb.run_steps(1_000_000);
+        assert_eq!(
+            result.status,
+            RunStatus::Exited(0),
+            "stdout={}\nstderr={}",
+            String::from_utf8_lossy(&result.stdout),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "fork_bound=1\n");
+        assert!(result.stderr.is_empty());
+        assert!(result.unsupported_syscalls.is_empty());
+        drain_udp_close(&mut sb);
+        assert_eq!(sb.state.kernel.validate_network_state(), Ok(()));
     }
 
     #[test]

@@ -147,9 +147,7 @@ fn run_udp_server_fixture(
 
 #[test]
 fn native_udpserver_fixture_matches_expected_differential_output() {
-    let Some(port) = free_udp_port("127.0.0.1") else {
-        return;
-    };
+    let port = free_udp_port("127.0.0.1").expect("bind IPv4 loopback UDP probe");
     let host: std::net::IpAddr = "127.0.0.1".parse().unwrap();
     let policy = NetworkPolicy::new()
         .allow_udp(host, port)

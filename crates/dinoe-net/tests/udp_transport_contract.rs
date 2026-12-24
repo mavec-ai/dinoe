@@ -503,6 +503,44 @@ fn udp_transport_denied_oversized_malformed_close_and_wrong_protocol() {
         result: Err(NetError::Other),
     }));
     assert!(completions.contains(&NetworkCompletion::Close { request_id: 43 }));
+
+    // Wrong-protocol Close must release a live host socket rather than leave
+    // it mapped until drop.
+    let mut udp_live = UdpTransport::new(policy_v4(port));
+    udp_live.submit(NetworkRequest::UdpOpen {
+        request_id: 44,
+        socket_id: 44,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    assert!(matches!(
+        udp_live.poll(Duration::ZERO).as_slice(),
+        [NetworkCompletion::UdpOpen {
+            request_id: 44,
+            result: Ok(_),
+        }]
+    ));
+    udp_live.submit(NetworkRequest::Close {
+        request_id: 45,
+        socket_id: 44,
+    });
+    assert_eq!(
+        udp_live.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 45 }]
+    );
+    udp_live.submit(NetworkRequest::UdpSend {
+        request_id: 46,
+        socket_id: 44,
+        endpoint: localhost(port),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        udp_live.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpSend {
+            request_id: 46,
+            result: Err(NetError::Other),
+        }]
+    );
 }
 
 #[test]
@@ -936,9 +974,7 @@ fn free_udp_port(host: &str) -> Option<u16> {
 
 #[test]
 fn udp_transport_bind_serves_arbitrary_sources_and_learned_replies() {
-    let Some(port) = free_udp_port("127.0.0.1") else {
-        return;
-    };
+    let port = free_udp_port("127.0.0.1").expect("bind IPv4 loopback UDP probe");
     let policy = NetworkPolicy::new()
         .allow_udp_inbound("127.0.0.1".parse().unwrap(), port)
         .unwrap();
@@ -1169,9 +1205,7 @@ fn udp_transport_bind_serves_arbitrary_sources_and_learned_replies() {
 #[test]
 fn udp_transport_bind_route_wrong_protocol_and_ipv6() {
     // HostTransport routes UdpBind to the UDP transport.
-    let Some(port) = free_udp_port("127.0.0.1") else {
-        return;
-    };
+    let port = free_udp_port("127.0.0.1").expect("bind IPv4 loopback UDP probe");
     let policy = NetworkPolicy::new()
         .allow_udp_inbound("127.0.0.1".parse().unwrap(), port)
         .unwrap();
@@ -1307,4 +1341,198 @@ fn udp_transport_bind_route_wrong_protocol_and_ipv6() {
         |c| matches!(c, NetworkCompletion::Close { request_id: 4 }),
         Duration::from_secs(2),
     );
+}
+
+#[test]
+fn udp_transport_bind_learns_128_peers_fifo_without_reorder_on_duplicate() {
+    let port = free_udp_port("127.0.0.1").expect("bind IPv4 loopback UDP probe");
+    let policy = NetworkPolicy::new()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), port)
+        .unwrap();
+    let mut transport = UdpTransport::new(policy);
+    let mut collect = Collect::new();
+    transport.submit(NetworkRequest::UdpBind {
+        request_id: 1,
+        socket_id: 50,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 1,
+            result: Ok(()),
+        }
+    );
+    let mut clients = Vec::new();
+    let mut client_ports = Vec::new();
+    for index in 0..129u64 {
+        let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let client_port = client.local_addr().unwrap().port();
+        client.send_to(b"d", ("127.0.0.1", port)).unwrap();
+        transport.submit(NetworkRequest::UdpRecv {
+            request_id: 100 + index,
+            socket_id: 50,
+            max_len: 8,
+        });
+        match collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpRecv { request_id, .. } if *request_id == 100 + index),
+            Duration::from_secs(2),
+        ) {
+            NetworkCompletion::UdpRecv {
+                request_id,
+                result: Ok(datagram),
+            } => {
+                assert_eq!(request_id, 100 + index);
+                assert_eq!(datagram.source, localhost(client_port));
+                assert_eq!(datagram.data, b"d");
+            }
+            other => panic!("unexpected recv completion {other:?}"),
+        }
+        clients.push(client);
+        client_ports.push(client_port);
+    }
+    // 129 unique sources evict only the oldest (index 0).
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 300,
+        socket_id: 50,
+        endpoint: localhost(client_ports[0]),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(
+                c,
+                NetworkCompletion::UdpSend {
+                    request_id: 300,
+                    ..
+                }
+            ),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpSend {
+            request_id: 300,
+            result: Err(NetError::Denied),
+        }
+    );
+    // A duplicate from the oldest retained source does not reorder it; a new
+    // 129th source therefore evicts index 1 next, not index 2.
+    clients[1].send_to(b"d", ("127.0.0.1", port)).unwrap();
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 200,
+        socket_id: 50,
+        max_len: 8,
+    });
+    match collect.wait_one(
+        &mut transport,
+        |c| {
+            matches!(
+                c,
+                NetworkCompletion::UdpRecv {
+                    request_id: 200,
+                    ..
+                }
+            )
+        },
+        Duration::from_secs(2),
+    ) {
+        NetworkCompletion::UdpRecv {
+            result: Ok(datagram),
+            ..
+        } => assert_eq!(datagram.source, localhost(client_ports[1])),
+        other => panic!("unexpected recv completion {other:?}"),
+    }
+    let newest = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let newest_port = newest.local_addr().unwrap().port();
+    newest.send_to(b"d", ("127.0.0.1", port)).unwrap();
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 201,
+        socket_id: 50,
+        max_len: 8,
+    });
+    match collect.wait_one(
+        &mut transport,
+        |c| {
+            matches!(
+                c,
+                NetworkCompletion::UdpRecv {
+                    request_id: 201,
+                    ..
+                }
+            )
+        },
+        Duration::from_secs(2),
+    ) {
+        NetworkCompletion::UdpRecv {
+            result: Ok(datagram),
+            ..
+        } => assert_eq!(datagram.source, localhost(newest_port)),
+        other => panic!("unexpected recv completion {other:?}"),
+    }
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 301,
+        socket_id: 50,
+        endpoint: localhost(client_ports[1]),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(
+                c,
+                NetworkCompletion::UdpSend {
+                    request_id: 301,
+                    ..
+                }
+            ),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpSend {
+            request_id: 301,
+            result: Err(NetError::Denied),
+        }
+    );
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 302,
+        socket_id: 50,
+        endpoint: localhost(client_ports[2]),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(
+                c,
+                NetworkCompletion::UdpSend {
+                    request_id: 302,
+                    ..
+                }
+            ),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpSend {
+            request_id: 302,
+            result: Ok(()),
+        }
+    );
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 303,
+        socket_id: 50,
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 303 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 303 }
+    );
+    drop(newest);
+    drop(clients);
+    drop(transport);
 }

@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b and M3h2c implemented and verified (0.16.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), and §23 the authoritative M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c and M3h2d implemented and verified (0.17.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), and §24 the authoritative M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -431,10 +431,18 @@ Ordered after M0, each as its own design + plan:
      preallocated child ids, `TcpListen`/`TcpAccept` codec ops and `AddrInUse` error,
      native/CLI/TS/WASM inbound configuration (WASM ABI 8, 72 exports, 0 imports),
      snapshot v14 live-state rejection, and Linux/Alpine root+uid65534 differential
-     fixtures. UDP server sockets remain `EOPNOTSUPP`.
-  - **M3h2d+ — Remaining networking and capabilities (later):** UDP server sockets and
-     guest UDP `bind`/`listen`/`accept` with the explicit inbound policy model, DNS/hostname
-     policy if ever added, raw/ICMP sockets or further transports (no raw host passthrough);
+     fixtures. At M3h2c UDP server sockets remained `EOPNOTSUPP`.
+   - **M3h2d — Host-mediated UDP server sockets and explicit inbound UDP policy
+     (done; see §24):** guest-visible `AF_INET`/`AF_INET6` `SOCK_DGRAM` `bind` to exact
+     concrete literal local endpoints, default-deny exact canonical literal inbound UDP
+     policy (combined max 64 rules with outbound TCP/UDP and inbound TCP), blocking
+     `UdpBind`/op 12 completion tags 21/22 with synchronous host `EADDRINUSE`/
+     `EADDRNOTAVAIL`, bounded arbitrary-source receive and FIFO learned-peer replies
+     (kernel 64, host 128), native/CLI/TS/WASM configuration (WASM ABI 9, 73 exports,
+     0 imports), snapshot v15 live-state rejection, and Linux/Alpine root+uid65534
+     differential fixtures. UDP `listen`/`accept` remain `EOPNOTSUPP`.
+  - **Future networking and capabilities (later):** UDP `listen`/`accept` if ever added,
+     DNS/hostname policy, raw/ICMP sockets or further transports (no raw host passthrough);
      each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
@@ -2894,7 +2902,7 @@ Final gates (all clean, including after review fixes):
   native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
   and SDK tests all green).
 
-## 24. M3h2d addendum — host-mediated UDP server sockets and explicit inbound UDP policy (authoritative planned design; not yet implemented)
+## 24. M3h2d addendum — host-mediated UDP server sockets and explicit inbound UDP policy (authoritative; implemented in 0.17.0)
 
 ### 24.1 Scope and architecture
 
@@ -2987,17 +2995,27 @@ imports):
     replies without cross-authorizing arbitrary outbound sends, maintain a bounded
     deterministic learned-peer set per inbound-bound socket:
     `NET_UDP_MAX_LEARNED_PEERS = 64` distinct canonical valid remote endpoints in FIFO
-    order (`VecDeque<NetworkEndpoint>`; adding a new source when full pops the front;
-    duplicate existing source is not reordered/duplicated). On processing a valid
-    `UdpRecv` completion for an inbound-bound socket with peer filter satisfied, insert
-    the datagram source into the learned set (unique, bounded) before queue-room
-    handling; queue enqueue still obeys existing 32-datagram/64 KiB bounds (full queue
-    drops without error). Destination authorization helper for a UDP socket:
+    order (`VecDeque<NetworkEndpoint>`; adding a new source when full evicts the oldest
+    learned source not referenced by a queued/in-flight `UdpSend`, so already-authorized
+    replies are never invalidated by later inbound traffic; the 32-packet send queue is
+    smaller than the 64-peer cap, guaranteeing a candidate; duplicate existing source is
+    not reordered/duplicated). On processing a valid `UdpRecv` completion for an
+    inbound-bound socket with peer filter satisfied, insert the datagram source into the
+    learned set (unique, bounded) before queue-room handling; queue enqueue still obeys
+    existing 32-datagram/64 KiB bounds (full queue drops without error). Destination
+    authorization helper for a UDP socket:
     `policy.allows(endpoint, Udp) || (inbound_bound && learned_peers.contains(endpoint))`.
     Use it for `sendto`/writev/queued send validation; `connect` still requires outbound
-    policy. `NetSocket::learned_peers` is empty unless inbound-bound and non-empty; it is
+    policy, prunes learned peers except destinations of already-queued/in-flight sends
+    (recorded in the internal `NetSocket::queued_learned_peers` subset, retained until
+    those sends complete, then pruned even if `AF_UNSPEC` disconnects first), and denies
+    new learned-only send destinations while connected (connected replies follow
+    outbound policy/peer rules; accepted peer sources may repopulate the set; after
+    `AF_UNSPEC` disconnect arbitrary sources are accepted and learned again).
+    `NetSocket::learned_peers` is empty unless inbound-bound and non-empty; it is
     rejected while bind-pending; validation checks uniqueness, canonical remote-valid
-    family endpoints and the 64 cap. Host transports mirror source tracking for
+    family endpoints, the 64 cap and that retained queued peers are a unique subset of
+    learned peers referenced by the send queue (at most 32). Host transports mirror source tracking for
     inbound-bound sockets (`UDP_MAX_LEARNED_PEERS=128` host capacity to cover host queue
     slack; same FIFO-unique rule; host sends allowed if outbound policy allows or inbound
     learned contains destination; host receive for inbound requires only valid canonical
@@ -3071,8 +3089,8 @@ imports):
 - **WASM ABI 9/TypeScript SDK:** ABI version 9 adds
   `dinoe_sandbox_add_net_allow_udp_inbound(handle, host_ptr, host_len, port)` with the
   existing builder-phase/UTF-8/NULL/error-slot/literal/64-combined-rule semantics;
-  reuses pump/completion/deadline exports; 0 imports; expected 73 exports (measured at
-  completion). TS `EXPECTED_ABI=9`, builder `allowUdpInbound(host, port)` and static
+  reuses pump/completion/deadline exports; 0 imports; 73 exports measured at
+  completion. TS `EXPECTED_ABI=9`, builder `allowUdpInbound(host, port)` and static
   `networkUdpInboundAllows`, WASM builder invocation; codec adds `udp_bind` request
   (op 12; flat `family`/`address`/`port` fields after parsing endpoint, canonical
   validation matching Rust) and `udp_bind_ok`/`udp_bind_error` completions (tags 21/22),
@@ -3097,8 +3115,8 @@ imports):
   `dispose()` cancel pending bind/open and close tracked sockets. Browser-safe root
   stays free of `node:*` imports and exposes types/codec/helpers.
 - **Version matrix:** workspace/SDK **0.17.0**; snapshot **v15**; WASM ABI **9** (0
-  imports, expected 73 exports measured); 128 syscalls unchanged; `DINOEFS` v3/manifest
-  format 2 unchanged.
+  imports, 73 exports measured); 128 syscalls unchanged; `DINOEFS` v3/manifest format 2
+  unchanged.
 
 ### 24.2 Deviations and explicit non-goals
 
@@ -3128,8 +3146,10 @@ imports):
   policy; inbound-bound sockets accept any valid remote source and may reply only to
   outbound-policy destinations or bounded learned peers (kernel cap 64, host cap 128),
   whereas Linux accepts/replies to arbitrary sources freely on unconnected bound UDP.
-  Learned-peer overflow drops oldest source deterministically; connected sockets still
-  filter to peer and `connect` requires outbound policy.
+  Learned-peer overflow evicts the oldest source not targeted by a queued/in-flight send
+  deterministically; connecting requires outbound policy, prunes stale learned peers
+  except pending queued send destinations, and denies new learned-only sendto while
+  connected; connected sockets still filter receives to the peer.
 - **Disconnect/shutdown:** `connect(AF_UNSPEC)` on a bound socket preserves the Dinoe
   local endpoint/port/host binding (M3h2b deviation); Linux resets bound port to 0 while
   retaining address and auto-binds ephemeral on next send (wildcard-bound Linux
@@ -3145,38 +3165,110 @@ imports):
   named-store/MCP remain network-free/default-deny. Workspace/SDK 0.17.0, snapshot v15,
   WASM ABI 9 (0 imports, 73 exports measured), 128 syscalls, `DINOEFS` v3/manifest 2.
 
-### 24.3 Verification (planned; final evidence filled at completion)
+### 24.3 Verification (implemented 0.17.0)
 
-- Gates: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D
-  warnings` and wasm target clippy; `cargo test --workspace`; Bun `bun run typecheck` +
-  `bun test`; release CLI/WASM rebuild and measured ABI 9/0 imports/exports/bytes/hash;
-  Alpine 3.22.4 arm64 root+uid65534 differential; two fresh independent read-only
-  reviewers (kernel/policy/snapshot; native/TS/WASM/CLI/fixtures/docs) with all concrete
-  findings fixed + regression tests; push/CI green.
-- Kernel contract tests: shared bind parser matrix/page fault/family ordering (including
-  TCP parser edge fix); policy allow_udp_inbound/validate/64-combined/no cross-auth;
-  `UdpBind` op/tags codec malformed/roundtrip; bind pending blocking/retry/success/
-  failure/`EINTR`/close cancellation/`ENOBUFS` budget; guest conflict/reuseaddr/TCP-UDP
-  independence; IPv6 v6only force/failed-bind preservation/setsockopt EINVAL; source
-  filtering/learned peer replies/FIFO cap/validation; send/sendto/connect/disconnect/
-  peer filter/options/poll/epoll/timeout/zero-length/queues; snapshot state validation.
-- Core tests: snapshot v15 roundtrip full policy + unconnected sockets, v14/earlier
-  rejection, crafted dirty v15 rejection, live bind-pending/bound/learned/queued/
-  NetBind witness rejection, fork rejection, guest fork sharing; NetworkWait/pump
-  deadline/cleanup.
-- Native/CLI tests: policy literal helper/flag parsing/64 combined/default-deny; real
-  loopback `UdpTransport` bind/reply/source/learned/error mapping/HostTransport
-  wrong-protocol fail-closed; CLI server fixture and deny tests.
-- TS tests: codec parse/encode malformed/roundtrip for op12/tags21-22; builder
-  allowUdpInbound/static 64-rule/default; mock pump `udp_bind`/missing
-  `datagramTransport.bind`/missing transport; real `node:dgram` UdpTransport bind
-  exact/EADDRINUSE/allowlist/default-deny/IPv6/pending cancel/close/dispose/arbitrary
-  source receive/learned reply/fifo bound; real fixtures `udpserver.elf` IPv4,
-  `udpserver6.elf` IPv6, `udpserverdeny.elf` default-deny (empty policy, TCP-only inbound,
-  outbound-only UDP all `EACCES`, listen/accept EOPNOTSUPP), `udpserverwait.elf` mock
-  pump.
-- Fixtures/differential: freestanding AArch64 ELF sources rebuilt reproducibly via
-  `guest/build.sh`; output port-independent `check=1` lines; Linux Alpine 3.22.4 root+
-  uid65534, release CLI 0.17.0, native UdpTransport/HostTransport and WASM/Bun
-  UdpTransport stdout byte-identical; docs/spec/research/README/sdk README version/
-  matrix/test-count/WASM-size/hash/review/CI evidence updated; plan checkboxes complete.
+All gates were run on the final tree (macOS arm64 workspace; release artifacts rebuilt
+after the final kernel fixes and version bump; Linux differential in Docker arm64
+`python:3.11-alpine3.22` = Alpine 3.22.4 `/etc/alpine-release`, `uname -m` aarch64):
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings` — clean.
+- `cargo test --workspace` — **518 tests pass** across 66 test binaries/doc-test suites (0
+  failed, 0 ignored): ABI 5, memory 12, ELF 12, CPU 28, kernel 222 (48 unit including
+  policy/codec/batch-bound/canonicality/UDP-server validation; 11 credential/DAC; 25
+  kernel contract; 13 TCP client contract; 14 `net_server_contract`; 9 UDP client contract;
+  13 `net_udp_server_contract` bind state-machine/parser/policy/conflict/source/learned/
+  eviction/connect-disconnect/budget/v6only/recv-copy/poll/timeout/close/review
+  regressions; 12 proc/device; 18 process; 5 shared-mapping; 17 socket; 13 thread/event/
+  epoll; 24 timer), core 97 (33 unit including snapshot v15 four-kind policy/unconnected
+  roundtrip, live UDP server/TCP listener rejection, crafted dirty/v14 rejection, guest
+  fork shared bound UDP descriptor/learned peers and NetworkWait/deadline/fork/cleanup;
+  18 M0/M1; 7 credential/exec/snapshot; 8 filesystem-image; 6 proc/device; 6 process; 2
+  shared; 2 socket-fixture; 2 structural-image; 6 thread/event; 7 timer), CLI 46 (1 unit;
+  15 run/rootfs/fixture; 7 control; 19 network including real loopback TCP/UDP, TCP server
+  and UDP server/deny fixtures; 2 OCI layout; 2 registry), control-plane 11, MCP 11,
+  `dinoe-oci` 28 (11 layer + 4 layout + 2 reference + 8 registry protocol + 2 `ureq`
+  transport + 1 unit), `dinoe-net` 41 (3 unit; 3 TCP fixture; 6 pump/mock including mock
+  UDP bind/recv/send; 4 TCP server fixture; 12 TCP transport including listener lifecycle
+  and wrong-protocol close; 5 UDP fixture including `udpserver`/`udpserver6`/
+  `udpserverdeny`; 8 UDP transport including bind/source/learned/IPv6/FIFO 128/
+  wrong-protocol close), WASM 5.
+- Bun 1.3.14 in `sdk/typescript`: `bun run typecheck` clean; `bun test` — **92 tests
+  pass** across 4 files (50 network/transport tests including ABI 9 UDP bind op 12/tags
+  21-22 codec, builder/static `allowUdpInbound` + combined 64, mock bind pump/missing
+  bind/transport, `UdpTransport` exact no-reuse bind/duplicate/sources/learned replies/
+  FIFO 128/queue-overflow learning/pending cancellation/close/dispose/IPv6 and real
+  `udpserver`/`udpserver6`/`udpserverdeny` fixtures, plus maintained TCP/UDP suites; 24
+  SDK engine; 11 control-plane; 7 registry).
+- WASM ABI 9 release module measured after final rebuild: **0 imports**, **73 exports**
+  (70 functions + memory + `__data_end`/`__heap_base`), **1,567,328 bytes**, sha256
+  `11eb98781661a3e528143bcbf380ec164e38716d9e24a04d29d13b935d439ec6`, ABI version 9 with
+  `dinoe_sandbox_add_net_allow_udp_inbound`; release CLI `dinoe 0.17.0`, 128 syscalls,
+  snapshot v15, `DINOEFS` v3/manifest 2.
+- Kernel/core regression evidence: shared bind parser matrix/full-copy page-fault/family-
+  length ordering (including M3h2c IPv4 parser fix); policy UDP inbound/64/dedupe/no
+  cross-auth; UdpBind op 12/tags 21-22 malformed/roundtrip; bind blocking/retry/host error
+  EADDRINUSE/EADDRNOTAVAIL/retry/close cancellation/ENOBUFS budget/v6only normalization/
+  failed-bind preservation; guest conflict/reuseaddr/TCP-UDP independence; arbitrary
+  source/learned cap 64/FIFO/protected eviction/connected peer filtering/connect clear +
+  queued-send retention/AF_UNSPEC pruning/disconnect local preservation; recvfrom copy/
+  fault/cap/zero; poll/epoll/timeout/shutdown/close; snapshot v15 roundtrip full four-kind
+  policy + unconnected sockets, v14/earlier rejection, live server/TCP/live-state
+  rejection, crafted dirty v15 rejection, guest fork shared bound descriptor+learned
+  peers verified with `udpserverfork.elf`; fake datagram transport pump
+  `udpserverwait.elf`.
+- Linux/Alpine differential (root and uid 65534 in Alpine 3.22.4 arm64) is byte-identical
+  across Linux root/nobody, native `UdpTransport`/`HostTransport`, release CLI 0.17.0,
+  and WASM ABI 9 + Bun `UdpTransport` for both positive UDP server fixtures:
+  `udpserver.elf` 121 bytes sha256 `8a518c47430ecc447d17c05e442a124deb3d04b7dc67a1fc39715bb1252c2ae9`
+  (14 port-independent check lines) and `udpserver6.elf` 72 bytes sha256
+  `ee62790bf3f31fb81949031e92a6eb7e605d27a61c700d5fb11d29d283d4f405` (8 lines).
+  `udpserverdeny.elf` prints exactly `deny=1\ndone=1\n` (14 bytes, sha256
+  `ca5ef4ab5e9392273ce425a8af42d7a74d080fc925611fc2d62a66b6204b6723`) with no policy,
+  outbound TCP, outbound UDP, TCP-inbound, WASM default/TCP-inbound/outbound-UDP policies,
+  issuing zero host requests. Existing M3h2c TCP differential fixtures and M3h1/M3h2a/
+  M3h2b differentials remain green.
+- Two independent fresh read-only reviewers (kernel/policy/snapshot and
+  host/TS/WASM/ABI/fixtures/docs; base `824891b` + Task 7 working tree) found 14 concrete
+  issues (1 high, 2 medium, 11 low), all fixed with regression tests and confirmed by
+  read-only follow-up; complete finding/fix table in
+  `docs/research/2026-12-25-m3h2d-host-mediated-udp-server.md` §7:
+  - K1 High: bind accepted sockets with pending `udp_error`, producing invalid
+    bind-pending state and permanently rejecting UdpBind completion — freshness now
+    rejects pending errors/all retained state (`udp_bind_rejects_pending_open_error_and_allows_after_consume`).
+  - K2 Medium: stale `udp_bind_error` survived non-bind UdpOpen — cleared after budget gate
+    in `net_udp_ensure_open` (`udp_bind_error_is_consumed_when_non_bind_operation_opens_socket`,
+    `udp_stale_bind_error_survives_budget_failure`).
+  - K3 Low: learned-peer eviction invalidated queued/in-flight sends — evict oldest
+    non-referenced destination (`udp_bound_learned_peer_eviction_preserves_pending_send_destination`).
+  - K4 Low: second bind on bind-pending socket blocked/succeeded — non-retry bind returns
+    EINVAL (`udp_bind_pending_rejects_second_bind_without_duplicate_request`).
+  - K5 Low: connect clearing learned peers while queued replies targeted learned-only
+    destinations broke state validation — `queued_learned_peers` retains only queued-send
+    destinations, pruning on completion; new learned-only sendto while connected denied.
+  - K6 Low (follow-up): `net_udp_ensure_open` consumed stale bind error before budget
+    failure — capacity check now precedes clearing.
+  - H1 Medium: TS learned dropped queue-overflow sources then denied kernel-authorized
+    replies — learn only pending-delivered or queue-admitted sources
+    (`UdpTransport bind does not learn sources dropped at the queue bound`).
+  - H2 Low: host learned non-peer connected sources could evict authorized learned peers —
+    kernel connect pruning/connected learned-send rules remove divergence (kernel
+    regressions), host cap >= kernel+queue maintained.
+  - H3 Low: wrong-protocol Close/UdpClose acknowledged without releasing live host socket/
+    listener — both transports release state (`udp_transport_denied_oversized_malformed_close_and_wrong_protocol`,
+    `tcp_transport_wrong_protocol_close_releases_live_socket_and_listener`).
+  - H4 Low: WASM doc contradicted mapped IPv6 policy-literal canonicalization — corrected
+    docs plus mapped-literal assertion in ABI 9 test.
+  - H5 Low: IPv4 UDP test probes could silently skip — 127.0.0.1 probes now expect/panic
+    (only IPv6 `::1` remains optional).
+  - H6 Low: missing native host learned cap/FIFO regression —
+    `udp_transport_bind_learns_128_peers_fifo_without_reorder_on_duplicate`.
+  - H7 Low: stale README/SDK/spec/research M3h2c/ABI-8/version evidence — updated to
+    0.17.0/v15/ABI 9/73 exports.
+  - H8 Low (follow-up): AF_UNSPEC before queued-send completion left retained learned peer
+    unpruned — `queued_learned_peers` prune works regardless of current peer and
+    legitimate relearn clears retention
+    (`udp_bound_disconnect_before_queued_send_completion_prunes_retained_peer`, plus
+    corrupt-state validation coverage).
+- CI: pending initial push of the 0.17.0 commit.

@@ -114,12 +114,12 @@ exception), AArch64 guest fixtures built with zig (`guest/build.sh`), TypeScript
   roundtrip/max batch unchanged.
 
 **Steps:**
-- [ ] **Step 1:** Add failing tests: policy UDP inbound/validate/64/dedupe/no cross-auth;
+- [x] **Step 1:** Add failing tests: policy UDP inbound/validate/64/dedupe/no cross-auth;
   codec UdpBind encode/decode/malformed/trailing; shared parser TCP+v4 wrong-family short
   len `EINVAL` regression.
-- [ ] **Step 2:** Implement policy methods/validate, shared parser extraction+fix, new
+- [x] **Step 2:** Implement policy methods/validate, shared parser extraction+fix, new
   request/completion enum variants/op/tag/codec/re-exports.
-- [ ] **Step 3:** Run `cargo test -p dinoe-kernel --lib` and `net_server_contract`; clippy
+- [x] **Step 3:** Run `cargo test -p dinoe-kernel --lib` and `net_server_contract`; clippy
   targeted. **Commit.**
 
 ### Task 2: Kernel UDP bind state machine, source/reply policy, validation
@@ -145,57 +145,57 @@ exception), AArch64 guest fixtures built with zig (`guest/build.sh`), TypeScript
 - `listen`/`accept4` UDP remain `EOPNOTSUPP` with invalid flags `EINVAL`.
 
 **Steps:**
-- [ ] **Step 1:** Write failing kernel contract tests covering all spec §24.1 scenarios
+- [x] **Step 1:** Write failing kernel contract tests covering all spec §24.1 scenarios
   (bind success/failure/retry/close/EINTR-like retry/double bind/after connect/conflicts/
   reuse/ TCP-UDP independent/budget ENOTSUP variants; v6only; arbitrary-source receive/
   replies/learned cap/eviction/unconnected vs connected/peer filter/sendto override/
   disconnect keep-port; recvfrom copies/faults/cap/zero; poll/epoll/timeout; validation
   corruption cases).
-- [ ] **Step 2:** Implement fields/block reason/thread marker/wake refs/socket dispatch,
+- [x] **Step 2:** Implement fields/block reason/thread marker/wake refs/socket dispatch,
   bind/complete/operations/validation/request helpers. Keep AF_UNIX/TCP/M3h2b regressions
   green; update old UDP-bind-unsupported test expectations (TCP-only inbound policy
   does not authorize UDP bind).
-- [ ] **Step 3:** Run kernel tests + clippy; `validate_network_state`/snapshotless checks.
+- [x] **Step 3:** Run kernel tests + clippy; `validate_network_state`/snapshotless checks.
   **Commit.**
 
 ### Task 3: Snapshot v15 and core validation/fork tests
 
 **Files:** `crates/dinoe-core/src/lib.rs`, `crates/dinoe-core/tests/fsimage_contract.rs`
 (version pin), relevant existing test updates.
-- `SNAPSHOT_VERSION=15`; postcard fields serialize; reject v14/earlier; `validate_machine`
+- [x] `SNAPSHOT_VERSION=15`; postcard fields serialize; reject v14/earlier; `validate_machine`
   validates `NetBind` targets; core snapshot tests for full 4-kind policy + unconnected
   sockets roundtrip/fork; live bind-pending/bound/learned/queued/bind_error/blocked-NetBind
   rejection; crafted dirty v15 rejection; guest fork(2) shared bound UDP descriptors/
   learned peers; existing M3h2c snapshot tests updated v15.
-- Tests + clippy; **Commit.**
+- [x] Tests + clippy; **Commit.**
 
 ### Task 4: Native `UdpTransport`/`HostTransport` bind and CLI inbound UDP flag
 
 **Files:** `crates/dinoe-net/src/udp.rs`, `lib.rs`, `tcp.rs` (wrong-protocol UdpBind),
 `crates/dinoe-net/tests/udp_transport_contract.rs` (+ new tests), `crates/dinoe-cli/src/main.rs`,
 `crates/dinoe-cli/tests/network.rs`.
-- Native `UdpBind` handling (policy/allows_udp_inbound/concrete endpoint/v6only/no reuse/
+- [x] Native `UdpBind` handling (policy/allows_udp_inbound/concrete endpoint/v6only/no reuse/
   exact bind/local verify/inbound flag/learned 128/source filter/reply check/error map/
   close; HostTransport route; TcpTransport fail-closed).
-- CLI `--net-allow-udp-inbound` + `policy_from_allow_literals_with_udp_inbound` helper +
+- [x] CLI `--net-allow-udp-inbound` + `policy_from_allow_literals_with_udp_inbound` helper +
   help/error/combined-64 tests/default deny (TCP/outbound-only UDP rules do not authorize
   UDP bind).
-- Real loopback native fixture test wired after Task 6 (placeholder unit tests now).
-- Tests + clippy; **Commit.**
+- [x] Real loopback native fixture test wired in Task 6.
+- [x] Tests + clippy; **Commit.**
 
 ### Task 5: WASM ABI 9 and TypeScript codec/pump/UdpTransport bind + learned peers
 
 **Files:** `crates/dinoe-wasm/src/lib.rs` (ABI 9 + export + tests),
 `sdk/typescript/src/network-types.ts`, `network.ts`, `index.ts`,
 `sdk/typescript/test/network.test.ts`.
-- WASM ABI 9 `dinoe_sandbox_add_net_allow_udp_inbound` semantics/tests/docs; TS
+- [x] WASM ABI 9 `dinoe_sandbox_add_net_allow_udp_inbound` semantics/tests/docs; TS
   `EXPECTED_ABI=9`, builder/static allowUdpInbound, DinoeExports export.
-- TS codec UdpBind request/udp_bind_ok/udp_bind_error; `DatagramTransport.bind?`;
+- [x] TS codec UdpBind request/udp_bind_ok/udp_bind_error; `DatagramTransport.bind?`;
   pump dispatch `udp_bind`, missing bind/transport errors; UdpTransport `allowedInbound`/
   bind exact/no reuse/ipv6Only/address verify/pending cancellation/close/dispose/inbound
   source/learned 128/reply checks; mock `udpserverwait.elf` pump tests deferred/wired in
   Task 6 if fixture absent.
-- Rebuild WASM embed via `bun run scripts/build.ts`; typecheck/tests; **Commit.**
+- [x] Rebuild WASM embed via `bun run scripts/build.ts`; typecheck/tests; **Commit.**
 
 ### Task 6: Guest UDP server fixtures and real Linux differential
 
@@ -204,25 +204,35 @@ exception), AArch64 guest fixtures built with zig (`guest/build.sh`), TypeScript
 rebuild/commit ELFs; add `crates/dinoe-net/tests/udp_fixture_contract.rs` (or extend
 udp_fixture_contract), CLI `tests/network.rs` fixtures, TS fixture tests + mock pump tests;
 probe scripts/outputs under git-ignored `target/m3h2d-probe/`.
-- Fixtures cover comprehensive IPv4 bind/options/names/conflicts/source/reply/zero-length/
+- [x] Fixtures cover comprehensive IPv4 bind/options/names/conflicts/source/reply/zero-length/
   poll/epoll/timeout/cap/close/rebind; IPv6 bind ::1/v6only/EINVAL/source/reply; deny
   empty/TCP-inbound/outbound-UDP `EACCES` + listen/accept EOPNOTSUPP; wait pump bind +
   recv + reply.
-- Real Alpine 3.22.4 arm64 root+uid65534 outputs byte-identical to release CLI/native/
+- [x] Real Alpine 3.22.4 arm64 root+uid65534 outputs byte-identical to release CLI/native/
   WASM-Bun outputs for positive fixtures; record outputs/scripts.
-- Rerun native/CLI/TS; **Commit.**
+- [x] Rerun native/CLI/TS; **Commit.**
 
 ### Task 7: Version 0.17.0, docs/spec §24 final, release gates, reviews, push/CI
 
-- Bump workspace/SDK 0.17.0, CLI/MCP version assertions, snapshot v15/ABI 9/73 exports
+- [x] Bump workspace/SDK 0.17.0, CLI/MCP version assertions, snapshot v15/ABI 9/73 exports
   docs/assertions; rebuild release WASM/embed + CLI; measure bytes/sha/hash/exports/ABI;
   update README/SDK README/spec top status+§24 implemented+verification/research
   verification+§7 review table/plan checkboxes.
-- Run full gates (fmt, clippy workspace+wasm, cargo test workspace, bun typecheck/test,
+- [x] Run full gates (fmt, clippy workspace+wasm, cargo test workspace, bun typecheck/test,
   release CLI/WASM fixture smokes, Alpine differential, git status clean).
-- Dispatch two fresh read-only reviewers (kernel/policy/snapshot; native/TS/WASM/CLI/
+- [x] Dispatch two fresh read-only reviewers (kernel/policy/snapshot; native/TS/WASM/CLI/
   fixtures/docs); fix every concrete finding with regression tests; rerun all gates;
   record findings/fixes in research §7/spec §24.3/plan.
-- Commit, push `main`, watch GitHub Actions CI green, record run id/time in docs/plan,
+- [ ] Commit, push `main`, watch GitHub Actions CI green, record run id/time in docs/plan,
   push docs update and verify its CI green; final Indonesian report with evidence and no
   unaddressed findings.
+
+**Task 7 execution record:** Version bumped to 0.17.0 (workspace/SDK) with snapshot v15,
+ABI 9 / 73 exports, 128 syscalls, CLI/MCP version assertions updated; release WASM
+1,567,328 bytes sha256 `11eb98781661a3e528143bcbf380ec164e38716d9e24a04d29d13b935d439ec6`
+and release CLI built; final gates green: cargo fmt, workspace+wasm clippy, cargo test
+workspace 518 passed / 66 suites, bun typecheck + 92 tests, Alpine 3.22.4 root+uid65534
+differential byte-identical (`udpserver.elf` 121 bytes `8a518c47…`, `udpserver6.elf` 72
+bytes `ee62790b…`). Two fresh read-only reviews found 1 high, 2 medium and 11 low concrete
+issues (K1-K6, H1-H8 in research §7.3/spec §24.3), all fixed with regression tests and
+confirmed in read-only follow-ups. CI/push evidence is recorded after the push.

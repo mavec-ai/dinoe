@@ -1,63 +1,71 @@
 # `@mavec/dinoe` — TypeScript SDK
 
-Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 8). The engine is
+Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 9). The engine is
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3h2c scope (SDK/engine 0.16.0, WASM ABI v8): **host-mediated TCP server/listener
-> sockets with explicit default-deny inbound policy**, plus host-mediated TCP and UDP
-> clients, on top of M3h1 deterministic `AF_UNIX` local IPC. Guests get
-> `AF_INET`/`AF_INET6` TCP stream sockets (client connect/send/recv/shutdown plus server
-> `bind`/`listen`/`accept`/`accept4`, options, poll/epoll, fork, timeouts) and UDP
-> datagram client sockets with one shared exact literal IP+port+protocol allowlist
-> (`builder.allowTcp` / `builder.allowUdp` / `builder.allowTcpInbound`, combined max 64
-> rules, default deny). Inbound rules match exact concrete literal local endpoints only
-> (wildcard/mapped/port 0 denied `EACCES`; IPv6 listeners force `IPV6_V6ONLY=1`; no
-> unbound listen auto-bind), backlog clamps to 127 with kernel queue capacity `backlog+1`
-> (hard 128), and a standing accept pre-allocates child socket ids. Bounded kernel
-> buffers/queues remain (TCP 64 KiB; UDP 32 datagrams/64 KiB per direction, payload max
-> 65507 IPv4/65527 IPv6) and host `NetworkTransport`/`DatagramTransport` pumps drive all
-> I/O. `Sandbox.run({ networkTransport?, datagramTransport? })` pumps promise-based
-> transports (mock or built-in Node/Bun `TcpTransport`/`UdpTransport` from
-> `@mavec/dinoe/network`), routes request kinds (including optional `listen`/`accept`),
-> awaits host completions and expires virtual socket deadlines; low-level
+> M3h2d scope (SDK/engine 0.17.0, WASM ABI v9): **host-mediated UDP server sockets with
+> explicit default-deny inbound UDP policy**, plus M3h2c TCP servers/listeners and
+> host-mediated TCP/UDP clients, on top of M3h1 deterministic `AF_UNIX` local IPC. Guests
+> get `AF_INET`/`AF_INET6` TCP stream sockets (client connect/send/recv/shutdown plus server
+> `bind`/`listen`/`accept`/`accept4`) and UDP datagram sockets (client send/recv plus
+> server `bind`) with one shared exact literal IP+port+protocol allowlist
+> (`builder.allowTcp` / `builder.allowUdp` / `builder.allowTcpInbound` /
+> `builder.allowUdpInbound`, combined max 64 rules, default deny). Inbound rules match
+> exact concrete literal local endpoints only (wildcard/mapped/link-local/multicast/
+> broadcast/port 0 denied `EACCES`; IPv6 listeners and UDP binds force `IPV6_V6ONLY=1`;
+> no unbound listen auto-bind); TCP backlog clamps to 127 with kernel queue capacity
+> `backlog+1` (hard 128), a standing accept pre-allocates child socket ids, and UDP bind
+> blocks on the host `UdpBind` roundtrip so host `EADDRINUSE`/`EADDRNOTAVAIL` surface
+> synchronously. UDP server sockets reject live reuse sharing, accept any valid remote
+> source (peer-filtered when connected), and reply only to outbound-policy destinations
+> or bounded FIFO learned peers (kernel 64, host 128), while client sockets retain exact
+> source policy. Bounded kernel buffers/queues remain (TCP 64 KiB; UDP 32 datagrams/64 KiB
+> per direction, payload max 65507 IPv4/65527 IPv6) and host
+> `NetworkTransport`/`DatagramTransport` pumps drive all I/O.
+> `Sandbox.run({ networkTransport?, datagramTransport? })` pumps promise-based transports
+> (mock or built-in Node/Bun `TcpTransport`/`UdpTransport` from
+> `@mavec/dinoe/network`), routes request kinds (including optional `listen`/`accept` and
+> `bind`), awaits host completions and expires virtual socket deadlines; low-level
 > `runSteps`/`pendingNetworkRequests`/`completeNetworkRequest` expose the same state.
-> `TcpTransport` adds `allowedInbound` (default deny), listener setup/accept with a bounded
-> per-listener queue (`backlog+1`, excess destroyed), accepted sockets in its normal socket
-> map, synchronous listener close leaving delivered streams, and dispose cleanup; custom
-> client-only transports remain compatible because `listen?`/`accept?` are optional. The
+> `TcpTransport` adds `allowedInbound` (default deny) with a bounded per-listener queue;
+> `UdpTransport` adds `allowedInbound`, exact no-reuse binds, pending-bind cancellation
+> and bounded learned replies. Custom transports remain compatible because
+> `NetworkTransport.listen?/accept?` and `DatagramTransport.bind?` are optional. The
 > kernel never opens host sockets, performs DNS, or reads host paths; the main WASM module
-> stays **no-import** with snapshot v14, WASM ABI 8, **72 exports** and **128 syscalls**;
-> `DINOEFS` stays v3, manifest format 2. `snapshot()`/host `fork()` reject live network/
-> listener state (unconnected policy/options roundtrip). Named-store
-> `LocalSandboxStore` and MCP remain network-free/default-deny (no policy/transport
-> exposed). M3g's host-side, policy-gated OCI registry pull remains available through
+> stays **no-import** with snapshot v15, WASM ABI 9, **73 exports** and **128 syscalls**;
+> `DINOEFS` stays v3, manifest format 2. `snapshot()`/host `fork()` reject live network
+> state including UDP bind-pending/bound/learned state (unconnected
+> policy/options roundtrip). Named-store `LocalSandboxStore` and MCP remain
+> network-free/default-deny (no policy/transport exposed). M3g's host-side, policy-gated
+> OCI registry pull remains available through
 > `LocalSandboxStore.create({ ociImage, registryPolicy })` (explicit `allowedHosts`,
 > HTTPS/opt-in loopback HTTP, anonymous Bearer token exchange, bounded manual redirects
 > with cross-origin Authorization stripping, digest/size/Content-Type checks, shared
-> bounded importer). It builds on M3h2b/M3h2a's UDP/TCP clients, M3h1 local IPC, M3f
-> deterministic shared/write-back mappings, M3e synthetic read-only `/proc` and character
-> device nodes, M3d deterministic timers, M3c DAC/credentials/setuid, M3b local OCI layout
-> import and M3a inode metadata: AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/
-> `ET_DYN`, dynamic musl binaries with a preloaded `PT_INTERP`, `#!` scripts), guest
-> processes/threads via `clone`/`fork`/`execve`/`wait4`/`exit`/`exit_group`, blocking
-> pipes, `futex`, `eventfd2`, `epoll`, `ppoll`, timing/timers and signal-interruptible
-> sleeps, thread-aware POSIX signals with AArch64 `rt_sigframe`/`rt_sigreturn`,
-> deterministic round-robin scheduling with `Deadlock` detection, FP/NEON/LSE execution,
-> preloaded files/dirs/devices/symlinks with optional modes, configurable initial
-> credentials (`.uid()`/`.gid()`/`.groups()`/`Sandbox.run` options), enforced DAC with
-> per-thread Linux credentials, setuid/setgid guest exec, private and shared file-backed/
-> `/dev/zero` `mmap`, deterministic `AF_UNIX` local IPC, host-mediated TCP+UDP networking
-> (explicit default-deny policy + `NetworkTransport`/`DatagramTransport`), and a
-> host-side `LocalSandboxStore` (`@mavec/dinoe/control`) sharing the CLI store manifest
-> format 2 and v3 filesystem images with local OCI layout import, host-side registry pull,
-> persisted identity, per-call overrides and host rootfs mode/device preservation. Private
-> registry credentials/auth, OCI runtime config application, raw/ICMP sockets, UDP server
-> sockets (`SOCK_DGRAM` `bind`/`listen`/`accept` remain `EOPNOTSUPP`), DNS, block/FIFO
-> nodes and socket nodes in filesystem images, the full Linux `/proc` schema (including
-> `/proc/net/unix`), capability sets/user namespaces and guest host-filesystem access are
-> not implemented (see repository README and design doc §17–§23; root capabilities use the
-> simplified model).
+> bounded importer). It builds on M3h2c TCP servers, M3h2b/M3h2a's UDP/TCP clients, M3h1
+> local IPC, M3f deterministic shared/write-back mappings, M3e synthetic read-only
+> `/proc` and character device nodes, M3d deterministic timers, M3c DAC/credentials/setuid,
+> M3b local OCI layout import and M3a inode metadata: AArch64 Linux ELF64 guests (static
+> `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a preloaded `PT_INTERP`, `#!`
+> scripts), guest processes/threads via `clone`/`fork`/`execve`/`wait4`/`exit`/`exit_group`,
+> blocking pipes, `futex`, `eventfd2`, `epoll`, `ppoll`, timing/timers and
+> signal-interruptible sleeps, thread-aware POSIX signals with AArch64
+> `rt_sigframe`/`rt_sigreturn`, deterministic round-robin scheduling with `Deadlock`
+> detection, FP/NEON/LSE execution, preloaded files/dirs/devices/symlinks with optional
+> modes, configurable initial credentials (`.uid()`/`.gid()`/`.groups()`/`Sandbox.run`
+> options), enforced DAC with per-thread Linux credentials, setuid/setgid guest exec,
+> private and shared file-backed/`/dev/zero` `mmap`, deterministic `AF_UNIX` local IPC,
+> host-mediated TCP+UDP networking (explicit default-deny policy +
+> `NetworkTransport`/`DatagramTransport`), and a host-side `LocalSandboxStore`
+> (`@mavec/dinoe/control`) sharing the CLI store manifest format 2 and v3 filesystem
+> images with local OCI layout import, host-side registry pull, persisted identity,
+> per-call overrides and host rootfs mode/device preservation. Private registry
+> credentials/auth, OCI runtime config application, raw/ICMP sockets, UDP
+> `listen`/`accept`/`accept4` (remain `EOPNOTSUPP`), DNS, block/FIFO nodes and socket nodes
+> in filesystem images, the full Linux `/proc` schema (including `/proc/net/unix`),
+> capability sets/user namespaces and guest host-filesystem access are not implemented
+> (see repository README and design doc §17–§24; root capabilities use the simplified
+> model).
 
 ## Build and test
 
@@ -209,7 +217,8 @@ const result = await sandbox.run({ networkTransport: transport });
   `TcpListen` (bind+listen) roundtrip; backlog clamps to 127 and kernel queue capacity is
   `backlog+1` (hard 128); one standing `TcpAccept` pre-allocates each child socket id;
   accepted children inherit listener options and reuse the normal Connected stream data
-  plane. UDP `bind`/`listen`/`accept` remain `EOPNOTSUPP`.
+  plane. At M3h2c UDP `bind`/`listen`/`accept` remained `EOPNOTSUPP`; M3h2d adds UDP
+  `bind` and keeps UDP `listen`/`accept` `EOPNOTSUPP`.
 - `TcpTransport.listen()` owns a `node:net` server (`allowHalfOpen: true`, `ipv6Only: true`
   for IPv6), queues accepted sockets up to `backlog+1` and destroys excess connections;
   `accept()` delivers one accepted socket inserted into the normal per-socket map so
@@ -224,6 +233,60 @@ const result = await sandbox.run({ networkTransport: transport });
   and `accept_ok`/`accept_error` completions are exported, and `EADDRINUSE` is error code
   13. `NetworkTransport.dispose?()`/`closeAll()` and terminal close draining cover
   listeners and accepted children.
+
+#### UDP server transport
+
+Allow exact concrete literal local UDP server endpoints with `.allowUdpInbound(host, port)`
+(or `networkUdpInboundAllows` in `Sandbox.run`); it shares the 64-rule limit with
+`allowTcp`/`allowUdp`/`allowTcpInbound`. `UdpTransport` independently requires the same
+endpoint in `allowedInbound` (default deny):
+
+```ts
+import { Sandbox } from "@mavec/dinoe";
+import { UdpTransport } from "@mavec/dinoe/network";
+
+const sandbox = await Sandbox.builder()
+  .program(serverProgram)                 // guest AArch64 Linux ELF
+  .arg(String(port))
+  .allowUdp("127.0.0.1", port)            // outbound loopback client used by fixture
+  .allowUdpInbound("127.0.0.1", port)     // exact concrete local UDP server endpoint
+  .create();
+
+const transport = new UdpTransport({
+  allowed: [`127.0.0.1:${port}`],
+  allowedInbound: [`127.0.0.1:${port}`],
+});
+const result = await sandbox.run({ datagramTransport: transport });
+// Or one-shot: Sandbox.run({ program, args, networkUdpAllows, networkUdpInboundAllows,
+// datagramTransport });
+```
+
+- Kernel semantics: UDP `bind` requires an explicit inbound rule and rejects
+  wildcard/mapped/link-local/multicast/broadcast/port-0 endpoints (`EACCES`); guest live
+  endpoint conflicts return `EADDRINUSE` regardless of `SO_REUSEADDR`, and TCP/UDP
+  endpoints are independent. `bind` blocks on `UdpBind` (request op 12, completion tags
+  21/22 `udp_bind_ok`/`udp_bind_error`) so host `EADDRINUSE`/`EADDRNOTAVAIL` return
+  synchronously; concrete IPv6 binds force `IPV6_V6ONLY=1` and failed binds preserve the
+  prior value. Other UDP I/O while bind is pending returns `EINVAL`; close cancels pending
+  bind and queues host cleanup. `listen`/`accept`/`accept4` remain `EOPNOTSUPP` for UDP
+  with `accept4` invalid flags `EINVAL` first.
+- Inbound-bound sockets receive any valid canonical remote source (peer-filtered when
+  connected) and may reply only to outbound-policy destinations or bounded FIFO learned
+  peers (kernel cap 64, native/TS host cap 128; overflow evicts the oldest source not
+  referenced by a queued/in-flight send); client sockets retain exact outbound source
+  policy. `connect` still requires outbound policy, keeps only learned destinations of
+  pending queued sends until they complete (then prunes them), and denies new learned-only
+  sendto while connected; connected peer sources can repopulate the set, and after
+  disconnect arbitrary sources are accepted again.
+- `UdpTransport` creates `node:dgram` sockets with `ipv6Only: true` for IPv6 and never
+  enables `reuseAddr`; it binds the exact address/port, verifies the host-reported endpoint,
+  tracks pending-bind cancellation on `close()`/`dispose()`/reopen, drops disallowed
+  client sources, accepts arbitrary valid inbound sources, records bounded learned peers
+  for replies, and releases sockets on close/dispose. `UdpTransport.allowedInbound`
+  validates concrete literal entries at construction; invalid/missing endpoints fail
+  closed. `DatagramTransport.bind?` is optional so client-only custom transports remain
+  compatible; a bind request against a missing method rejects with a clear `DinoeError`
+  (`datagramTransport.bind`), and missing `datagramTransport` reports the transport error.
 
 #### UDP datagram transport
 
@@ -251,19 +314,21 @@ const result = await sandbox.run({ datagramTransport: udp });
 // await sandbox.run({ networkTransport: tcp, datagramTransport: udp });
 ```
 
-- `DatagramTransport` methods are `open`, `send`, `recv`, `close` (+ optional `dispose`).
-  Built-in `UdpTransport` (`node:dgram`) binds wildcard ephemeral UDP sockets per kernel
-  socket id, honors `IPV6_V6ONLY`, sends canonical IPv4 destinations as `::ffff:a.b.c.d`
-  from dual-stack `udp6` sockets, canonicalizes mapped incoming sources back to IPv4, and
-  enforces its own literal allowlist for both destinations and received sources (default
-  deny per socket; disallowed sources are dropped). A persistent message listener feeds a
+- `DatagramTransport` methods are `open`, `send`, `recv`, `close` (+ optional `bind` and
+  `dispose`). Built-in `UdpTransport` (`node:dgram`) binds wildcard ephemeral UDP sockets
+  for `open` and exact concrete endpoints for `bind`, honors `IPV6_V6ONLY`, sends
+  canonical IPv4 destinations as `::ffff:a.b.c.d` from dual-stack `udp6` client sockets,
+  canonicalizes mapped incoming sources back to IPv4, and enforces its own literal
+  allowlist for client destinations/sources and explicit server bind endpoints (default
+  deny; disallowed client sources are dropped). A persistent message listener feeds a
   bounded per-socket queue (64 datagrams/256 KiB) so datagrams are not lost merely because
   no `recv()` promise was attached at arrival time. `close()`/`dispose()`/`closeAll()`
-  release host sockets and reject pending receives.
-- UDP requests (`udp_open`/`udp_send`/`udp_recv`/`udp_close`) and completions
+  release host sockets and cancel pending opens/binds and reject pending receives.
+- UDP requests (`udp_open`/`udp_send`/`udp_recv`/`udp_bind`/`udp_close`) and completions
   (`udp_open_ok`/`udp_open_error`/`udp_send_ok`/`udp_send_error`/`udp_recv_data`/
-  `udp_recv_error`, with `close_ok` acknowledging `udp_close`) follow WASM ABI 8 and are
-  exported from `@mavec/dinoe` and `@mavec/dinoe/network`. Zero-length datagrams are
+  `udp_recv_error`/`udp_bind_ok`/`udp_bind_error`, with `close_ok` acknowledging
+  `udp_close`) follow WASM ABI 9 and are exported from `@mavec/dinoe` and
+  `@mavec/dinoe/network`. Zero-length datagrams are
   valid; payload max is 65507 (IPv4)/65527 (IPv6), excess maps to error code 12
   (`EMSGSIZE`). The protocol/codec maximum is enforced before sending, and a lower
   host OS UDP datagram limit (for example macOS default `net.inet.udp.maxdgram=9216`)
@@ -286,6 +351,8 @@ const done = await sandbox.run();             // guest observes ECONNREFUSED (11
 
 // UDP examples: pending udp_open -> completeNetworkRequest({ type: "udp_open_ok",
 //   requestId, localAddress: "0.0.0.0", localPort: 40000 });
+// pending udp_bind -> completeNetworkRequest({ type: "udp_bind_ok", requestId }) or
+//   { type: "udp_bind_error", requestId, error: 13 } for EADDRINUSE;
 // pending udp_recv -> completeNetworkRequest({ type: "udp_recv_data", requestId,
 //   sourceAddress: "127.0.0.1", sourcePort: 8080, data }); udp_close -> close_ok.
 
@@ -467,7 +534,7 @@ script, tests, and examples use Bun.
 
 ## Engine ABI
 
-The SDK targets `DINOE_WASM_ABI_VERSION = 8`. The raw exports in `crates/dinoe-wasm` are
+The SDK targets `DINOE_WASM_ABI_VERSION = 9`. The raw exports in `crates/dinoe-wasm` are
 documented at the top of `crates/dinoe-wasm/src/lib.rs`; the TS wrapper is the supported
 interface. Handle lifecycle: `create()`/`FilesystemImage.create()` allocate handles;
 `close()` is idempotent; using a closed sandbox/image throws `DinoeError`. `replaceStdin`,
@@ -489,7 +556,10 @@ deadline exports, with all existing symbols preserved and zero imports (71 expor
 ABI v8 adds `dinoe_sandbox_add_net_allow_tcp_inbound` (exact concrete literal inbound TCP
 rules sharing the 64-rule policy, builder-phase/UTF-8/NULL/error-slot semantics) and
 reuses the existing pump/codec/deadline exports, with all symbols preserved and zero
-imports (72 exports total). Builder/import paths create an empty
+imports (72 exports); ABI v9 adds `dinoe_sandbox_add_net_allow_udp_inbound` (exact
+concrete literal inbound UDP rules sharing the 64-rule policy, builder-phase/UTF-8/NULL/
+error-slot semantics), reuses the pump/codec/deadline exports, keeps all symbols and zero
+imports (73 exports total). Builder/import paths create an empty
 image, add rootfs/OCI/extras first, then call `addDefaultDevices()` so explicit entries
 (including rootfs `/dev/fd`-style symlinks or a preloaded `/dev/null`) win over defaults;
 `FilesystemImage.create()` includes defaults, while `FilesystemImage.createEmpty()` omits
@@ -506,13 +576,16 @@ M3h2b snapshot v13 adds UDP socket kind/queues/open/error/request/source-peer va
 rejects live UDP state on snapshot/restore/fork, rejecting v12 and earlier; M3h2c snapshot
 v14 adds listener state/queue/pending-accept/option/host-attachment validation, rejects all
 live listener/accepted/pending/network state on snapshot/restore/fork, rejects v13 and
-earlier, and roundtrips unconnected sockets plus full TCP+UDP policy byte-identically, with
+earlier, and roundtrips unconnected sockets plus full TCP+UDP policy byte-identically;
+M3h2d snapshot v15 adds UDP bind-pending/bound/learned-peer/bind-error validation, rejects
+all live UDP server/TCP server/client/pending state on snapshot/restore/fork, rejects v14
+and earlier, and roundtrips unconnected sockets plus full four-kind TCP/UDP policy, with
 128 syscalls unchanged. `DINOEFS` v3 (v1/v2 decode), manifest format 2 remain unchanged.
 `DEFAULT_LIMITS` has `maxSockets: 64` shared by AF_UNIX and network sockets (plus stream
 64 KiB/packet 32 KiB/queue bounds; TCP send/recv 64 KiB each; UDP 32 datagrams/64 KiB per
 direction with 65507/65527-byte payload limits; one in-flight request per operation,
-pending request codec cap 4096, combined TCP+UDP network policy cap 64, listener accept
-queue capacity `backlog+1` with backlog cap 127 / hard queue 128) and keeps
+pending request codec cap 4096, combined TCP+UDP direction/protocol network policy cap 64,
+listener accept queue capacity `backlog+1` with backlog cap 127 / hard queue 128) and keeps
 `maxTimerfds: 64` and `maxPosixTimers: 64`. Virtual wall time advances only when all guest
 tasks block (or an already-due timer/sleep is armed); CPU clocks advance 1 ns per retired
 guest instruction; wall timers do not fire during guest busy-loops. `/proc` is synthetic
@@ -535,21 +608,22 @@ loopback HTTP), anonymous Bearer tokens only, with bounded references/URLs/redir
 attempts/headers/tokens/bodies/timeouts; private credentials, proxies, retries, Range/resume,
 persistent cache/lockfiles, descriptor `urls` and Docker schema 2 media types are absent.
 Tag pulls are mutable; digest references or `requireDigest` pin content. Guest TCP and UDP
-networking (clients and TCP servers/listeners) is host-mediated via explicit
-policy/transports in M3h2a/M3h2b/M3h2c (local `AF_UNIX` IPC is M3h1; raw/ICMP and UDP
-server sockets/DNS remain future work; see design §17–§23), and
+networking (clients and TCP servers/listeners plus UDP server binds) is host-mediated via
+explicit policy/transports in M3h2a/M3h2b/M3h2c/M3h2d (local `AF_UNIX` IPC is M3h1;
+raw/ICMP, UDP `listen`/`accept`, and DNS remain future work; see design §17–§24), and
 `docs/research/2026-12-24-m3f-shared-writeback-mappings.md`,
 `docs/research/2026-12-24-m3g-registry-oci-pull.md`,
 `docs/research/2026-12-24-m3h1-unix-sockets-ipc.md`,
 `docs/research/2026-12-24-m3h2a-host-mediated-tcp.md`,
 `docs/research/2026-12-24-m3h2b-host-mediated-udp.md` and
-`docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md` for complete semantics and
+`docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md` and
+`docs/research/2026-12-25-m3h2d-host-mediated-udp-server.md` for complete semantics and
 deviations.
 
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§23. Defaults: 64 MiB guest pages
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§24. Defaults: 64 MiB guest pages
 across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
 4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
 buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), 64 timerfd
@@ -581,17 +655,19 @@ Neither layout nor registry import applies OCI runtime config or xattrs (layer m
 are enforced by M3c DAC; OCI character-device entries are accepted with zero size and
 12/20-bit bounds; `/tmp` baseline and other deviations are documented in repository README
 and design doc §14–§21). Runtime socket nodes are never encoded in `DINOEFS` (export fails
-explicitly), and snapshot v14 rejects v13 and earlier. `TcpTransport` requires an explicit
+explicitly), and snapshot v15 rejects v14 and earlier. `TcpTransport` requires an explicit
 literal-IP allowlist (default deny) for outbound connections and an explicit
 `allowedInbound` literal-IP allowlist (default deny) for listeners, never resolves DNS or
 uses proxies/env, bounds `connectTimeoutMs` to 1..=300000 ms, keeps at most one host socket
 per kernel socket id, and bounds each listener's accepted-socket queue to `backlog+1`
 (excess destroyed).
-`UdpTransport` requires an explicit literal-IP allowlist (default deny) for both
-destinations and sources, binds wildcard ephemeral host sockets, keeps at most one host
-socket per kernel socket id, cancels in-flight opens on close/dispose/reopen, drops
-disallowed-source datagrams, maps a host OS UDP `EMSGSIZE` to code 12, and uses a bounded
-64 datagram/256 KiB persistent queue. Bun 1.3's `node:net` does not preserve half-open reads
+`UdpTransport` requires an explicit literal-IP allowlist (default deny) for client
+destinations/sources and an explicit `allowedInbound` allowlist for explicit server binds,
+binds wildcard ephemeral host sockets for open and exact concrete endpoints (no reuse) for
+bind, keeps at most one host socket per kernel socket id, cancels in-flight opens/binds on
+close/dispose/reopen, drops disallowed client-source datagrams, accepts arbitrary valid
+inbound sources with bounded learned reply peers (128 FIFO), maps a host OS UDP `EMSGSIZE`
+to code 12, and uses a bounded 64 datagram/256 KiB persistent queue. Bun 1.3's `node:net` does not preserve half-open reads
 after local `end()`, so the fixture sequence receives the peer response before guest
 `shutdown(SHUT_WR)`; kernel shutdown semantics remain verified natively and on Linux.
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.

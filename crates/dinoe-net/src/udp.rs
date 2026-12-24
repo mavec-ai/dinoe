@@ -564,7 +564,13 @@ impl NetworkTransport for UdpTransport {
                     result: Err(NetError::Other),
                 });
             }
-            NetworkRequest::Close { request_id, .. } => {
+            NetworkRequest::Close {
+                request_id,
+                socket_id,
+            } => {
+                // Wrong-protocol Close still releases any host UDP state for
+                // this id so later binds/reuse cannot observe a live socket.
+                self.sockets.remove(&socket_id);
                 self.complete(NetworkCompletion::Close { request_id });
             }
             NetworkRequest::TcpListen { request_id, .. } => {

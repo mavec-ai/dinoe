@@ -1,5 +1,7 @@
 //! Bounded deterministic host-mediated UDP datagram socket logic.
 
+use std::collections::VecDeque;
+
 use dinoe_abi::errno::Errno;
 use dinoe_abi::socket::{
     AF_INET, AF_INET6, AF_UNSPEC, IPPROTO_IPV6, IPPROTO_TCP, IPPROTO_UDP, IPV6_V6ONLY,
@@ -56,12 +58,79 @@ fn endpoint_fits_udp_bind(
         && policy.allows_udp_inbound(endpoint)
 }
 
+fn udp_note_connect(socket: &mut NetSocket) {
+    let keep: Vec<NetworkEndpoint> = socket
+        .udp_send_queue
+        .iter()
+        .map(|datagram| datagram.endpoint)
+        .collect();
+    socket.learned_peers.retain(|peer| keep.contains(peer));
+    socket.queued_learned_peers.clear();
+    for peer in &socket.learned_peers {
+        socket.queued_learned_peers.push_back(*peer);
+    }
+}
+
+fn udp_prune_queued_learned_peers(socket: &mut NetSocket) {
+    if socket.queued_learned_peers.is_empty() {
+        return;
+    }
+    let remaining: Vec<NetworkEndpoint> = socket
+        .udp_send_queue
+        .iter()
+        .map(|datagram| datagram.endpoint)
+        .collect();
+    let mut retained = VecDeque::with_capacity(socket.queued_learned_peers.len());
+    let mut dropped = Vec::new();
+    for peer in socket.queued_learned_peers.drain(..) {
+        if remaining.contains(&peer) {
+            retained.push_back(peer);
+        } else {
+            dropped.push(peer);
+        }
+    }
+    socket.queued_learned_peers = retained;
+    for peer in dropped {
+        socket.learned_peers.retain(|candidate| *candidate != peer);
+    }
+}
+
 fn udp_note_learned_peer(socket: &mut NetSocket, source: NetworkEndpoint) {
-    if !socket.inbound_bound || socket.learned_peers.contains(&source) {
+    if !socket.inbound_bound {
+        return;
+    }
+    if let Some(index) = socket
+        .queued_learned_peers
+        .iter()
+        .position(|peer| *peer == source)
+    {
+        // A fresh receive from this source after disconnect makes it a normal
+        // learned peer again rather than a connect-retained entry.
+        socket.queued_learned_peers.remove(index);
+    }
+    if socket.learned_peers.contains(&source) {
         return;
     }
     if socket.learned_peers.len() >= NET_UDP_MAX_LEARNED_PEERS {
-        socket.learned_peers.pop_front();
+        // Preserve learned peers still targeted by queued/in-flight sends so
+        // eviction can never invalidate an already-authorized reply. The send
+        // queue is bounded to 32 entries while the learned set holds 64, so a
+        // non-referenced oldest peer always exists.
+        let evict_index = socket
+            .learned_peers
+            .iter()
+            .position(|peer| {
+                !socket
+                    .udp_send_queue
+                    .iter()
+                    .any(|datagram| datagram.endpoint == *peer)
+            })
+            .unwrap_or(0);
+        if let Some(removed) = socket.learned_peers.remove(evict_index) {
+            socket
+                .queued_learned_peers
+                .retain(|candidate| *candidate != removed);
+        }
     }
     socket.learned_peers.push_back(source);
 }
@@ -117,8 +186,10 @@ impl Kernel {
         }
         let socket = self.net_udp_socket(id)?;
         if socket.bind_request.is_some() {
-            self.set_blocked_reason(BlockReason::NetBind { sock: id });
-            return Ok(SyscallReply::Blocked);
+            // Another thread (or a retry after an interrupted wait) observing
+            // the same pending bind is not the woken bind owner: a second bind
+            // is invalid rather than a second waiter on the same completion.
+            return Err(Errno::Inval);
         }
         if let Some(error) = socket.udp_bind_error {
             if let Some(socket) = self.net_sockets.get_mut(&id) {
@@ -131,6 +202,20 @@ impl Kernel {
             || socket.host_attached
             || socket.open_request.is_some()
             || socket.inbound_bound
+            || socket.udp_error.is_some()
+            || !socket.udp_send_queue.is_empty()
+            || !socket.udp_recv_queue.is_empty()
+            || !socket.learned_peers.is_empty()
+            || socket.send_request.is_some()
+            || socket.recv_request.is_some()
+            || socket.shutdown_request.is_some()
+            || socket.read_shutdown
+            || socket.write_shutdown
+            || socket.write_shutdown_sent
+            || socket.peer_closed
+            || socket.reset.is_some()
+            || socket.write_error.is_some()
+            || socket.hup
         {
             return Err(Errno::Inval);
         }
@@ -163,6 +248,7 @@ impl Kernel {
             socket.inbound_bound = true;
             socket.udp_bind_error = None;
             socket.learned_peers.clear();
+            socket.queued_learned_peers.clear();
         }
         self.set_blocked_reason(BlockReason::NetBind { sock: id });
         Ok(SyscallReply::Blocked)
@@ -177,7 +263,17 @@ impl Kernel {
             return Ok(());
         }
         if !self.net_can_attach_host_socket() {
+            // Budget failure must not consume the one-shot bind error: a
+            // later bind still needs to report it once capacity returns.
             return Err(Errno::NoBufs);
+        }
+        if socket.udp_bind_error.is_some() {
+            // A non-bind operation advancing an unbound socket past an
+            // interrupted/finished failed bind consumes the stale bind error;
+            // it must not poison the subsequent UdpOpen or a later bind.
+            if let Some(socket) = self.net_sockets.get_mut(&id) {
+                socket.udp_bind_error = None;
+            }
         }
         let request_id = self.alloc_net_request_id();
         self.net_requests.insert(
@@ -361,7 +457,10 @@ impl Kernel {
         }
         endpoint.validate_remote().map_err(address_error_errno)?;
         let allowed = self.network_policy.allows(endpoint, NetworkProtocol::Udp)
-            || (allow_learned && socket.inbound_bound && socket.learned_peers.contains(&endpoint));
+            || (allow_learned
+                && socket.peer.is_none()
+                && socket.inbound_bound
+                && socket.learned_peers.contains(&endpoint));
         if !allowed {
             return Err(Errno::Acces);
         }
@@ -404,6 +503,10 @@ impl Kernel {
         self.net_udp_ensure_open(id)?;
         if let Some(socket) = self.net_sockets.get_mut(&id) {
             socket.peer = Some(endpoint);
+            // Connecting narrows reply authorization to the peer/outbound
+            // policy; drop stale learned peers except destinations of already
+            // queued sends, which are pruned as those sends complete.
+            udp_note_connect(socket);
         }
         Ok(SyscallReply::Value(0))
     }
@@ -1095,6 +1198,7 @@ impl Kernel {
                             socket.local = None;
                             socket.inbound_bound = false;
                             socket.learned_peers.clear();
+                            socket.queued_learned_peers.clear();
                             socket.udp_send_queue.clear();
                             socket.udp_recv_queue.clear();
                             socket.send_request = None;
@@ -1128,6 +1232,7 @@ impl Kernel {
                     if let Err(error) = result {
                         socket.udp_error = Some(error);
                     }
+                    udp_prune_queued_learned_peers(socket);
                 }
                 self.net_enqueue_due_requests();
                 Ok(true)
@@ -1231,6 +1336,7 @@ impl Kernel {
                 || socket.bind_request.is_some()
                 || socket.open_request.is_some()
                 || !socket.learned_peers.is_empty()
+                || !socket.queued_learned_peers.is_empty()
                 || !socket.udp_send_queue.is_empty()
                 || !socket.udp_recv_queue.is_empty()
                 || socket.send_request.is_some()
@@ -1255,6 +1361,7 @@ impl Kernel {
                 || socket.open_request.is_some()
                 || socket.peer.is_some()
                 || !socket.learned_peers.is_empty()
+                || !socket.queued_learned_peers.is_empty()
                 || !socket.udp_send_queue.is_empty()
                 || !socket.udp_recv_queue.is_empty()
                 || socket.send_request.is_some()
@@ -1397,7 +1504,9 @@ impl Kernel {
                 ));
             }
         }
-        if !socket.inbound_bound && !socket.learned_peers.is_empty() {
+        if !socket.inbound_bound
+            && (!socket.learned_peers.is_empty() || !socket.queued_learned_peers.is_empty())
+        {
             return Err(format!(
                 "non-inbound datagram socket {id} has learned reply peers"
             ));
@@ -1423,6 +1532,27 @@ impl Kernel {
                     "datagram socket {id} has invalid learned reply peer"
                 ));
             }
+        }
+        if socket.queued_learned_peers.len() > NET_UDP_QUEUE_PACKETS {
+            return Err(format!(
+                "datagram socket {id} queued retained learned peers exceed bound"
+            ));
+        }
+        let mut seen_retained: Vec<NetworkEndpoint> =
+            Vec::with_capacity(socket.queued_learned_peers.len());
+        for peer in &socket.queued_learned_peers {
+            if seen_retained.contains(peer)
+                || !socket.learned_peers.contains(peer)
+                || !socket
+                    .udp_send_queue
+                    .iter()
+                    .any(|datagram| datagram.endpoint == *peer)
+            {
+                return Err(format!(
+                    "datagram socket {id} has invalid queued retained learned peer"
+                ));
+            }
+            seen_retained.push(*peer);
         }
         if (socket.read_shutdown || socket.write_shutdown) && socket.peer.is_none() {
             return Err(format!(

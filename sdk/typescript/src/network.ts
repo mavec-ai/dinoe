@@ -1026,6 +1026,14 @@ export class UdpTransport implements DatagramTransport {
     }
   }
 
+  #learnPeer(state: UdpSocketState, key: string): void {
+    if (!state.inbound || state.learnedPeers.includes(key)) return;
+    if (state.learnedPeers.length >= HOST_UDP_MAX_LEARNED_PEERS) {
+      state.learnedPeers.shift();
+    }
+    state.learnedPeers.push(key);
+  }
+
   #deliverMessage(state: UdpSocketState, msg: Uint8Array, rinfo: RemoteInfo): void {
     if (state.closed) return;
     const parsed = parseIpLiteral(rinfo.address);
@@ -1038,15 +1046,8 @@ export class UdpTransport implements DatagramTransport {
     const key = endpointKey(sourceAddress, rinfo.port);
     if (!state.inbound && !this.#allowed.has(key)) return;
     const data = new Uint8Array(msg);
-    if (state.inbound) {
-      if (!state.learnedPeers.includes(key)) {
-        if (state.learnedPeers.length >= HOST_UDP_MAX_LEARNED_PEERS) {
-          state.learnedPeers.shift();
-        }
-        state.learnedPeers.push(key);
-      }
-    }
     if (state.pendingRecv !== null) {
+      this.#learnPeer(state, key);
       const pending = state.pendingRecv;
       state.pendingRecv = null;
       const take = Math.min(pending.maxLen, data.length);
@@ -1061,8 +1062,11 @@ export class UdpTransport implements DatagramTransport {
       state.queue.length >= MAX_UDP_QUEUE_PACKETS ||
       state.queuedBytes + data.length > MAX_UDP_QUEUE_BYTES
     ) {
+      // Dropped at the bounded host queue: do not learn an evicted/dropped
+      // source that the kernel never observed.
       return;
     }
+    this.#learnPeer(state, key);
     state.queue.push({ sourceAddress, sourcePort: rinfo.port, data });
     state.queuedBytes += data.length;
   }

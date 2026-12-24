@@ -3222,4 +3222,57 @@ describe("UDP server codec, builder policy and UdpTransport binds", () => {
       }),
     ).rejects.toThrow(/datagramTransport/);
   });
+
+  test("UdpTransport bind does not learn sources dropped at the queue bound", async () => {
+    const port = await freeUdpPort();
+    const transport = new UdpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+    const clients: DgramSocket[] = [];
+    try {
+      await transport.bind({
+        kind: "udp_bind",
+        requestId: 1,
+        socketId: 31,
+        family: 4,
+        address: "127.0.0.1",
+        port,
+      });
+      const first = await makeUdpClient();
+      clients.push(first.socket);
+      const receiving = transport.recv({
+        kind: "udp_recv",
+        requestId: 2,
+        socketId: 31,
+        maxLen: 8,
+      });
+      first.socket.send(Buffer.from("q"), port, "127.0.0.1");
+      const got = await receiving;
+      expect(got.sourcePort).toBe(first.port);
+
+      // With no pending receive, the 64-packet host queue fills; later
+      // distinct sources are dropped and must not evict the learned source.
+      for (let i = 0; i < 140; i++) {
+        const client = await makeUdpClient();
+        clients.push(client.socket);
+        client.socket.send(Buffer.from([i & 0xff]), port, "127.0.0.1");
+        await sleep(1);
+      }
+      await sleep(20);
+      const reply = new Promise<Buffer>((resolveMessage) => {
+        first.socket.once("message", (msg) => resolveMessage(msg));
+      });
+      await transport.send({
+        kind: "udp_send",
+        requestId: 3,
+        socketId: 31,
+        family: 4,
+        address: "127.0.0.1",
+        port: first.port,
+        data: new TextEncoder().encode("ok"),
+      });
+      expect((await reply).toString()).toBe("ok");
+    } finally {
+      for (const client of clients) client.close();
+      transport.dispose();
+    }
+  }, 15_000);
 });
