@@ -499,6 +499,31 @@ pub enum BlockReason {
         /// Signal mask to restore when the handler is delivered.
         old_mask: u64,
     },
+    /// `recvfrom`/`read` waiting on a socket receive queue/state.
+    SocketRead {
+        /// Socket object id.
+        sock: u64,
+    },
+    /// `accept`/`accept4` waiting for a queued connection.
+    SocketAccept {
+        /// Listening socket object id.
+        sock: u64,
+    },
+    /// Socket send waiting for peer/target queue space.
+    SocketWrite {
+        /// Sending socket object id (pinned reference).
+        sock: u64,
+        /// Target peer socket id, if known (`None` only for already-failed
+        /// connections whose next retry reports the error).
+        peer: Option<u64>,
+        /// Payload bytes required for progress (stream atomic write or packet).
+        needed: usize,
+    },
+    /// Connection-oriented `connect` waiting for listener backlog space.
+    SocketConnect {
+        /// Listening socket object id (not pinned; closing frees it).
+        listener: u64,
+    },
 }
 
 /// Request returned to core when a guest calls `execve`.

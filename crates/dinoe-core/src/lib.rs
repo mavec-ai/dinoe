@@ -2173,6 +2173,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
     let pipes = state.kernel.pipes();
     let eventfds = state.kernel.eventfds();
     let epolls = state.kernel.epolls();
+    let sockets = state.kernel.sockets();
     state
         .kernel
         .validate_timer_state()
@@ -2403,6 +2404,46 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         return Err(Error::Snapshot(format!(
                             "thread {tid} has invalid futex wait state"
                         )));
+                    }
+                }
+                BlockReason::SocketRead { sock } | BlockReason::SocketAccept { sock } => {
+                    if !sockets.contains_key(sock) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing socket {sock}"
+                        )));
+                    }
+                }
+                BlockReason::SocketWrite { sock, peer, needed } => {
+                    let Some(socket) = sockets.get(sock) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing socket {sock}"
+                        )));
+                    };
+                    let limit = if socket.kind == dinoe_kernel::SocketKind::Stream {
+                        dinoe_abi::socket::SOCKET_STREAM_BUFFER_BYTES
+                    } else {
+                        dinoe_abi::socket::SOCKET_PACKET_MAX_BYTES
+                    };
+                    if *needed > limit {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has invalid socket write wait size"
+                        )));
+                    }
+                    if let Some(peer_id) = peer {
+                        if !sockets.contains_key(peer_id) {
+                            return Err(Error::Snapshot(format!(
+                                "thread {tid} blocks on missing socket peer {peer_id}"
+                            )));
+                        }
+                    }
+                }
+                BlockReason::SocketConnect { listener } => {
+                    if let Some(socket) = sockets.get(listener) {
+                        if !matches!(socket.state, dinoe_kernel::SocketState::Listening { .. }) {
+                            return Err(Error::Snapshot(format!(
+                                "thread {tid} connects to non-listening socket {listener}"
+                            )));
+                        }
                     }
                 }
             }

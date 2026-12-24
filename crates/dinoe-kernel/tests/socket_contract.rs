@@ -6,7 +6,7 @@ use dinoe_abi::{AT_FDCWD, PAGE_SIZE};
 use dinoe_cpu::CpuState;
 use dinoe_kernel::credentials::Credentials;
 use dinoe_kernel::vfs::{FileKind, MemFs, Timestamp};
-use dinoe_kernel::{Kernel, Limits, SyscallOutcome};
+use dinoe_kernel::{CloneOutcome, Kernel, Limits, SyscallOutcome};
 use dinoe_mem::{GuestMemory, Prot};
 
 const CODE: u64 = 0x1_0000;
@@ -48,7 +48,7 @@ fn setup() -> H {
 impl H {
     fn with_fs_and_creds(fs: MemFs, limits: Limits, creds: Credentials) -> Self {
         let mut mem = GuestMemory::new();
-        mem.map(DATA, 16 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+        mem.map(DATA, 64 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
         Self {
             k: Kernel::new_with_credentials(fs, Vec::new(), HEAP, limits, 7, creds),
             cpu: CpuState::new(CODE, DATA + 0xf000),
@@ -57,7 +57,7 @@ impl H {
         }
     }
 
-    fn call(&mut self, nr: Sysno, args: [u64; 6]) -> SyscallOutcome {
+    fn call_tid(&mut self, tid: u64, nr: Sysno, args: [u64; 6]) -> SyscallOutcome {
         self.cpu.set_pc(CODE);
         self.cpu.set_reg(8, nr.as_u64());
         for (i, arg) in args.iter().enumerate() {
@@ -65,7 +65,11 @@ impl H {
         }
         let pages = self.mem.page_count();
         self.k
-            .service_syscall(1, &mut self.cpu, &mut self.mem, pages)
+            .service_syscall(tid, &mut self.cpu, &mut self.mem, pages)
+    }
+
+    fn call(&mut self, nr: Sysno, args: [u64; 6]) -> SyscallOutcome {
+        self.call_tid(1, nr, args)
     }
 
     fn sys(&mut self, nr: Sysno, args: [u64; 6]) -> i64 {
@@ -928,4 +932,1062 @@ fn peercred_options_and_socket_descriptor_metadata() {
     h.close(d);
     h.close(s);
     h.close(fresh);
+}
+
+type AddressOutput = (Vec<u8>, u32);
+type RecvResult = (i64, Vec<u8>, Option<AddressOutput>);
+
+const AUX: u64 = DATA + 0x2000;
+const POLLBUF: u64 = DATA + 0x3000;
+const POLLTS: u64 = DATA + 0x3100;
+const IOVBUF: u64 = DATA + 0x9000;
+const IOVDATA: u64 = DATA + 0xa000;
+const CLONE_VM: u64 = 0x100;
+const CLONE_FS: u64 = 0x200;
+const CLONE_FILES: u64 = 0x400;
+const CLONE_SIGHAND: u64 = 0x800;
+const CLONE_THREAD: u64 = 0x1_0000;
+const CLONE_SYSVSEM: u64 = 0x4_0000;
+const CLONE_SETTLS: u64 = 0x8_0000;
+const CLONE_PARENT_SETTID: u64 = 0x10_0000;
+const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
+const CLONE_DETACHED: u64 = 0x40_0000;
+const CLONE_CHILD_SETTID: u64 = 0x100_0000;
+const THREAD_FLAGS: u64 = CLONE_VM
+    | CLONE_FS
+    | CLONE_FILES
+    | CLONE_SIGHAND
+    | CLONE_THREAD
+    | CLONE_SYSVSEM
+    | CLONE_DETACHED;
+const POLLRDHUP_TEST: i16 = 0x2000;
+
+impl H {
+    fn sendto_raw(&mut self, fd: i64, data: &[u8], flags: u32, dest: Option<&[u8]>) -> i64 {
+        let buf = if data.len() > 0x1000 {
+            let base = DATA + 0x10000;
+            self.mem.write(base, data).unwrap();
+            base
+        } else {
+            self.scratch(data)
+        };
+        let (addr_ptr, addr_len) = match dest {
+            Some(raw) => {
+                let (p, l) = self.addr(raw, AF_UNIX as u16, None);
+                (p, u64::from(l))
+            }
+            None => (0, 0),
+        };
+        self.sys(
+            Sysno::Sendto,
+            [
+                fd as u64,
+                buf,
+                data.len() as u64,
+                u64::from(flags),
+                addr_ptr,
+                addr_len,
+            ],
+        )
+    }
+
+    fn sendto_path(&mut self, fd: i64, data: &[u8], flags: u32, path: &str) -> i64 {
+        self.sendto_raw(fd, data, flags, Some(path.as_bytes()))
+    }
+
+    fn recv_from(
+        &mut self,
+        fd: i64,
+        buflen: usize,
+        flags: u32,
+        addr_cap: u32,
+        addr_init: u32,
+    ) -> RecvResult {
+        self.mem.write(OUT, &[0u8; 160]).unwrap();
+        let (addr_ptr, len_ptr) = if addr_cap > 0 {
+            self.mem.write(LENPTR, &addr_init.to_le_bytes()).unwrap();
+            (OUT + 0x80, LENPTR)
+        } else {
+            (0, 0)
+        };
+        let r = self.sys(
+            Sysno::Recvfrom,
+            [
+                fd as u64,
+                OUT,
+                buflen as u64,
+                u64::from(flags),
+                addr_ptr,
+                len_ptr,
+            ],
+        );
+        let copied = if r > 0 {
+            self.mem
+                .read(OUT, (r as usize).min(buflen))
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let addr = if addr_cap > 0 && r >= 0 {
+            let out_len = u32::from_le_bytes(self.mem.read(LENPTR, 4).unwrap().try_into().unwrap());
+            let raw = self
+                .mem
+                .read(OUT + 0x80, out_len.min(addr_cap) as usize)
+                .unwrap_or_default();
+            Some((raw, out_len))
+        } else {
+            None
+        };
+        (r, copied, addr)
+    }
+
+    fn poll_socket(&mut self, fd: i64, events: i16) -> i16 {
+        let mut raw = [0u8; 8];
+        raw[0..4].copy_from_slice(&(fd as i32).to_le_bytes());
+        raw[4..6].copy_from_slice(&events.to_le_bytes());
+        self.mem.write(POLLBUF, &raw).unwrap();
+        self.mem.write(POLLTS, &[0u8; 16]).unwrap();
+        let r = self.sys(Sysno::Ppoll, [POLLBUF, 1, POLLTS, 0, 0, 0]);
+        assert!(r == 0 || r == 1, "ppoll returned {r}");
+        let out = self.mem.read(POLLBUF, 8).unwrap();
+        i16::from_le_bytes(out[6..8].try_into().unwrap())
+    }
+
+    fn set_nonblock(&mut self, fd: i64, nonblock: bool) {
+        assert_eq!(self.fcntl(fd, 4, u64::from(nonblock)), 0);
+    }
+
+    fn write_iov(&mut self, fd: i64, parts: &[&[u8]]) -> i64 {
+        let mut offset = 0usize;
+        let mut iov = Vec::new();
+        for part in parts {
+            let base = IOVDATA + offset as u64;
+            self.mem.write(base, part).unwrap();
+            iov.extend_from_slice(&base.to_le_bytes());
+            iov.extend_from_slice(&(part.len() as u64).to_le_bytes());
+            offset += part.len();
+        }
+        self.mem.write(IOVBUF, &iov).unwrap();
+        self.sys(
+            Sysno::Writev,
+            [fd as u64, IOVBUF, parts.len() as u64, 0, 0, 0],
+        )
+    }
+
+    fn read_iov(&mut self, fd: i64, lengths: &[usize]) -> (i64, Vec<Vec<u8>>) {
+        let mut offset = 0usize;
+        let mut iov = Vec::new();
+        self.mem
+            .write(IOVDATA, &vec![0u8; lengths.iter().sum::<usize>().max(1)])
+            .unwrap();
+        for len in lengths {
+            let base = IOVDATA + offset as u64;
+            iov.extend_from_slice(&base.to_le_bytes());
+            iov.extend_from_slice(&(*len as u64).to_le_bytes());
+            offset += len;
+        }
+        self.mem.write(IOVBUF, &iov).unwrap();
+        let r = self.sys(
+            Sysno::Readv,
+            [fd as u64, IOVBUF, lengths.len() as u64, 0, 0, 0],
+        );
+        let mut out = Vec::new();
+        let mut off = 0usize;
+        for len in lengths {
+            out.push(self.mem.read(IOVDATA + off as u64, *len).unwrap());
+            off += len;
+        }
+        (r, out)
+    }
+
+    fn socketpair_flags(&mut self, typ: u32, flags: u32) -> (i64, i64) {
+        let sv = DATA + 0x7000;
+        self.mem.write(sv, &[0u8; 8]).unwrap();
+        let r = self.sys(
+            Sysno::Socketpair,
+            [u64::from(AF_UNIX), u64::from(typ | flags), 0, sv, 0, 0],
+        );
+        assert_eq!(r, 0);
+        let raw = self.mem.read(sv, 8).unwrap();
+        (
+            i32::from_le_bytes(raw[0..4].try_into().unwrap()) as i64,
+            i32::from_le_bytes(raw[4..8].try_into().unwrap()) as i64,
+        )
+    }
+
+    fn clone_thread(&mut self, parent_tid: u64) -> CloneOutcome {
+        let outcome = self.call_tid(
+            parent_tid,
+            Sysno::Clone,
+            [
+                THREAD_FLAGS
+                    | CLONE_SETTLS
+                    | CLONE_PARENT_SETTID
+                    | CLONE_CHILD_CLEARTID
+                    | CLONE_CHILD_SETTID,
+                DATA + 0x3000,
+                AUX,
+                0x1234_5678,
+                AUX + 8,
+                0,
+            ],
+        );
+        let SyscallOutcome::Clone(clone) = outcome else {
+            panic!("expected clone outcome, got {outcome:?}");
+        };
+        clone
+    }
+
+    fn call_raw(&mut self, tid: u64, nr: Sysno, args: [u64; 6]) -> (SyscallOutcome, i64) {
+        let outcome = self.call_tid(tid, nr, args);
+        (outcome, self.cpu.reg(0) as i64)
+    }
+}
+
+#[test]
+fn stream_data_shutdown_sigpipe_and_poll_masks() {
+    let mut h = setup();
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    assert_eq!(h.poll_socket(a, 1 | 4 | 0x10 | POLLRDHUP_TEST), 4);
+    assert_eq!(
+        h.sys(Sysno::Recvfrom, [b as u64, OUT, 16, 0x40, 0, 0]),
+        neg(Errno::Again)
+    );
+    assert_eq!(h.sendto_raw(a, b"", 0, None), 0);
+    assert_eq!(h.sendto_raw(a, b"abcdef", 0, None), 6);
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 5);
+    let (r, data, _) = h.recv_from(b, 2, MSG_PEEK, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"ab".as_slice()));
+    let (r, data, _) = h.recv_from(b, 2, MSG_PEEK, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"ab".as_slice()));
+    let (r, data, _) = h.recv_from(b, 2, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"ab".as_slice()));
+    let (r, data, _) = h.recv_from(b, 2, MSG_TRUNC, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"cd".as_slice()));
+    let (r, data, _) = h.recv_from(b, 2, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"ef".as_slice()));
+    assert_eq!(
+        h.sys(
+            Sysno::Recvfrom,
+            [b as u64, OUT, 0, u64::from(MSG_DONTWAIT), 0, 0]
+        ),
+        neg(Errno::Again)
+    );
+    // MSG_OOB receive is rejected; other flags are tolerated like Linux AF_UNIX.
+    h.sendto_raw(a, b"xyz", 0, None);
+    assert_eq!(
+        h.sys(
+            Sysno::Recvfrom,
+            [b as u64, OUT, 3, u64::from(MSG_OOB | MSG_DONTWAIT), 0, 0]
+        ),
+        neg(Errno::Inval)
+    );
+    assert_eq!(
+        h.sys(
+            Sysno::Recvfrom,
+            [b as u64, OUT, 3, u64::from(MSG_DONTWAIT), 0, 0]
+        ),
+        3
+    );
+    // count 0 with data ready returns 0 without consuming.
+    h.sendto_raw(a, b"DATA", 0, None);
+    assert_eq!(
+        h.sys(
+            Sysno::Recvfrom,
+            [b as u64, OUT, 0, u64::from(MSG_DONTWAIT), 0, 0]
+        ),
+        0
+    );
+    let (r, data, _) = h.recv_from(b, 4, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (4, b"DATA".as_slice()));
+    // Generic read/write and readv/writev work on stream sockets.
+    let hello = h.cstr("hello");
+    assert_eq!(h.sys(Sysno::Write, [a as u64, hello, 5, 0, 0, 0]), 5);
+    assert_eq!(h.sys(Sysno::Read, [b as u64, OUT, 5, 0, 0, 0]), 5);
+    assert_eq!(h.mem.read(OUT, 5).unwrap(), b"hello");
+    assert_eq!(h.write_iov(a, &[b"AB", b"CD"]), 4);
+    let (r, parts) = h.read_iov(b, &[1, 3]);
+    assert_eq!(r, 4);
+    assert_eq!(parts, vec![b"A".to_vec(), b"BCD".to_vec()]);
+    // sendto on a connected stream is EISCONN (destination not even resolved).
+    assert_eq!(
+        h.sendto_path(a, b"x", 0, "/definitely/missing"),
+        neg(Errno::IsConn)
+    );
+    // Nonblocking stream sends fill partially and report EAGAIN only at zero
+    // free space.
+    let (p1, p2) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    assert_eq!(
+        h.sendto_raw(p1, &vec![b'x'; SOCKET_STREAM_BUFFER_BYTES - 6], 0, None),
+        (SOCKET_STREAM_BUFFER_BYTES - 6) as i64
+    );
+    assert_eq!(h.sendto_raw(p1, b"0123456789", 0, None), 6);
+    assert_eq!(
+        h.sendto_raw(p1, b"z", MSG_DONTWAIT | MSG_NOSIGNAL, None),
+        neg(Errno::Again)
+    );
+    let (r, _, _) = h.recv_from(p2, SOCKET_STREAM_BUFFER_BYTES, 0, 0, 0);
+    assert_eq!(r, SOCKET_STREAM_BUFFER_BYTES as i64);
+    h.close(p1);
+    h.close(p2);
+}
+
+#[test]
+fn stream_shutdown_states_and_poll_errors() {
+    use dinoe_kernel::process::SIGPIPE;
+    let mut h = setup();
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    assert_eq!(h.sendto_raw(a, b"DATA1", 0, None), 5);
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [a as u64, u64::from(SHUT_WR), 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [a as u64, u64::from(SHUT_WR), 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(h.sendto_raw(a, b"no", MSG_NOSIGNAL, None), neg(Errno::Pipe));
+    assert_eq!(
+        h.poll_socket(a, 1 | 4 | 0x10 | POLLRDHUP_TEST) & (1 | 0x10 | POLLRDHUP_TEST),
+        0
+    );
+    assert_eq!(h.poll_socket(a, 4), 4);
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2005);
+    let (r, data, _) = h.recv_from(b, 10, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (5, b"DATA1".as_slice()));
+    let (r, data, _) = h.recv_from(b, 10, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (0, b"".as_slice()));
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2005);
+    // Peer can still send back after our SHUT_WR.
+    assert_eq!(h.sendto_raw(b, b"BACK", 0, None), 4);
+    let (r, data, _) = h.recv_from(a, 10, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (4, b"BACK".as_slice()));
+
+    // SHUT_RD keeps buffered data readable, then returns 0, and rejects peer sends.
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    assert_eq!(h.sendto_raw(b, b"BUFFERED", 0, None), 8);
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [a as u64, u64::from(SHUT_RD), 0, 0, 0, 0]),
+        0
+    );
+    let (r, data, _) = h.recv_from(a, 20, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (8, b"BUFFERED".as_slice()));
+    let (r, _, _) = h.recv_from(a, 20, 0, 0, 0);
+    assert_eq!(r, 0);
+    assert_eq!(
+        h.sendto_raw(b, b"after", MSG_NOSIGNAL, None),
+        neg(Errno::Pipe)
+    );
+    assert_eq!(h.poll_socket(a, 4), 4);
+
+    // SHUT_RDWR gives the peer HUP+RDHUP.
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    assert_eq!(
+        h.sys(
+            Sysno::Shutdown,
+            [a as u64, u64::from(SHUT_RDWR), 0, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
+    assert_eq!(h.sendto_raw(b, b"z", MSG_NOSIGNAL, None), neg(Errno::Pipe));
+    assert_eq!(h.recv_from(b, 10, 0, 0, 0).0, 0);
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [a as u64, 3, 0, 0, 0, 0]),
+        neg(Errno::Inval)
+    );
+
+    // Peer close with buffered data: drain then EOF, EPIPE + SIGPIPE.
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    h.sendto_raw(a, b"HELD", 0, None);
+    h.close(a);
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
+    let (r, data, _) = h.recv_from(b, 2, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"HE".as_slice()));
+    let (r, data, _) = h.recv_from(b, 10, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"LD".as_slice()));
+    let (r, _, _) = h.recv_from(b, 10, 0, 0, 0);
+    assert_eq!(r, 0);
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
+    assert_eq!(h.sendto_raw(b, b"x", MSG_NOSIGNAL, None), neg(Errno::Pipe));
+    let pending = h.k.thread(1).unwrap().signal.pending;
+    assert_eq!(
+        pending & (1u64 << (SIGPIPE - 1)),
+        0,
+        "MSG_NOSIGNAL suppresses SIGPIPE"
+    );
+    assert_eq!(h.sendto_raw(b, b"x", 0, None), neg(Errno::Pipe));
+    let pending = h.k.thread(1).unwrap().signal.pending;
+    assert_ne!(pending & (1u64 << (SIGPIPE - 1)), 0, "EPIPE queues SIGPIPE");
+    // getpeername survives peer close.
+    let (_, len) = h.getname(b, true, 160, 160).unwrap();
+    assert_eq!(len, 2);
+
+    // Unconnected stream: poll 0x14, send ENOTCONN, recv EINVAL, sendto ENOTSUP.
+    let u = h.socket(SOCK_STREAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.poll_socket(u, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x14);
+    assert_eq!(h.sendto_raw(u, b"x", 0, None), neg(Errno::NotConn));
+    let (r, _, _) = h.recv_from(u, 10, 0, 0, 0);
+    assert_eq!(r, neg(Errno::Inval));
+    assert_eq!(h.sendto_path(u, b"x", 0, "/tmp/foo"), neg(Errno::NotSup));
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [u as u64, u64::from(SHUT_WR), 0, 0, 0, 0]),
+        0
+    );
+    h.close(u);
+}
+
+#[test]
+fn seqpacket_and_dgram_message_semantics_and_bounds() {
+    let mut h = setup();
+    // Seqpacket message boundaries, truncation, zero-length messages, caps.
+    let (a, b) = h.socketpair_flags(SOCK_SEQPACKET, SOCK_NONBLOCK);
+    assert_eq!(h.sendto_raw(a, b"aa", 0, None), 2);
+    assert_eq!(h.sendto_raw(a, b"bbb", 0, None), 3);
+    let (r, data, _) = h.recv_from(b, 2, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (2, b"aa".as_slice()));
+    let (r, data, _) = h.recv_from(b, 1, MSG_TRUNC, 0, 0);
+    assert_eq!((r, data.as_slice()), (3, b"b".as_slice()));
+    assert_eq!(h.recv_from(b, 10, 0, 0, 0).0, neg(Errno::Again));
+    assert_eq!(h.sendto_raw(a, b"", 0, None), 0);
+    let (r, _, _) = h.recv_from(b, 10, 0, 0, 0);
+    assert_eq!(r, 0);
+    assert_eq!(h.recv_from(b, 10, 0, 0, 0).0, neg(Errno::Again));
+    assert_eq!(
+        h.sendto_raw(
+            a,
+            &vec![b'x'; SOCKET_PACKET_MAX_BYTES + 1],
+            MSG_NOSIGNAL,
+            None
+        ),
+        neg(Errno::MsgSize)
+    );
+    // Queue cap: 32 packets, then EAGAIN; draining frees one.
+    for _ in 0..SOCKET_PACKET_QUEUE_PACKETS {
+        assert_eq!(h.sendto_raw(a, b"p", MSG_DONTWAIT, None), 1);
+    }
+    assert_eq!(
+        h.sendto_raw(a, b"q", MSG_DONTWAIT | MSG_NOSIGNAL, None),
+        neg(Errno::Again)
+    );
+    assert_eq!(h.recv_from(b, 1, 0, 0, 0).0, 1);
+    assert_eq!(h.sendto_raw(a, b"q", MSG_DONTWAIT, None), 1);
+    // Queue byte cap with large packets (2 x 32 KiB = 64 KiB).
+    let (a2, b2) = h.socketpair_flags(SOCK_SEQPACKET, SOCK_NONBLOCK);
+    assert_eq!(
+        h.sendto_raw(a2, &vec![b'x'; SOCKET_PACKET_MAX_BYTES], 0, None),
+        32768
+    );
+    assert_eq!(
+        h.sendto_raw(a2, &vec![b'y'; SOCKET_PACKET_MAX_BYTES], 0, None),
+        32768
+    );
+    assert_eq!(
+        h.sendto_raw(a2, b"z", MSG_DONTWAIT | MSG_NOSIGNAL, None),
+        neg(Errno::Again)
+    );
+    h.close(a2);
+    h.close(b2);
+    // Peer close semantics for seqpacket.
+    h.close(a);
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2015);
+    h.close(b);
+
+    // Datagram socketpair: zero-length packet, boundaries, PEEK/TRUNC.
+    let (a, b) = h.socketpair_flags(SOCK_DGRAM, SOCK_NONBLOCK);
+    assert_eq!(h.sendto_raw(a, b"", 0, None), 0);
+    assert_eq!(h.sendto_raw(a, b"abc", 0, None), 3);
+    let (r, data, _) = h.recv_from(b, 10, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (0, b"".as_slice()));
+    let (r, data, _) = h.recv_from(b, 2, MSG_PEEK | MSG_TRUNC, 0, 0);
+    assert_eq!((r, data.as_slice()), (3, b"ab".as_slice()));
+    let (r, data, _) = h.recv_from(b, 2, MSG_TRUNC, 0, 0);
+    assert_eq!((r, data.as_slice()), (3, b"ab".as_slice()));
+    assert_eq!(h.recv_from(b, 10, 0, 0, 0).0, neg(Errno::Again));
+    assert_eq!(h.sendto_raw(a, b"xyz", 0, None), 3);
+    let (r, _, _) = h.recv_from(b, 0, 0, 0, 0);
+    assert_eq!(r, 0, "zero-length recv consumes one datagram");
+    assert_eq!(h.recv_from(b, 10, 0, 0, 0).0, neg(Errno::Again));
+    // Datagram size and queue bounds.
+    assert_eq!(
+        h.sendto_raw(
+            a,
+            &vec![b'x'; SOCKET_PACKET_MAX_BYTES + 1],
+            MSG_DONTWAIT,
+            None
+        ),
+        neg(Errno::MsgSize)
+    );
+    let (a2, b2) = h.socketpair_flags(SOCK_DGRAM, SOCK_NONBLOCK);
+    assert_eq!(
+        h.sendto_raw(a2, &vec![b'x'; SOCKET_PACKET_MAX_BYTES], 0, None),
+        32768
+    );
+    assert_eq!(
+        h.sendto_raw(a2, &vec![b'y'; SOCKET_PACKET_MAX_BYTES], 0, None),
+        32768
+    );
+    assert_eq!(
+        h.sendto_raw(a2, b"z", MSG_DONTWAIT | MSG_NOSIGNAL, None),
+        neg(Errno::Again)
+    );
+    h.close(a2);
+    h.close(b2);
+    // writev/readv preserve datagram boundaries.
+    assert_eq!(h.write_iov(a, &[b"AB", b"CDE"]), 5);
+    let (r, parts) = h.read_iov(b, &[2, 2]);
+    assert_eq!(r, 4);
+    assert_eq!(parts, vec![b"AB".to_vec(), b"CD".to_vec()]);
+    assert_eq!(h.recv_from(b, 10, 0, 0, 0).0, neg(Errno::Again));
+
+    // Pathname datagram: unbound source has length 0, bound source is pathname.
+    let srv = h.socket(SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.bind_path(srv, "/run/dg.sock"), 0);
+    let cl = h.socket(SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.sendto_raw(cl, b"x", 0, None), neg(Errno::NotConn));
+    let (r, _, _) = h.recv_from(cl, 10, 0, 0, 0);
+    assert_eq!(r, neg(Errno::Again));
+    assert_eq!(h.sendto_path(cl, b"hello", 0, "/run/dg.sock"), 5);
+    let (r, data, addr) = h.recv_from(srv, 10, 0, 128, 128);
+    assert_eq!((r, data.as_slice()), (5, b"hello".as_slice()));
+    assert_eq!(addr.unwrap().1, 0, "unbound datagram source length is zero");
+    assert_eq!(
+        h.sendto_path(cl, b"x", 0, "/run/missing.sock"),
+        neg(Errno::NoEnt)
+    );
+    assert_eq!(
+        h.sendto_path(cl, b"x", 0, "/etc/motd"),
+        neg(Errno::ConnRefused)
+    );
+    let bad = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_path(bad, "/run/bads.sock"), 0);
+    assert_eq!(
+        h.sendto_path(cl, b"x", 0, "/run/bads.sock"),
+        neg(Errno::ProtoType)
+    );
+    h.close(bad);
+    let cl2 = h.socket(SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.bind_path(cl2, "/run/dgc.sock"), 0);
+    assert_eq!(h.sendto_path(cl2, b"ping", 0, "/run/dg.sock"), 4);
+    let (r, data, addr) = h.recv_from(srv, 10, 0, 6, 6);
+    assert_eq!((r, data.as_slice()), (4, b"ping".as_slice()));
+    let (raw, out_len) = addr.unwrap();
+    assert_eq!(out_len, H::path_len("/run/dgc.sock"));
+    assert_eq!(raw, vec![1, 0, b'/', b'r', b'u', b'n']);
+    // recvfrom NULL source address leaves the addrlen pointer untouched.
+    h.sendto_path(cl2, b"hi", 0, "/run/dg.sock");
+    h.mem.write(LENPTR, &77u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        h.sys(Sysno::Recvfrom, [srv as u64, OUT, 2, 0, 0, LENPTR]),
+        2
+    );
+    assert_eq!(
+        u32::from_le_bytes(h.mem.read(LENPTR, 4).unwrap().try_into().unwrap()),
+        77
+    );
+
+    // Connected datagram: send without destination, reconnect, explicit
+    // destination, peer close -> ECONNREFUSED then ENOTCONN.
+    assert_eq!(h.connect_path(cl2, "/run/dg.sock"), 0);
+    assert_eq!(h.sendto_raw(cl2, b"conn", 0, None), 4);
+    assert_eq!(h.recv_from(srv, 10, 0, 0, 0).0, 4);
+    assert_eq!(h.sendto_path(srv, b"reply", 0, "/run/dgc.sock"), 5);
+    let (r, data, _) = h.recv_from(cl2, 10, 0, 0, 0);
+    assert_eq!((r, data.as_slice()), (5, b"reply".as_slice()));
+    h.close(srv);
+    assert_eq!(
+        h.sendto_raw(cl2, b"x", MSG_DONTWAIT, None),
+        neg(Errno::ConnRefused)
+    );
+    assert_eq!(h.getname(cl2, true, 160, 160).unwrap_err(), Errno::NotConn);
+    assert_eq!(
+        h.sendto_raw(cl2, b"x", MSG_DONTWAIT, None),
+        neg(Errno::NotConn)
+    );
+    // Unconnected shutdown WR blocks later sends; shutdown RD keeps packets.
+    let (a, b) = h.socketpair_flags(SOCK_DGRAM, SOCK_NONBLOCK);
+    h.sendto_raw(a, b"data", 0, None);
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [a as u64, u64::from(SHUT_WR), 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(h.sendto_raw(a, b"z", MSG_DONTWAIT, None), neg(Errno::Pipe));
+    assert_eq!(h.recv_from(b, 4, 0, 0, 0).1.as_slice(), b"data".as_slice());
+    assert_eq!(
+        h.sys(Sysno::Shutdown, [b as u64, u64::from(SHUT_RD), 0, 0, 0, 0]),
+        0
+    );
+    assert_eq!(h.poll_socket(b, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x2005);
+    assert_eq!(
+        h.sendto_raw(a, b"z", MSG_DONTWAIT | MSG_NOSIGNAL, None),
+        neg(Errno::Pipe)
+    );
+    assert_eq!(h.sendto_raw(a, b"x", MSG_DONTWAIT, None), neg(Errno::Pipe));
+    h.close(a);
+    h.close(b);
+    h.close(cl);
+    h.close(cl2);
+}
+
+#[test]
+fn blocking_socket_waits_wake_and_snapshot_reasons() {
+    use dinoe_kernel::BlockReason;
+    let mut h = setup();
+    // 1. Blocking recv wakes when the other thread writes.
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, 0);
+    let clone = h.clone_thread(1);
+    assert_eq!(clone.child_tid, 2);
+    let (outcome, _) = h.call_raw(1, Sysno::Recvfrom, [b as u64, OUT, 5, 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(matches!(
+        h.k.thread(1).unwrap().blocked,
+        Some(BlockReason::SocketRead { .. })
+    ));
+    let hello = h.scratch(b"hello");
+    let (outcome, sent) = h.call_raw(2, Sysno::Sendto, [a as u64, hello, 5, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(sent, 5);
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    assert!(h.k.thread(1).unwrap().retry_syscall);
+    let (outcome, ret) = h.call_raw(1, Sysno::Recvfrom, [b as u64, OUT, 5, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(ret, 5);
+    assert_eq!(h.mem.read(OUT, 5).unwrap(), b"hello");
+
+    // 2. Blocking accept wakes when the other thread connects.
+    let srv = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_path(srv, "/run/blk.sock"), 0);
+    assert_eq!(h.listen(srv, 1), 0);
+    let (outcome, _) = h.call_raw(2, Sysno::Accept4, [srv as u64, 0, 0, 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(matches!(
+        h.k.thread(2).unwrap().blocked,
+        Some(BlockReason::SocketAccept { .. })
+    ));
+    let cl = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.connect_path(cl, "/run/blk.sock"), 0);
+    h.k.poll_wakeups();
+    assert!(h.k.thread(2).unwrap().blocked.is_none());
+    let (outcome, accepted) = h.call_raw(2, Sysno::Accept4, [srv as u64, 0, 0, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert!(accepted >= 3);
+    h.close(accepted);
+    h.close(cl);
+    h.close(srv);
+
+    // 3. Full-backlog connect blocks; accept frees a slot.
+    let srv = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_path(srv, "/run/full.sock"), 0);
+    assert_eq!(h.listen(srv, 0), 0, "effective capacity = backlog + 1 = 1");
+    let c1 = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.connect_path(c1, "/run/full.sock"), 0);
+    let c2 = h.socket(SOCK_STREAM, 0);
+    let (p, l) = h.addr(b"/run/full.sock", AF_UNIX as u16, None);
+    let (outcome, _) = h.call_raw(2, Sysno::Connect, [c2 as u64, p, u64::from(l), 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(matches!(
+        h.k.thread(2).unwrap().blocked,
+        Some(BlockReason::SocketConnect { .. })
+    ));
+    let (outcome, a1) = h.call_raw(1, Sysno::Accept4, [srv as u64, 0, 0, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert!(a1 >= 3);
+    h.k.poll_wakeups();
+    assert!(h.k.thread(2).unwrap().blocked.is_none());
+    let (p, l) = h.addr(b"/run/full.sock", AF_UNIX as u16, None);
+    let (outcome, ret) = h.call_raw(2, Sysno::Connect, [c2 as u64, p, u64::from(l), 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(ret, 0);
+    h.close(a1);
+    h.close(c1);
+    h.close(c2);
+    h.close(srv);
+
+    // 4. Blocking accept on closed listener while fd is closed by another
+    // thread follows the existing descriptor-number retry contract (EBADF).
+    let srv = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_path(srv, "/run/cls.sock"), 0);
+    assert_eq!(h.listen(srv, 0), 0);
+    let (outcome, _) = h.call_raw(1, Sysno::Accept4, [srv as u64, 0, 0, 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(h.k.sockets().values().any(|s| s.refs >= 2));
+    let (closed, ret) = h.call_raw(2, Sysno::Close, [srv as u64, 0, 0, 0, 0, 0]);
+    assert_eq!(closed, SyscallOutcome::Completed);
+    assert_eq!(ret, 0);
+    h.k.poll_wakeups();
+    // The pinned listener keeps the intermediate state valid; retrying on the
+    // closed descriptor returns EBADF under the existing retry contract.
+    let (outcome, ret) = h.call_raw(1, Sysno::Accept4, [srv as u64, 0, 0, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(ret, neg(Errno::BadF));
+
+    // 5. Blocking stream write waits for the full small write and wakes on drain.
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    let mut filled = 0usize;
+    loop {
+        let r = h.sendto_raw(a, &vec![b'x'; 65536], MSG_DONTWAIT | MSG_NOSIGNAL, None);
+        if r < 0 {
+            assert_eq!(r, neg(Errno::Again));
+            break;
+        }
+        filled += r as usize;
+    }
+    assert_eq!(filled, SOCKET_STREAM_BUFFER_BYTES);
+    h.set_nonblock(a, false);
+    let (r, _, _) = h.recv_from(b, 4, 0, 0, 0);
+    assert_eq!(r, 4);
+    let payload = h.scratch(b"0123456789");
+    let (outcome, _) = h.call_raw(1, Sysno::Sendto, [a as u64, payload, 10, 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(matches!(
+        h.k.thread(1).unwrap().blocked,
+        Some(BlockReason::SocketWrite { needed: 10, .. })
+    ));
+    let (recv_outcome, recv_ret) = h.call_raw(2, Sysno::Recvfrom, [b as u64, OUT, 10, 0, 0, 0]);
+    assert_eq!(recv_outcome, SyscallOutcome::Completed);
+    assert_eq!(recv_ret, 10);
+    h.k.poll_wakeups();
+    let ptr = h.scratch(b"0123456789");
+    let (outcome, ret) = h.call_raw(1, Sysno::Sendto, [a as u64, ptr, 10, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(ret, 10);
+    let (recv_outcome, recv_ret) = h.call_raw(2, Sysno::Recvfrom, [b as u64, OUT, 10, 0, 0, 0]);
+    assert_eq!(recv_outcome, SyscallOutcome::Completed);
+    assert_eq!(recv_ret, 10);
+
+    // 6. Blocking datagram send waits for queue space.
+    let (a, b) = h.socketpair_flags(SOCK_DGRAM, SOCK_NONBLOCK);
+    for _ in 0..SOCKET_PACKET_QUEUE_PACKETS {
+        assert_eq!(h.sendto_raw(a, b"p", 0, None), 1);
+    }
+    h.set_nonblock(a, false);
+    let ptr = h.scratch(b"Q");
+    let (outcome, _) = h.call_raw(1, Sysno::Sendto, [a as u64, ptr, 1, 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(matches!(
+        h.k.thread(1).unwrap().blocked,
+        Some(BlockReason::SocketWrite { needed: 1, .. })
+    ));
+    let (recv_outcome, recv_ret) = h.call_raw(2, Sysno::Recvfrom, [b as u64, OUT, 1, 0, 0, 0]);
+    assert_eq!(recv_outcome, SyscallOutcome::Completed);
+    assert_eq!(recv_ret, 1);
+    h.k.poll_wakeups();
+    let ptr = h.scratch(b"Q");
+    let (outcome, ret) = h.call_raw(1, Sysno::Sendto, [a as u64, ptr, 1, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(ret, 1);
+
+    // 7. Signal wakeup clears a blocked socket wait (EINTR is produced by core
+    // signal delivery; kernel state after clear remains retryable/snapshotable).
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, 0);
+    let (outcome, _) = h.call_raw(1, Sysno::Recvfrom, [b as u64, OUT, 3, 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    h.k.raise_thread_signal(1, 10).unwrap();
+    assert!(h.k.has_deliverable_signal(1));
+    assert!(h.k.thread(1).unwrap().blocked.is_some());
+    h.close(a);
+    h.close(b);
+}
+
+#[test]
+fn socket_poll_epoll_readiness_and_reset() {
+    use dinoe_kernel::epoll::{EPOLLERR, EPOLLHUP, EPOLLIN, EPOLLOUT, EPOLLRDHUP};
+    let mut h = setup();
+    // epoll over a listener and a connected stream pair.
+    let ep = h.sys(Sysno::EpollCreate1, [u64::from(O_CLOEXEC), 0, 0, 0, 0, 0]);
+    assert!(ep >= 0);
+    let srv = h.socket(SOCK_STREAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.bind_path(srv, "/run/ep.sock"), 0);
+    assert_eq!(h.listen(srv, 1), 0);
+    let ev_addr = DATA + 0x7100;
+    let mut ev = [0u8; 16];
+    ev[0..4].copy_from_slice(&EPOLLIN.to_le_bytes());
+    ev[8..16].copy_from_slice(&0x11u64.to_le_bytes());
+    h.mem.write(ev_addr, &ev).unwrap();
+    assert_eq!(
+        h.sys(Sysno::EpollCtl, [ep as u64, 1, srv as u64, ev_addr, 0, 0]),
+        0
+    );
+    let out_ev = DATA + 0x7200;
+    let ret = h.sys(Sysno::EpollPwait, [ep as u64, out_ev, 1, 0, 0, 0]);
+    assert_eq!(ret, 0, "empty listener is not readable");
+    let cl = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.connect_path(cl, "/run/ep.sock"), 0);
+    let ret = h.sys(Sysno::EpollPwait, [ep as u64, out_ev, 1, 0, 0, 0]);
+    assert_eq!(ret, 1);
+    let raw = h.mem.read(out_ev, 16).unwrap();
+    assert_ne!(
+        u32::from_le_bytes(raw[0..4].try_into().unwrap()) & EPOLLIN,
+        0
+    );
+    assert_eq!(u64::from_le_bytes(raw[8..16].try_into().unwrap()), 0x11);
+    let accepted = h.accept4(srv, SOCK_NONBLOCK);
+    assert!(accepted >= 0);
+    // Stream pair epoll: writable initially, data makes readable, full buffer
+    // clears EPOLLOUT, EOF sets EPOLLIN|EPOLLRDHUP.
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, SOCK_NONBLOCK);
+    let ep2 = h.sys(Sysno::EpollCreate1, [0, 0, 0, 0, 0, 0]);
+    assert!(ep2 >= 0);
+    let mut ev = [0u8; 16];
+    ev[0..4].copy_from_slice(&(EPOLLIN | EPOLLOUT | EPOLLRDHUP).to_le_bytes());
+    ev[8..16].copy_from_slice(&7u64.to_le_bytes());
+    h.mem.write(ev_addr, &ev).unwrap();
+    assert_eq!(
+        h.sys(Sysno::EpollCtl, [ep2 as u64, 1, a as u64, ev_addr, 0, 0]),
+        0
+    );
+    let ret = h.sys(Sysno::EpollPwait, [ep2 as u64, out_ev, 1, 0, 0, 0]);
+    assert_eq!(ret, 1);
+    let raw = h.mem.read(out_ev, 16).unwrap();
+    let events = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+    assert_eq!(events & (EPOLLIN | EPOLLOUT | EPOLLRDHUP), EPOLLOUT);
+    h.sendto_raw(b, b"Z", 0, None);
+    let ret = h.sys(Sysno::EpollPwait, [ep2 as u64, out_ev, 1, 0, 0, 0]);
+    assert_eq!(ret, 1);
+    let events = u32::from_le_bytes(h.mem.read(out_ev, 4).unwrap().try_into().unwrap());
+    assert_ne!(events & (EPOLLIN | EPOLLOUT), 0);
+    // Drain a's receive side, then fill its peer b's receive queue so a's
+    // write side is no longer ready.
+    assert_eq!(h.recv_from(a, 1, 0, 0, 0).0, 1);
+    let mut total = 0usize;
+    loop {
+        let r = h.sendto_raw(a, &vec![b'x'; 65536], MSG_DONTWAIT, None);
+        if r < 0 {
+            break;
+        }
+        total += r as usize;
+    }
+    assert_eq!(total, SOCKET_STREAM_BUFFER_BYTES);
+    let ret = h.sys(Sysno::EpollPwait, [ep2 as u64, out_ev, 1, 0, 0, 0]);
+    assert_eq!(ret, 0);
+    h.close(b);
+    let ret = h.sys(Sysno::EpollPwait, [ep2 as u64, out_ev, 1, 0, 0, 0]);
+    assert_eq!(ret, 1);
+    let events = u32::from_le_bytes(h.mem.read(out_ev, 4).unwrap().try_into().unwrap());
+    assert_ne!(events & (EPOLLIN | EPOLLHUP | EPOLLRDHUP | EPOLLERR), 0);
+    h.close(a);
+    h.close(cl);
+    h.close(ep);
+    h.close(ep2);
+    h.close(srv);
+    h.close(accepted);
+
+    // Listener reset when closed with a queued client.
+    let srv = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_path(srv, "/run/reset.sock"), 0);
+    assert_eq!(h.listen(srv, 1), 0);
+    let cl = h.socket(SOCK_STREAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.connect_path(cl, "/run/reset.sock"), 0);
+    h.close(srv);
+    assert_eq!(h.poll_socket(cl, 1 | 4 | 0x10 | POLLRDHUP_TEST), 0x201d);
+    assert_eq!(h.sendto_raw(cl, b"x", MSG_NOSIGNAL, None), neg(Errno::Pipe));
+    let (r, _, _) = h.recv_from(cl, 10, 0, 0, 0);
+    assert_eq!(r, neg(Errno::ConnReset));
+    let (r, _, _) = h.recv_from(cl, 10, 0, 0, 0);
+    assert_eq!(r, 0);
+    h.close(cl);
+}
+
+#[test]
+fn socket_option_matrix_and_socket_path_open_error() {
+    let mut h = setup();
+    let (a, b) = h.socketpair_flags(SOCK_STREAM, 0);
+    let gs = |h: &mut H, level: u32, opt: u32, len: u32, ptr: u64| -> i64 {
+        h.mem.write(LENPTR, &len.to_le_bytes()).unwrap();
+        h.sys(
+            Sysno::Getsockopt,
+            [a as u64, u64::from(level), u64::from(opt), ptr, LENPTR, 0],
+        )
+    };
+    // Truncated option copies report the copied length, not ERANGE.
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_TYPE, 0, OUT), 0);
+    assert_eq!(
+        u32::from_le_bytes(h.mem.read(LENPTR, 4).unwrap().try_into().unwrap()),
+        0
+    );
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_TYPE, 2, OUT), 0);
+    assert_eq!(
+        u32::from_le_bytes(h.mem.read(LENPTR, 4).unwrap().try_into().unwrap()),
+        2
+    );
+    assert_eq!(h.mem.read(OUT, 2).unwrap(), vec![1, 0]);
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_TYPE, 64, OUT), 0);
+    assert_eq!(
+        u32::from_le_bytes(h.mem.read(LENPTR, 4).unwrap().try_into().unwrap()),
+        4
+    );
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_PEERCRED, 5, OUT), 0);
+    assert_eq!(
+        u32::from_le_bytes(h.mem.read(LENPTR, 4).unwrap().try_into().unwrap()),
+        5
+    );
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_PEERCRED, 64, OUT), 0);
+    assert_eq!(
+        u32::from_le_bytes(h.mem.read(LENPTR, 4).unwrap().try_into().unwrap()),
+        12
+    );
+    // Unsupported options and levels.
+    assert_eq!(
+        gs(&mut h, SOL_SOCKET, 9999, 64, OUT),
+        neg(Errno::NoProtoOpt)
+    );
+    assert_eq!(gs(&mut h, 2, SO_TYPE, 64, OUT), neg(Errno::NotSup));
+    assert_eq!(gs(&mut h, 0, SO_TYPE, 64, OUT), neg(Errno::NotSup));
+    // NULL optlen pointer/value and zero-length copy semantics.
+    assert_eq!(
+        h.sys(
+            Sysno::Getsockopt,
+            [a as u64, 1, u64::from(SO_TYPE), OUT, 0, 0]
+        ),
+        neg(Errno::Fault)
+    );
+    assert_eq!(
+        h.sys(
+            Sysno::Getsockopt,
+            [a as u64, 1, u64::from(SO_TYPE), 0, LENPTR, 0]
+        ),
+        neg(Errno::Fault)
+    );
+    h.mem.write(LENPTR, &0u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        h.sys(
+            Sysno::Getsockopt,
+            [a as u64, 1, u64::from(SO_TYPE), 0, LENPTR, 0]
+        ),
+        0,
+        "zero-length option with NULL value pointer succeeds"
+    );
+    assert_eq!(
+        h.sys(
+            Sysno::Getsockopt,
+            [a as u64, 1, u64::from(SO_TYPE), 0, 0, 0]
+        ),
+        neg(Errno::Fault)
+    );
+
+    // setsockopt validation order: optlen < 4 -> EINVAL, NULL value -> EFAULT.
+    let val = h.scratch(&1i32.to_le_bytes());
+    let set = |h: &mut H, level: u32, opt: u32, ptr: u64, len: u64| -> i64 {
+        h.sys(
+            Sysno::Setsockopt,
+            [a as u64, u64::from(level), u64::from(opt), ptr, len, 0],
+        )
+    };
+    assert_eq!(
+        set(&mut h, SOL_SOCKET, SO_REUSEADDR, val, 0),
+        neg(Errno::Inval)
+    );
+    assert_eq!(
+        set(&mut h, SOL_SOCKET, SO_REUSEADDR, val, 2),
+        neg(Errno::Inval)
+    );
+    assert_eq!(
+        set(&mut h, SOL_SOCKET, SO_REUSEADDR, 0, 4),
+        neg(Errno::Fault)
+    );
+    assert_eq!(set(&mut h, SOL_SOCKET, SO_REUSEADDR, val, 4), 0);
+    assert_eq!(set(&mut h, SOL_SOCKET, SO_REUSEADDR, val, 8), 0);
+    assert_eq!(set(&mut h, SOL_SOCKET, SO_PASSCRED, val, 4), 0);
+    assert_eq!(set(&mut h, SOL_SOCKET, SO_SNDBUF, val, 4), 0);
+    assert_eq!(set(&mut h, SOL_SOCKET, SO_RCVBUF, val, 4), 0);
+    assert_eq!(
+        set(&mut h, SOL_SOCKET, SO_TYPE, val, 4),
+        neg(Errno::NoProtoOpt)
+    );
+    assert_eq!(
+        set(&mut h, SOL_SOCKET, SO_PEERCRED, val, 4),
+        neg(Errno::NoProtoOpt)
+    );
+    assert_eq!(
+        set(&mut h, SOL_SOCKET, SO_ERROR, val, 4),
+        neg(Errno::NoProtoOpt)
+    );
+    assert_eq!(
+        set(&mut h, SOL_SOCKET, 9999, val, 4),
+        neg(Errno::NoProtoOpt)
+    );
+    assert_eq!(set(&mut h, 2, SO_TYPE, val, 4), neg(Errno::NotSup));
+    assert_eq!(set(&mut h, 2, SO_TYPE, val, 0), neg(Errno::Inval));
+    // Set flags read back and buffers stay fixed.
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_REUSEADDR, 64, OUT), 0);
+    assert_eq!(h.mem.read(OUT, 4).unwrap(), 1i32.to_le_bytes());
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_PASSCRED, 64, OUT), 0);
+    assert_eq!(h.mem.read(OUT, 4).unwrap(), 1i32.to_le_bytes());
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_SNDBUF, 64, OUT), 0);
+    assert_eq!(h.mem.read(OUT, 4).unwrap(), 65536i32.to_le_bytes());
+    assert_eq!(gs(&mut h, SOL_SOCKET, SO_RCVBUF, 64, OUT), 0);
+    assert_eq!(h.mem.read(OUT, 4).unwrap(), 65536i32.to_le_bytes());
+    // Socket syscalls report ENOTSOCK on a socketpair fd closed then reused?
+    // Opening a pathname socket with openat fails with ENXIO.
+    let s = h.socket(SOCK_DGRAM, 0);
+    assert_eq!(h.bind_path(s, "/run/open.sock"), 0);
+    let p = h.cstr("/run/open.sock");
+    let r = h.sys(
+        Sysno::Openat,
+        [AT_FDCWD as u64, p, u64::from(O_RDONLY), 0, 0, 0],
+    );
+    assert_eq!(r, neg(Errno::NoXio));
+    h.close(s);
+    h.close(a);
+    h.close(b);
+}
+
+#[test]
+fn blocking_connect_wakes_on_listener_close_or_unlink() {
+    use dinoe_kernel::BlockReason;
+    let mut h = setup();
+    let _ = h.clone_thread(1);
+    // Closing the listener (path remains) wakes a blocked connect with
+    // ECONNREFUSED.
+    let srv = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_path(srv, "/run/fullclose.sock"), 0);
+    assert_eq!(h.listen(srv, 0), 0);
+    let c1 = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.connect_path(c1, "/run/fullclose.sock"), 0);
+    let c2 = h.socket(SOCK_STREAM, 0);
+    let (p, l) = h.addr(b"/run/fullclose.sock", AF_UNIX as u16, None);
+    let (outcome, _) = h.call_raw(2, Sysno::Connect, [c2 as u64, p, u64::from(l), 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    assert!(matches!(
+        h.k.thread(2).unwrap().blocked,
+        Some(BlockReason::SocketConnect { .. })
+    ));
+    h.close(srv);
+    assert!(
+        h.k.thread(2).unwrap().blocked.is_some(),
+        "wait is poll-driven"
+    );
+    h.k.poll_wakeups();
+    assert!(h.k.thread(2).unwrap().blocked.is_none());
+    let (p, l) = h.addr(b"/run/fullclose.sock", AF_UNIX as u16, None);
+    let (outcome, ret) = h.call_raw(2, Sysno::Connect, [c2 as u64, p, u64::from(l), 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(ret, neg(Errno::ConnRefused));
+    h.close(c1);
+    h.close(c2);
+
+    // Unlinking the listener path before closing yields ENOENT on retry.
+    let srv = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_path(srv, "/run/fullunlink.sock"), 0);
+    assert_eq!(h.listen(srv, 0), 0);
+    let c1 = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.connect_path(c1, "/run/fullunlink.sock"), 0);
+    let c2 = h.socket(SOCK_STREAM, 0);
+    let (p, l) = h.addr(b"/run/fullunlink.sock", AF_UNIX as u16, None);
+    let (outcome, _) = h.call_raw(2, Sysno::Connect, [c2 as u64, p, u64::from(l), 0, 0, 0]);
+    assert!(matches!(outcome, SyscallOutcome::Blocked));
+    let del = h.cstr("/run/fullunlink.sock");
+    assert_eq!(
+        h.sys(Sysno::Unlinkat, [AT_FDCWD as u64, del, 0, 0, 0, 0]),
+        0
+    );
+    h.close(srv);
+    h.k.poll_wakeups();
+    let (p, l) = h.addr(b"/run/fullunlink.sock", AF_UNIX as u16, None);
+    let (outcome, ret) = h.call_raw(2, Sysno::Connect, [c2 as u64, p, u64::from(l), 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    assert_eq!(ret, neg(Errno::NoEnt));
+    h.close(c1);
+    h.close(c2);
 }

@@ -784,11 +784,19 @@ impl Kernel {
                     epoll.refs = epoll.refs.saturating_add(1);
                 }
             }
+            BlockReason::SocketRead { sock }
+            | BlockReason::SocketAccept { sock }
+            | BlockReason::SocketWrite { sock, .. } => {
+                if let Some(socket) = self.sockets.get_mut(sock) {
+                    socket.refs = socket.refs.saturating_add(1);
+                }
+            }
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
             | BlockReason::FutexWait { .. }
             | BlockReason::Sleep { .. }
-            | BlockReason::SignalSuspend { .. } => {}
+            | BlockReason::SignalSuspend { .. }
+            | BlockReason::SocketConnect { .. } => {}
         }
     }
 
@@ -816,11 +824,17 @@ impl Kernel {
             BlockReason::EpollWait { epoll, .. } => {
                 self.release_fd_entry(&FdEntry::Epoll { id: *epoll });
             }
+            BlockReason::SocketRead { sock }
+            | BlockReason::SocketAccept { sock }
+            | BlockReason::SocketWrite { sock, .. } => {
+                self.release_fd_entry(&FdEntry::Socket { id: *sock });
+            }
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
             | BlockReason::FutexWait { .. }
             | BlockReason::Sleep { .. }
-            | BlockReason::SignalSuspend { .. } => {}
+            | BlockReason::SignalSuspend { .. }
+            | BlockReason::SocketConnect { .. } => {}
         }
     }
 
@@ -1002,6 +1016,14 @@ impl Kernel {
                         timed_out = true;
                     }
                     false
+                }
+                BlockReason::SocketRead { sock } => self.socket_read_wake_ready(*sock),
+                BlockReason::SocketAccept { sock } => self.socket_accept_wake_ready(*sock),
+                BlockReason::SocketWrite { sock, peer, needed } => {
+                    self.socket_write_wake_ready(*sock, *peer, *needed)
+                }
+                BlockReason::SocketConnect { listener } => {
+                    self.socket_connect_wake_ready(*listener)
                 }
                 BlockReason::SignalSuspend { .. } => false,
             };

@@ -12,7 +12,7 @@ use crate::epoll::{
 };
 use crate::eventfd::EventFd;
 use crate::process::{BlockReason, UNBLOCKABLE_MASK};
-use crate::sys_poll::{POLLERR, POLLHUP, POLLIN, POLLOUT};
+use crate::sys_poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP};
 use crate::{FdEntry, Kernel, SyscallReply};
 
 const EFD_SEMAPHORE: u32 = 1;
@@ -37,6 +37,9 @@ fn epoll_requested_poll_events(events: u32) -> i16 {
     if events & EPOLLOUT != 0 {
         out |= POLLOUT;
     }
+    if events & EPOLLRDHUP != 0 {
+        out |= POLLRDHUP;
+    }
     out
 }
 
@@ -53,9 +56,9 @@ fn epoll_events_from_poll(revents: i16, requested: u32) -> u32 {
     }
     if revents & POLLHUP != 0 {
         out |= EPOLLHUP;
-        if requested & EPOLLRDHUP != 0 {
-            out |= EPOLLRDHUP;
-        }
+    }
+    if revents & POLLRDHUP != 0 && requested & EPOLLRDHUP != 0 {
+        out |= EPOLLRDHUP;
     }
     out
 }
@@ -69,6 +72,7 @@ fn same_epoll_target(a: &FdEntry, b: &FdEntry) -> bool {
         (FdEntry::PipeWrite { id: a, .. }, FdEntry::PipeWrite { id: b, .. }) => a == b,
         (FdEntry::EventFd { id: a }, FdEntry::EventFd { id: b }) => a == b,
         (FdEntry::TimerFd { id: a }, FdEntry::TimerFd { id: b }) => a == b,
+        (FdEntry::Socket { id: a }, FdEntry::Socket { id: b }) => a == b,
         _ => false,
     }
 }

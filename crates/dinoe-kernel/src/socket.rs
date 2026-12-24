@@ -10,20 +10,24 @@ use std::collections::VecDeque;
 use dinoe_abi::AT_FDCWD;
 use dinoe_abi::errno::Errno;
 use dinoe_abi::socket::{
-    AF_UNIX, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_PASSCRED,
-    SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE, SOCK_CLOEXEC,
-    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SOCKET_MAX_BACKLOG,
-    SOCKET_STREAM_BUFFER_BYTES, SOL_SOCKET, SUN_PATH_MAX, UCRED_SIZE, UNIX_ABSTRACT_MAX,
-    UNIX_SOCKADDR_MAX,
+    AF_UNIX, MSG_DONTWAIT, MSG_NOSIGNAL, MSG_OOB, MSG_PEEK, MSG_TRUNC, SHUT_RD, SHUT_RDWR, SHUT_WR,
+    SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF,
+    SO_REUSEADDR, SO_SNDBUF, SO_TYPE, SOCK_CLOEXEC, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET,
+    SOCK_STREAM, SOCKET_MAX_BACKLOG, SOCKET_PACKET_MAX_BYTES, SOCKET_PACKET_QUEUE_BYTES,
+    SOCKET_PACKET_QUEUE_PACKETS, SOCKET_STREAM_BUFFER_BYTES, SOL_SOCKET, SUN_PATH_MAX, UCRED_SIZE,
+    UNIX_ABSTRACT_MAX, UNIX_SOCKADDR_MAX,
 };
 use dinoe_abi::time::REALTIME_EPOCH_NS;
 use dinoe_mem::GuestMemory;
 use serde::{Deserialize, Serialize};
 
 use crate::credentials::MAY_WRITE;
+use crate::process::{BlockReason, SIGPIPE};
 use crate::procfs::is_proc_path;
+use crate::sys::IoOutcome;
+use crate::sys_poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP};
 use crate::vfs::{FileKind, Timestamp};
-use crate::{FdEntry, Kernel, MAX_OPEN_FDS, SyscallReply};
+use crate::{FdEntry, Kernel, MAX_IO_CHUNK, MAX_OPEN_FDS, SyscallReply};
 
 /// `AF_UNIX` socket type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -753,9 +757,8 @@ impl Kernel {
                     if nonblock {
                         return Err(Errno::Again);
                     }
-                    // Blocking full-backlog connects are added in the data
-                    // plane task; until then report EAGAIN deterministically.
-                    return Err(Errno::Again);
+                    self.set_blocked_reason(BlockReason::SocketConnect { listener: target });
+                    return Ok(SyscallReply::Blocked);
                 }
                 if self.sockets.len() >= self.limits.max_sockets {
                     return Err(Errno::NFile);
@@ -842,8 +845,8 @@ impl Kernel {
             if socket.nonblock {
                 return Err(Errno::Again);
             }
-            // Blocking accept is added in the data-plane task.
-            return Err(Errno::Again);
+            self.set_blocked_reason(BlockReason::SocketAccept { sock: id });
+            return Ok(SyscallReply::Blocked);
         }
         let newfd = self.alloc_fd_from(0)?;
         let child_id = queue.front().copied().ok_or(Errno::Inval)?;
@@ -1158,6 +1161,957 @@ impl Kernel {
             }
             for child_id in children {
                 self.release_socket_ref(child_id);
+            }
+        }
+    }
+}
+
+const MAX_SOCKET_WRITE_PAYLOAD: usize = MAX_IO_CHUNK;
+
+fn packet_total_bytes(packets: &VecDeque<Packet>) -> usize {
+    packets.iter().map(|packet| packet.data.len()).sum()
+}
+
+fn dgram_total_bytes(datagrams: &VecDeque<Datagram>) -> usize {
+    datagrams.iter().map(|datagram| datagram.data.len()).sum()
+}
+
+fn packet_queue_can_fit(packets_len: usize, bytes: usize, needed: usize) -> bool {
+    packets_len < SOCKET_PACKET_QUEUE_PACKETS
+        && bytes
+            .checked_add(needed)
+            .is_some_and(|total| total <= SOCKET_PACKET_QUEUE_BYTES)
+}
+
+fn dgram_queue_can_fit(datagrams_len: usize, bytes: usize, needed: usize) -> bool {
+    datagrams_len < SOCKET_PACKET_QUEUE_PACKETS
+        && bytes
+            .checked_add(needed)
+            .is_some_and(|total| total <= SOCKET_PACKET_QUEUE_BYTES)
+}
+
+fn stream_peer_free(socket: &Socket) -> Option<usize> {
+    let SocketState::Stream { recv, .. } = &socket.state else {
+        return None;
+    };
+    Some(SOCKET_STREAM_BUFFER_BYTES.saturating_sub(recv.len()))
+}
+
+fn seqpacket_peer_room(socket: &Socket, needed: usize) -> Option<bool> {
+    let SocketState::Seqpacket { recv, .. } = &socket.state else {
+        return None;
+    };
+    Some(packet_queue_can_fit(
+        recv.len(),
+        packet_total_bytes(recv),
+        needed,
+    ))
+}
+
+fn dgram_peer_room(socket: &Socket, needed: usize) -> Option<bool> {
+    let SocketState::Dgram { recv, .. } = &socket.state else {
+        return None;
+    };
+    Some(dgram_queue_can_fit(
+        recv.len(),
+        dgram_total_bytes(recv),
+        needed,
+    ))
+}
+
+fn read_iovec_entry(mem: &GuestMemory, iov: u64, index: usize) -> Result<(u64, u64), Errno> {
+    let offset = (index as u64).checked_mul(16).ok_or(Errno::Fault)?;
+    let entry = iov.checked_add(offset).ok_or(Errno::Fault)?;
+    let base = mem.read_u64(entry).map_err(|_| Errno::Fault)?;
+    let len = mem
+        .read_u64(entry.checked_add(8).ok_or(Errno::Fault)?)
+        .map_err(|_| Errno::Fault)?;
+    Ok((base, len))
+}
+
+fn gather_iovecs(mem: &GuestMemory, iov: u64, count: usize, max: usize) -> Result<Vec<u8>, Errno> {
+    let mut entries = Vec::with_capacity(count);
+    let mut total = 0usize;
+    for index in 0..count {
+        let (base, len) = read_iovec_entry(mem, iov, index)?;
+        let len = usize::try_from(len).map_err(|_| Errno::MsgSize)?;
+        total = total.checked_add(len).ok_or(Errno::MsgSize)?;
+        if total > max {
+            return Err(Errno::MsgSize);
+        }
+        entries.push((base, len));
+    }
+    let mut out = Vec::with_capacity(total);
+    for (base, len) in entries {
+        if len == 0 {
+            continue;
+        }
+        let bytes = mem.read(base, len).map_err(|_| Errno::Fault)?;
+        out.extend_from_slice(&bytes);
+    }
+    Ok(out)
+}
+
+fn scatter_to_iovecs(
+    mem: &mut GuestMemory,
+    iov: u64,
+    count: usize,
+    data: &[u8],
+    limit: usize,
+) -> Result<usize, Errno> {
+    let mut written = 0usize;
+    for index in 0..count {
+        if written >= limit || written >= data.len() {
+            break;
+        }
+        let (base, len) = read_iovec_entry(mem, iov, index)?;
+        let len = usize::try_from(len).map_err(|_| Errno::Inval)?;
+        let take = len.min(limit - written).min(data.len() - written);
+        if take > 0 {
+            mem.write(base, &data[written..written + take])
+                .map_err(|_| Errno::Fault)?;
+            written += take;
+        }
+    }
+    Ok(written)
+}
+
+fn iovec_total(mem: &GuestMemory, iov: u64, count: usize) -> Result<usize, Errno> {
+    let mut total = 0usize;
+    for index in 0..count {
+        let (_, len) = read_iovec_entry(mem, iov, index)?;
+        let len = usize::try_from(len).map_err(|_| Errno::MsgSize)?;
+        total = total.checked_add(len).ok_or(Errno::MsgSize)?;
+    }
+    Ok(total)
+}
+
+fn socket_state_has_data(state: &SocketState) -> bool {
+    match state {
+        SocketState::Stream { recv, .. } => !recv.is_empty(),
+        SocketState::Seqpacket { recv, .. } => !recv.is_empty(),
+        SocketState::Dgram { recv, .. } => !recv.is_empty(),
+        SocketState::Unconnected | SocketState::Listening { .. } => false,
+    }
+}
+
+impl Kernel {
+    fn socket_epipe(&mut self, no_signal: bool) -> Errno {
+        if !no_signal {
+            self.active_thread_mut().signal.queue(SIGPIPE);
+        }
+        Errno::Pipe
+    }
+
+    fn socket_recv_source(&self, socket: &Socket) -> Option<UnixAddress> {
+        socket
+            .peer_addr
+            .clone()
+            .filter(|addr| !matches!(addr, UnixAddress::Unnamed))
+    }
+
+    fn stream_peer_readable_error(
+        &mut self,
+        id: u64,
+        peer: Option<u64>,
+        peer_closed: bool,
+        peer_reset: bool,
+        no_signal: bool,
+    ) -> Result<u64, Errno> {
+        if self.sockets.get(&id).is_some_and(|s| s.write_shutdown) {
+            return Err(self.socket_epipe(no_signal));
+        }
+        let _ = (peer_closed, peer_reset);
+        let Some(peer_id) = peer else {
+            return Err(self.socket_epipe(no_signal));
+        };
+        match self.sockets.get(&peer_id) {
+            Some(peer_socket) if !peer_socket.read_shutdown => Ok(peer_id),
+            _ => Err(self.socket_epipe(no_signal)),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn socket_recv_io(
+        &mut self,
+        id: u64,
+        buf: u64,
+        count: u64,
+        flags: u32,
+        src_addr_ptr: u64,
+        src_len_ptr: u64,
+        mem: &mut GuestMemory,
+    ) -> Result<IoOutcome, Errno> {
+        if flags & MSG_OOB != 0 {
+            return Err(Errno::Inval);
+        }
+        let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+        let nonblock = socket.nonblock || flags & MSG_DONTWAIT != 0;
+        let peek = flags & MSG_PEEK != 0;
+        let trunc = flags & MSG_TRUNC != 0;
+        let want = count.min(MAX_IO_CHUNK as u64) as usize;
+        match socket.kind {
+            SocketKind::Stream => {
+                let SocketState::Stream {
+                    peer,
+                    recv,
+                    peer_closed,
+                    peer_full_close,
+                    peer_reset,
+                } = &socket.state
+                else {
+                    return Err(Errno::Inval);
+                };
+                if !recv.is_empty() {
+                    let take = want.min(recv.len());
+                    let source = self.socket_recv_source(&socket);
+                    if src_addr_ptr != 0 {
+                        Self::write_sockaddr_user(mem, src_addr_ptr, src_len_ptr, source.as_ref())?;
+                    }
+                    if take > 0 {
+                        let data: Vec<u8> = recv.iter().take(take).copied().collect();
+                        mem.write(buf, &data).map_err(|_| Errno::Fault)?;
+                    }
+                    if !peek && take > 0 {
+                        if let Some(SocketState::Stream { recv, .. }) =
+                            &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                        {
+                            recv.drain(..take);
+                        }
+                    }
+                    return Ok(IoOutcome::Done(take as u64));
+                }
+                if *peer_reset {
+                    if let Some(SocketState::Stream { peer_reset, .. }) =
+                        &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                    {
+                        *peer_reset = false;
+                    }
+                    return Err(Errno::ConnReset);
+                }
+                if *peer_closed || *peer_full_close || socket.read_shutdown {
+                    if src_addr_ptr != 0 {
+                        let source = self.socket_recv_source(&socket);
+                        Self::write_sockaddr_user(mem, src_addr_ptr, src_len_ptr, source.as_ref())?;
+                    }
+                    return Ok(IoOutcome::Done(0));
+                }
+                let _ = peer;
+                if nonblock {
+                    return Err(Errno::Again);
+                }
+                Ok(IoOutcome::Blocked(BlockReason::SocketRead { sock: id }))
+            }
+            SocketKind::Seqpacket => {
+                let SocketState::Seqpacket {
+                    recv,
+                    peer_closed,
+                    peer_full_close,
+                    peer_reset,
+                    ..
+                } = &socket.state
+                else {
+                    return Err(Errno::Inval);
+                };
+                if let Some(packet) = recv.front() {
+                    let full_len = packet.data.len();
+                    let copied = want.min(full_len);
+                    let source = self.socket_recv_source(&socket);
+                    if src_addr_ptr != 0 {
+                        Self::write_sockaddr_user(mem, src_addr_ptr, src_len_ptr, source.as_ref())?;
+                    }
+                    if copied > 0 {
+                        mem.write(buf, &packet.data[..copied])
+                            .map_err(|_| Errno::Fault)?;
+                    }
+                    if !peek {
+                        if let Some(SocketState::Seqpacket { recv, .. }) =
+                            &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                        {
+                            recv.pop_front();
+                        }
+                    }
+                    let reported = if trunc { full_len } else { copied };
+                    return Ok(IoOutcome::Done(reported as u64));
+                }
+                if *peer_reset {
+                    if let Some(SocketState::Seqpacket { peer_reset, .. }) =
+                        &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                    {
+                        *peer_reset = false;
+                    }
+                    return Err(Errno::ConnReset);
+                }
+                if *peer_closed || *peer_full_close || socket.read_shutdown {
+                    if src_addr_ptr != 0 {
+                        let source = self.socket_recv_source(&socket);
+                        Self::write_sockaddr_user(mem, src_addr_ptr, src_len_ptr, source.as_ref())?;
+                    }
+                    return Ok(IoOutcome::Done(0));
+                }
+                if nonblock {
+                    return Err(Errno::Again);
+                }
+                Ok(IoOutcome::Blocked(BlockReason::SocketRead { sock: id }))
+            }
+            SocketKind::Dgram => {
+                let SocketState::Dgram { recv, .. } = &socket.state else {
+                    return Err(Errno::Inval);
+                };
+                if let Some(datagram) = recv.front() {
+                    let full_len = datagram.data.len();
+                    let copied = want.min(full_len);
+                    if src_addr_ptr != 0 {
+                        Self::write_sockaddr_user(
+                            mem,
+                            src_addr_ptr,
+                            src_len_ptr,
+                            datagram.src.as_ref(),
+                        )?;
+                    }
+                    if copied > 0 {
+                        mem.write(buf, &datagram.data[..copied])
+                            .map_err(|_| Errno::Fault)?;
+                    }
+                    if !peek {
+                        if let Some(SocketState::Dgram { recv, .. }) =
+                            &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                        {
+                            recv.pop_front();
+                        }
+                    }
+                    let reported = if trunc { full_len } else { copied };
+                    return Ok(IoOutcome::Done(reported as u64));
+                }
+                if nonblock {
+                    return Err(Errno::Again);
+                }
+                Ok(IoOutcome::Blocked(BlockReason::SocketRead { sock: id }))
+            }
+        }
+    }
+
+    fn resolve_dgram_destination(
+        &self,
+        dest_ptr: u64,
+        dest_len: u64,
+        mem: &GuestMemory,
+    ) -> Result<u64, Errno> {
+        let parsed = Self::parse_sockaddr(mem, dest_ptr, dest_len)?;
+        if matches!(parsed, ParsedAddress::AutoBind) {
+            return Err(Errno::Inval);
+        }
+        let (target, kind) = self.resolve_socket_target(&parsed)?;
+        if kind != SocketKind::Dgram {
+            return Err(Errno::ProtoType);
+        }
+        Ok(target)
+    }
+
+    fn socket_send_data(
+        &mut self,
+        id: u64,
+        data: &[u8],
+        flags: u32,
+        explicit_dgram_target: Option<u64>,
+    ) -> Result<IoOutcome, Errno> {
+        let no_signal = flags & MSG_NOSIGNAL != 0;
+        let dontwait = flags & MSG_DONTWAIT != 0;
+        let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+        let nonblock = socket.nonblock || dontwait;
+        match socket.kind {
+            SocketKind::Stream => {
+                let SocketState::Stream {
+                    peer,
+                    peer_closed,
+                    peer_reset,
+                    ..
+                } = &socket.state
+                else {
+                    return Err(Errno::NotConn);
+                };
+                if !matches!(socket.state, SocketState::Stream { .. }) {
+                    return Err(Errno::NotConn);
+                }
+                let peer_id = self.stream_peer_readable_error(
+                    id,
+                    *peer,
+                    *peer_closed,
+                    *peer_reset,
+                    no_signal,
+                )?;
+                if data.is_empty() {
+                    return Ok(IoOutcome::Done(0));
+                }
+                let want = data.len().min(MAX_SOCKET_WRITE_PAYLOAD);
+                let free = self
+                    .sockets
+                    .get(&peer_id)
+                    .and_then(stream_peer_free)
+                    .ok_or_else(|| self.socket_epipe(no_signal))?;
+                let atomic = want <= SOCKET_STREAM_BUFFER_BYTES;
+                if atomic && free < want && !nonblock {
+                    return Ok(IoOutcome::Blocked(BlockReason::SocketWrite {
+                        sock: id,
+                        peer: Some(peer_id),
+                        needed: want,
+                    }));
+                }
+                if free == 0 {
+                    if nonblock {
+                        return Err(Errno::Again);
+                    }
+                    return Ok(IoOutcome::Blocked(BlockReason::SocketWrite {
+                        sock: id,
+                        peer: Some(peer_id),
+                        needed: 1,
+                    }));
+                }
+                let take = want.min(free);
+                if let Some(peer_socket) = self.sockets.get_mut(&peer_id) {
+                    if let SocketState::Stream { recv, .. } = &mut peer_socket.state {
+                        recv.extend(data[..take].iter().copied());
+                    }
+                }
+                Ok(IoOutcome::Done(take as u64))
+            }
+            SocketKind::Seqpacket => {
+                let SocketState::Seqpacket {
+                    peer,
+                    peer_closed,
+                    peer_reset,
+                    ..
+                } = &socket.state
+                else {
+                    return Err(Errno::NotConn);
+                };
+                let peer_id = self.stream_peer_readable_error(
+                    id,
+                    *peer,
+                    *peer_closed,
+                    *peer_reset,
+                    no_signal,
+                )?;
+                let want = data.len();
+                if want > SOCKET_PACKET_MAX_BYTES {
+                    return Err(Errno::MsgSize);
+                }
+                let fits = self
+                    .sockets
+                    .get(&peer_id)
+                    .and_then(|peer_socket| seqpacket_peer_room(peer_socket, want))
+                    .ok_or_else(|| self.socket_epipe(no_signal))?;
+                if !fits {
+                    if nonblock {
+                        return Err(Errno::Again);
+                    }
+                    return Ok(IoOutcome::Blocked(BlockReason::SocketWrite {
+                        sock: id,
+                        peer: Some(peer_id),
+                        needed: want,
+                    }));
+                }
+                if let Some(peer_socket) = self.sockets.get_mut(&peer_id) {
+                    if let SocketState::Seqpacket { recv, .. } = &mut peer_socket.state {
+                        recv.push_back(Packet {
+                            data: data.to_vec(),
+                        });
+                    }
+                }
+                Ok(IoOutcome::Done(want as u64))
+            }
+            SocketKind::Dgram => {
+                if socket.write_shutdown {
+                    return Err(self.socket_epipe(no_signal));
+                }
+                let target =
+                    if let Some(target) = explicit_dgram_target {
+                        target
+                    } else {
+                        let SocketState::Dgram { peer, .. } = &socket.state else {
+                            return Err(Errno::Inval);
+                        };
+                        match *peer {
+                            DgramPeer::Unconnected => return Err(Errno::NotConn),
+                            DgramPeer::Closed => {
+                                if let Some(socket) = self.sockets.get_mut(&id) {
+                                    let recv = match &socket.state {
+                                        SocketState::Dgram { recv, .. } => recv.clone(),
+                                        _ => VecDeque::new(),
+                                    };
+                                    socket.state = SocketState::Dgram {
+                                        recv,
+                                        peer: DgramPeer::Unconnected,
+                                    };
+                                    socket.peer_addr = None;
+                                }
+                                return Err(Errno::ConnRefused);
+                            }
+                            DgramPeer::Connected(target) => {
+                                if !self.sockets.get(&target).is_some_and(|peer_socket| {
+                                    peer_socket.kind == SocketKind::Dgram
+                                }) {
+                                    if let Some(socket) = self.sockets.get_mut(&id) {
+                                        let recv = match &socket.state {
+                                            SocketState::Dgram { recv, .. } => recv.clone(),
+                                            _ => VecDeque::new(),
+                                        };
+                                        socket.state = SocketState::Dgram {
+                                            recv,
+                                            peer: DgramPeer::Unconnected,
+                                        };
+                                        socket.peer_addr = None;
+                                    }
+                                    return Err(Errno::ConnRefused);
+                                }
+                                target
+                            }
+                        }
+                    };
+                let target_socket = self.sockets.get(&target).ok_or(Errno::ConnRefused)?;
+                if target_socket.read_shutdown {
+                    return Err(self.socket_epipe(no_signal));
+                }
+                let want = data.len();
+                if want > SOCKET_PACKET_MAX_BYTES {
+                    return Err(Errno::MsgSize);
+                }
+                let fits = dgram_peer_room(target_socket, want).ok_or(Errno::ConnRefused)?;
+                if !fits {
+                    if nonblock {
+                        return Err(Errno::Again);
+                    }
+                    return Ok(IoOutcome::Blocked(BlockReason::SocketWrite {
+                        sock: id,
+                        peer: Some(target),
+                        needed: want,
+                    }));
+                }
+                let src = socket.local.clone();
+                if let Some(target_socket) = self.sockets.get_mut(&target) {
+                    if let SocketState::Dgram { recv, .. } = &mut target_socket.state {
+                        recv.push_back(Datagram {
+                            data: data.to_vec(),
+                            src,
+                        });
+                    }
+                }
+                Ok(IoOutcome::Done(want as u64))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn socket_send_io(
+        &mut self,
+        id: u64,
+        buf: u64,
+        count: u64,
+        flags: u32,
+        dest_ptr: u64,
+        dest_len: u64,
+        mem: &mut GuestMemory,
+    ) -> Result<IoOutcome, Errno> {
+        let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+        let no_signal = flags & MSG_NOSIGNAL != 0;
+        if socket.kind != SocketKind::Dgram && dest_ptr != 0 && dest_len != 0 {
+            return match socket.state {
+                SocketState::Stream { .. } | SocketState::Seqpacket { .. } => Err(Errno::IsConn),
+                _ => Err(Errno::NotSup),
+            };
+        }
+        if socket.kind == SocketKind::Dgram && socket.write_shutdown {
+            return Err(self.socket_epipe(no_signal));
+        }
+        let explicit_target = if socket.kind == SocketKind::Dgram && dest_ptr != 0 && dest_len != 0
+        {
+            Some(self.resolve_dgram_destination(dest_ptr, dest_len, mem)?)
+        } else {
+            None
+        };
+        let want = count.min(MAX_IO_CHUNK as u64) as usize;
+        if want > 0 && socket.kind == SocketKind::Dgram && want > SOCKET_PACKET_MAX_BYTES {
+            return Err(Errno::MsgSize);
+        }
+        if want > 0 && socket.kind == SocketKind::Seqpacket && want > SOCKET_PACKET_MAX_BYTES {
+            return Err(Errno::MsgSize);
+        }
+        let data = if want > 0 {
+            if buf == 0 {
+                return Err(Errno::Fault);
+            }
+            mem.read(buf, want).map_err(|_| Errno::Fault)?
+        } else {
+            Vec::new()
+        };
+        if matches!(socket.kind, SocketKind::Dgram | SocketKind::Seqpacket) {
+            if let SocketState::Dgram { .. } = socket.state {
+                // explicit_target None handled inside socket_send_data
+            }
+        }
+        self.socket_send_data(id, &data, flags, explicit_target)
+    }
+
+    pub(crate) fn sys_sendto(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let outcome =
+            self.socket_send_io(id, args[1], args[2], args[3] as u32, args[4], args[5], mem)?;
+        match outcome {
+            IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
+            IoOutcome::Blocked(reason) => {
+                self.set_blocked_reason(reason);
+                Ok(SyscallReply::Blocked)
+            }
+        }
+    }
+
+    pub(crate) fn sys_recvfrom(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let outcome =
+            self.socket_recv_io(id, args[1], args[2], args[3] as u32, args[4], args[5], mem)?;
+        match outcome {
+            IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
+            IoOutcome::Blocked(reason) => {
+                self.set_blocked_reason(reason);
+                Ok(SyscallReply::Blocked)
+            }
+        }
+    }
+
+    pub(crate) fn socket_writev_io(
+        &mut self,
+        id: u64,
+        iov: u64,
+        count: usize,
+        mem: &mut GuestMemory,
+    ) -> Result<IoOutcome, Errno> {
+        let kind = self.sockets.get(&id).ok_or(Errno::BadF)?.kind;
+        if kind == SocketKind::Stream {
+            let mut total = 0u64;
+            for index in 0..count {
+                let (base, len) = read_iovec_entry(mem, iov, index)?;
+                if len == 0 {
+                    continue;
+                }
+                match self.socket_send_io(id, base, len, 0, 0, 0, mem)? {
+                    IoOutcome::Done(0) => break,
+                    IoOutcome::Done(n) => {
+                        total = total.saturating_add(n);
+                        if n < len {
+                            break;
+                        }
+                    }
+                    IoOutcome::Blocked(reason) => {
+                        return if total > 0 {
+                            Ok(IoOutcome::Done(total))
+                        } else {
+                            Ok(IoOutcome::Blocked(reason))
+                        };
+                    }
+                }
+            }
+            return Ok(IoOutcome::Done(total));
+        }
+        let data = gather_iovecs(mem, iov, count, SOCKET_PACKET_MAX_BYTES)?;
+        self.socket_send_data(id, &data, 0, None)
+    }
+
+    pub(crate) fn socket_readv_packet_io(
+        &mut self,
+        id: u64,
+        iov: u64,
+        count: usize,
+        mem: &mut GuestMemory,
+    ) -> Result<IoOutcome, Errno> {
+        let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+        let total = iovec_total(mem, iov, count)?;
+        match &socket.state {
+            SocketState::Dgram { recv, .. } => {
+                if let Some(datagram) = recv.front() {
+                    let copied = total.min(datagram.data.len());
+                    if copied > 0 {
+                        scatter_to_iovecs(mem, iov, count, &datagram.data, copied)?;
+                    }
+                    if let Some(SocketState::Dgram { recv, .. }) =
+                        &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                    {
+                        recv.pop_front();
+                    }
+                    return Ok(IoOutcome::Done(copied as u64));
+                }
+                if socket.nonblock {
+                    return Err(Errno::Again);
+                }
+                Ok(IoOutcome::Blocked(BlockReason::SocketRead { sock: id }))
+            }
+            SocketState::Seqpacket {
+                recv,
+                peer_closed,
+                peer_full_close,
+                peer_reset,
+                ..
+            } => {
+                if let Some(packet) = recv.front() {
+                    let copied = total.min(packet.data.len());
+                    if copied > 0 {
+                        scatter_to_iovecs(mem, iov, count, &packet.data, copied)?;
+                    }
+                    if let Some(SocketState::Seqpacket { recv, .. }) =
+                        &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                    {
+                        recv.pop_front();
+                    }
+                    return Ok(IoOutcome::Done(copied as u64));
+                }
+                if *peer_reset {
+                    if let Some(SocketState::Seqpacket { peer_reset, .. }) =
+                        &mut self.sockets.get_mut(&id).map(|s| &mut s.state)
+                    {
+                        *peer_reset = false;
+                    }
+                    return Err(Errno::ConnReset);
+                }
+                if *peer_closed || *peer_full_close || socket.read_shutdown {
+                    return Ok(IoOutcome::Done(0));
+                }
+                if socket.nonblock {
+                    return Err(Errno::Again);
+                }
+                Ok(IoOutcome::Blocked(BlockReason::SocketRead { sock: id }))
+            }
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    pub(crate) fn socket_poll_revents(&self, id: u64, events: i16) -> i16 {
+        let Some(socket) = self.sockets.get(&id) else {
+            return POLLERR;
+        };
+        let want_in = events & POLLIN != 0;
+        let want_out = events & POLLOUT != 0;
+        let want_rdhup = events & POLLRDHUP != 0;
+        let mut out = 0i16;
+        match &socket.state {
+            SocketState::Unconnected => {
+                if want_out {
+                    out |= POLLOUT;
+                }
+                out |= POLLHUP;
+            }
+            SocketState::Listening { queue, .. } => {
+                if want_in && !queue.is_empty() {
+                    out |= POLLIN;
+                }
+            }
+            SocketState::Stream {
+                peer,
+                peer_closed,
+                peer_full_close,
+                peer_reset,
+                ..
+            }
+            | SocketState::Seqpacket {
+                peer,
+                peer_closed,
+                peer_full_close,
+                peer_reset,
+                ..
+            } => {
+                let has_data = socket_state_has_data(&socket.state);
+                if want_in && (has_data || *peer_closed || *peer_reset || socket.read_shutdown) {
+                    out |= POLLIN;
+                }
+                if want_out {
+                    let writable = if *peer_closed || *peer_reset || peer.is_none() {
+                        true
+                    } else if let Some(peer_id) = peer {
+                        match &socket.state {
+                            SocketState::Stream { .. } => self
+                                .sockets
+                                .get(peer_id)
+                                .and_then(stream_peer_free)
+                                .is_some_and(|free| free > 0),
+                            SocketState::Seqpacket { .. } => self
+                                .sockets
+                                .get(peer_id)
+                                .and_then(|peer_socket| seqpacket_peer_room(peer_socket, 0))
+                                .unwrap_or(false),
+                            _ => false,
+                        }
+                    } else {
+                        true
+                    };
+                    if writable {
+                        out |= POLLOUT;
+                    }
+                }
+                if (*peer_closed || socket.read_shutdown) && want_rdhup {
+                    out |= POLLRDHUP;
+                }
+                if *peer_reset {
+                    out |= POLLERR | POLLHUP;
+                } else if *peer_full_close {
+                    out |= POLLHUP;
+                }
+            }
+            SocketState::Dgram { recv, peer } => {
+                if want_in && (!recv.is_empty() || socket.read_shutdown) {
+                    out |= POLLIN;
+                }
+                if want_rdhup && socket.read_shutdown {
+                    out |= POLLRDHUP;
+                }
+                if want_out {
+                    let writable = match peer {
+                        DgramPeer::Unconnected => true,
+                        DgramPeer::Connected(target) => self
+                            .sockets
+                            .get(target)
+                            .and_then(|target_socket| dgram_peer_room(target_socket, 0))
+                            .unwrap_or(false),
+                        DgramPeer::Closed => false,
+                    };
+                    if writable {
+                        out |= POLLOUT;
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub(crate) fn socket_read_wake_ready(&self, sock: u64) -> bool {
+        let Some(socket) = self.sockets.get(&sock) else {
+            return true;
+        };
+        match &socket.state {
+            SocketState::Stream {
+                peer_closed,
+                peer_reset,
+                ..
+            }
+            | SocketState::Seqpacket {
+                peer_closed,
+                peer_reset,
+                ..
+            } => {
+                socket_state_has_data(&socket.state)
+                    || *peer_closed
+                    || *peer_reset
+                    || socket.read_shutdown
+            }
+            SocketState::Dgram { recv, .. } => !recv.is_empty(),
+            SocketState::Unconnected | SocketState::Listening { .. } => true,
+        }
+    }
+
+    pub(crate) fn socket_accept_wake_ready(&self, sock: u64) -> bool {
+        match self.sockets.get(&sock) {
+            Some(socket) => match &socket.state {
+                SocketState::Listening { queue, .. } => !queue.is_empty(),
+                _ => true,
+            },
+            None => true,
+        }
+    }
+
+    pub(crate) fn socket_connect_wake_ready(&self, listener: u64) -> bool {
+        match self.sockets.get(&listener) {
+            Some(socket) => match &socket.state {
+                SocketState::Listening { backlog, queue } => queue.len() <= *backlog as usize,
+                _ => true,
+            },
+            None => true,
+        }
+    }
+
+    pub(crate) fn socket_write_wake_ready(
+        &self,
+        sock: u64,
+        peer: Option<u64>,
+        needed: usize,
+    ) -> bool {
+        let Some(socket) = self.sockets.get(&sock) else {
+            return true;
+        };
+        if socket.write_shutdown {
+            return true;
+        }
+        match socket.kind {
+            SocketKind::Stream => {
+                let SocketState::Stream {
+                    peer: linked,
+                    peer_closed,
+                    peer_reset,
+                    ..
+                } = &socket.state
+                else {
+                    return true;
+                };
+                let Some(peer_id) = peer.or(*linked) else {
+                    return true;
+                };
+                if *peer_closed || *peer_reset {
+                    return true;
+                }
+                let Some(peer_socket) = self.sockets.get(&peer_id) else {
+                    return true;
+                };
+                if peer_socket.read_shutdown {
+                    return true;
+                }
+                stream_peer_free(peer_socket).is_some_and(|free| free >= needed)
+            }
+            SocketKind::Seqpacket => {
+                let SocketState::Seqpacket {
+                    peer: linked,
+                    peer_closed,
+                    peer_reset,
+                    ..
+                } = &socket.state
+                else {
+                    return true;
+                };
+                let Some(peer_id) = peer.or(*linked) else {
+                    return true;
+                };
+                if *peer_closed || *peer_reset {
+                    return true;
+                }
+                let Some(peer_socket) = self.sockets.get(&peer_id) else {
+                    return true;
+                };
+                if peer_socket.read_shutdown {
+                    return true;
+                }
+                seqpacket_peer_room(peer_socket, needed).unwrap_or(true)
+            }
+            SocketKind::Dgram => {
+                let target = match peer {
+                    Some(target) => Some(target),
+                    None => match &socket.state {
+                        SocketState::Dgram {
+                            peer: DgramPeer::Connected(target),
+                            ..
+                        } => Some(*target),
+                        _ => None,
+                    },
+                };
+                let Some(target) = target else {
+                    return true;
+                };
+                let Some(target_socket) = self.sockets.get(&target) else {
+                    return true;
+                };
+                dgram_peer_room(target_socket, needed).unwrap_or(true)
             }
         }
     }

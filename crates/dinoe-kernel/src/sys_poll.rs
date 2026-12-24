@@ -12,6 +12,7 @@ pub(crate) const POLLOUT: i16 = 0x004;
 pub(crate) const POLLERR: i16 = 0x008;
 pub(crate) const POLLHUP: i16 = 0x010;
 pub(crate) const POLLNVAL: i16 = 0x020;
+pub(crate) const POLLRDHUP: i16 = 0x2000;
 const MAX_POLL_BYTES: usize = MAX_POLL_FDS * 8;
 const POLLFD_SIZE: usize = 8;
 
@@ -247,7 +248,7 @@ impl Kernel {
             FdEntry::CharDevice(_) => events & (POLLIN | POLLOUT),
             FdEntry::ProcFile(_) => events & (POLLIN | POLLOUT),
             FdEntry::Epoll { .. } => 0,
-            FdEntry::Socket { .. } => 0,
+            FdEntry::Socket { id } => self.socket_poll_revents(*id, events),
         }
     }
 

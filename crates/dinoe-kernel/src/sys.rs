@@ -55,7 +55,7 @@ const AT_NO_AUTOMOUNT: u64 = 0x800;
 const DIR_MODE_MASK: u32 = 0o1777;
 const RLIM_INFINITY: u64 = u64::MAX;
 
-enum IoOutcome {
+pub(crate) enum IoOutcome {
     Done(u64),
     Blocked(BlockReason),
 }
@@ -123,6 +123,8 @@ impl Kernel {
             Sysno::Shutdown => self.sys_shutdown(args),
             Sysno::Setsockopt => self.sys_setsockopt(args, mem),
             Sysno::Getsockopt => self.sys_getsockopt(args, mem),
+            Sysno::Sendto => self.sys_sendto(args, mem),
+            Sysno::Recvfrom => self.sys_recvfrom(args, mem),
             _ => self
                 .dispatch_simple(sysno, args, mem, total_pages)
                 .map(SyscallReply::Value),
@@ -1032,6 +1034,7 @@ impl Kernel {
                 }
                 Ok(u64::from(fd))
             }
+            Some(info) if info.kind == FileKind::Socket => Err(Errno::NoXio),
             Some(_) => Err(Errno::Loop),
             None => {
                 if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 {
@@ -1583,7 +1586,7 @@ impl Kernel {
             PipeRead { id: u64, nonblock: bool },
             EventFd { id: u64 },
             TimerFd { id: u64 },
-            Socket,
+            Socket { id: u64 },
         }
         let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => Plan::Stdin,
@@ -1602,7 +1605,7 @@ impl Kernel {
             },
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
             FdEntry::TimerFd { id } => Plan::TimerFd { id: *id },
-            FdEntry::Socket { .. } => Plan::Socket,
+            FdEntry::Socket { id } => Plan::Socket { id: *id },
             FdEntry::ProcFile(file) => Plan::ProcFile {
                 path: file.path.clone(),
                 offset: file.offset,
@@ -1623,7 +1626,7 @@ impl Kernel {
         };
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
         match plan {
-            Plan::Socket => Err(Errno::NoSys),
+            Plan::Socket { id } => self.socket_recv_io(id, buf, count, 0, 0, 0, mem),
             Plan::Stdin => {
                 let start = usize::try_from(self.stdin_offset.min(self.stdin.len() as u64))
                     .unwrap_or(self.stdin.len());
@@ -1796,7 +1799,9 @@ impl Kernel {
             CharDevice {
                 path: String,
             },
-            Socket,
+            Socket {
+                id: u64,
+            },
         }
         let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => return Err(Errno::BadF),
@@ -1817,7 +1822,7 @@ impl Kernel {
                 nonblock: *nonblock,
             },
             FdEntry::EventFd { id } => Plan::EventFd { id: *id },
-            FdEntry::Socket { .. } => Plan::Socket,
+            FdEntry::Socket { id } => Plan::Socket { id: *id },
             FdEntry::CharDevice(device) => {
                 if !device.access.can_write() {
                     return Err(Errno::BadF);
@@ -1836,7 +1841,7 @@ impl Kernel {
         };
         let want = count.min(MAX_IO_CHUNK as u64) as usize;
         match plan {
-            Plan::Socket => Err(Errno::NoSys),
+            Plan::Socket { id } => self.socket_send_io(id, buf, count, 0, 0, 0, mem),
             Plan::Stream(is_stdout) => {
                 if count == 0 {
                     return Ok(IoOutcome::Done(0));
@@ -2019,6 +2024,23 @@ impl Kernel {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         self.validate_fd(fd, false)?;
         let count = iovec_count(args[2])?;
+        if let Some(FdEntry::Socket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            let packet = self
+                .sockets
+                .get(&id)
+                .is_some_and(|socket| socket.kind != crate::socket::SocketKind::Stream);
+            if packet {
+                let outcome = self.socket_readv_packet_io(id, args[1], count, mem)?;
+                return match outcome {
+                    IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
+                    IoOutcome::Blocked(reason) => {
+                        self.set_blocked_reason(reason);
+                        Ok(SyscallReply::Blocked)
+                    }
+                };
+            }
+        }
         if let Some(FdEntry::TimerFd { id }) = self.active_process().fds.get(&fd) {
             let timer_id = *id;
             let mut total_bytes = 0u64;
@@ -2095,6 +2117,17 @@ impl Kernel {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
         self.validate_fd(fd, true)?;
         let count = iovec_count(args[2])?;
+        if let Some(FdEntry::Socket { id }) = self.active_process().fds.get(&fd) {
+            let id = *id;
+            let outcome = self.socket_writev_io(id, args[1], count, mem)?;
+            return match outcome {
+                IoOutcome::Done(n) => Ok(SyscallReply::Value(n)),
+                IoOutcome::Blocked(reason) => {
+                    self.set_blocked_reason(reason);
+                    Ok(SyscallReply::Blocked)
+                }
+            };
+        }
         let mut total = 0u64;
         for idx in 0..count {
             let (base, len) = read_iovec(mem, args[1], idx)?;
