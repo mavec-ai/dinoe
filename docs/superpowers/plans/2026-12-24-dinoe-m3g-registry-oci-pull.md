@@ -198,8 +198,8 @@
 **Steps:**
 - [x] **Step 1: Dispatch two fresh independent reviewers** (protocol/security/policy Rust+TS; integration/docs/versions/tests/parity), time-boxed, report concrete findings with severity/file/line/fix.
 - [x] **Step 2: Fix every finding with regression tests, re-run targeted + full gates**, re-verify with reviewers if medium/high.
-- [ ] **Step 3: Final clean `git status`, diff check, fmt/clippy native+wasm/tests/TS/WASM/CLI/Alpine smoke; commit reviewed tree** (`M3g: add policy-gated registry OCI pull` if not already committed per task) and push `main`.
-- [ ] **Step 4: Watch GitHub Actions CI green; update plan final-delivery checkbox with tiny docs commit/push if needed and watch final CI green; report concise Indonesian summary.**
+- [x] **Step 3: Final clean `git status`, diff check, fmt/clippy native+wasm/tests/TS/WASM/CLI/Alpine smoke; commit reviewed tree** (`M3g: add policy-gated registry OCI pull` if not already committed per task) and push `main`.
+- [x] **Step 4: Watch GitHub Actions CI green; update plan final-delivery checkbox with tiny docs commit/push if needed and watch final CI green; report concise Indonesian summary.**
 
 ## Independent review fixes
 
