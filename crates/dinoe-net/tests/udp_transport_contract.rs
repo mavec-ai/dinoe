@@ -819,3 +819,112 @@ fn host_transport_routes_tcp_and_udp_and_combines_polls() {
     tcp_thread.join().unwrap();
     udp_thread.join().unwrap();
 }
+
+#[test]
+fn udp_transport_max_payload_boundary_and_host_os_limit_mapping() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let server_thread = thread::spawn(move || -> Option<usize> {
+        let mut buf = vec![0u8; 65_535];
+        match server.recv_from(&mut buf) {
+            Ok((len, peer)) => {
+                let _ = server.send_to(&buf[..len], peer);
+                Some(len)
+            }
+            Err(_) => None,
+        }
+    });
+    let mut transport = UdpTransport::new(policy_v4(port));
+    let mut collect = Collect::new();
+    transport.submit(NetworkRequest::UdpOpen {
+        request_id: 1,
+        socket_id: 30,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpOpen { request_id: 1, .. }),
+        Duration::from_secs(2),
+    );
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 2,
+        socket_id: 30,
+        endpoint: localhost(port),
+        data: vec![0u8; 65_508],
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpSend { request_id: 2, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpSend {
+            request_id: 2,
+            result: Err(NetError::MessageTooLarge),
+        }
+    );
+    let mut big = vec![0u8; 65_507];
+    big[0] = 42;
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 3,
+        socket_id: 30,
+        endpoint: localhost(port),
+        data: big,
+    });
+    let send = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpSend { request_id: 3, .. }),
+        Duration::from_secs(3),
+    );
+    match send {
+        NetworkCompletion::UdpSend {
+            request_id: 3,
+            result: Ok(()),
+        } => {
+            assert_eq!(server_thread.join().unwrap(), Some(65_507));
+            transport.submit(NetworkRequest::UdpRecv {
+                request_id: 4,
+                socket_id: 30,
+                max_len: 65_536,
+            });
+            let recv = collect.wait_one(
+                &mut transport,
+                |c| matches!(c, NetworkCompletion::UdpRecv { request_id: 4, .. }),
+                Duration::from_secs(3),
+            );
+            match recv {
+                NetworkCompletion::UdpRecv {
+                    request_id: 4,
+                    result: Ok(datagram),
+                } => {
+                    assert_eq!(datagram.source, localhost(port));
+                    assert_eq!(datagram.data.len(), 65_507);
+                    assert_eq!(datagram.data[0], 42);
+                }
+                other => panic!("unexpected max-payload recv completion: {other:?}"),
+            }
+        }
+        NetworkCompletion::UdpSend {
+            request_id: 3,
+            result: Err(NetError::MessageTooLarge),
+        } => {
+            // Host OS UDP maxdgram can be lower than the protocol maximum
+            // (macOS default 9216); the OS EMSGSIZE is mapped explicitly.
+            assert_eq!(server_thread.join().unwrap(), None);
+        }
+        other => panic!("unexpected max-payload send completion: {other:?}"),
+    }
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 5,
+        socket_id: 30,
+    });
+    collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::Close { request_id: 5 }),
+        Duration::from_secs(2),
+    );
+}

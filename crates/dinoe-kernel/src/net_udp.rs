@@ -15,7 +15,7 @@ use crate::net::{
     UdpOutbound, encode_timeval_ns, parse_timeval_ns, write_u32_mem,
 };
 use crate::process::BlockReason;
-use crate::socket::{iovec_total, read_iovec_entry};
+use crate::socket::read_iovec_entry;
 use crate::sys::IoOutcome;
 use crate::sys_poll::{POLLERR, POLLHUP, POLLIN, POLLOUT, POLLRDHUP};
 use crate::{Kernel, SyscallReply};
@@ -53,9 +53,16 @@ impl Kernel {
     }
 
     fn net_udp_take_error(&mut self, id: u64) -> Option<NetError> {
-        self.net_sockets
+        let error = self
+            .net_sockets
             .get_mut(&id)
-            .and_then(|socket| socket.udp_error.take())
+            .and_then(|socket| socket.udp_error.take());
+        if error.is_some() {
+            // Consuming the one-shot error makes the socket eligible for host
+            // progress again (standing UdpRecv and queued UdpSend work).
+            self.net_enqueue_due_requests();
+        }
+        error
     }
 
     fn net_udp_ensure_open(&mut self, id: u64) -> Result<(), Errno> {
@@ -158,20 +165,31 @@ impl Kernel {
         }
     }
 
+    fn udp_sockaddr_len(addrlen: u64) -> Result<usize, Errno> {
+        // Linux syscall wrappers pass sockaddr lengths as a signed 32-bit
+        // `int` and move_addr_to_kernel rejects <0 or >sockaddr_storage (128).
+        let len = addrlen as u32 as i32;
+        if len < 0 || len as usize > 128 {
+            return Err(Errno::Inval);
+        }
+        Ok(len as usize)
+    }
+
     fn parse_udp_sockaddr(
         mem: &dinoe_mem::GuestMemory,
         addr: u64,
-        addrlen: u64,
+        len: usize,
         domain: NetDomain,
         v6only: bool,
         op: UdpAddrOp,
     ) -> Result<Option<NetworkEndpoint>, Errno> {
-        let len = usize::try_from(addrlen).map_err(|_| Errno::Inval)?;
         if len < 2 {
             return Err(Errno::Inval);
         }
-        let raw_family = mem.read(addr, 2).map_err(|_| Errno::Fault)?;
-        let family = u16::from_le_bytes([raw_family[0], raw_family[1]]);
+        // Linux copies all declared sockaddr bytes into kernel storage before
+        // protocol parsing; validate/fetch the full bounded region.
+        let raw = mem.read(addr, len).map_err(|_| Errno::Fault)?;
+        let family = u16::from_le_bytes([raw[0], raw[1]]);
         if family == AF_UNSPEC as u16 {
             if op == UdpAddrOp::Connect {
                 return Ok(None);
@@ -183,7 +201,6 @@ impl Kernel {
                 if len < 16 {
                     return Err(Errno::Inval);
                 }
-                let raw = mem.read(addr, 16).map_err(|_| Errno::Fault)?;
                 let port = u16::from_be_bytes([raw[2], raw[3]]);
                 let ip = NetIp::V4([raw[4], raw[5], raw[6], raw[7]]);
                 match domain {
@@ -206,8 +223,6 @@ impl Kernel {
                 if domain == NetDomain::Ipv4 {
                     return Err(Errno::AddrFamilySupport);
                 }
-                let read_len = len.min(28);
-                let raw = mem.read(addr, read_len).map_err(|_| Errno::Fault)?;
                 let port = u16::from_be_bytes([raw[2], raw[3]]);
                 let mut octets = [0u8; 16];
                 octets.copy_from_slice(&raw[8..24]);
@@ -245,18 +260,14 @@ impl Kernel {
     ) -> Result<SyscallReply, Errno> {
         let socket = self.net_udp_socket(id)?;
         let addr = args[1];
-        let addrlen = args[2];
+        let len = Self::udp_sockaddr_len(args[2])?;
         if addr == 0 {
-            return Err(if addrlen == 0 {
-                Errno::Inval
-            } else {
-                Errno::Fault
-            });
+            return Err(if len == 0 { Errno::Inval } else { Errno::Fault });
         }
         let parsed = Self::parse_udp_sockaddr(
             mem,
             addr,
-            addrlen,
+            len,
             socket.domain,
             socket.v6only,
             UdpAddrOp::Connect,
@@ -529,10 +540,11 @@ impl Kernel {
             let peer = socket.peer.ok_or(Errno::DestAddrReq)?;
             self.validate_udp_destination(socket.domain, socket.v6only, peer)?
         } else {
+            let len = Self::udp_sockaddr_len(dest_len)?;
             let parsed = Self::parse_udp_sockaddr(
                 mem,
                 dest_ptr,
-                dest_len,
+                len,
                 socket.domain,
                 socket.v6only,
                 UdpAddrOp::SendTo,
@@ -571,6 +583,18 @@ impl Kernel {
         Ok(IoOutcome::Done(want as u64))
     }
 
+    fn read_udp_iovec_entries(
+        mem: &dinoe_mem::GuestMemory,
+        iov: u64,
+        count: usize,
+    ) -> Result<Vec<(u64, u64)>, Errno> {
+        let mut entries = Vec::with_capacity(count);
+        for index in 0..count {
+            entries.push(read_iovec_entry(mem, iov, index)?);
+        }
+        Ok(entries)
+    }
+
     pub(crate) fn net_udp_writev_io(
         &mut self,
         id: u64,
@@ -583,6 +607,9 @@ impl Kernel {
             self.active_thread_mut().retry_timed_out = false;
         }
         let socket = self.net_udp_socket(id)?;
+        // Linux imports/copies the iovec descriptor array before socket state
+        // or destination checks, so bad iovec memory wins with EFAULT.
+        let entries = Self::read_udp_iovec_entries(mem, iov, count)?;
         if socket.write_shutdown {
             return Err(self.net_epipe(false));
         }
@@ -592,7 +619,11 @@ impl Kernel {
         let peer = socket.peer.ok_or(Errno::DestAddrReq)?;
         let destination = self.validate_udp_destination(socket.domain, socket.v6only, peer)?;
         let max_payload = destination.max_datagram_payload();
-        let total = iovec_total(mem, iov, count)?;
+        let mut total = 0usize;
+        for &(_, len) in &entries {
+            let len = usize::try_from(len).map_err(|_| Errno::MsgSize)?;
+            total = total.checked_add(len).ok_or(Errno::MsgSize)?;
+        }
         if total > max_payload {
             return Err(Errno::MsgSize);
         }
@@ -615,8 +646,7 @@ impl Kernel {
             }));
         }
         let mut data = Vec::with_capacity(want);
-        for index in 0..count {
-            let (base, len) = read_iovec_entry(mem, iov, index)?;
+        for &(base, len) in &entries {
             let len = usize::try_from(len).map_err(|_| Errno::Inval)?;
             if len == 0 {
                 continue;
@@ -726,6 +756,9 @@ impl Kernel {
             self.active_thread_mut().retry_timed_out = false;
         }
         let socket = self.net_udp_socket(id)?;
+        // Copy/validate the iovec descriptor array before consuming a queued
+        // datagram or deciding readiness, matching Linux import_iovec.
+        let entries = Self::read_udp_iovec_entries(mem, iov, count)?;
         if let Some(error) = self.net_udp_take_error(id) {
             return Err(error.errno());
         }
@@ -736,11 +769,10 @@ impl Kernel {
             let result = (|| -> Result<u64, Errno> {
                 let mut remaining = datagram.data.as_slice();
                 let mut written = 0usize;
-                for index in 0..count {
+                for &(base, len) in &entries {
                     if remaining.is_empty() {
                         break;
                     }
-                    let (base, len) = read_iovec_entry(mem, iov, index)?;
                     let len = usize::try_from(len).map_err(|_| Errno::Inval)?;
                     if len == 0 {
                         continue;

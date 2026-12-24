@@ -2462,7 +2462,7 @@ any host network/socket call to the kernel or WASM imports:
   normalized to `ENOPROTOOPT` (documented).
 - **Host protocol/codec:** additive request ops on the existing `NetworkRequest` batch
   (little-endian, length-bounded, strict validation): 6=`UdpOpen{socket_id,family,v6only}`,
-  7=`UdpSend{endpoint,data(0..=65536)}`, 8=`UdpRecv{max_len 1..=65536}`,
+  7=`UdpSend{endpoint,data(0..=family max: 65507 v4/65527 v6)}`, 8=`UdpRecv{max_len 1..=65536}`,
   9=`UdpClose`. Completions: 11/12=`UdpOpen` done (canonical wildcard/unicast local
   endpoint with nonzero port allowed) / error; 13/14=`UdpSend` done / error; 15/16=
   `UdpRecv` data (canonical remote source endpoint + 0..=max_len bytes, family max
@@ -2528,7 +2528,12 @@ any host network/socket call to the kernel or WASM imports:
   212992/doubling not modeled); `TCP_NODELAY` getsockopt on UDP returns ENOPROTOOPT
   consistently; unsupported UDP options return ENOPROTOOPT/probed level errors;
   `SO_BROADCAST` stored only. Bounds: 32 datagrams/64 KiB per direction, max datagram
-  65507 v4/65527 v6, 64 combined policy rules, 4096 pending requests, shared 64 sockets.
+  65507 v4/65527 v6 in kernel/codec/host pre-checks, 64 combined policy rules, 4096 pending
+  requests, shared 64 sockets. Host OS datagram limits can be stricter than the protocol
+  maxima (macOS default `net.inet.udp.maxdgram=9216`): OS `EMSGSIZE` maps to
+  `NetError::MessageTooLarge` (code 12) asynchronously; Linux default loopback supports
+  full-size datagrams, while macOS defaults reject 65507/65527 sends even though the
+  kernel/codec accept them (fixture checks synchronous kernel boundary returns).
 - **Snapshot/fork/control plane:** snapshot v13 rejects live UDP state; no UDP migration;
   guest `fork(2)` shares descriptors/queues; named store/MCP remain default-deny/network-
   free with no UDP policy/transport.
@@ -2544,18 +2549,19 @@ after version bump; Linux differential in Docker arm64 `python:3.11-alpine3.22` 
 - `cargo fmt --all -- --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and
   `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings` — clean.
-- `cargo test --workspace` — **447 tests pass**, 0 failures (ABI 5, memory 12, ELF 12,
-  CPU 28, kernel 185 including 6 UDP kernel contract tests, core 93 including 29 unit tests
-  with snapshot v13/UDP pump/deadline/fork/deadlock coverage, CLI 35 including 8 network
-  tests with real loopback TCP+UDP fixtures, control 11, MCP 11, `dinoe-net` 24 including
-  4 UDP transport/composite and 2 UDP fixture contract tests, OCI 28, WASM ABI 7 unit 3).
-- Bun 1.3.14 in `sdk/typescript`: `bun run typecheck` clean; `bun test` — **65 tests pass**
-  across 4 files (23 network tests including UDP codec/bounds, mock UDP pump, missing
-  transport errors, static option forwarding, real `node:dgram` `UdpTransport` loopback/
-  source filter/zero-length dual-stack mapped/v6only, and `netudp.elf`/`netudpdeny.elf` over
-  real loopback).
+- `cargo test --workspace` — **452 tests pass**, 0 failures (ABI 5, memory 12, ELF 12,
+  CPU 28, kernel 189 including 42 unit tests with codec batch bound and 9 UDP kernel
+  contract tests, core 93 including 29 unit tests with snapshot v13/UDP pump/deadline/
+  fork/deadlock coverage, CLI 35 including 8 network tests with real loopback TCP+UDP
+  fixtures, control 11, MCP 11, `dinoe-net` 25 including 5 UDP transport/composite and 2
+  UDP fixture contract tests, OCI 28, WASM ABI 7 unit 3).
+- Bun 1.3.14 in `sdk/typescript`: `bun run typecheck` clean; `bun test` — **67 tests pass**
+  across 4 files (25 network tests including UDP codec/bounds/batch guard, mock UDP pump,
+  missing transport errors, static option forwarding, real `node:dgram` `UdpTransport`
+  loopback/source filter/zero-length dual-stack mapped/v6only/in-flight open cancellation/
+  host-maxdgram mapping, and `netudp.elf`/`netudpdeny.elf` over real loopback).
 - Release WASM ABI 7 (`cargo build -p dinoe-wasm --target wasm32-unknown-unknown
-  --release`, embedded via `scripts/build.ts`): **1,528,330 bytes**, **0 imports**,
+  --release`, embedded via `scripts/build.ts`): **1,528,559 bytes**, **0 imports**,
   **71 exports** (includes `dinoe_sandbox_add_net_allow_udp`), ABI version **7**; snapshot
   **v13**; 128 syscalls unchanged; `DINOEFS` v3/manifest format 2 unchanged.
 - Release CLI `dinoe 0.15.0` (`--version`): `guest/fixtures/netudp.elf` passes all 28
@@ -2566,4 +2572,11 @@ after version bump; Linux differential in Docker arm64 `python:3.11-alpine3.22` 
   root, uid65534 and release CLI outputs are byte-identical (28 lines). Existing TCP
   `net.elf` differential and all other workspace/Bun gates remain green.
 - Independent review findings/fixes are recorded in
-  `docs/research/2026-12-24-m3h2b-host-mediated-udp.md` §7 and summarized below.
+  `docs/research/2026-12-24-m3h2b-host-mediated-udp.md` §7: eight concrete findings were
+  fixed with regression tests — TS `UdpTransport` in-flight open cancellation on close/
+  dispose/reopen, kernel one-shot `udp_error` consumption re-arming `UdpRecv`/queued sends,
+  `readv`/`writev` iovec descriptor validation ordering/consumption, Linux-compatible UDP
+  `sockaddr` signed/128-byte upper bound and full declared-length copy, Rust+TS request
+  batch size bound for worst-case IPv6 `UdpSend`, host OS `maxdgram` mapping/platform
+  tests and docs, TS `validatePort` `EINVAL` code, and stale ABI 7/TCP+UDP docs/codec-bound
+  wording. All gates were rerun green after fixes (final counts/size above).

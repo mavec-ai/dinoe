@@ -403,6 +403,15 @@ describe("network codec and address literals", () => {
     expect(() =>
       parseNetworkRequests(new Uint8Array([...rawRequest(9, 1, 2, []), 0])),
     ).toThrow();
+    // The total encoded request-batch length guard matches the Rust codec
+    // limit (4 + 4096 * worst-case IPv6 UdpSend bytes) even for oversized views.
+    const oversizedView = new Proxy(rawRequest(9, 1, 2, []), {
+      get(target, prop, receiver) {
+        if (prop === "length") return 300_000_000;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    expect(() => parseNetworkRequests(oversizedView)).toThrow(/batch|limit/);
 
     // Completion encodings.
     expect(
@@ -1344,6 +1353,17 @@ describe("Node/Bun UdpTransport with real loopback sockets", () => {
       }),
     ).rejects.toMatchObject({ code: "EINVAL" });
     await expect(
+      transport.send({
+        kind: "udp_send",
+        requestId: 50,
+        socketId: 1,
+        family: 4,
+        address: "127.0.0.1",
+        port: 0,
+        data: new Uint8Array(1),
+      }),
+    ).rejects.toMatchObject({ code: "EINVAL" });
+    await expect(
       transport.open({
         kind: "udp_open",
         requestId: 6,
@@ -1554,5 +1574,126 @@ describe("Node/Bun UdpTransport with the real UDP guest fixture", () => {
     expect(result.exitCode).toBe(0);
     expect(new TextDecoder().decode(result.stdout)).toBe("deny=1\ndone=1\n");
     expect(result.unsupportedSyscalls).toEqual([]);
+  });
+
+  test("UdpTransport cancels in-flight opens on close/dispose and handles reopen ordering", async () => {
+    const transport = new UdpTransport();
+    const first = transport.open({
+      kind: "udp_open",
+      requestId: 1,
+      socketId: 1,
+      family: 4,
+      v6only: false,
+    });
+    const closeFirst = transport.close({
+      kind: "udp_close",
+      requestId: 2,
+      socketId: 1,
+    });
+    await closeFirst;
+    await expect(first).rejects.toMatchObject({ code: "ENOTCONN" });
+    expect(transport.openSockets).toBe(0);
+
+    const second = transport.open({
+      kind: "udp_open",
+      requestId: 3,
+      socketId: 2,
+      family: 4,
+      v6only: false,
+    });
+    transport.dispose();
+    await expect(second).rejects.toMatchObject({ code: "ENOTCONN" });
+    expect(transport.openSockets).toBe(0);
+
+    const third = transport.open({
+      kind: "udp_open",
+      requestId: 4,
+      socketId: 3,
+      family: 4,
+      v6only: false,
+    });
+    const fourth = transport.open({
+      kind: "udp_open",
+      requestId: 5,
+      socketId: 3,
+      family: 4,
+      v6only: false,
+    });
+    await expect(third).rejects.toMatchObject({ code: "ENOTCONN" });
+    const opened = await fourth;
+    expect(opened.localAddress).toBe("0.0.0.0");
+    expect(opened.localPort).toBeGreaterThan(0);
+    expect(transport.openSockets).toBe(1);
+    await transport.close({ kind: "udp_close", requestId: 6, socketId: 3 });
+    expect(transport.openSockets).toBe(0);
+  });
+
+  test("UdpTransport enforces protocol max and surfaces host maxdgram limits", async () => {
+    const server = createSocket({ type: "udp4" });
+    server.on("error", () => {});
+    let received = -1;
+    server.on("message", (msg, rinfo) => {
+      received = msg.length;
+      server.send(msg, rinfo.port, rinfo.address);
+    });
+    const port = await bindUdpSocket(server, "127.0.0.1");
+    const transport = new UdpTransport({ allowed: [{ host: "127.0.0.1", port }] });
+    try {
+      await transport.open({
+        kind: "udp_open",
+        requestId: 1,
+        socketId: 1,
+        family: 4,
+        v6only: false,
+      });
+      await expect(
+        transport.send({
+          kind: "udp_send",
+          requestId: 2,
+          socketId: 1,
+          family: 4,
+          address: "127.0.0.1",
+          port,
+          data: new Uint8Array(65_508),
+        }),
+      ).rejects.toMatchObject({ code: "EMSGSIZE" });
+      const big = new Uint8Array(65_507);
+      big[0] = 42;
+      let hostError: unknown = null;
+      try {
+        await transport.send({
+          kind: "udp_send",
+          requestId: 3,
+          socketId: 1,
+          family: 4,
+          address: "127.0.0.1",
+          port,
+          data: big,
+        });
+      } catch (error) {
+        hostError = error;
+      }
+      if (hostError !== null) {
+        // Host OS UDP limit lower than the protocol maximum (macOS default
+        // net.inet.udp.maxdgram is 9216); surfaced explicitly as EMSGSIZE.
+        expect(hostError).toMatchObject({ code: "EMSGSIZE" });
+        expect(process.platform).toBe("darwin");
+      } else {
+        const reply = await transport.recv({
+          kind: "udp_recv",
+          requestId: 4,
+          socketId: 1,
+          maxLen: 65_536,
+        });
+        expect(received).toBe(65_507);
+        expect(reply.data.length).toBe(65_507);
+        expect(reply.data[0]).toBe(42);
+        expect(reply.sourceAddress).toBe("127.0.0.1");
+        expect(reply.sourcePort).toBe(port);
+      }
+    } finally {
+      transport.dispose();
+      server.close();
+    }
   });
 });

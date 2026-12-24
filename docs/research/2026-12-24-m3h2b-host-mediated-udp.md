@@ -209,6 +209,14 @@ Already present: `AF_INET=2`, `AF_INET6=10`, `SOCK_DGRAM=2`, `SOCK_STREAM=1`,
   remote endpoints to `::ffff:a.b.c.d` on dual-stack udp6 sockets, canonicalizes incoming
   mapped IPv6 rinfo to IPv4 bytes, and keeps a bounded persistent message queue because
   `dgram` message events are dropped when no listener is attached.
+- macOS arm64 host caveat: default `net.inet.udp.maxdgram` is 9216 bytes, so Python/native
+  `sendto` of 65507 bytes on loopback returned `EMSGSIZE` on Darwin while Linux succeeds.
+  Native `map_io_error` and TS `netErrorCodeFromError` therefore map OS `EMSGSIZE` to
+  `NetError::MessageTooLarge` (code 12), and host-boundary tests accept the OS rejection
+  on Darwin while verifying full 65507-byte echo round-trip on Linux. The differential
+  `netudp.elf` fixture checks the synchronous kernel/protocol boundary (`sendto(65507)`
+  returns 65507, `sendto(65508)` returns `EMSGSIZE`); it deliberately sends max-size
+  datagrams to allowed closed port 1 because the full wire send is host-OS dependent.
 
 ## 3. Architecture comparison
 
@@ -228,9 +236,11 @@ Sub-decisions:
   tags 11/12=UdpOpen done/error, 13/14=UdpSend done/error, 15/16=UdpRecv data/error;
   UdpClose ack reuses CloseDone tag 10 with `NetworkCompletion::Close`. Endpoints use
   existing family+bytes+port encoding; UdpOpen includes family + v6only flag; UdpSend
-  payload length 0..=65536 codec bound (kernel/host enforce 65507 v4 / 65527 v6); UdpRecv
-  data length 0 allowed; decode enforces canonical source/local endpoints and bounded
-  remote/local validation; error codes extend through `MessageTooLarge=12`.
+  payload length 0..=family maximum (65507 v4 / 65527 v6 enforced by the codec itself);
+  UdpRecv `max_len` 1..=65536 and data length 0 allowed; decode enforces canonical
+  source/local endpoints and bounded remote/local validation; error codes extend through
+  `MessageTooLarge=12`. `MAX_ENCODED_REQUESTS_BYTES` budgets the worst-case 19-byte
+  endpoint + 65527-byte IPv6 UdpSend per request (4 + 4096 * 65567 bytes) in Rust and TS.
 - **Kernel state:** `NetSocketKind::{Stream,Datagram}`, `NetState::Datagram`; per-socket
   `udp_send_queue`, `udp_recv_queue`, `open_request`, `udp_error`, `broadcast`; reuse
   existing `send_request`/`recv_request`, `local`/`peer`, `host_attached`, shutdown/timeout
@@ -325,22 +335,23 @@ remain under git-ignored `target/m3h2b-probe/`
 - **Formatting/lints:** `cargo fmt --all -- --check` clean;
   `cargo clippy --workspace --all-targets -- -D warnings` clean;
   `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings` clean.
-- **Workspace tests:** `cargo test --workspace` → **447 passed, 0 failed** (ABI 5, memory
-  12, ELF 12, CPU 28, kernel 185 — unit 41, kernel 25, TCP net 13, UDP net 6, socket 17,
+- **Workspace tests:** `cargo test --workspace` → **452 passed, 0 failed** (ABI 5, memory
+  12, ELF 12, CPU 28, kernel 189 — unit 42, kernel 25, TCP net 13, UDP net 9, socket 17,
   timer 24, process 18, thread/event 13, proc/device 12, credential 11, shared 5; core 93 —
   unit 29, core 18, credential 7, fsimage 8, proc/device 6, process 6, shared 2,
   socket-fixture 2, structural 2, thread/event 6, timer 7; CLI 35 — cli 15, control 7,
-  network 8, oci 2, oci_registry 2, unit 1; control 11; MCP 11; dinoe-net 24 — unit 3, TCP
-  fixture 3, pump 5, TCP transport 7, UDP fixture 2, UDP transport/composite 4; OCI 28;
+  network 8, oci 2, oci_registry 2, unit 1; control 11; MCP 11; dinoe-net 25 — unit 3, TCP
+  fixture 3, pump 5, TCP transport 7, UDP fixture 2, UDP transport/composite 5; OCI 28;
   WASM ABI 7 unit 3).
-- **Bun SDK:** `bun run typecheck` clean; `bun test` → **65 passed, 0 failed** across 4
-  files (23 network tests: UDP codec/bounds/malformed, mock UDP pump/static options/missing
-  transport errors, real `node:dgram` UdpTransport loopback queue/source filter/zero-length/
-  mapped-v4 dual stack/v6only validation, `netudp.elf` and `netudpdeny.elf` over real
-  loopback). Bun 1.3.14 accepts `ipv6Only`, zero-length dgram sends, mapped `::ffff:` v4
-  destinations, and persistent `message` listeners; no Bun-specific UDP caveats were
-  observed (unlike Bun's TCP half-open caveat documented in M3h2a).
-- **WASM release:** rebuilt `wasm32-unknown-unknown --release` ABI **7**; **1,528,330
+- **Bun SDK:** `bun run typecheck` clean; `bun test` → **67 passed, 0 failed** across 4
+  files (25 network tests: UDP codec/bounds/batch guard/malformed, mock UDP pump/static
+  options/missing transport errors, real `node:dgram` UdpTransport loopback queue/source
+  filter/zero-length/mapped-v4 dual stack/v6only validation, in-flight open cancellation/
+  reopen ordering, protocol-max/host-maxdgram mapping, `netudp.elf` and `netudpdeny.elf`
+  over real loopback). Bun 1.3.14 accepts `ipv6Only`, zero-length dgram sends, mapped
+  `::ffff:` v4 destinations, and persistent `message` listeners; no Bun-specific UDP caveats
+  were observed (unlike Bun's TCP half-open caveat documented in M3h2a).
+- **WASM release:** rebuilt `wasm32-unknown-unknown --release` ABI **7**; **1,528,559
   bytes**, **0 imports**, **71 exports**, `dinoe_sandbox_add_net_allow_udp` present,
   embedded via `sdk/typescript/scripts/build.ts`; snapshot v13, 128 syscalls, `DINOEFS`
   v3/manifest 2 unchanged.
@@ -361,5 +372,59 @@ remain under git-ignored `target/m3h2b-probe/`
 
 ## 7. Independent review and fixes
 
-Two fresh independent read-only review passes will be run against the M3h2b diff and this
-document updated with every finding and regression fix before final delivery.
+Two fresh independent read-only review passes were run against the M3h2b diff
+(kernel/security/transport/snapshot; ABI/TS/fixtures/docs). All concrete findings were
+fixed with regression tests and gates rerun:
+
+1. **TS `UdpTransport.open()` close/dispose race (High, both reviewers):** `close()`/
+   `dispose()` ignored an in-flight bind and a later open could insert/resolve an
+   untracked socket; reopening the same id could close the newer socket. Fixed with
+   per-socket pending-open tokens/cancellation (`#pendingOpens`, `#cancelPendingOpen`),
+   rejection with `ENOTCONN` on cancellation, listening/error cleanup of a bind that races
+   close, and reopen ordering. Regression tests in `sdk/typescript/test/network.test.ts`
+   cover close-during-open, dispose-during-open and same-id reopen.
+2. **Kernel one-shot `udp_error` consumption left `UdpRecv`/queued sends unarmed
+   (Medium-High):** after `SO_ERROR`/recv/send consumed an async error, no standing
+   `UdpRecv` was re-armed, stalling poll/epoll-driven receives. `net_udp_take_error` now
+   consumes the error and triggers `net_enqueue_due_requests`. Regression:
+   `consumed_async_error_rearms_receive_and_send_requests` in
+   `crates/dinoe-kernel/tests/net_udp_contract.rs` (SO_ERROR read-clear and send
+   consumption both re-arm delivery).
+3. **Kernel `readv`/`writev` validated iovecs after socket state/consumption
+   (Medium):** bad iovec descriptor memory could return EAGAIN/block, consume a queued
+   datagram, or report EDESTADDRREQ instead of EFAULT. `net_udp_readv_io`/
+   `net_udp_writev_io` now copy all iovec descriptors before socket state/readiness or
+   datagram dequeue (matching Linux `import_iovec`). Regression:
+   `readv_writev_validate_iovec_descriptors_before_state_and_consumption` (empty queue
+   EFAULT, zero-length datagram preserved, valid-first/invalid-second descriptor preserved,
+   unconnected writev EFAULT).
+4. **UDP `sockaddr` length upper-bound/signed validation and full copy (Medium):** Linux
+   `move_addr_to_kernel` rejects signed int lengths <0/>128 (EINVAL) and copies all
+   declared bytes. Added `udp_sockaddr_len` signed 32-bit 0..=128 check before NULL pointer
+   faults and full declared-length copy (page-crossing declared buffers EFAULT); updated
+   `netudp.c` malformed checks for len 129/0xffffffff (Linux differential re-verified).
+   Regression: `udp_sockaddr_length_bounds_signed_int_and_full_copy_faults`.
+5. **Codec request batch bound undercounted worst-case IPv6 `UdpSend` (Low, both
+   reviewers):** Rust `MAX_ENCODED_REQUESTS_BYTES` now budgets 19-byte endpoint + 65527-byte
+   payload (`4 + 4096 * 65567`); TS `parseNetworkRequests` enforces the same total-length
+   guard. Regression: Rust `codec_request_batch_bound_covers_worst_case_ipv6_udp_send` and
+   TS oversized-view guard test; spec/research corrected to state the codec itself enforces
+   family maxima 65507/65527 (and max_len 1..=65536).
+6. **Host max-payload portability/docs (Medium):** macOS default `net.inet.udp.maxdgram`
+   (9216) rejects 65507 host sends with OS EMSGSIZE; native/TS transports map this to
+   `MessageTooLarge` (code 12). Added platform-aware real host boundary tests (native
+   `udp_transport_max_payload_boundary_and_host_os_limit_mapping`: full 65507 echo
+   round-trip on Linux or mapped `MessageTooLarge` when OS rejects; TS equivalent test),
+   clarified `netudp.elf` checks synchronous kernel boundary returns, and documented the
+   host-OS limit in README/SDK README/spec/research.
+7. **TS `validatePort` threw plain Error without `.code` (Low):** now throws
+   `transportError("EINVAL", ...)`; added direct port-0 code assertion.
+8. **Stale ABI/TCP-only docs and doc comments (Low):** WASM lib comment updated to ABI 7;
+   README CLI synopsis/pump/API/crate table/runtime deps updated for UDP; research/spec
+   verification and review records finalized.
+
+Final post-fix gates: `cargo fmt --all -- --check`; workspace + wasm clippy `-D warnings`;
+`cargo test --workspace` **452 passed**; Bun typecheck + `bun test` **67 passed**; release
+WASM **1,528,559 bytes / 0 imports / 71 exports / ABI 7**; release CLI `dinoe 0.15.0`;
+`netudp.elf` output identical across Linux Alpine 3.22.4 root/uid65534 and release CLI
+(28 lines); `netudpdeny.elf` default deny `deny=1`/`done=1`.

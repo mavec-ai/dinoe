@@ -204,7 +204,11 @@ const result = await sandbox.run({ datagramTransport: udp });
   `udp_recv_error`, with `close_ok` acknowledging `udp_close`) follow WASM ABI 7 and are
   exported from `@mavec/dinoe` and `@mavec/dinoe/network`. Zero-length datagrams are
   valid; payload max is 65507 (IPv4)/65527 (IPv6), excess maps to error code 12
-  (`EMSGSIZE`). Missing `datagramTransport` for a UDP request or missing `networkTransport`
+  (`EMSGSIZE`). The protocol/codec maximum is enforced before sending, and a lower
+  host OS UDP datagram limit (for example macOS default `net.inet.udp.maxdgram=9216`)
+  surfaces as `code: "EMSGSIZE"` (mapped to error code 12) rather than succeeding; Linux
+  default loopback round-trips the full 65507-byte IPv4 payload. Missing
+  `datagramTransport` for a UDP request or missing `networkTransport`
   for a TCP request rejects with a clear `DinoeError` configuration message; terminal
   close draining covers both `close` and `udp_close`.
 
@@ -503,8 +507,9 @@ literal-IP allowlist (default deny), never resolves DNS or uses proxies/env, bou
 `connectTimeoutMs` to 1..=300000 ms, and keeps at most one host socket per kernel socket id.
 `UdpTransport` requires an explicit literal-IP allowlist (default deny) for both
 destinations and sources, binds wildcard ephemeral host sockets, keeps at most one host
-socket per kernel socket id, drops disallowed-source datagrams, and uses a bounded 64
-datagram/256 KiB persistent queue. Bun 1.3's `node:net` does not preserve half-open reads
+socket per kernel socket id, cancels in-flight opens on close/dispose/reopen, drops
+disallowed-source datagrams, maps a host OS UDP `EMSGSIZE` to code 12, and uses a bounded
+64 datagram/256 KiB persistent queue. Bun 1.3's `node:net` does not preserve half-open reads
 after local `end()`, so the fixture sequence receives the peer response before guest
 `shutdown(SHUT_WR)`; kernel shutdown semantics remain verified natively and on Linux.
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.

@@ -1819,3 +1819,254 @@ fn connect_close_loop_requests_stay_bounded_and_completions_validate() {
     );
     assert!(h.k.validate_network_state().is_ok());
 }
+
+#[test]
+fn consumed_async_error_rearms_receive_and_send_requests() {
+    let mut h = setup(policy_v4(8080));
+    let peer = remote_v4(127, 0, 0, 1, 8080);
+    let fd = h.socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.connect_sys(fd, &sockaddr_v4([127, 0, 0, 1], 8080)), 0);
+    h.open_udp(fd, v4([0, 0, 0, 0], 40020));
+
+    // A UdpRecv error completion leaves the standing receive unarmed until the
+    // one-shot error is consumed.
+    let (rid, _) = h.recv_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpRecv {
+            request_id: rid,
+            result: Err(NetError::Reset),
+        })
+        .unwrap()
+    );
+    assert!(
+        h.pending()
+            .iter()
+            .all(|r| !matches!(r, NetworkRequest::UdpRecv { .. }))
+    );
+    assert!(h.poll_revents(fd, POLLIN | POLLOUT | POLLERR) & POLLERR != 0);
+
+    // SO_ERROR read-clear consumes the error and immediately re-arms UdpRecv.
+    h.mem.write(LENPTR, &4u32.to_le_bytes()).unwrap();
+    assert_eq!(
+        h.sys(
+            Sysno::Getsockopt,
+            [
+                fd as u64,
+                SOL_SOCKET as u64,
+                SO_ERROR as u64,
+                BUF,
+                LENPTR,
+                0
+            ]
+        ),
+        0
+    );
+    assert_eq!(
+        i32::from_le_bytes(h.mem.read(BUF, 4).unwrap().try_into().unwrap()),
+        Errno::ConnReset as i32
+    );
+    assert!(matches!(
+        h.pending().as_slice(),
+        [NetworkRequest::UdpRecv { .. }]
+    ));
+    assert_eq!(h.poll_revents(fd, POLLIN | POLLOUT | POLLERR), POLLOUT);
+    h.deliver(peer, b"data");
+    let (r, data, _) = h.recvfrom(fd, 8, 0, false);
+    assert_eq!((r, data.as_slice()), (4, b"data".as_slice()));
+    assert!(matches!(
+        h.pending().as_slice(),
+        [NetworkRequest::UdpRecv { .. }]
+    ));
+
+    // Consuming an error via send also re-arms the standing receive (and any
+    // queued send work) without enqueueing the failed datagram.
+    let (rid2, _) = h.recv_req();
+    assert!(
+        h.complete(NetworkCompletion::UdpRecv {
+            request_id: rid2,
+            result: Err(NetError::Reset),
+        })
+        .unwrap()
+    );
+    assert!(h.pending().is_empty());
+    let xbuf = h.scratch(b"x");
+    assert_eq!(
+        h.sys(
+            Sysno::Sendto,
+            [fd as u64, xbuf, 1, u64::from(MSG_NOSIGNAL), 0, 0]
+        ),
+        neg(Errno::ConnReset)
+    );
+    assert!(matches!(
+        h.pending().as_slice(),
+        [NetworkRequest::UdpRecv { .. }]
+    ));
+    h.deliver(peer, b"ok");
+    assert_eq!(h.recvfrom(fd, 4, 0, false).0, 2);
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(fd);
+    let close = h
+        .pending()
+        .into_iter()
+        .find(|r| matches!(r, NetworkRequest::UdpClose { .. }))
+        .unwrap();
+    assert!(
+        h.complete(NetworkCompletion::Close {
+            request_id: close.request_id(),
+        })
+        .unwrap()
+    );
+}
+
+#[test]
+fn readv_writev_validate_iovec_descriptors_before_state_and_consumption() {
+    let mut h = setup(policy_v4(8080));
+    let peer = remote_v4(127, 0, 0, 1, 8080);
+
+    // Unconnected writev with an invalid iovec array wins with EFAULT rather
+    // than EDESTADDRREQ (Linux imports iovecs before socket checks).
+    let unconnected = h.socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert_eq!(
+        h.sys(Sysno::Writev, [unconnected as u64, 0, 1, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+    h.close(unconnected);
+    let close = h
+        .pending()
+        .into_iter()
+        .find(|r| matches!(r, NetworkRequest::UdpClose { .. }));
+    assert!(close.is_none());
+
+    let fd = h.socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert_eq!(h.connect_sys(fd, &sockaddr_v4([127, 0, 0, 1], 8080)), 0);
+    h.open_udp(fd, v4([0, 0, 0, 0], 40021));
+
+    // Empty queue + invalid iovec pointer: EFAULT instead of EAGAIN.
+    assert_eq!(
+        h.sys(Sysno::Readv, [fd as u64, 0, 1, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+
+    // Zero-length datagram + invalid iovec pointer: EFAULT and the datagram
+    // remains queued/readable.
+    h.deliver(peer, b"");
+    assert_eq!(
+        h.sys(Sysno::Readv, [fd as u64, 0, 1, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+    assert_eq!(h.recvfrom(fd, 1, MSG_DONTWAIT, false).0, 0);
+
+    // First iovec descriptor readable at the last 16 mapped bytes, second
+    // descriptor crosses the mapped-page end: EFAULT without consuming data.
+    let last_iov = DATA + 64 * PAGE_SIZE as u64 - 16;
+    let mut first = [0u8; 16];
+    first[0..8].copy_from_slice(&BUF.to_le_bytes());
+    first[8..16].copy_from_slice(&4u64.to_le_bytes());
+    h.mem.write(last_iov, &first).unwrap();
+    h.deliver(peer, b"abcd");
+    assert_eq!(
+        h.sys(Sysno::Readv, [fd as u64, last_iov, 2, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+    let (r, data, _) = h.recvfrom(fd, 4, MSG_DONTWAIT, false);
+    assert_eq!((r, data.as_slice()), (4, b"abcd".as_slice()));
+
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    h.close(fd);
+    let close = h
+        .pending()
+        .into_iter()
+        .find(|r| matches!(r, NetworkRequest::UdpClose { .. }))
+        .unwrap();
+    assert!(
+        h.complete(NetworkCompletion::Close {
+            request_id: close.request_id(),
+        })
+        .unwrap()
+    );
+}
+
+#[test]
+fn udp_sockaddr_length_bounds_signed_int_and_full_copy_faults() {
+    let mut h = setup(policy_v4(8080));
+    let fd = h.socket(AF_INET, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    let valid = h.scratch(&sockaddr_v4([127, 0, 0, 1], 8080));
+    let data = h.scratch(b"x");
+    for len in [129u64, u64::from(u32::MAX), u64::MAX] {
+        assert_eq!(
+            h.sys(Sysno::Connect, [fd as u64, valid, len, 0, 0, 0]),
+            neg(Errno::Inval),
+            "connect len {len}"
+        );
+        assert_eq!(
+            h.sys(Sysno::Sendto, [fd as u64, data, 1, 0, valid, len]),
+            neg(Errno::Inval),
+            "sendto len {len}"
+        );
+    }
+    // Length range is validated before a NULL pointer fault.
+    assert_eq!(
+        h.sys(Sysno::Connect, [fd as u64, 0, 129, 0, 0, 0]),
+        neg(Errno::Inval)
+    );
+    assert_eq!(
+        h.sys(Sysno::Connect, [fd as u64, 0, 2, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+    // sockaddr_storage maximum length (128) is accepted when fully readable.
+    let mut full = vec![0u8; 128];
+    full[..16].copy_from_slice(&sockaddr_v4([127, 0, 0, 1], 8080));
+    let full_addr = h.scratch(&full);
+    assert_eq!(
+        h.sys(Sysno::Connect, [fd as u64, full_addr, 128, 0, 0, 0]),
+        0
+    );
+    let open = h
+        .pending()
+        .into_iter()
+        .find(|r| matches!(r, NetworkRequest::UdpOpen { .. }))
+        .unwrap();
+    assert!(
+        h.complete(NetworkCompletion::UdpOpen {
+            request_id: open.request_id(),
+            result: Ok(v4([0, 0, 0, 0], 40030)),
+        })
+        .unwrap()
+    );
+    h.close(fd);
+    let close = h
+        .pending()
+        .into_iter()
+        .find(|r| matches!(r, NetworkRequest::UdpClose { .. }))
+        .unwrap();
+    assert!(
+        h.complete(NetworkCompletion::Close {
+            request_id: close.request_id(),
+        })
+        .unwrap()
+    );
+
+    // Full declared-length copy: a 28-byte AF_INET6 sockaddr at the very end
+    // of mapped memory with addrlen 64 crosses the page boundary -> EFAULT.
+    let mut h2 = setup(
+        NetworkPolicy::new()
+            .allow_udp("::1".parse().unwrap(), 8080)
+            .unwrap(),
+    );
+    let v6 = h2.socket(AF_INET6, SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    let end = DATA + 64 * PAGE_SIZE as u64;
+    let near = end - 28;
+    let raw = sockaddr_v6(v6_loopback(), 8080);
+    assert_eq!(raw.len(), 28);
+    h2.mem.write(near, &raw).unwrap();
+    assert_eq!(
+        h2.sys(Sysno::Connect, [v6 as u64, near, 64, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+    let d = h2.scratch(b"x");
+    assert_eq!(
+        h2.sys(Sysno::Sendto, [v6 as u64, d, 1, 0, near, 64]),
+        neg(Errno::Fault)
+    );
+    assert!(h2.pending().is_empty());
+}

@@ -234,9 +234,9 @@ plan checkboxes.
   ABI and release CLI fixture smoke.
 - [x] Step 3: full gates fmt/clippy native+wasm/workspace tests/Bun typecheck+tests/release
   CLI/WASM/core/CLI smoke/Alpine root+uid65534 UDP fixture/default deny/git diff check.
-- [ ] Step 4: update research verification/deviations/final counts, README/SDK README,
+- [x] Step 4: update research verification/deviations/final counts, README/SDK README,
   spec §22 verification/status/roadmap, plan checkboxes.
-- [ ] Step 5: independent review with 2 fresh read-only subagents (kernel/security/
+- [x] Step 5: independent review with 2 fresh read-only subagents (kernel/security/
   transport/snapshot; ABI/TS/fixtures/docs); fix every finding with regression tests,
   rerun gates, final clean status, commit review/docs fixes.
 - [ ] Step 6: push `main`, watch GitHub Actions CI green, update plan delivery checkboxes,

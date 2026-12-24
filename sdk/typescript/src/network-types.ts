@@ -194,6 +194,10 @@ export class NetworkCodecError extends Error {
 
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_REQUESTS = 4096;
+// Mirrors Rust net_codec::MAX_ENCODED_REQUESTS_BYTES: worst case is a
+// 65527-byte IPv6 UdpSend (op + ids + endpoint + u32 length + payload).
+const MAX_ENCODED_REQUESTS_BYTES =
+  4 + MAX_REQUESTS * (1 + 8 + 8 + 19 + 4 + 65_527);
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
 const UDP_MAX_PAYLOAD_V4 = 65_507;
 const UDP_MAX_PAYLOAD_V6 = 65_527;
@@ -525,6 +529,9 @@ class Reader {
 
 /** Decode the kernel's pending request batch (WASM ABI 7 protocol). */
 export function parseNetworkRequests(bytes: Uint8Array): NetworkRequest[] {
+  if (bytes.length > MAX_ENCODED_REQUESTS_BYTES) {
+    fail("network request batch exceeds limit");
+  }
   const reader = new Reader(bytes);
   const count = reader.u32();
   if (count > MAX_REQUESTS) fail("network request count exceeds limit");

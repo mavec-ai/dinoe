@@ -43,13 +43,17 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::net::{
-    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NetDomain, NetError, NetIp, NetworkCompletion,
-    NetworkEndpoint, NetworkRequest, UdpDatagram,
+    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NET_UDP_MAX_PAYLOAD_V6, NetDomain, NetError,
+    NetIp, NetworkCompletion, NetworkEndpoint, NetworkRequest, UdpDatagram,
 };
 
+/// Worst-case endpoint wire size: family byte + max IPv6 address + port.
+const MAX_ENCODED_ENDPOINT_BYTES: usize = 1 + 16 + 2;
 /// Maximum encoded request batch size (bounded by request count and payloads).
-pub const MAX_ENCODED_REQUESTS_BYTES: usize =
-    4 + NET_MAX_PENDING_REQUESTS * (1 + 8 + 8 + 4 + NET_MAX_MESSAGE_BYTES);
+/// The largest single request is a max-size IPv6 `UdpSend`
+/// (`op + ids + endpoint + length + payload`).
+pub const MAX_ENCODED_REQUESTS_BYTES: usize = 4 + NET_MAX_PENDING_REQUESTS
+    * (1 + 8 + 8 + MAX_ENCODED_ENDPOINT_BYTES + 4 + NET_UDP_MAX_PAYLOAD_V6);
 /// Maximum encoded single completion blob size (endpoint + length + payload).
 pub const MAX_ENCODED_COMPLETION_BYTES: usize = 1 + 8 + 32 + 4 + NET_MAX_MESSAGE_BYTES;
 
@@ -299,6 +303,13 @@ pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecE
     Ok(out)
 }
 
+fn check_request_batch_len(len: usize) -> Result<(), NetCodecError> {
+    if len > MAX_ENCODED_REQUESTS_BYTES {
+        return Err(NetCodecError::TooLarge("request batch"));
+    }
+    Ok(())
+}
+
 /// Decode a request batch. Intended for tests/independent hosts; validates all
 /// bounds and exact length.
 ///
@@ -306,9 +317,7 @@ pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecE
 ///
 /// Returns [`NetCodecError`] for malformed or oversized data.
 pub fn decode_requests(bytes: &[u8]) -> Result<Vec<NetworkRequest>, NetCodecError> {
-    if bytes.len() > MAX_ENCODED_REQUESTS_BYTES {
-        return Err(NetCodecError::TooLarge("request batch"));
-    }
+    check_request_batch_len(bytes.len())?;
     let mut r = Reader::new(bytes);
     let count = r.u32()? as usize;
     if count > NET_MAX_PENDING_REQUESTS {
@@ -1326,5 +1335,32 @@ mod tests {
             .unwrap_err(),
             NetCodecError::TooLarge("udp recv data")
         );
+    }
+
+    #[test]
+    fn codec_request_batch_bound_covers_worst_case_ipv6_udp_send() {
+        let worst_single = 1 + 8 + 8 + 1 + 16 + 2 + 4 + NET_UDP_MAX_PAYLOAD_V6;
+        assert_eq!(
+            MAX_ENCODED_REQUESTS_BYTES,
+            4 + NET_MAX_PENDING_REQUESTS * worst_single
+        );
+        assert_eq!(check_request_batch_len(MAX_ENCODED_REQUESTS_BYTES), Ok(()));
+        assert_eq!(
+            check_request_batch_len(MAX_ENCODED_REQUESTS_BYTES + 1),
+            Err(NetCodecError::TooLarge("request batch"))
+        );
+        let endpoint = NetworkEndpoint::new(
+            NetIp::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+            8080,
+        );
+        let request = NetworkRequest::UdpSend {
+            request_id: 1,
+            socket_id: 2,
+            endpoint,
+            data: vec![0u8; NET_UDP_MAX_PAYLOAD_V6],
+        };
+        let encoded = encode_requests(&[request]).unwrap();
+        assert_eq!(encoded.len(), 4 + worst_single);
+        assert_eq!(decode_requests(&encoded).unwrap().len(), 1);
     }
 }

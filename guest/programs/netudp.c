@@ -380,6 +380,16 @@ DINOE_ENTRY {
     ok_malformed = ok_malformed && ret_errno(r) == EDESTADDRREQ;
     r = sys6(SYS_sendto, fm, (i64)&onebyte, 1, 0, (i64)wrong6, 24);
     ok_malformed = ok_malformed && ret_errno(r) == EAFNOSUPPORT;
+    // Linux move_addr_to_kernel rejects addrlen outside signed 0..=128.
+    set_addr(&addr, echo_port);
+    r = sys3(SYS_connect, fm, (i64)&addr, 129);
+    ok_malformed = ok_malformed && ret_errno(r) == EINVAL;
+    r = sys3(SYS_connect, fm, 0, 129);
+    ok_malformed = ok_malformed && ret_errno(r) == EINVAL;
+    r = sys6(SYS_sendto, fm, (i64)&onebyte, 1, 0, (i64)&addr, 129);
+    ok_malformed = ok_malformed && ret_errno(r) == EINVAL;
+    r = sys3(SYS_connect, fm, (i64)&addr, 0xffffffffULL);
+    ok_malformed = ok_malformed && ret_errno(r) == EINVAL;
     close_fd(fm);
     close_fd(fo6);
 
@@ -534,7 +544,9 @@ DINOE_ENTRY {
     ok_timeout = ok_timeout &&
         udp_setsockopt(fo, SOL_SOCKET, SO_RCVTIMEO, &tvzero, sizeof(tvzero)) == 0;
 
-    // ---- payload bounds (kernel boundary; host OS may impose lower max) ----
+    // ---- payload bounds (synchronous kernel boundary; host OS transports may
+    // reject max-size sends asynchronously when their datagram limit is lower,
+    // e.g. macOS maxdgram, surfaced as MessageTooLarge) ----
     int ok_max = 1;
     r = udp_send_to(fo, big, 65507, 0, closed_port);
     ok_max = ok_max && r == 65507;

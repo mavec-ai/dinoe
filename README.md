@@ -427,7 +427,7 @@ bun test
   64, default deny) and `--net-connect-timeout-ms MS` (1..=300000, default 10000), pumping
   host TCP+UDP through `dinoe-net::HostTransport`; named-store `exec` and MCP expose no
   network policy or transport and remain default-deny/network-free.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.46 MiB (1,528,330 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.46 MiB (1,528,559 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v7, 71 exports); typed `Sandbox.builder()` with
   `program`/`programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/
   `filesystemImage`/`seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups`, optional
@@ -452,11 +452,12 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **447 tests pass**: 5 ABI (including pinned 128-syscall
-  count), 12 memory, 12 ELF, 28 CPU interpreter, 185 kernel (unit 41 including network
-  policy/codec/canonicality/blocked-wait validation + socket validation; 13 TCP network
-  contract; 6 UDP kernel contract covering options/address matrices, queues, data-plane
-  flags/truncation/peek, shutdown/poll, async errors, validation and capacity; 17 socket
+- `cargo test --workspace` — **452 tests pass**: 5 ABI (including pinned 128-syscall
+  count), 12 memory, 12 ELF, 28 CPU interpreter, 189 kernel (unit 42 including network
+  policy/codec/batch-bound/canonicality/blocked-wait validation + socket validation; 13
+  TCP network contract; 9 UDP kernel contract covering options/address matrices,
+  queues, data-plane flags/truncation/peek, shutdown/poll, async error re-arming,
+  iovec order, sockaddr length/full-copy bounds, validation and capacity; 17 socket
   contract; 24 timer; 18 process; 13 thread/futex/event/epoll; 12 proc/device; 11
   credential/DAC; 5 shared-mapping; 25 kernel contract), 93 core (unit 29 including
   snapshot v13 TCP+UDP roundtrip/live-state/crafted-blob rejection, UDP NetworkWait pump/
@@ -465,20 +466,22 @@ bun test
   2 structural-image), 35 CLI (15 run/rootfs/shared/socket fixture + 7 control + 8 network
   including real loopback TCP/UDP fixture runs + 2 OCI layout + 2 registry + 1 unit), 11
   control-plane, 11 MCP, 28 `dinoe-oci` (11 layer + 4 layout + 2 reference + 8 registry
-  protocol + 2 `ureq` transport + 1 unit), 24 `dinoe-net` (3 unit + 3 TCP fixture
+  protocol + 2 `ureq` transport + 1 unit), 25 `dinoe-net` (3 unit + 3 TCP fixture
   contract + 5 pump/mock/timeout/deadlock + 7 TCP transport + 2 real UDP fixture contract
-  + 4 UDP transport/composite), and 3 WASM ABI v7 unit tests.
-- `bun run typecheck` clean; `bun test` — **65 tests pass** across 4 files against the real
-  WASM ABI 7 module: 23 network/transport tests (UDP request/completion codec and bounds,
-  IPv4/IPv6/policy/canonicality, `udp_open`/`udp_recv`/`udp_close` mock pump, zero-length
-  datagrams, low-level `network_wait`/typed completions, clear missing-transport errors,
-  static-run `networkUdpAllows`/`datagramTransport` forwarding, builder `allowUdp`/64-rule
-  validation, real `node:dgram` `UdpTransport` open/send/recv/queue/source-filter/zero-
-  length/mapped-v4/close/dispose, and `netudp.elf`/`netudpdeny.elf` over real loopback),
-  plus the existing TCP network tests, SDK engine tests and 17 control-plane/registry
-  tests.
+  + 5 UDP transport/composite including max-payload/host-OS-limit mapping), and 3 WASM ABI
+  v7 unit tests.
+- `bun run typecheck` clean; `bun test` — **67 tests pass** across 4 files against the real
+  WASM ABI 7 module: 25 network/transport tests (UDP request/completion codec/bounds/batch
+  guard, IPv4/IPv6/policy/canonicality, `udp_open`/`udp_recv`/`udp_close` mock pump,
+  zero-length datagrams, low-level `network_wait`/typed completions, clear missing-
+  transport errors, static-run `networkUdpAllows`/`datagramTransport` forwarding, builder
+  `allowUdp`/64-rule validation, real `node:dgram` `UdpTransport` open/send/recv/queue/
+  source-filter/zero-length/mapped-v4/close/dispose, in-flight open cancellation on
+  close/dispose/reopen, protocol-max/host-maxdgram mapping, and `netudp.elf`/
+  `netudpdeny.elf` over real loopback), plus the existing TCP network tests, SDK engine
+  tests and 17 control-plane/registry tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,528,330` bytes, **71 exports**, ABI version **7** (`dinoe_sandbox_add_net_allow_udp`
+  `1,528,559` bytes, **71 exports**, ABI version **7** (`dinoe_sandbox_add_net_allow_udp`
   plus the existing explicit policy/pump exports; no socket/network imports).
   `dinoe_sandbox_run`/`run_steps` status code 4 is `network_wait`; TCP+UDP completion
   codec/malformed inputs are covered by WASM/native/TS tests.
@@ -553,6 +556,8 @@ Options:
   --max-output-bytes <BYTES>  override the combined stdout+stderr capture budget
   --net-allow <IP:PORT>       allow outbound TCP to an exact literal IP:PORT (IPv4:PORT or
                               [IPv6]:PORT; repeatable; default deny)
+  --net-allow-udp <IP:PORT>   allow outbound UDP to an exact literal IP:PORT (IPv4:PORT or
+                              [IPv6]:PORT; repeatable; shares the 64-rule limit; default deny)
   --net-connect-timeout-ms <MS>  host TCP connect timeout in ms (1..=300000, default 10000)
   --json                      one JSON object on stdout; stdout/stderr are base64
   <PROGRAM>                   path to an AArch64 Linux ELF64 executable
@@ -590,10 +595,10 @@ JSON mode (`--json`) writes exactly one object to stdout and no diagnostics to s
 `status` is `"exited" | "step_limit" | "fault" | "deadlock" | "network_wait"`. `exitCode`
 is `null` for non-exited outcomes and `fault` is only present for `"fault"`. `stdout`/
 `stderr` are base64 so binary output is never corrupted by lossy text conversion. With
-`--net-allow` rules, `dinoe run` drives `dinoe-net`'s pump automatically; without any
-network transport configuration, `network_wait` exits 126. Named-store `exec` and MCP
-expose no network policy or transport, so guest `AF_INET` connects default-deny (`EACCES`)
-with no host requests.
+`--net-allow`/`--net-allow-udp` rules, `dinoe run` drives `dinoe-net`'s
+`HostTransport` pump automatically (TCP+UDP); without any network transport configuration,
+`network_wait` exits 126. Named-store `exec` and MCP expose no network policy or transport,
+so guest `AF_INET` connects/sendto default-deny (`EACCES`) with no host requests.
 
 ### Named sandbox control verbs
 
@@ -729,17 +734,20 @@ const result = await Sandbox.run({ program: echo, stdin: "hi\n" });
   `arg(...args)`, `env(key, value)`/`envs(record)`, `stdin(bytes|string)`,
   `file(path, bytes|string, mode?)`, `dir(path, mode?)`, `charDevice(path, major, minor,
   mode?)`, `symlink(path, target)`, `filesystemImage(bytes)`, `allowTcp(host, port)`,
-  `uid(n)`, `gid(n)`, `groups(...ids|array)` (at most 64), `seed(bigint|number|string)`,
-  `maxSteps(n)`, `maxOutputBytes(n)`, `create()`.
+  `allowUdp(host, port)` (combined TCP+UDP max 64 rules), `uid(n)`, `gid(n)`,
+  `groups(...ids|array)` (at most 64), `seed(bigint|number|string)`, `maxSteps(n)`,
+  `maxOutputBytes(n)`, `create()`.
 - `Sandbox` with `run(options?)`, `runSteps(n)`, `pendingNetworkRequests()`,
   `completeNetworkRequest(completion)`, `fork()` (throws on live network state),
   `replaceStdin(input)`, `filesystemImage()`, `close()`; static `Sandbox.run(opts)` accepts
   the same builder options plus `uid`/`gid`/`groups`, device preloads (`devices`) and
-  network options (`networkAllows`, `networkTransport`, `networkSliceSteps`).
-  `Sandbox.run({ networkTransport })` pumps host promises/completions and virtual
-  deadlines; without a transport a blocked guest returns `status: "network_wait"`.
-- `@mavec/dinoe/network` (`TcpTransport`, network types/codec helpers) is the Bun/Node TCP
-  host adapter; the main entry stays browser-safe. Guest policy remains default deny.
+  network options (`networkAllows`, `networkUdpAllows`, `networkTransport`,
+  `datagramTransport`, `networkSliceSteps`). `Sandbox.run({ networkTransport?,
+  datagramTransport? })` pumps matching host promises/completions and virtual deadlines;
+  without a transport a blocked guest returns `status: "network_wait"`.
+- `@mavec/dinoe/network` (`TcpTransport`, `UdpTransport`, `DatagramTransport`/network
+  types and codec helpers) is the Bun/Node TCP+UDP host adapter; the main entry stays
+  browser-safe. Guest policy remains default deny.
 - `FilesystemImage.create()`/`createEmpty()`/`fromBytes(bytes)` with `addFile(path, data,
   mode?)`/`addDir(path, mode?)`/`addSymlink`/`addCharDevice(path, major, minor, mode?)`/
   `addDefaultDevices()`/`applyOciLayer(mediaType, blob, diffId)`, `readFile(path)`,
@@ -757,8 +765,8 @@ const result = await Sandbox.run({ program: echo, stdin: "hi\n" });
 - Runtime deps: none for the engine entry. The wasm engine is embedded at build time
   (`sdk/typescript/scripts/build.ts`); generated `sdk/typescript/src/wasm.generated.ts` and
   `dinoe_wasm.wasm` are gitignored. The main `@mavec/dinoe` entry uses only `WebAssembly`,
-  `atob`, `TextEncoder`/`TextDecoder`; `@mavec/dinoe/network` uses `node:net`;
-  `@mavec/dinoe/control` uses `node:fs/promises`, `node:path`, `node:crypto` (SHA-256) and
+  `atob`, `TextEncoder`/`TextDecoder`; `@mavec/dinoe/network` uses `node:net` and
+  `node:dgram`; `@mavec/dinoe/control` uses `node:fs/promises`, `node:path`, `node:crypto` (SHA-256) and
   `node:zlib` only in tests.
 
 See [`sdk/typescript/README.md`](sdk/typescript/README.md).
@@ -794,13 +802,13 @@ dinoe-abi: Linux asm-generic constants pinned by tests
 | `crates/dinoe-cpu` | AArch64 CPU state + interpreter (integer/atomics/FP/NEON subset) |
 | `crates/dinoe-kernel` | User-space kernel, MemFs, syscalls, limits |
 | `crates/dinoe-core` | `Sandbox`, run loop, fork, snapshot/restore, `FilesystemImage`, network pump API |
-| `crates/dinoe-net` | Native host `NetworkTransport`, cooperative `NetworkPump`, nonblocking `TcpTransport` |
+| `crates/dinoe-net` | Native host `NetworkTransport`, cooperative `NetworkPump`, nonblocking `TcpTransport`, `UdpTransport`, `HostTransport` composite |
 | `crates/dinoe-oci` | Bounded local OCI layout reader, layer decompression/tar/whiteout engine |
 | `crates/dinoe-control` | Daemonless named-sandbox store, bounded rootfs collection, control operations |
 | `crates/dinoe-mcp` | Dual-era MCP stdio server over the control plane |
 | `crates/dinoe-cli` | `dinoe` binary (`run` + control verbs + `mcp`) |
-| `crates/dinoe-wasm` | Versioned C ABI (v6) compiled to `wasm32-unknown-unknown` |
-| `sdk/typescript` | `@mavec/dinoe` engine SDK + `/network` TCP adapter + `/control` store adapter |
+| `crates/dinoe-wasm` | Versioned C ABI (v7) compiled to `wasm32-unknown-unknown` |
+| `sdk/typescript` | `@mavec/dinoe` engine SDK + `/network` TCP+UDP adapter + `/control` store adapter |
 | `guest/` | Our Apache-2.0 AArch64 C test programs + committed ELF fixtures + `build.sh` |
 
 Every engine and tooling crate (`dinoe-*`, including `dinoe-control`/`dinoe-mcp`) is
@@ -1339,8 +1347,9 @@ Intentional M3h2a network deviations and limits:
   the read side. Virtual `SO_RCVTIMEO`/`SO_SNDTIMEO` deadlines are tracked in real time
   across host completions (progress on one socket does not restart another blocked socket's
   timeout). `NetError` wire codes are 1..=11 (`BrokenPipe=11` maps `EPIPE`/`ENOTCONN`).
-- **Snapshot/fork and control plane:** snapshot v12 serializes policy/options/unconnected
-  sockets and rejects any live socket state, pending request or host attachment on
+- **Snapshot/fork and control plane (M3h2a):** snapshot v12 serializes
+  policy/options/unconnected sockets and rejects any live socket state, pending request or
+  host attachment on
   `snapshot()`, restore validation and `Sandbox::fork()`; no live TCP migration. Guest
   `fork(2)` shares connection descriptors. Named-store manifests, CLI `create/exec`, MCP and
   TS `LocalSandboxStore` expose no network policy/transport in M3h2a and remain
@@ -1360,7 +1369,12 @@ Intentional M3h2b UDP deviations and limits:
   no server/listener or explicit local address/port binding (host transport auto-binds a
   wildcard ephemeral UDP socket; `getsockname` after connect/auto-bind reports wildcard
   `0.0.0.0`/`::` + assigned port instead of Linux's route-selected concrete connect
-  address). `connect(AF_UNSPEC)` clears peer but keeps the existing host/local binding and
+  address). Host OS UDP datagram limits may be stricter than the protocol maxima: the
+  kernel/codec and host transports enforce 65507 IPv4 / 65527 IPv6, and native/TS
+  transports map an OS `EMSGSIZE` (for example macOS default `net.inet.udp.maxdgram=9216`)
+  to `NetError::MessageTooLarge` (code 12) asynchronously; max-size datagrams round-trip
+  successfully on Linux, while on macOS default configurations host sends of that size
+  surface `MessageTooLarge` instead. `connect(AF_UNSPEC)` clears peer but keeps the existing host/local binding and
   port (Linux unbinds/resets port 0). Failed write on unconnected UDP and failed shutdown
   are side-effect-free (Linux auto-binds on failed write and mutates poll bits on failed
   shutdown); fixture orders checks accordingly. No DNS/hostname/multicast/broadcast

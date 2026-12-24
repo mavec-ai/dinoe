@@ -119,7 +119,7 @@ function parseAllowEntry(entry: NetworkAllowEntry | string): NetworkAllowEntry {
 
 function validatePort(port: number, label: string): void {
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
-    throw new Error(`${label} must be an integer between 1 and 65535`);
+    throw transportError("EINVAL", `${label} must be an integer between 1 and 65535`);
   }
 }
 
@@ -481,6 +481,12 @@ interface UdpSocketState {
   closed: boolean;
 }
 
+interface PendingUdpOpen {
+  token: object;
+  cancelled: boolean;
+  cancel: () => void;
+}
+
 const MAX_UDP_QUEUE_PACKETS = 64;
 const MAX_UDP_QUEUE_BYTES = 256 * 1024;
 const UDP_MAX_PAYLOAD_V4 = 65_507;
@@ -504,6 +510,7 @@ function udpMaxPayload(family: 4 | 6): number {
 export class UdpTransport implements DatagramTransport {
   readonly #allowed: Set<string>;
   readonly #sockets = new Map<number, UdpSocketState>();
+  readonly #pendingOpens = new Map<number, PendingUdpOpen>();
 
   constructor(options: UdpTransportOptions = {}) {
     this.#allowed = buildAllowedSet(options.allowed ?? []);
@@ -512,6 +519,21 @@ export class UdpTransport implements DatagramTransport {
   /** Number of currently tracked guest UDP sockets (diagnostics/tests). */
   get openSockets(): number {
     return this.#sockets.size;
+  }
+
+  #closeSocketQuietly(socket: DgramSocket): void {
+    try {
+      socket.close();
+    } catch {
+      // Socket already closed or never bound.
+    }
+  }
+
+  #cancelPendingOpen(socketId: number): void {
+    const pending = this.#pendingOpens.get(socketId);
+    if (pending === undefined) return;
+    this.#pendingOpens.delete(socketId);
+    pending.cancel();
   }
 
   #closeState(socketId: number, state: UdpSocketState): void {
@@ -524,11 +546,7 @@ export class UdpTransport implements DatagramTransport {
     state.pendingRecv = null;
     state.queue.length = 0;
     state.queuedBytes = 0;
-    try {
-      state.socket.close();
-    } catch {
-      // Socket already closed or never bound.
-    }
+    this.#closeSocketQuietly(state.socket);
     if (pending !== null) {
       pending.reject(transportError("ENOTCONN", "UDP socket closed"));
     }
@@ -574,6 +592,9 @@ export class UdpTransport implements DatagramTransport {
     if (request.family === 4 && request.v6only) {
       throw transportError("EINVAL", "IPv4 UDP socket cannot be IPv6-only");
     }
+    // A duplicate/open-while-pending replaces any previous socket or in-flight
+    // bind for this kernel socket id; the older open rejects cleanly.
+    this.#cancelPendingOpen(request.socketId);
     const old = this.#sockets.get(request.socketId);
     if (old !== undefined) this.#closeState(request.socketId, old);
     const socket =
@@ -593,32 +614,82 @@ export class UdpTransport implements DatagramTransport {
     // EventEmitter errors between operations.
     socket.on("error", () => {});
     socket.on("message", (msg, rinfo) => this.#deliverMessage(state, msg, rinfo));
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onError = (error: Error): void => {
-          cleanup();
-          reject(error);
-        };
-        const onListening = (): void => {
-          cleanup();
-          resolve();
-        };
-        const cleanup = (): void => {
-          socket.off("error", onError);
-          socket.off("listening", onListening);
-        };
-        socket.once("error", onError);
-        socket.once("listening", onListening);
-        try {
-          socket.bind({
-            port: 0,
-            address: request.family === 4 ? "0.0.0.0" : "::",
-          });
-        } catch (error) {
-          cleanup();
-          reject(error);
+
+    let settled = false;
+    let resolveBind!: () => void;
+    let rejectBind!: (error: unknown) => void;
+    const bindPromise = new Promise<void>((resolve, reject) => {
+      resolveBind = resolve;
+      rejectBind = reject;
+    });
+    const token = {};
+    let cleanupBind = (): void => {};
+    const pending: PendingUdpOpen = {
+      token,
+      cancelled: false,
+      cancel: () => {
+        pending.cancelled = true;
+        state.closed = true;
+        if (this.#pendingOpens.get(request.socketId)?.token === token) {
+          this.#pendingOpens.delete(request.socketId);
         }
+        // If close() throws because bind is still in progress, the listening
+        // handler below closes the socket once it becomes bound.
+        this.#closeSocketQuietly(socket);
+        if (!settled) {
+          settled = true;
+          rejectBind(transportError("ENOTCONN", "UDP socket closed"));
+        }
+      },
+    };
+    const onError = (error: Error): void => {
+      cleanupBind();
+      if (settled) {
+        this.#closeSocketQuietly(socket);
+        return;
+      }
+      settled = true;
+      rejectBind(error);
+    };
+    const onListening = (): void => {
+      cleanupBind();
+      if (pending.cancelled || state.closed) {
+        this.#closeSocketQuietly(socket);
+        if (!settled) {
+          settled = true;
+          rejectBind(transportError("ENOTCONN", "UDP socket closed"));
+        }
+        return;
+      }
+      if (!settled) {
+        settled = true;
+        resolveBind();
+      }
+    };
+    cleanupBind = (): void => {
+      socket.off("error", onError);
+      socket.off("listening", onListening);
+    };
+    this.#pendingOpens.set(request.socketId, pending);
+    socket.once("error", onError);
+    socket.once("listening", onListening);
+    try {
+      socket.bind({
+        port: 0,
+        address: request.family === 4 ? "0.0.0.0" : "::",
       });
+    } catch (error) {
+      onError(error as Error);
+    }
+    try {
+      await bindPromise;
+      if (
+        pending.cancelled ||
+        state.closed ||
+        this.#pendingOpens.get(request.socketId)?.token !== token
+      ) {
+        throw transportError("ENOTCONN", "UDP socket closed");
+      }
       const address = socket.address();
       if (typeof address === "string") {
         throw transportError("EIO", "missing local address after UDP bind");
@@ -638,6 +709,9 @@ export class UdpTransport implements DatagramTransport {
       }
       const replaced = this.#sockets.get(request.socketId);
       if (replaced !== undefined) this.#closeState(request.socketId, replaced);
+      if (this.#pendingOpens.get(request.socketId)?.token === token) {
+        this.#pendingOpens.delete(request.socketId);
+      }
       this.#sockets.set(request.socketId, state);
       return {
         localAddress: formatIpAddress(parsed.family, parsed.bytes),
@@ -645,11 +719,13 @@ export class UdpTransport implements DatagramTransport {
       };
     } catch (error) {
       state.closed = true;
-      try {
-        socket.close();
-      } catch {
-        // Never bound or already closed.
+      if (this.#pendingOpens.get(request.socketId)?.token === token) {
+        this.#pendingOpens.delete(request.socketId);
       }
+      // When cancelled while binding, keep the once listeners attached so the
+      // socket is closed if/when the asynchronous bind completes.
+      if (!pending.cancelled) cleanupBind();
+      this.#closeSocketQuietly(socket);
       throw error;
     }
   }
@@ -737,13 +813,17 @@ export class UdpTransport implements DatagramTransport {
   }
 
   close(request: NetworkUdpCloseRequest): Promise<void> {
+    this.#cancelPendingOpen(request.socketId);
     const state = this.#sockets.get(request.socketId);
     if (state !== undefined) this.#closeState(request.socketId, state);
     return Promise.resolve();
   }
 
-  /** Close every tracked host UDP socket and reject pending receives. */
+  /** Close every tracked host UDP socket and cancel pending opens. */
   closeAll(): void {
+    for (const socketId of Array.from(this.#pendingOpens.keys())) {
+      this.#cancelPendingOpen(socketId);
+    }
     for (const [socketId, state] of Array.from(this.#sockets.entries())) {
       this.#closeState(socketId, state);
     }
