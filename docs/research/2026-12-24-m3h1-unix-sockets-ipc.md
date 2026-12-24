@@ -73,8 +73,12 @@ AArch64 uses asm-generic numbers: `socket=198`, `socketpair=199`, `bind=200`,
 - `bind` with `addrlen == 2` generates an abstract autobind name: getsockname shows
   `\0` + 5 lowercase hex-ish chars and out length 8. `bind` with a path starting
   NUL binds an explicit abstract name; an addrlen of 3 binds the empty abstract name
-  (`\0`). Abstract names are global, no filesystem node, duplicate bind -> `EADDRINUSE`,
-  freed on close. Permission checks do not apply to abstract addresses.
+  (`\0`). Abstract names live in the per-type abstract namespace (Linux probe:
+  stream/dgram/seqpacket may share the same abstract name; a second socket of the
+  **same type** gets `EADDRINUSE`; connect/sendto resolve the matching type, and a
+  type with no matching binding gets `ECONNREFUSED` rather than `EPROTOTYPE`, unlike
+  pathname targets). No filesystem node is created; names are freed on close.
+  Permission checks do not apply to abstract addresses.
 - Pathname: maximum 107 bytes (plus terminating NUL) in the standard sockaddr;
   Linux also accepted 108 bytes without NUL and reported length 111, an unsafe quirk
   M3h1 deliberately rejects (`ENAMETOOLONG`, documented). Missing NUL/path >107 and
@@ -259,8 +263,9 @@ Chosen structure:
   leading NUL; abstract names may contain embedded NULs; explicit empty abstract name
   (`addrlen=3`, name len 0) distinct from autobind (`addrlen=2`).
 - Autobind names are deterministic `\0` + 5 lowercase hex digits from a kernel
-  counter (`next_autobind_id`, starting at 1), skipping collisions; Linux's random
-  pattern is intentionally replaced by this deterministic counter.
+  counter (`next_autobind_id`, starting at 1), skipping collisions within the same
+  socket type; Linux's random pattern is intentionally replaced by this deterministic
+  counter.
 - `SO_SNDBUF`/`SO_RCVBUF` report the fixed 64 KiB buffer (sets validated as int and
   stored as no-op); documented deviation from Linux 212992 dynamic accounting.
 - Queue bytes/backlog/refcounts validated before snapshot serialize/restore.
@@ -452,7 +457,7 @@ Descriptor/table:
   authority/inode invariants: `Node::Socket(Some(id))` requires `sockets[id]` with
   `local Path` and `bind_inode == Some(inode)`; a socket with `bind_inode Some` points
   to either missing inode (unlinked) or `Node::Socket(Some(id))`; abstract names
-  unique; DgramPeer::Connected target exists Dgram; peer_addr presence matches
+  unique per kind; DgramPeer::Connected target exists Dgram; peer_addr presence matches
   connection/closed state; `self_cred.pid != 0`; peer_cred valid structure (u32).
 - Restore rejects v10 blobs and malformed socket state; deterministic snapshot
   roundtrip tested.

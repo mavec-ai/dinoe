@@ -520,13 +520,43 @@ fn abstract_names_autobind_and_lifetime() {
     assert_eq!(len, 6);
     assert_eq!(raw, vec![1, 0, 0, b's', b'v', b'c']);
 
+    // Abstract names are scoped by socket type on Linux: stream and dgram can
+    // share the same name, while another socket of the same type conflicts.
     let b = h.socket(SOCK_DGRAM, 0);
+    assert_eq!(h.bind_raw(b, &name, AF_UNIX as u16, None), 0);
+    let dup_stream = h.socket(SOCK_STREAM, 0);
     assert_eq!(
-        h.bind_raw(b, &name, AF_UNIX as u16, None),
+        h.bind_raw(dup_stream, &name, AF_UNIX as u16, None),
         neg(Errno::AddrInUse)
     );
+    let dup_dgram = h.socket(SOCK_DGRAM, 0);
+    assert_eq!(
+        h.bind_raw(dup_dgram, &name, AF_UNIX as u16, None),
+        neg(Errno::AddrInUse)
+    );
+    h.close(dup_stream);
+    h.close(dup_dgram);
+    assert_eq!(h.listen(a, 1), 0);
+    let sc = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.connect_raw(sc, &name, AF_UNIX as u16, None), 0);
+    let accepted = h.accept4(a, 0);
+    assert!(accepted >= 0);
+    let dc = h.socket(SOCK_DGRAM | SOCK_NONBLOCK, 0);
+    assert_eq!(
+        h.sendto_raw(dc, b"mix", 0, Some(&name)),
+        3,
+        "datagram sendto resolves the datagram socket"
+    );
+    let (r, data, _) = h.recv_from(b, 8, MSG_DONTWAIT, 0, 0);
+    assert_eq!((r, data.as_slice()), (3, b"mix".as_slice()));
+    h.close(sc);
+    h.close(accepted);
+    h.close(dc);
     h.close(a);
-    assert_eq!(h.bind_raw(b, &name, AF_UNIX as u16, None), 0);
+    // The stream name is free again while the datagram binding remains live.
+    let stream_again = h.socket(SOCK_STREAM, 0);
+    assert_eq!(h.bind_raw(stream_again, &name, AF_UNIX as u16, None), 0);
+    h.close(stream_again);
     h.close(b);
 
     // Explicit empty abstract name (addrlen 3) is distinct from autobind (2).

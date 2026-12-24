@@ -451,3 +451,25 @@ fn run_device_flag_creates_safe_character_nodes() {
         stderr(&out)
     );
 }
+
+#[test]
+fn socket_fixture_runs_local_ipc_paths() {
+    let socket = fixture("socket.elf");
+    let out = dinoe(&["run", socket.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let text = stdout(&out);
+    for expected in [
+        "stream_pair=1\n",
+        "stream_shutdown=1\n",
+        "pathname_stream=1\n",
+        "abstract_autobind=1\n",
+        "dgram=1\n",
+        "seqpacket=1\n",
+        "epoll_options_fd=1\n",
+        "done=1\n",
+    ] {
+        assert!(text.contains(expected), "missing {expected:?} in {text:?}");
+    }
+    assert!(!text.contains("=0"));
+}

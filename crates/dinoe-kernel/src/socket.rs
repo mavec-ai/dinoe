@@ -30,7 +30,7 @@ use crate::vfs::{FileKind, Timestamp};
 use crate::{FdEntry, Kernel, MAX_IO_CHUNK, MAX_OPEN_FDS, SyscallReply};
 
 /// `AF_UNIX` socket type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum SocketKind {
     /// `SOCK_STREAM` byte stream.
     Stream,
@@ -336,22 +336,23 @@ impl Kernel {
         }
     }
 
-    fn abstract_exists(&self, name: &[u8], skip: Option<u64>) -> bool {
+    fn abstract_exists(&self, kind: SocketKind, name: &[u8], skip: Option<u64>) -> bool {
         self.sockets.iter().any(|(id, socket)| {
             Some(*id) != skip
+                && socket.kind == kind
                 && socket.local.as_ref().is_some_and(
                     |addr| matches!(addr, UnixAddress::Abstract(existing) if existing == name),
                 )
         })
     }
 
-    fn next_autobind_name(&mut self) -> Result<Vec<u8>, Errno> {
+    fn next_autobind_name(&mut self, kind: SocketKind) -> Result<Vec<u8>, Errno> {
         for _ in 0..=0x10_0000usize {
             let n = self.next_autobind_id;
             let next = if n >= 0xf_ffff { 1 } else { n + 1 };
             self.next_autobind_id = next;
             let candidate = format!("{:05x}", n & 0xf_ffff).into_bytes();
-            if !self.abstract_exists(&candidate, None) {
+            if !self.abstract_exists(kind, &candidate, None) {
                 return Ok(candidate);
             }
         }
@@ -573,7 +574,7 @@ impl Kernel {
     ) -> Result<SyscallReply, Errno> {
         let id = self.fd_socket_id(args[0])?;
         let parsed = Self::parse_sockaddr(mem, args[1], args[2])?;
-        {
+        let kind = {
             let socket = self.sockets.get(&id).ok_or(Errno::BadF)?;
             if socket.local.is_some()
                 || !matches!(
@@ -587,16 +588,17 @@ impl Kernel {
             {
                 return Err(Errno::Inval);
             }
-        }
+            socket.kind
+        };
         match parsed {
             ParsedAddress::AutoBind => {
-                let name = self.next_autobind_name()?;
+                let name = self.next_autobind_name(kind)?;
                 let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
                 socket.local = Some(UnixAddress::Abstract(name));
                 Ok(SyscallReply::Value(0))
             }
             ParsedAddress::Abstract(name) => {
-                if self.abstract_exists(&name, Some(id)) {
+                if self.abstract_exists(kind, &name, Some(id)) {
                     return Err(Errno::AddrInUse);
                 }
                 let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
@@ -667,7 +669,11 @@ impl Kernel {
         }
     }
 
-    fn resolve_socket_target(&self, parsed: &ParsedAddress) -> Result<(u64, SocketKind), Errno> {
+    fn resolve_socket_target(
+        &self,
+        parsed: &ParsedAddress,
+        expected_kind: SocketKind,
+    ) -> Result<(u64, SocketKind), Errno> {
         match parsed {
             ParsedAddress::AutoBind => Err(Errno::Inval),
             ParsedAddress::Path(name) => {
@@ -690,10 +696,12 @@ impl Kernel {
             }
             ParsedAddress::Abstract(name) => {
                 for (id, socket) in &self.sockets {
-                    if matches!(
-                        &socket.local,
-                        Some(UnixAddress::Abstract(existing)) if existing == name
-                    ) {
+                    if socket.kind == expected_kind
+                        && matches!(
+                            &socket.local,
+                            Some(UnixAddress::Abstract(existing)) if existing == name
+                        )
+                    {
                         return Ok((*id, socket.kind));
                     }
                 }
@@ -718,7 +726,8 @@ impl Kernel {
         };
         match kind {
             SocketKind::Dgram => {
-                let (target, target_kind) = self.resolve_socket_target(&parsed)?;
+                let (target, target_kind) =
+                    self.resolve_socket_target(&parsed, SocketKind::Dgram)?;
                 if target_kind != SocketKind::Dgram {
                     return Err(Errno::ProtoType);
                 }
@@ -744,7 +753,7 @@ impl Kernel {
                     }
                     SocketState::Dgram { .. } => return Err(Errno::Inval),
                 }
-                let (target, target_kind) = self.resolve_socket_target(&parsed)?;
+                let (target, target_kind) = self.resolve_socket_target(&parsed, kind)?;
                 if target_kind != kind {
                     return Err(Errno::ProtoType);
                 }
@@ -1501,7 +1510,7 @@ impl Kernel {
         if matches!(parsed, ParsedAddress::AutoBind) {
             return Err(Errno::Inval);
         }
-        let (target, kind) = self.resolve_socket_target(&parsed)?;
+        let (target, kind) = self.resolve_socket_target(&parsed, SocketKind::Dgram)?;
         if kind != SocketKind::Dgram {
             return Err(Errno::ProtoType);
         }
@@ -2150,7 +2159,7 @@ impl Kernel {
         }
         let mut expected_refs: BTreeMap<u64, u32> = BTreeMap::new();
         let mut exposed: BTreeSet<u64> = BTreeSet::new();
-        let mut abstract_names: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut abstract_names: BTreeSet<(SocketKind, Vec<u8>)> = BTreeSet::new();
 
         for (pid, process) in &self.processes {
             for (&fd, entry) in &process.fds {
@@ -2250,7 +2259,7 @@ impl Kernel {
                         }
                     }
                     UnixAddress::Abstract(name) => {
-                        if !abstract_names.insert(name.clone()) {
+                        if !abstract_names.insert((socket.kind, name.clone())) {
                             return Err(format!("socket {id} duplicates an abstract name"));
                         }
                     }

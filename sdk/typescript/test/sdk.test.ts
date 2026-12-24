@@ -864,6 +864,37 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(() => sandbox.replaceStdin("x")).toThrow("sandbox is closed");
   });
 
+  test("M3h1 socket fixture: deterministic AF_UNIX IPC over WASM", async () => {
+    const socket = await guest("socket");
+    const sandbox = await Sandbox.builder()
+      .program(socket)
+      .programName("/bin/socket")
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr.length).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      const out = decoder.decode(result.stdout);
+      for (const expected of [
+        "stream_pair=1\n",
+        "stream_shutdown=1\n",
+        "pathname_stream=1\n",
+        "abstract_autobind=1\n",
+        "dgram=1\n",
+        "seqpacket=1\n",
+        "epoll_options_fd=1\n",
+        "done=1\n",
+      ]) {
+        expect(out).toContain(expected);
+      }
+      expect(out).not.toContain("=0\n");
+    } finally {
+      sandbox.close();
+    }
+  });
+
   test("fresh state: two sandboxes do not share files or stdin", async () => {
     const echo = await guest("echo");
     const a = await Sandbox.builder().program(echo).stdin("aaa\n").create();
