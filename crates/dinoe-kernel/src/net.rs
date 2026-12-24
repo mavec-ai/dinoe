@@ -34,6 +34,8 @@ pub const NET_STREAM_BUFFER_BYTES: usize = 64 * 1024;
 pub const NET_MAX_POLICY_ENTRIES: usize = 64;
 /// Maximum number of pending host requests in one encoded batch.
 pub const NET_MAX_PENDING_REQUESTS: usize = 4096;
+/// Maximum clamped TCP listener backlog (`SO_REUSEADDR`-free deterministic cap).
+pub const NET_LISTEN_MAX_BACKLOG: u16 = 127;
 /// Slots reserved per live host-attached socket: standing Recv, pending
 /// Send/ShutdownWrite, and the eventual Close tombstone.
 const NET_HOST_SOCKET_RESERVED_REQUESTS: usize = 3;
@@ -319,20 +321,31 @@ pub enum NetworkProtocol {
     Udp,
 }
 
-/// One explicit egress permission.
+/// Direction of one explicit policy permission.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct NetworkRule {
-    /// Exact canonical literal endpoint.
-    pub endpoint: NetworkEndpoint,
-    /// Transport protocol (always TCP in M3h2a).
-    pub protocol: NetworkProtocol,
+pub enum NetworkDirection {
+    /// Guest-initiated outbound destination.
+    Outbound,
+    /// Guest-bound concrete local listener endpoint.
+    Inbound,
 }
 
-/// Default-deny host network egress policy.
+/// One explicit network permission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct NetworkRule {
+    /// Exact canonical literal endpoint (remote for outbound, local for inbound).
+    pub endpoint: NetworkEndpoint,
+    /// Transport protocol.
+    pub protocol: NetworkProtocol,
+    /// Rule direction (outbound destination or inbound listener).
+    pub direction: NetworkDirection,
+}
+
+/// Default-deny host network policy.
 ///
-/// Rules are exact canonical literal IP + port + TCP/UDP entries; no hostnames,
-/// DNS resolution, wildcards, CIDR ranges, proxies or environment settings are
-/// ever consulted.
+/// Rules are exact canonical literal IP + port + TCP/UDP + direction entries; no
+/// hostnames, DNS resolution, wildcards, CIDR ranges, proxies or environment
+/// settings are ever consulted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetworkPolicy {
     rules: std::collections::BTreeSet<NetworkRule>,
@@ -363,7 +376,7 @@ impl NetworkPolicy {
     /// Returns [`NetworkPolicyError`] when the destination is invalid or the
     /// policy would exceed [`NET_MAX_POLICY_ENTRIES`].
     pub fn allow_tcp(self, ip: IpAddr, port: u16) -> Result<Self, NetworkPolicyError> {
-        self.allow_protocol(ip, port, NetworkProtocol::Tcp)
+        self.allow_protocol(ip, port, NetworkProtocol::Tcp, NetworkDirection::Outbound)
     }
 
     /// Add one exact UDP destination rule.
@@ -373,7 +386,18 @@ impl NetworkPolicy {
     /// Returns [`NetworkPolicyError`] when the destination is invalid or the
     /// policy would exceed [`NET_MAX_POLICY_ENTRIES`].
     pub fn allow_udp(self, ip: IpAddr, port: u16) -> Result<Self, NetworkPolicyError> {
-        self.allow_protocol(ip, port, NetworkProtocol::Udp)
+        self.allow_protocol(ip, port, NetworkProtocol::Udp, NetworkDirection::Outbound)
+    }
+
+    /// Add one exact TCP inbound listener rule for a concrete local endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkPolicyError`] when the local endpoint is not a concrete
+    /// canonical unicast endpoint with a nonzero port or the policy would exceed
+    /// [`NET_MAX_POLICY_ENTRIES`].
+    pub fn allow_tcp_inbound(self, ip: IpAddr, port: u16) -> Result<Self, NetworkPolicyError> {
+        self.allow_protocol(ip, port, NetworkProtocol::Tcp, NetworkDirection::Inbound)
     }
 
     fn allow_protocol(
@@ -381,12 +405,17 @@ impl NetworkPolicy {
         ip: IpAddr,
         port: u16,
         protocol: NetworkProtocol,
+        direction: NetworkDirection,
     ) -> Result<Self, NetworkPolicyError> {
         let endpoint = NetworkEndpoint::from_ip(ip, port);
         endpoint
             .validate_remote()
             .map_err(NetworkPolicyError::InvalidEndpoint)?;
-        let rule = NetworkRule { endpoint, protocol };
+        let rule = NetworkRule {
+            endpoint,
+            protocol,
+            direction,
+        };
         if !self.rules.contains(&rule) && self.rules.len() >= NET_MAX_POLICY_ENTRIES {
             return Err(NetworkPolicyError::TooManyEntries);
         }
@@ -394,13 +423,26 @@ impl NetworkPolicy {
         Ok(self)
     }
 
-    /// Return true when `endpoint` (canonicalized) is explicitly allowed for
-    /// `protocol`.
+    /// Return true when outbound `endpoint` (canonicalized) is explicitly
+    /// allowed for `protocol`.
     #[must_use]
     pub fn allows(&self, endpoint: NetworkEndpoint, protocol: NetworkProtocol) -> bool {
         let rule = NetworkRule {
             endpoint: endpoint.canonical(),
             protocol,
+            direction: NetworkDirection::Outbound,
+        };
+        self.rules.contains(&rule)
+    }
+
+    /// Return true when `endpoint` (canonicalized) is explicitly allowed as a
+    /// concrete TCP inbound listener endpoint.
+    #[must_use]
+    pub fn allows_tcp_inbound(&self, endpoint: NetworkEndpoint) -> bool {
+        let rule = NetworkRule {
+            endpoint: endpoint.canonical(),
+            protocol: NetworkProtocol::Tcp,
+            direction: NetworkDirection::Inbound,
         };
         self.rules.contains(&rule)
     }
@@ -439,6 +481,9 @@ impl NetworkPolicy {
             if rule.endpoint != canonical {
                 return Err("network policy rule endpoint is not canonical".to_string());
             }
+            if rule.direction == NetworkDirection::Inbound && rule.protocol != NetworkProtocol::Tcp {
+                return Err("inbound network policy rule must use TCP".to_string());
+            }
             rule.endpoint
                 .validate_remote()
                 .map_err(|err| format!("network policy rule is invalid: {err}"))?;
@@ -474,10 +519,12 @@ pub enum NetError {
     BrokenPipe,
     /// Datagram exceeds the protocol address-family maximum (`EMSGSIZE`).
     MessageTooLarge,
+    /// Listener bind/listen endpoint already in use (`EADDRINUSE`).
+    AddrInUse,
 }
 
 impl NetError {
-    /// Stable wire/codec code (1..=12).
+    /// Stable wire/codec code (1..=13).
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -493,6 +540,7 @@ impl NetError {
             Self::Other => 10,
             Self::BrokenPipe => 11,
             Self::MessageTooLarge => 12,
+            Self::AddrInUse => 13,
         }
     }
 
@@ -512,6 +560,7 @@ impl NetError {
             10 => Some(Self::Other),
             11 => Some(Self::BrokenPipe),
             12 => Some(Self::MessageTooLarge),
+            13 => Some(Self::AddrInUse),
             _ => None,
         }
     }
@@ -532,6 +581,7 @@ impl NetError {
             Self::Other => Errno::Io,
             Self::BrokenPipe => Errno::Pipe,
             Self::MessageTooLarge => Errno::MsgSize,
+            Self::AddrInUse => Errno::AddrInUse,
         }
     }
 }
@@ -622,6 +672,32 @@ pub enum NetworkRequest {
         /// Socket id being destroyed.
         socket_id: u64,
     },
+    /// Create, bind and listen on a concrete TCP listener endpoint.
+    TcpListen {
+        /// Request id.
+        request_id: u64,
+        /// Owning kernel listener socket id.
+        socket_id: u64,
+        /// Concrete canonical local endpoint.
+        endpoint: NetworkEndpoint,
+        /// Clamped listen backlog (0..=127).
+        backlog: u16,
+        /// `TCP_NODELAY` captured for host accepted sockets.
+        nodelay: bool,
+        /// `SO_KEEPALIVE` captured for host accepted sockets.
+        keepalive: bool,
+        /// `SO_REUSEADDR` requested for host bind.
+        reuseaddr: bool,
+    },
+    /// Accept one incoming TCP connection for a listening socket.
+    TcpAccept {
+        /// Request id.
+        request_id: u64,
+        /// Owning kernel listener socket id.
+        socket_id: u64,
+        /// Pre-allocated kernel socket id for the accepted child.
+        accepted_socket_id: u64,
+    },
 }
 
 impl NetworkRequest {
@@ -637,7 +713,9 @@ impl NetworkRequest {
             | Self::UdpOpen { request_id, .. }
             | Self::UdpSend { request_id, .. }
             | Self::UdpRecv { request_id, .. }
-            | Self::UdpClose { request_id, .. } => *request_id,
+            | Self::UdpClose { request_id, .. }
+            | Self::TcpListen { request_id, .. }
+            | Self::TcpAccept { request_id, .. } => *request_id,
         }
     }
 
@@ -653,7 +731,9 @@ impl NetworkRequest {
             | Self::UdpOpen { socket_id, .. }
             | Self::UdpSend { socket_id, .. }
             | Self::UdpRecv { socket_id, .. }
-            | Self::UdpClose { socket_id, .. } => *socket_id,
+            | Self::UdpClose { socket_id, .. }
+            | Self::TcpListen { socket_id, .. }
+            | Self::TcpAccept { socket_id, .. } => *socket_id,
         }
     }
 
@@ -670,6 +750,8 @@ impl NetworkRequest {
             Self::UdpSend { .. } => 7,
             Self::UdpRecv { .. } => 8,
             Self::UdpClose { .. } => 9,
+            Self::TcpListen { .. } => 10,
+            Self::TcpAccept { .. } => 11,
         }
     }
 }
@@ -681,6 +763,15 @@ pub struct UdpDatagram {
     pub source: NetworkEndpoint,
     /// Datagram payload (may be empty).
     pub data: Vec<u8>,
+}
+
+/// Host-accepted TCP connection endpoints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AcceptedConnection {
+    /// Concrete local endpoint (must equal the listener's bound endpoint).
+    pub local: NetworkEndpoint,
+    /// Canonical remote peer endpoint.
+    pub peer: NetworkEndpoint,
 }
 
 /// Result supplied by a host transport for one [`NetworkRequest`].
@@ -740,6 +831,20 @@ pub enum NetworkCompletion {
         /// Received datagram/source (`Ok`) or failure.
         result: Result<UdpDatagram, NetError>,
     },
+    /// TCP listener create/bind/listen completed or failed.
+    TcpListen {
+        /// Request id.
+        request_id: u64,
+        /// Success or failure.
+        result: Result<(), NetError>,
+    },
+    /// TCP accept completed with accepted endpoints or failed.
+    TcpAccept {
+        /// Request id.
+        request_id: u64,
+        /// Accepted local/peer endpoints (`Ok`) or failure.
+        result: Result<AcceptedConnection, NetError>,
+    },
 }
 
 impl NetworkCompletion {
@@ -754,7 +859,9 @@ impl NetworkCompletion {
             | Self::Close { request_id }
             | Self::UdpOpen { request_id, .. }
             | Self::UdpSend { request_id, .. }
-            | Self::UdpRecv { request_id, .. } => *request_id,
+            | Self::UdpRecv { request_id, .. }
+            | Self::TcpListen { request_id, .. }
+            | Self::TcpAccept { request_id, .. } => *request_id,
         }
     }
 }
@@ -1851,6 +1958,29 @@ impl Kernel {
                     if self.net_sockets.contains_key(socket_id) {
                         return Err(format!(
                             "network close request {request_id} still references live socket {socket_id}"
+                        ));
+                    }
+                }
+                NetworkRequest::TcpListen {
+                    endpoint, backlog, ..
+                } => {
+                    if endpoint.canonical() != *endpoint
+                        || endpoint.validate_remote().is_err()
+                        || *backlog > NET_LISTEN_MAX_BACKLOG
+                    {
+                        return Err(format!(
+                            "tcp listen request {request_id} has invalid endpoint/backlog"
+                        ));
+                    }
+                }
+                NetworkRequest::TcpAccept {
+                    socket_id,
+                    accepted_socket_id,
+                    ..
+                } => {
+                    if *accepted_socket_id == 0 || accepted_socket_id == socket_id {
+                        return Err(format!(
+                            "tcp accept request {request_id} has invalid accepted socket id"
                         ));
                     }
                 }
@@ -3202,6 +3332,7 @@ mod tests {
                 80,
             ),
             protocol: NetworkProtocol::Tcp,
+            direction: NetworkDirection::Outbound,
         };
         let mut rules = std::collections::BTreeSet::new();
         rules.insert(mapped);
@@ -3212,6 +3343,7 @@ mod tests {
         rules.insert(NetworkRule {
             endpoint: NetworkEndpoint::new(NetIp::V4([127, 0, 0, 1]), 0),
             protocol: NetworkProtocol::Tcp,
+            direction: NetworkDirection::Outbound,
         });
         assert!(
             NetworkPolicy { rules }
@@ -3219,6 +3351,102 @@ mod tests {
                 .unwrap_err()
                 .contains("invalid")
         );
+
+        let mut rules = std::collections::BTreeSet::new();
+        rules.insert(NetworkRule {
+            endpoint: NetworkEndpoint::new(NetIp::V4([127, 0, 0, 1]), 80),
+            protocol: NetworkProtocol::Udp,
+            direction: NetworkDirection::Inbound,
+        });
+        assert!(
+            NetworkPolicy { rules }
+                .validate()
+                .unwrap_err()
+                .contains("must use TCP")
+        );
+    }
+
+    #[test]
+    fn inbound_policy_is_exact_default_deny_and_direction_separated() {
+        let local = NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 8080);
+        let policy = NetworkPolicy::new()
+            .allow_tcp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        assert!(policy.allows_tcp_inbound(local));
+        assert!(!policy.allows(local, NetworkProtocol::Tcp));
+        assert!(!policy.allows(local, NetworkProtocol::Udp));
+        assert!(policy.validate().is_ok());
+
+        let outbound = NetworkPolicy::new()
+            .allow_tcp(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        assert!(!outbound.allows_tcp_inbound(local));
+        assert!(outbound.allows(local, NetworkProtocol::Tcp));
+
+        let mapped = NetworkPolicy::new()
+            .allow_tcp_inbound(v6("::ffff:127.0.0.1"), 8080)
+            .unwrap();
+        assert_eq!(
+            mapped.entries().next().unwrap().endpoint,
+            NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 8080)
+        );
+        assert!(mapped.allows_tcp_inbound(local));
+        assert!(!mapped.allows(local, NetworkProtocol::Tcp));
+
+        let udp = NetworkPolicy::new()
+            .allow_udp(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        assert!(!udp.allows_tcp_inbound(local));
+
+        let mut combined = NetworkPolicy::new();
+        for octet in 1..=32u8 {
+            combined = combined.allow_tcp(v4(10, 0, 0, octet), 443).unwrap();
+            combined = combined.allow_udp(v4(10, 0, 1, octet), 443).unwrap();
+        }
+        assert_eq!(combined.len(), 64);
+        assert!(matches!(
+            combined.clone().allow_tcp_inbound(v4(127, 0, 0, 1), 8080),
+            Err(NetworkPolicyError::TooManyEntries)
+        ));
+        assert!(matches!(
+            combined.clone().allow_tcp_inbound(v4(10, 0, 0, 1), 443),
+            Err(NetworkPolicyError::TooManyEntries)
+        ));
+        let mut dedup = NetworkPolicy::new()
+            .allow_tcp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap()
+            .allow_tcp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        assert_eq!(dedup.len(), 1);
+        dedup = dedup.allow_tcp_inbound(v4(127, 0, 0, 1), 8081).unwrap();
+        assert_eq!(dedup.len(), 2);
+        let entries: Vec<_> = dedup.entries().copied().collect();
+        assert_eq!(entries[0].direction, NetworkDirection::Inbound);
+
+        let ordered = NetworkPolicy::new()
+            .allow_tcp(v4(127, 0, 0, 1), 8080)
+            .unwrap()
+            .allow_tcp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        let entries: Vec<_> = ordered.entries().copied().collect();
+        assert_eq!(entries[0].direction, NetworkDirection::Outbound);
+        assert_eq!(entries[1].direction, NetworkDirection::Inbound);
+
+        for (ip, port, expected) in [
+            (v4(0, 0, 0, 0), 80, NetworkAddressError::Unspecified),
+            (v6("::"), 80, NetworkAddressError::Unspecified),
+            (v4(127, 0, 0, 1), 0, NetworkAddressError::PortZero),
+            (v4(224, 0, 0, 1), 80, NetworkAddressError::Multicast),
+            (v4(255, 255, 255, 255), 80, NetworkAddressError::Broadcast),
+            (v6("ff02::1"), 80, NetworkAddressError::Multicast),
+            (v6("fe80::1"), 80, NetworkAddressError::Ipv6LinkLocal),
+        ] {
+            assert_eq!(
+                NetworkPolicy::new().allow_tcp_inbound(ip, port).unwrap_err(),
+                NetworkPolicyError::InvalidEndpoint(expected),
+                "{ip}:{port}"
+            );
+        }
     }
 
     #[test]
@@ -3236,6 +3464,7 @@ mod tests {
             (NetError::Other, 10, Errno::Io),
             (NetError::BrokenPipe, 11, Errno::Pipe),
             (NetError::MessageTooLarge, 12, Errno::MsgSize),
+            (NetError::AddrInUse, 13, Errno::AddrInUse),
         ];
         for (err, code, errno) in all {
             assert_eq!(err.code(), code);
@@ -3243,7 +3472,7 @@ mod tests {
             assert_eq!(err.errno(), errno);
         }
         assert_eq!(NetError::from_code(0), None);
-        assert_eq!(NetError::from_code(13), None);
+        assert_eq!(NetError::from_code(14), None);
     }
 
     #[test]
@@ -3273,6 +3502,7 @@ mod tests {
         invalid.rules.insert(NetworkRule {
             endpoint: NetworkEndpoint::new(NetIp::V4([127, 0, 0, 1]), 0),
             protocol: NetworkProtocol::Tcp,
+            direction: NetworkDirection::Outbound,
         });
         assert!(invalid.validate().unwrap_err().contains("invalid"));
         assert!(k.set_network_policy(invalid).is_err());

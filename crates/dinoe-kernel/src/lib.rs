@@ -50,9 +50,9 @@ use crate::process::{
 use crate::timer::TimerFd;
 use crate::vfs::MemFs;
 pub use net::{
-    NetDomain, NetError, NetIp, NetSocket, NetSocketKind, NetState, NetworkAddressError,
-    NetworkCompletion, NetworkEndpoint, NetworkPolicy, NetworkPolicyError, NetworkProtocol,
-    NetworkRequest, NetworkRule, UdpDatagram, UdpOutbound,
+    AcceptedConnection, NetDomain, NetError, NetIp, NetSocket, NetSocketKind, NetState,
+    NetworkAddressError, NetworkCompletion, NetworkDirection, NetworkEndpoint, NetworkPolicy,
+    NetworkPolicyError, NetworkProtocol, NetworkRequest, NetworkRule, UdpDatagram, UdpOutbound,
 };
 pub use net_codec::{
     NetCodecError, decode_completion, decode_requests, encode_completion, encode_requests,

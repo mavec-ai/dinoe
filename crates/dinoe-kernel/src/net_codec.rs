@@ -1,5 +1,5 @@
 //! Deterministic binary protocol between the kernel network state machine and
-//! a host transport (used by WASM ABI 7 and SDK hosts).
+//! a host transport (used by WASM ABI 8 and SDK hosts).
 //!
 //! All integers are little-endian. Requests:
 //!
@@ -7,7 +7,8 @@
 //! u32 count
 //! repeat count:
 //!   u8 op (1=Connect, 2=Send, 3=Recv, 4=ShutdownWrite, 5=Close,
-//!          6=UdpOpen, 7=UdpSend, 8=UdpRecv, 9=UdpClose)
+//!          6=UdpOpen, 7=UdpSend, 8=UdpRecv, 9=UdpClose,
+//!          10=TcpListen, 11=TcpAccept)
 //!   u64 request_id
 //!   u64 socket_id
 //!   Connect: u8 family (4|6), addr bytes (4|16), u16 port, u8 flags (bit0 nodelay, bit1 keepalive)
@@ -18,6 +19,9 @@
 //!   UdpSend: endpoint family/bytes/port, u32 len (0..=65527), len bytes
 //!   UdpRecv: u32 max_len (1..=65536)
 //!   UdpClose: no body
+//!   TcpListen: endpoint family/bytes/port, u16 backlog (0..=127),
+//!              u8 flags (bit0 nodelay, bit1 keepalive, bit2 reuseaddr)
+//!   TcpAccept: u64 accepted_socket_id (nonzero, != socket_id)
 //! ```
 //!
 //! Completions (one per blob):
@@ -27,7 +31,8 @@
 //! u64 request_id
 //! 1 ConnectDone: u8 family (4|6), addr bytes, u16 port
 //! 2 ConnectError / 4 SendError / 7 RecvError / 9 ShutdownError / 12 UdpOpenError /
-//!   14 UdpSendError / 16 UdpRecvError: u8 error_code, u8 0
+//!   14 UdpSendError / 16 UdpRecvError / 18 TcpListenError / 20 TcpAcceptError:
+//!   u8 error_code, u8 0
 //! 3 SendOk: u32 bytes_written (1..=request length)
 //! 5 RecvData: u32 len (1..=65536), len bytes
 //! 6 RecvEof: u8 0
@@ -36,6 +41,8 @@
 //! 11 UdpOpenDone: endpoint family/bytes/port
 //! 13 UdpSendDone: u8 0
 //! 15 UdpRecvData: endpoint source family/bytes/port, u32 len (0..=65527), len bytes
+//! 17 TcpListenDone: u8 0
+//! 19 TcpAcceptDone: local endpoint family/bytes/port, peer endpoint family/bytes/port
 //! ```
 
 use std::fmt;
@@ -43,8 +50,9 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::net::{
-    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NET_UDP_MAX_PAYLOAD_V6, NetDomain, NetError,
-    NetIp, NetworkCompletion, NetworkEndpoint, NetworkRequest, UdpDatagram,
+    AcceptedConnection, NET_LISTEN_MAX_BACKLOG, NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS,
+    NET_UDP_MAX_PAYLOAD_V6, NetDomain, NetError, NetIp, NetworkCompletion, NetworkEndpoint,
+    NetworkRequest, UdpDatagram,
 };
 
 /// Worst-case endpoint wire size: family byte + max IPv6 address + port.
@@ -66,6 +74,8 @@ const OP_UDP_OPEN: u8 = 6;
 const OP_UDP_SEND: u8 = 7;
 const OP_UDP_RECV: u8 = 8;
 const OP_UDP_CLOSE: u8 = 9;
+const OP_TCP_LISTEN: u8 = 10;
+const OP_TCP_ACCEPT: u8 = 11;
 
 const TAG_CONNECT_DONE: u8 = 1;
 const TAG_CONNECT_ERROR: u8 = 2;
@@ -83,6 +93,10 @@ const TAG_UDP_SEND_DONE: u8 = 13;
 const TAG_UDP_SEND_ERROR: u8 = 14;
 const TAG_UDP_RECV_DATA: u8 = 15;
 const TAG_UDP_RECV_ERROR: u8 = 16;
+const TAG_TCP_LISTEN_DONE: u8 = 17;
+const TAG_TCP_LISTEN_ERROR: u8 = 18;
+const TAG_TCP_ACCEPT_DONE: u8 = 19;
+const TAG_TCP_ACCEPT_ERROR: u8 = 20;
 
 /// Codec error for malformed/oversized host protocol data.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -271,6 +285,41 @@ pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecE
             NetworkRequest::ShutdownWrite { .. }
             | NetworkRequest::Close { .. }
             | NetworkRequest::UdpClose { .. } => {}
+            NetworkRequest::TcpListen {
+                endpoint,
+                backlog,
+                nodelay,
+                keepalive,
+                reuseaddr,
+                ..
+            } => {
+                if endpoint.canonical() != *endpoint {
+                    return Err(NetCodecError::Invalid("tcp listen endpoint"));
+                }
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("tcp listen endpoint"))?;
+                if *backlog > NET_LISTEN_MAX_BACKLOG {
+                    return Err(NetCodecError::TooLarge("tcp listen backlog"));
+                }
+                put_endpoint(&mut out, *endpoint);
+                put_u16(&mut out, *backlog);
+                out.push(
+                    u8::from(*nodelay)
+                        | (u8::from(*keepalive) << 1)
+                        | (u8::from(*reuseaddr) << 2),
+                );
+            }
+            NetworkRequest::TcpAccept {
+                socket_id,
+                accepted_socket_id,
+                ..
+            } => {
+                if *accepted_socket_id == 0 || accepted_socket_id == socket_id {
+                    return Err(NetCodecError::Invalid("tcp accepted socket id"));
+                }
+                put_u64(&mut out, *accepted_socket_id);
+            }
             NetworkRequest::UdpOpen { family, v6only, .. } => {
                 if *v6only && *family == NetDomain::Ipv4 {
                     return Err(NetCodecError::Invalid("udp v6only"));
@@ -434,6 +483,43 @@ pub fn decode_requests(bytes: &[u8]) -> Result<Vec<NetworkRequest>, NetCodecErro
                 request_id,
                 socket_id,
             },
+            OP_TCP_LISTEN => {
+                let endpoint = r.endpoint()?;
+                if endpoint.canonical() != endpoint {
+                    return Err(NetCodecError::Invalid("tcp listen endpoint"));
+                }
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("tcp listen endpoint"))?;
+                let backlog = r.u16()?;
+                if backlog > NET_LISTEN_MAX_BACKLOG {
+                    return Err(NetCodecError::TooLarge("tcp listen backlog"));
+                }
+                let flags = r.u8()?;
+                if flags & !0x07 != 0 {
+                    return Err(NetCodecError::Invalid("tcp listen flags"));
+                }
+                NetworkRequest::TcpListen {
+                    request_id,
+                    socket_id,
+                    endpoint,
+                    backlog,
+                    nodelay: flags & 1 != 0,
+                    keepalive: flags & 2 != 0,
+                    reuseaddr: flags & 4 != 0,
+                }
+            }
+            OP_TCP_ACCEPT => {
+                let accepted_socket_id = r.u64()?;
+                if accepted_socket_id == 0 || accepted_socket_id == socket_id {
+                    return Err(NetCodecError::Invalid("tcp accepted socket id"));
+                }
+                NetworkRequest::TcpAccept {
+                    request_id,
+                    socket_id,
+                    accepted_socket_id,
+                }
+            }
             _ => return Err(NetCodecError::Invalid("request op")),
         };
         out.push(request);
@@ -574,6 +660,47 @@ pub fn encode_completion(completion: &NetworkCompletion) -> Result<Vec<u8>, NetC
             }
             Err(error) => {
                 out.push(TAG_UDP_RECV_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::TcpListen { request_id, result } => match result {
+            Ok(()) => {
+                out.push(TAG_TCP_LISTEN_DONE);
+                put_u64(&mut out, *request_id);
+                out.push(0);
+            }
+            Err(error) => {
+                out.push(TAG_TCP_LISTEN_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::TcpAccept { request_id, result } => match result {
+            Ok(accepted) => {
+                let local = accepted.local;
+                let peer = accepted.peer;
+                if local.canonical() != local || peer.canonical() != peer {
+                    return Err(NetCodecError::Invalid("tcp accept endpoint"));
+                }
+                local
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("tcp accept local endpoint"))?;
+                peer.validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("tcp accept peer endpoint"))?;
+                if !matches!(
+                    (local.ip, peer.ip),
+                    (NetIp::V4(_), NetIp::V4(_)) | (NetIp::V6(_), NetIp::V6(_))
+                ) {
+                    return Err(NetCodecError::Invalid("tcp accept endpoint family"));
+                }
+                out.push(TAG_TCP_ACCEPT_DONE);
+                put_u64(&mut out, *request_id);
+                put_endpoint(&mut out, local);
+                put_endpoint(&mut out, peer);
+            }
+            Err(error) => {
+                out.push(TAG_TCP_ACCEPT_ERROR);
                 put_u64(&mut out, *request_id);
                 push_error_body(&mut out, *error);
             }
@@ -736,6 +863,45 @@ pub fn decode_completion(bytes: &[u8]) -> Result<NetworkCompletion, NetCodecErro
             request_id,
             result: Err(read_error(&mut r)?),
         },
+        TAG_TCP_LISTEN_DONE => {
+            if r.u8()? != 0 {
+                return Err(NetCodecError::Invalid("tcp listen reserved byte"));
+            }
+            NetworkCompletion::TcpListen {
+                request_id,
+                result: Ok(()),
+            }
+        }
+        TAG_TCP_LISTEN_ERROR => NetworkCompletion::TcpListen {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
+        TAG_TCP_ACCEPT_DONE => {
+            let local = r.endpoint()?;
+            let peer = r.endpoint()?;
+            if local.canonical() != local || peer.canonical() != peer {
+                return Err(NetCodecError::Invalid("tcp accept endpoint"));
+            }
+            local
+                .validate_remote()
+                .map_err(|_| NetCodecError::Invalid("tcp accept local endpoint"))?;
+            peer.validate_remote()
+                .map_err(|_| NetCodecError::Invalid("tcp accept peer endpoint"))?;
+            if !matches!(
+                (local.ip, peer.ip),
+                (NetIp::V4(_), NetIp::V4(_)) | (NetIp::V6(_), NetIp::V6(_))
+            ) {
+                return Err(NetCodecError::Invalid("tcp accept endpoint family"));
+            }
+            NetworkCompletion::TcpAccept {
+                request_id,
+                result: Ok(AcceptedConnection { local, peer }),
+            }
+        }
+        TAG_TCP_ACCEPT_ERROR => NetworkCompletion::TcpAccept {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
         _ => return Err(NetCodecError::Invalid("completion tag")),
     };
     r.finish()?;
@@ -830,6 +996,29 @@ mod tests {
                 request_id: 12,
                 socket_id: 3,
             },
+            NetworkRequest::TcpListen {
+                request_id: 13,
+                socket_id: 5,
+                endpoint: v4(127, 0, 0, 1, 8080),
+                backlog: 7,
+                nodelay: true,
+                keepalive: false,
+                reuseaddr: true,
+            },
+            NetworkRequest::TcpListen {
+                request_id: 14,
+                socket_id: 6,
+                endpoint: v6_lo(8443),
+                backlog: 127,
+                nodelay: false,
+                keepalive: true,
+                reuseaddr: false,
+            },
+            NetworkRequest::TcpAccept {
+                request_id: 15,
+                socket_id: 5,
+                accepted_socket_id: 7,
+            },
         ]
     }
 
@@ -905,6 +1094,32 @@ mod tests {
             NetworkCompletion::UdpRecv {
                 request_id: 17,
                 result: Err(NetError::Reset),
+            },
+            NetworkCompletion::TcpListen {
+                request_id: 18,
+                result: Ok(()),
+            },
+            NetworkCompletion::TcpListen {
+                request_id: 19,
+                result: Err(NetError::AddrInUse),
+            },
+            NetworkCompletion::TcpAccept {
+                request_id: 20,
+                result: Ok(AcceptedConnection {
+                    local: v4(127, 0, 0, 1, 8080),
+                    peer: v4(127, 0, 0, 1, 50123),
+                }),
+            },
+            NetworkCompletion::TcpAccept {
+                request_id: 21,
+                result: Ok(AcceptedConnection {
+                    local: v6_lo(8443),
+                    peer: v6_lo(50124),
+                }),
+            },
+            NetworkCompletion::TcpAccept {
+                request_id: 22,
+                result: Err(NetError::Aborted),
             },
         ]
     }
@@ -1118,10 +1333,20 @@ mod tests {
         );
         let mut bad_err = vec![TAG_SEND_ERROR];
         bad_err.extend_from_slice(&[1u8; 8]);
-        bad_err.extend_from_slice(&[13, 0]);
+        bad_err.extend_from_slice(&[14, 0]);
         assert_eq!(
             decode_completion(&bad_err),
             Err(NetCodecError::Invalid("network error code"))
+        );
+        let mut addr_in_use = vec![TAG_TCP_LISTEN_ERROR];
+        addr_in_use.extend_from_slice(&1u64.to_le_bytes());
+        addr_in_use.extend_from_slice(&[13, 0]);
+        assert_eq!(
+            decode_completion(&addr_in_use),
+            Ok(NetworkCompletion::TcpListen {
+                request_id: 1,
+                result: Err(NetError::AddrInUse),
+            })
         );
         let mut reserved = vec![TAG_RECV_EOF];
         reserved.extend_from_slice(&[1u8; 8]);
@@ -1210,6 +1435,195 @@ mod tests {
             decode_completion(&udp_source_big),
             Err(NetCodecError::TooLarge("udp recv data"))
         );
+    }
+
+    #[test]
+    fn tcp_listener_requests_and_completions_roundtrip_and_reject_malformed() {
+        let listen = NetworkRequest::TcpListen {
+            request_id: 1,
+            socket_id: 2,
+            endpoint: v4(127, 0, 0, 1, 8080),
+            backlog: 7,
+            nodelay: true,
+            keepalive: false,
+            reuseaddr: true,
+        };
+        let encoded = encode_requests(std::slice::from_ref(&listen)).unwrap();
+        assert_eq!(
+            encoded,
+            vec![
+                1, 0, 0, 0, // count
+                10, // TcpListen
+                1, 0, 0, 0, 0, 0, 0, 0, // request id
+                2, 0, 0, 0, 0, 0, 0, 0, // socket id
+                4, 127, 0, 0, 1, // family + IPv4
+                0x90, 0x1f, // port 8080 LE u16
+                7, 0, // backlog u16 LE
+                0x05, // nodelay | reuseaddr
+            ]
+        );
+        assert_eq!(decode_requests(&encoded).unwrap(), vec![listen]);
+
+        let accept = NetworkRequest::TcpAccept {
+            request_id: 3,
+            socket_id: 2,
+            accepted_socket_id: 4,
+        };
+        let encoded = encode_requests(std::slice::from_ref(&accept)).unwrap();
+        assert_eq!(
+            encoded,
+            vec![
+                1, 0, 0, 0, // count
+                11, // TcpAccept
+                3, 0, 0, 0, 0, 0, 0, 0, // request id
+                2, 0, 0, 0, 0, 0, 0, 0, // listener socket id
+                4, 0, 0, 0, 0, 0, 0, 0, // accepted child id
+            ]
+        );
+        assert_eq!(decode_requests(&encoded).unwrap(), vec![accept]);
+
+        let done = encode_completion(&NetworkCompletion::TcpListen {
+            request_id: 5,
+            result: Ok(()),
+        })
+        .unwrap();
+        assert_eq!(done, vec![17, 5, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let accept_done = encode_completion(&NetworkCompletion::TcpAccept {
+            request_id: 6,
+            result: Ok(AcceptedConnection {
+                local: v4(127, 0, 0, 1, 8080),
+                peer: v4(127, 0, 0, 1, 50000),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            decode_completion(&accept_done).unwrap(),
+            NetworkCompletion::TcpAccept {
+                request_id: 6,
+                result: Ok(AcceptedConnection {
+                    local: v4(127, 0, 0, 1, 8080),
+                    peer: v4(127, 0, 0, 1, 50000),
+                }),
+            }
+        );
+        assert_eq!(accept_done[0], TAG_TCP_ACCEPT_DONE);
+
+        let listen_bytes = encode_requests(&[NetworkRequest::TcpListen {
+            request_id: 1,
+            socket_id: 2,
+            endpoint: v4(127, 0, 0, 1, 8080),
+            backlog: 7,
+            nodelay: false,
+            keepalive: false,
+            reuseaddr: false,
+        }])
+        .unwrap();
+        let header_len = 4 + 1 + 16 + 1 + 4 + 2;
+        let decode_bad = |bytes: Vec<u8>| decode_requests(&bytes);
+        // backlog 128 -> TooLarge
+        let mut b = listen_bytes.clone();
+        b[header_len..header_len + 2].copy_from_slice(&128u16.to_le_bytes());
+        assert_eq!(decode_bad(b), Err(NetCodecError::TooLarge("tcp listen backlog")));
+        // unsupported flag bit
+        let mut b = listen_bytes.clone();
+        b[header_len + 2] = 0x08;
+        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen flags")));
+        // trailing byte
+        let mut b = listen_bytes.clone();
+        b.push(0);
+        assert_eq!(decode_bad(b), Err(NetCodecError::Trailing(listen_bytes.len())));
+        // wildcard endpoint
+        let mut b = listen_bytes.clone();
+        b[4 + 1 + 16 + 1..4 + 1 + 16 + 1 + 4].copy_from_slice(&[0, 0, 0, 0]);
+        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen endpoint")));
+        // mapped IPv6 endpoint
+        let mut b = vec![1, 0, 0, 0, OP_TCP_LISTEN];
+        b.extend_from_slice(&[1u8; 16]);
+        b.push(6);
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
+        b.extend_from_slice(&80u16.to_le_bytes());
+        b.extend_from_slice(&0u16.to_le_bytes());
+        b.push(0);
+        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen endpoint")));
+        // port 0 endpoint
+        let mut b = listen_bytes.clone();
+        b[4 + 1 + 16 + 1 + 4..4 + 1 + 16 + 1 + 4 + 2].copy_from_slice(&0u16.to_le_bytes());
+        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp listen endpoint")));
+        // TcpAccept zero/distinct id checks and trailing
+        let accept_bytes = encode_requests(&[NetworkRequest::TcpAccept {
+            request_id: 3,
+            socket_id: 2,
+            accepted_socket_id: 4,
+        }])
+        .unwrap();
+        let mut b = accept_bytes.clone();
+        b[4 + 1 + 16..4 + 1 + 16 + 8].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp accepted socket id")));
+        let mut b = accept_bytes.clone();
+        b[4 + 1 + 16..4 + 1 + 16 + 8].copy_from_slice(&2u64.to_le_bytes());
+        assert_eq!(decode_bad(b), Err(NetCodecError::Invalid("tcp accepted socket id")));
+        let mut b = accept_bytes.clone();
+        b.push(0);
+        assert_eq!(decode_bad(b), Err(NetCodecError::Trailing(accept_bytes.len())));
+
+        // Malformed completions: reserved byte, wrong family, invalid endpoints,
+        // bad error codes, trailing bytes.
+        let mut b = vec![TAG_TCP_LISTEN_DONE];
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.push(1);
+        assert_eq!(
+            decode_completion(&b),
+            Err(NetCodecError::Invalid("tcp listen reserved byte"))
+        );
+        let mut b = vec![TAG_TCP_ACCEPT_DONE];
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.push(4);
+        b.extend_from_slice(&[127, 0, 0, 1]);
+        b.extend_from_slice(&8080u16.to_le_bytes());
+        b.push(6);
+        b.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
+        b.extend_from_slice(&50000u16.to_le_bytes());
+        assert_eq!(
+            decode_completion(&b),
+            Err(NetCodecError::Invalid("tcp accept endpoint family"))
+        );
+        let mut b = vec![TAG_TCP_ACCEPT_DONE];
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.push(4);
+        b.extend_from_slice(&[0, 0, 0, 0]);
+        b.extend_from_slice(&8080u16.to_le_bytes());
+        b.push(4);
+        b.extend_from_slice(&[127, 0, 0, 1]);
+        b.extend_from_slice(&50000u16.to_le_bytes());
+        assert_eq!(
+            decode_completion(&b),
+            Err(NetCodecError::Invalid("tcp accept local endpoint"))
+        );
+        let mut b = vec![TAG_TCP_ACCEPT_ERROR];
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&[0, 0]);
+        assert_eq!(
+            decode_completion(&b),
+            Err(NetCodecError::Invalid("network error code"))
+        );
+        let mut b = vec![TAG_TCP_ACCEPT_ERROR];
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&[14, 0]);
+        assert_eq!(
+            decode_completion(&b),
+            Err(NetCodecError::Invalid("network error code"))
+        );
+        let mut b = vec![TAG_TCP_LISTEN_ERROR];
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&[13, 1]);
+        assert_eq!(
+            decode_completion(&b),
+            Err(NetCodecError::Invalid("error reserved byte"))
+        );
+        let mut b = vec![TAG_TCP_LISTEN_DONE];
+        b.extend_from_slice(&1u64.to_le_bytes());
+        b.extend_from_slice(&[0, 7]);
+        assert_eq!(decode_completion(&b), Err(NetCodecError::Trailing(10)));
     }
 
     #[test]
