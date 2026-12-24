@@ -436,6 +436,28 @@ pub fn policy_from_allow_literals_with_inbound<'a, 'b, 'c>(
     udp_specs: impl IntoIterator<Item = &'b str>,
     inbound_tcp_specs: impl IntoIterator<Item = &'c str>,
 ) -> Result<NetworkPolicy, String> {
+    policy_from_allow_literals_with_udp_inbound(
+        tcp_specs,
+        udp_specs,
+        inbound_tcp_specs,
+        std::iter::empty::<&'static str>(),
+    )
+}
+
+/// Build one combined TCP+UDP [`NetworkPolicy`] with explicit TCP and UDP
+/// inbound rules from CLI/API literal lists. Duplicate rules are deduplicated
+/// and all directions/protocols share the combined policy limit.
+///
+/// # Errors
+///
+/// Returns a human-readable message naming the offending flag for invalid
+/// literals, invalid destinations and combined-limit overflow.
+pub fn policy_from_allow_literals_with_udp_inbound<'a, 'b, 'c, 'd>(
+    tcp_specs: impl IntoIterator<Item = &'a str>,
+    udp_specs: impl IntoIterator<Item = &'b str>,
+    inbound_tcp_specs: impl IntoIterator<Item = &'c str>,
+    inbound_udp_specs: impl IntoIterator<Item = &'d str>,
+) -> Result<NetworkPolicy, String> {
     let mut policy = NetworkPolicy::new();
     for spec in tcp_specs {
         let (ip, port) = parse_allow_literal_for(spec, "--net-allow")?;
@@ -454,6 +476,12 @@ pub fn policy_from_allow_literals_with_inbound<'a, 'b, 'c>(
         policy = policy
             .allow_tcp_inbound(ip, port)
             .map_err(|err| format!("invalid --net-allow-tcp-inbound {spec:?}: {err}"))?;
+    }
+    for spec in inbound_udp_specs {
+        let (ip, port) = parse_allow_literal_for(spec, "--net-allow-udp-inbound")?;
+        policy = policy
+            .allow_udp_inbound(ip, port)
+            .map_err(|err| format!("invalid --net-allow-udp-inbound {spec:?}: {err}"))?;
     }
     Ok(policy)
 }
@@ -622,5 +650,59 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("--net-allow-tcp-inbound"), "{err}");
+
+        let policy = policy_from_allow_literals_with_udp_inbound(
+            ["127.0.0.1:8080"],
+            ["127.0.0.1:9090"],
+            ["127.0.0.1:8443"],
+            ["127.0.0.1:5353", "[::1]:5353", "127.0.0.1:5353"],
+        )
+        .unwrap();
+        assert_eq!(policy.len(), 5);
+        assert!(
+            policy.allows_udp_inbound(dinoe_core::NetworkEndpoint::from_ip(
+                "127.0.0.1".parse().unwrap(),
+                5353
+            ))
+        );
+        assert!(
+            policy.allows_udp_inbound(dinoe_core::NetworkEndpoint::from_ip(
+                "::1".parse().unwrap(),
+                5353
+            ))
+        );
+        assert!(
+            !policy.allows_udp_inbound(dinoe_core::NetworkEndpoint::from_ip(
+                "127.0.0.1".parse().unwrap(),
+                8443
+            ))
+        );
+        assert!(!policy.allows(
+            dinoe_core::NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 5353),
+            dinoe_core::NetworkProtocol::Udp
+        ));
+        for bad in [
+            "localhost:5353",
+            "0.0.0.0:5353",
+            "[::]:5353",
+            "127.0.0.1:0",
+            "::1:5353",
+            "224.0.0.1:5353",
+            "255.255.255.255:5353",
+        ] {
+            let err = policy_from_allow_literals_with_udp_inbound([], [], [], [bad]).unwrap_err();
+            assert!(err.contains("--net-allow-udp-inbound"), "{bad}: {err}");
+        }
+        let overflow_udp: Vec<String> = (1..=62)
+            .map(|port| format!("127.0.0.1:{}", 6000 + port))
+            .collect();
+        let err = policy_from_allow_literals_with_udp_inbound(
+            ["127.0.0.1:1", "127.0.0.1:2"],
+            [],
+            ["127.0.0.1:8443"],
+            overflow_udp.iter().map(String::as_str),
+        )
+        .unwrap_err();
+        assert!(err.contains("--net-allow-udp-inbound"), "{err}");
     }
 }

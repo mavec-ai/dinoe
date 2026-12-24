@@ -14,10 +14,15 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use crate::NetworkTransport;
 use crate::tcp::{is_interrupted, is_would_block, map_io_error};
 
+/// Host-side learned reply peer bound (at least kernel cap + queue slack).
+const HOST_UDP_MAX_LEARNED_PEERS: usize = 128;
+
 struct UdpConnection {
     socket: UdpSocket,
     domain: NetDomain,
     v6only: bool,
+    inbound: bool,
+    learned_peers: VecDeque<NetworkEndpoint>,
     pending_send: Option<PendingSend>,
     pending_recv: Option<PendingRecv>,
 }
@@ -69,6 +74,31 @@ impl UdpTransport {
         self.ready.push_back(completion);
     }
 
+    fn create_udp_socket(
+        family: NetDomain,
+        v6only: bool,
+        bind_addr: SocketAddr,
+    ) -> Result<UdpSocket, NetError> {
+        let domain = match family {
+            NetDomain::Ipv4 => Domain::IPV4,
+            NetDomain::Ipv6 => Domain::IPV6,
+        };
+        let socket = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))
+            .map_err(|err| map_io_error(&err))?;
+        socket
+            .set_nonblocking(true)
+            .map_err(|err| map_io_error(&err))?;
+        if family == NetDomain::Ipv6 {
+            socket
+                .set_only_v6(v6only)
+                .map_err(|err| map_io_error(&err))?;
+        }
+        socket
+            .bind(&SockAddr::from(bind_addr))
+            .map_err(|err| map_io_error(&err))?;
+        Ok(socket.into())
+    }
+
     fn open_socket(&mut self, request_id: u64, socket_id: u64, family: NetDomain, v6only: bool) {
         if self.policy.validate().is_err() || (family == NetDomain::Ipv4 && v6only) {
             self.complete(NetworkCompletion::UdpOpen {
@@ -79,48 +109,20 @@ impl UdpTransport {
         }
         // A socket id is single-use in the kernel; replace any stale entry.
         self.sockets.remove(&socket_id);
-        let domain = match family {
-            NetDomain::Ipv4 => Domain::IPV4,
-            NetDomain::Ipv6 => Domain::IPV6,
-        };
-        let socket = match Socket::new(domain, Type::DGRAM, Some(Protocol::UDP)) {
-            Ok(socket) => socket,
-            Err(err) => {
-                self.complete(NetworkCompletion::UdpOpen {
-                    request_id,
-                    result: Err(map_io_error(&err)),
-                });
-                return;
-            }
-        };
-        if let Err(err) = socket.set_nonblocking(true) {
-            self.complete(NetworkCompletion::UdpOpen {
-                request_id,
-                result: Err(map_io_error(&err)),
-            });
-            return;
-        }
-        if family == NetDomain::Ipv6
-            && let Err(err) = socket.set_only_v6(v6only)
-        {
-            self.complete(NetworkCompletion::UdpOpen {
-                request_id,
-                result: Err(map_io_error(&err)),
-            });
-            return;
-        }
         let bind_addr = match family {
             NetDomain::Ipv4 => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             NetDomain::Ipv6 => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
         };
-        if let Err(err) = socket.bind(&SockAddr::from(bind_addr)) {
-            self.complete(NetworkCompletion::UdpOpen {
-                request_id,
-                result: Err(map_io_error(&err)),
-            });
-            return;
-        }
-        let socket: UdpSocket = socket.into();
+        let socket = match Self::create_udp_socket(family, v6only, bind_addr) {
+            Ok(socket) => socket,
+            Err(error) => {
+                self.complete(NetworkCompletion::UdpOpen {
+                    request_id,
+                    result: Err(error),
+                });
+                return;
+            }
+        };
         let local = match socket.local_addr() {
             Ok(addr) => addr,
             Err(err) => {
@@ -149,6 +151,8 @@ impl UdpTransport {
                 socket,
                 domain: family,
                 v6only,
+                inbound: false,
+                learned_peers: VecDeque::new(),
                 pending_send: None,
                 pending_recv: None,
             },
@@ -156,6 +160,82 @@ impl UdpTransport {
         self.complete(NetworkCompletion::UdpOpen {
             request_id,
             result: Ok(local_endpoint),
+        });
+    }
+
+    fn bind_socket(&mut self, request_id: u64, socket_id: u64, endpoint: NetworkEndpoint) {
+        let valid = endpoint.canonical() == endpoint
+            && endpoint.validate_remote().is_ok()
+            && self.policy.validate().is_ok()
+            && self.policy.allows_udp_inbound(endpoint);
+        if !valid {
+            self.complete(NetworkCompletion::UdpBind {
+                request_id,
+                result: Err(NetError::Denied),
+            });
+            return;
+        }
+        let (family, bind_addr) = match endpoint.ip {
+            NetIp::V4(octets) => (
+                NetDomain::Ipv4,
+                SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::from(octets), endpoint.port)),
+            ),
+            NetIp::V6(octets) => (
+                NetDomain::Ipv6,
+                SocketAddr::V6(SocketAddrV6::new(
+                    Ipv6Addr::from(octets),
+                    endpoint.port,
+                    0,
+                    0,
+                )),
+            ),
+        };
+        // Explicit inbound binds force single-stack IPv6 and never enable
+        // SO_REUSEADDR (UDP reuse would permit live port sharing).
+        let v6only = family == NetDomain::Ipv6;
+        self.sockets.remove(&socket_id);
+        let socket = match Self::create_udp_socket(family, v6only, bind_addr) {
+            Ok(socket) => socket,
+            Err(error) => {
+                self.complete(NetworkCompletion::UdpBind {
+                    request_id,
+                    result: Err(error),
+                });
+                return;
+            }
+        };
+        let local = match socket.local_addr() {
+            Ok(addr) => NetworkEndpoint::from_ip(addr.ip(), addr.port()).canonical(),
+            Err(err) => {
+                self.complete(NetworkCompletion::UdpBind {
+                    request_id,
+                    result: Err(map_io_error(&err)),
+                });
+                return;
+            }
+        };
+        if local != endpoint {
+            self.complete(NetworkCompletion::UdpBind {
+                request_id,
+                result: Err(NetError::Other),
+            });
+            return;
+        }
+        self.sockets.insert(
+            socket_id,
+            UdpConnection {
+                socket,
+                domain: family,
+                v6only,
+                inbound: true,
+                learned_peers: VecDeque::new(),
+                pending_send: None,
+                pending_recv: None,
+            },
+        );
+        self.complete(NetworkCompletion::UdpBind {
+            request_id,
+            result: Ok(()),
         });
     }
 
@@ -169,10 +249,7 @@ impl UdpTransport {
         let endpoint = endpoint.canonical();
         // Defense in depth: never trust a request merely because the kernel
         // emitted it. Re-check literal endpoint, policy and payload bounds.
-        if endpoint.validate_remote().is_err()
-            || self.policy.validate().is_err()
-            || !self.policy.allows(endpoint, NetworkProtocol::Udp)
-        {
+        if endpoint.validate_remote().is_err() || self.policy.validate().is_err() {
             self.complete(NetworkCompletion::UdpSend {
                 request_id,
                 result: Err(NetError::Denied),
@@ -193,6 +270,15 @@ impl UdpTransport {
             });
             return;
         };
+        let destination_allowed = self.policy.allows(endpoint, NetworkProtocol::Udp)
+            || (conn.inbound && conn.learned_peers.contains(&endpoint));
+        if !destination_allowed {
+            self.complete(NetworkCompletion::UdpSend {
+                request_id,
+                result: Err(NetError::Denied),
+            });
+            return;
+        }
         if conn.pending_send.is_some() {
             self.complete(NetworkCompletion::UdpSend {
                 request_id,
@@ -385,7 +471,7 @@ fn attempt_recv(
                 let allowed = source_family_ok(conn, source)
                     && source.validate_remote().is_ok()
                     && policy.validate().is_ok()
-                    && policy.allows(source, NetworkProtocol::Udp);
+                    && (conn.inbound || policy.allows(source, NetworkProtocol::Udp));
                 if !allowed {
                     filtered += 1;
                     if filtered >= MAX_FILTERED_PER_CALL {
@@ -393,6 +479,12 @@ fn attempt_recv(
                         return None;
                     }
                     continue;
+                }
+                if conn.inbound && !conn.learned_peers.contains(&source) {
+                    if conn.learned_peers.len() >= HOST_UDP_MAX_LEARNED_PEERS {
+                        conn.learned_peers.pop_front();
+                    }
+                    conn.learned_peers.push_back(source);
                 }
                 buf.truncate(n);
                 return Some(NetworkCompletion::UdpRecv {
@@ -442,12 +534,11 @@ impl NetworkTransport for UdpTransport {
                 self.sockets.remove(&socket_id);
                 self.complete(NetworkCompletion::Close { request_id });
             }
-            NetworkRequest::UdpBind { request_id, .. } => {
-                self.complete(NetworkCompletion::UdpBind {
-                    request_id,
-                    result: Err(NetError::Other),
-                });
-            }
+            NetworkRequest::UdpBind {
+                request_id,
+                socket_id,
+                endpoint,
+            } => self.bind_socket(request_id, socket_id, endpoint),
             // Wrong-protocol requests fail closed.
             NetworkRequest::Connect { request_id, .. } => {
                 self.complete(NetworkCompletion::Connect {

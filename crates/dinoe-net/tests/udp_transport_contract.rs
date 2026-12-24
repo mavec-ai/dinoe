@@ -928,3 +928,383 @@ fn udp_transport_max_payload_boundary_and_host_os_limit_mapping() {
         Duration::from_secs(2),
     );
 }
+
+fn free_udp_port(host: &str) -> Option<u16> {
+    let socket = UdpSocket::bind((host, 0)).ok()?;
+    Some(socket.local_addr().ok()?.port())
+}
+
+#[test]
+fn udp_transport_bind_serves_arbitrary_sources_and_learned_replies() {
+    let Some(port) = free_udp_port("127.0.0.1") else {
+        return;
+    };
+    let policy = NetworkPolicy::new()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), port)
+        .unwrap();
+    let mut transport = UdpTransport::new(policy.clone());
+    let mut collect = Collect::new();
+    // Invalid/denied bind requests fail closed without creating a socket.
+    for (request_id, endpoint) in [
+        (90, localhost(port.wrapping_add(1).max(1))),
+        (91, NetworkEndpoint::new(NetIp::V4([0, 0, 0, 0]), port)),
+        (92, NetworkEndpoint::new(NetIp::V4([127, 0, 0, 1]), 0)),
+        (
+            93,
+            NetworkEndpoint::new(
+                NetIp::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]),
+                port,
+            ),
+        ),
+        (94, v6_loopback(port)),
+    ] {
+        transport.submit(NetworkRequest::UdpBind {
+            request_id,
+            socket_id: 40,
+            endpoint,
+        });
+        assert_eq!(
+            collect.wait_one(
+                &mut transport,
+                |c| matches!(c, NetworkCompletion::UdpBind { request_id: r, .. } if *r == request_id),
+                Duration::from_secs(2),
+            ),
+            NetworkCompletion::UdpBind {
+                request_id,
+                result: Err(NetError::Denied),
+            }
+        );
+    }
+    // Outbound-only or TCP-inbound policies do not authorize UDP bind.
+    let outbound_only = NetworkPolicy::new()
+        .allow_udp("127.0.0.1".parse().unwrap(), port)
+        .unwrap();
+    let mut denied = UdpTransport::new(outbound_only);
+    denied.submit(NetworkRequest::UdpBind {
+        request_id: 1,
+        socket_id: 40,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        Collect::new().wait_one(
+            &mut denied,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 1,
+            result: Err(NetError::Denied),
+        }
+    );
+
+    transport.submit(NetworkRequest::UdpBind {
+        request_id: 1,
+        socket_id: 10,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 1,
+            result: Ok(()),
+        }
+    );
+    // Duplicate live bind (same transport new socket id, or separate transport)
+    // maps EADDRINUSE and never enables reuse sharing.
+    transport.submit(NetworkRequest::UdpBind {
+        request_id: 2,
+        socket_id: 11,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 2, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 2,
+            result: Err(NetError::AddrInUse),
+        }
+    );
+    let mut second = UdpTransport::new(policy.clone());
+    second.submit(NetworkRequest::UdpBind {
+        request_id: 3,
+        socket_id: 12,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        Collect::new().wait_one(
+            &mut second,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 3, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 3,
+            result: Err(NetError::AddrInUse),
+        }
+    );
+    second.submit(NetworkRequest::UdpClose {
+        request_id: 4,
+        socket_id: 12,
+    });
+    Collect::new().wait_one(
+        &mut second,
+        |c| matches!(c, NetworkCompletion::Close { request_id: 4 }),
+        Duration::from_secs(2),
+    );
+
+    // Arbitrary client ports (not in the outbound policy) are received and
+    // learned, allowing a reply from the bound endpoint.
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 5,
+        socket_id: 10,
+        max_len: 64,
+    });
+    let client = UdpSocket::bind("127.0.0.1:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let client_port = client.local_addr().unwrap().port();
+    client.send_to(b"hello", ("127.0.0.1", port)).unwrap();
+    let source = match collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpRecv { request_id: 5, .. }),
+        Duration::from_secs(2),
+    ) {
+        NetworkCompletion::UdpRecv {
+            request_id: 5,
+            result: Ok(datagram),
+        } => {
+            assert_eq!(datagram.source, localhost(client_port));
+            assert_eq!(datagram.data, b"hello");
+            datagram.source
+        }
+        other => panic!("unexpected bind recv completion {other:?}"),
+    };
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 6,
+        socket_id: 10,
+        endpoint: source,
+        data: b"reply".to_vec(),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpSend { request_id: 6, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpSend {
+            request_id: 6,
+            result: Ok(()),
+        }
+    );
+    let mut buf = [0u8; 32];
+    let (n, from) = client.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"reply");
+    assert_eq!(from, std::net::SocketAddr::from(([127, 0, 0, 1], port)));
+    // Unlearned arbitrary destination remains denied without outbound policy.
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 7,
+        socket_id: 10,
+        endpoint: localhost(client_port.wrapping_add(1).max(1)),
+        data: b"no".to_vec(),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpSend { request_id: 7, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpSend {
+            request_id: 7,
+            result: Err(NetError::Denied),
+        }
+    );
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 8,
+        socket_id: 10,
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 8 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 8 }
+    );
+    // Port is released after close and can be rebound.
+    transport.submit(NetworkRequest::UdpBind {
+        request_id: 9,
+        socket_id: 10,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 9, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 9,
+            result: Ok(()),
+        }
+    );
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 10,
+        socket_id: 10,
+    });
+    collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::Close { request_id: 10 }),
+        Duration::from_secs(2),
+    );
+    client.send_to(b"after-close", ("127.0.0.1", port)).unwrap();
+}
+
+#[test]
+fn udp_transport_bind_route_wrong_protocol_and_ipv6() {
+    // HostTransport routes UdpBind to the UDP transport.
+    let Some(port) = free_udp_port("127.0.0.1") else {
+        return;
+    };
+    let policy = NetworkPolicy::new()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), port)
+        .unwrap();
+    let mut host = HostTransport::new(policy.clone(), Duration::from_secs(2));
+    let mut collect = Collect::new();
+    host.submit(NetworkRequest::UdpBind {
+        request_id: 1,
+        socket_id: 5,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut host,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 1,
+            result: Ok(()),
+        }
+    );
+    host.submit(NetworkRequest::UdpClose {
+        request_id: 2,
+        socket_id: 5,
+    });
+    collect.wait_one(
+        &mut host,
+        |c| matches!(c, NetworkCompletion::Close { request_id: 2 }),
+        Duration::from_secs(2),
+    );
+    // TcpTransport fails closed on a UdpBind request.
+    let mut tcp = TcpTransport::new(policy, Duration::from_secs(2));
+    tcp.submit(NetworkRequest::UdpBind {
+        request_id: 3,
+        socket_id: 6,
+        endpoint: localhost(port),
+    });
+    assert_eq!(
+        Collect::new().wait_one(
+            &mut tcp,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 3, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 3,
+            result: Err(NetError::Other),
+        }
+    );
+
+    // IPv6 concrete listener binds v6only and serves ::1 clients when available.
+    let Some(port6) = free_udp_port("::1") else {
+        return;
+    };
+    let policy6 = NetworkPolicy::new()
+        .allow_udp_inbound("::1".parse().unwrap(), port6)
+        .unwrap();
+    let mut transport6 = UdpTransport::new(policy6);
+    let mut c6 = Collect::new();
+    transport6.submit(NetworkRequest::UdpBind {
+        request_id: 1,
+        socket_id: 7,
+        endpoint: v6_loopback(port6),
+    });
+    assert_eq!(
+        c6.wait_one(
+            &mut transport6,
+            |c| matches!(c, NetworkCompletion::UdpBind { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpBind {
+            request_id: 1,
+            result: Ok(()),
+        }
+    );
+    transport6.submit(NetworkRequest::UdpRecv {
+        request_id: 2,
+        socket_id: 7,
+        max_len: 64,
+    });
+    let client = UdpSocket::bind("[::1]:0").unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let client_port = client.local_addr().unwrap().port();
+    client.send_to(b"v6", ("::1", port6)).unwrap();
+    let source = match c6.wait_one(
+        &mut transport6,
+        |c| matches!(c, NetworkCompletion::UdpRecv { request_id: 2, .. }),
+        Duration::from_secs(2),
+    ) {
+        NetworkCompletion::UdpRecv {
+            request_id: 2,
+            result: Ok(datagram),
+        } => {
+            assert_eq!(datagram.source, v6_loopback(client_port));
+            assert_eq!(datagram.data, b"v6");
+            datagram.source
+        }
+        other => panic!("unexpected ipv6 bind recv completion {other:?}"),
+    };
+    transport6.submit(NetworkRequest::UdpSend {
+        request_id: 3,
+        socket_id: 7,
+        endpoint: source,
+        data: b"ok".to_vec(),
+    });
+    assert_eq!(
+        c6.wait_one(
+            &mut transport6,
+            |c| matches!(c, NetworkCompletion::UdpSend { request_id: 3, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpSend {
+            request_id: 3,
+            result: Ok(()),
+        }
+    );
+    let mut buf = [0u8; 8];
+    let (n, from) = client.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], b"ok");
+    assert_eq!(
+        from,
+        format!("[::1]:{port6}")
+            .parse::<std::net::SocketAddr>()
+            .unwrap()
+    );
+    transport6.submit(NetworkRequest::UdpClose {
+        request_id: 4,
+        socket_id: 7,
+    });
+    c6.wait_one(
+        &mut transport6,
+        |c| matches!(c, NetworkCompletion::Close { request_id: 4 }),
+        Duration::from_secs(2),
+    );
+}

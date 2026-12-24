@@ -1,6 +1,7 @@
 // M3h2c default-deny fixture: with no TCP inbound rule, bind is denied
 // locally with EACCES and leaves the socket wildcard/unbound; unbound listen
-// and fresh accept are EINVAL; UDP bind/listen/accept remain EOPNOTSUPP.
+// and fresh accept are EINVAL; UDP bind is denied EACCES by default policy
+// and UDP listen/accept remain EOPNOTSUPP.
 // SPDX-License-Identifier: Apache-2.0
 #include "common.h"
 
@@ -53,7 +54,7 @@ DINOE_ENTRY {
     i64 dg = sys3(SYS_socket, AF_INET, SOCK_DGRAM, 0);
     ok = ok && dg >= 0;
     r = sys3(SYS_bind, dg, (i64)&addr, (i64)sizeof(addr));
-    ok = ok && r == -EOPNOTSUPP;
+    ok = ok && r == -EACCES;
     r = sys2(SYS_listen, dg, 4);
     ok = ok && r == -EOPNOTSUPP;
     r = sys4(SYS_accept4, dg, 0, 0, 0);

@@ -246,6 +246,7 @@ fn run_net_allow_help_documents_explicit_ip_port() {
     assert!(text.contains("--net-allow"));
     assert!(text.contains("--net-allow-udp"));
     assert!(text.contains("--net-allow-tcp-inbound"));
+    assert!(text.contains("--net-allow-udp-inbound"));
     assert!(text.contains("--net-connect-timeout-ms"));
 }
 
@@ -391,6 +392,78 @@ fn run_rejects_invalid_inbound_allowlist_flags_before_running() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(needle), "{args:?}: {stderr}");
     }
+}
+
+#[test]
+fn run_rejects_invalid_udp_inbound_allowlist_flags_before_running() {
+    let net = fixture("net");
+    for (spec, needle) in [
+        ("localhost:5353", "literal IP"),
+        ("127.0.0.1:0", "--net-allow-udp-inbound"),
+        ("0.0.0.0:5353", "unspecified"),
+        ("[::]:5353", "unspecified"),
+        ("[::1:5353", "--net-allow-udp-inbound"),
+        ("::1:5353", "--net-allow-udp-inbound"),
+        ("127.0.0.1:99999", "--net-allow-udp-inbound"),
+        ("224.0.0.1:5353", "multicast"),
+        ("255.255.255.255:5353", "broadcast"),
+        ("[fe80::1]:5353", "link-local"),
+    ] {
+        let out = dinoe(&[
+            "run",
+            "--net-allow-udp-inbound",
+            spec,
+            net.to_str().unwrap(),
+        ]);
+        assert_eq!(out.status.code(), Some(1), "{spec}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{spec}: {stderr}");
+    }
+}
+
+#[test]
+fn run_combined_udp_inbound_allowlists_share_the_64_rule_limit() {
+    let hello = fixture("hello");
+    let mut args: Vec<String> = vec!["run".to_string()];
+    for port in 1..=16 {
+        args.push("--net-allow".to_string());
+        args.push(format!("127.0.0.1:{port}"));
+    }
+    for port in 1..=16 {
+        args.push("--net-allow-udp".to_string());
+        args.push(format!("127.0.0.1:{}", 1000 + port));
+    }
+    for port in 1..=16 {
+        args.push("--net-allow-tcp-inbound".to_string());
+        args.push(format!("127.0.0.1:{}", 2000 + port));
+    }
+    for port in 1..=16 {
+        args.push("--net-allow-udp-inbound".to_string());
+        args.push(format!("127.0.0.1:{}", 3000 + port));
+    }
+    args.push(hello.to_string_lossy().into_owned());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(&args)
+        .output()
+        .expect("failed to spawn dinoe");
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "hello from dinoe\n");
+    // One extra UDP inbound rule overflows the shared 64-rule limit and names
+    // the offending flag.
+    args.insert(args.len() - 1, "--net-allow-udp-inbound".to_string());
+    args.insert(args.len() - 1, "127.0.0.1:4000".to_string());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(&args)
+        .output()
+        .expect("failed to spawn dinoe");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--net-allow-udp-inbound"), "{stderr}");
 }
 
 #[test]
