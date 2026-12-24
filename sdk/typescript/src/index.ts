@@ -9,6 +9,7 @@ import { WASM_BASE64 } from "./wasm.generated";
 import {
   encodeNetworkCompletion,
   parseNetworkRequests,
+  type DatagramTransport,
   type NetErrorCode,
   type NetworkAllowEntry,
   type NetworkCompletion,
@@ -31,8 +32,10 @@ export {
   parseIpLiteral,
   parseNetworkRequests,
   remoteEndpointViolation,
+  udpLocalEndpointViolation,
 } from "./network-types";
 export type {
+  DatagramTransport,
   NetErrorCode,
   NetworkAllowEntry,
   NetworkCompletion,
@@ -45,10 +48,16 @@ export type {
   NetworkShutdownWriteRequest,
   NetworkCloseRequest,
   NetworkTransport,
+  NetworkUdpCloseRequest,
+  NetworkUdpOpenRequest,
+  NetworkUdpOpenResult,
+  NetworkUdpRecvRequest,
+  NetworkUdpRecvResult,
+  NetworkUdpSendRequest,
 } from "./network-types";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 6;
+const EXPECTED_ABI = 7;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MODE = 0o7777;
@@ -146,16 +155,22 @@ export interface SandboxRunOptions {
   maxOutputBytes?: number;
   /** Explicit exact literal TCP destinations to allow (default deny). */
   networkAllows?: readonly NetworkAllowEntry[];
-  /** Host network transport used when the guest blocks on network I/O. */
+  /** Explicit exact literal UDP destinations to allow (default deny). */
+  networkUdpAllows?: readonly NetworkAllowEntry[];
+  /** Host TCP transport used to pump pending stream requests. */
   networkTransport?: NetworkTransport;
+  /** Host UDP transport used to pump pending datagram requests. */
+  datagramTransport?: DatagramTransport;
   /** Guest instruction slice between cooperative transport pumps (1..=100000). */
   networkSliceSteps?: number;
 }
 
 /** Options for running an existing {@link Sandbox} instance. */
 export interface SandboxRunRuntimeOptions {
-  /** Host transport used to pump pending network requests. */
+  /** Host TCP transport used to pump pending stream requests. */
   networkTransport?: NetworkTransport;
+  /** Host UDP transport used to pump pending datagram requests. */
+  datagramTransport?: DatagramTransport;
   /** Guest instruction slice between cooperative transport pumps. */
   networkSliceSteps?: number;
 }
@@ -238,6 +253,12 @@ interface DinoeExports {
   dinoe_sandbox_set_max_steps(handle: number, steps: number): number;
   dinoe_sandbox_set_max_output_bytes(handle: number, limit: number): number;
   dinoe_sandbox_add_net_allow(
+    handle: number,
+    hostPtr: number,
+    hostLen: number,
+    port: number,
+  ): number;
+  dinoe_sandbox_add_net_allow_udp(
     handle: number,
     hostPtr: number,
     hostLen: number,
@@ -448,6 +469,8 @@ function netErrorCodeFromError(error: unknown): NetErrorCode {
     case "EPIPE":
     case "ENOTCONN":
       return 11;
+    case "EMSGSIZE":
+      return 12;
     default:
       return 10;
   }
@@ -644,6 +667,7 @@ export class SandboxBuilder {
   #maxSteps: number | undefined;
   #maxOutputBytes: number | undefined;
   readonly #netAllows: NetworkAllowEntry[] = [];
+  readonly #netUdpAllows: NetworkAllowEntry[] = [];
 
   /** Supply the AArch64 Linux ELF64 guest executable. Required. */
   program(bytes: Uint8Array | ArrayBuffer): this {
@@ -808,6 +832,22 @@ export class SandboxBuilder {
     return this;
   }
 
+  /**
+   * Allow outbound UDP to one exact literal `host:port` destination. Shares
+   * the combined TCP+UDP 64-rule policy limit; hostnames/wildcards are
+   * rejected. The default policy denies all network egress.
+   */
+  allowUdp(host: string, port: number): this {
+    if (typeof host !== "string" || host.length === 0 || host.includes("\0")) {
+      throw new DinoeError("network UDP allow host must be a non-empty literal IP");
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new DinoeError("network UDP allow port must be an integer between 1 and 65535");
+    }
+    this.#netUdpAllows.push({ host, port });
+    return this;
+  }
+
   /** Build the sandbox. No guest instruction has executed yet. */
   async create(): Promise<Sandbox> {
     const program = this.#program;
@@ -957,6 +997,18 @@ export class SandboxBuilder {
           );
         }
       }
+      for (const { host, port } of this.#netUdpAllows) {
+        const hostBytes = encoder.encode(host);
+        const code = engine.withBytes(hostBytes, (ptr, len) =>
+          ex.dinoe_sandbox_add_net_allow_udp(handle, ptr, len, port),
+        );
+        if (code !== 0) {
+          const message = readError(engine, handle);
+          throw new DinoeError(
+            message === "" ? "invalid network UDP allow entry" : message,
+          );
+        }
+      }
       if (!ok) {
         const message = readError(engine, handle);
         throw new DinoeError(
@@ -1039,17 +1091,26 @@ export class Sandbox {
         builder = builder.allowTcp(entry.host, entry.port);
       }
     }
+    if (options.networkUdpAllows) {
+      for (const entry of options.networkUdpAllows) {
+        builder = builder.allowUdp(entry.host, entry.port);
+      }
+    }
     const sandbox = await builder.create();
     try {
       const runtimeOptions: SandboxRunRuntimeOptions = {};
       if (options.networkTransport !== undefined) {
         runtimeOptions.networkTransport = options.networkTransport;
       }
+      if (options.datagramTransport !== undefined) {
+        runtimeOptions.datagramTransport = options.datagramTransport;
+      }
       if (options.networkSliceSteps !== undefined) {
         runtimeOptions.networkSliceSteps = options.networkSliceSteps;
       }
       return await sandbox.run(
         runtimeOptions.networkTransport !== undefined ||
+          runtimeOptions.datagramTransport !== undefined ||
           runtimeOptions.networkSliceSteps !== undefined
           ? runtimeOptions
           : undefined,
@@ -1221,7 +1282,10 @@ export class Sandbox {
    */
   async run(options?: SandboxRunRuntimeOptions): Promise<RunResult> {
     const handle = this.#requireOpen();
-    if (options?.networkTransport === undefined) {
+    if (
+      options?.networkTransport === undefined &&
+      options?.datagramTransport === undefined
+    ) {
       const ex = this.#engine.exports;
       const statusCode = ex.dinoe_sandbox_run(handle);
       if (statusCode < 0) {
@@ -1233,13 +1297,15 @@ export class Sandbox {
     return await this.#runWithNetwork(
       handle,
       options.networkTransport,
+      options.datagramTransport,
       options.networkSliceSteps ?? NETWORK_SLICE_STEPS,
     );
   }
 
   async #runWithNetwork(
     handle: number,
-    transport: NetworkTransport,
+    transport: NetworkTransport | undefined,
+    datagramTransport: DatagramTransport | undefined,
     sliceSteps: number,
   ): Promise<RunResult> {
     if (!Number.isInteger(sliceSteps) || sliceSteps < 1 || sliceSteps > MAX_NETWORK_SLICE_STEPS) {
@@ -1268,11 +1334,19 @@ export class Sandbox {
         ? failure
         : new DinoeError(failure instanceof Error ? failure.message : String(failure));
     };
-    const dispatch = async (request: NetworkRequest): Promise<NetworkCompletion> => {
+    type TcpNetworkRequest = Extract<
+      NetworkRequest,
+      { kind: "connect" | "send" | "recv" | "shutdown_write" | "close" }
+    >;
+    type UdpNetworkRequest = Exclude<NetworkRequest, TcpNetworkRequest>;
+    const tcpDispatch = async (
+      request: TcpNetworkRequest,
+      tcp: NetworkTransport,
+    ): Promise<NetworkCompletion> => {
       try {
         switch (request.kind) {
           case "connect": {
-            const result = await transport.connect(request);
+            const result = await tcp.connect(request);
             return {
               type: "connect_ok",
               requestId: request.requestId,
@@ -1281,22 +1355,22 @@ export class Sandbox {
             };
           }
           case "send": {
-            const bytes = await transport.send(request);
+            const bytes = await tcp.send(request);
             return { type: "send_ok", requestId: request.requestId, bytes };
           }
           case "recv": {
-            const result = await transport.recv(request);
+            const result = await tcp.recv(request);
             if ("eof" in result) {
               return { type: "recv_eof", requestId: request.requestId };
             }
             return { type: "recv_data", requestId: request.requestId, data: result.data };
           }
           case "shutdown_write":
-            await transport.shutdownWrite(request);
+            await tcp.shutdownWrite(request);
             return { type: "shutdown_ok", requestId: request.requestId };
           case "close":
             try {
-              await transport.close(request);
+              await tcp.close(request);
             } catch {
               // Guest close never reports host cleanup errors; acknowledge close.
             }
@@ -1317,6 +1391,77 @@ export class Sandbox {
             return { type: "close_ok", requestId: request.requestId };
         }
       }
+    };
+    const udpDispatch = async (
+      request: UdpNetworkRequest,
+      udp: DatagramTransport,
+    ): Promise<NetworkCompletion> => {
+      try {
+        switch (request.kind) {
+          case "udp_open": {
+            const result = await udp.open(request);
+            return {
+              type: "udp_open_ok",
+              requestId: request.requestId,
+              localAddress: result.localAddress,
+              localPort: result.localPort,
+            };
+          }
+          case "udp_send":
+            await udp.send(request);
+            return { type: "udp_send_ok", requestId: request.requestId };
+          case "udp_recv": {
+            const result = await udp.recv(request);
+            return {
+              type: "udp_recv_data",
+              requestId: request.requestId,
+              sourceAddress: result.sourceAddress,
+              sourcePort: result.sourcePort,
+              data: result.data,
+            };
+          }
+          case "udp_close":
+            try {
+              await udp.close(request);
+            } catch {
+              // Guest close never reports host cleanup errors; acknowledge close.
+            }
+            return { type: "close_ok", requestId: request.requestId };
+        }
+      } catch (error) {
+        const code = netErrorCodeFromError(error);
+        switch (request.kind) {
+          case "udp_open":
+            return { type: "udp_open_error", requestId: request.requestId, error: code };
+          case "udp_send":
+            return { type: "udp_send_error", requestId: request.requestId, error: code };
+          case "udp_recv":
+            return { type: "udp_recv_error", requestId: request.requestId, error: code };
+          case "udp_close":
+            return { type: "close_ok", requestId: request.requestId };
+        }
+      }
+    };
+    const dispatch = (request: NetworkRequest): Promise<NetworkCompletion> => {
+      if (
+        request.kind === "udp_open" ||
+        request.kind === "udp_send" ||
+        request.kind === "udp_recv" ||
+        request.kind === "udp_close"
+      ) {
+        if (datagramTransport === undefined) {
+          return Promise.reject(
+            new DinoeError(`UDP network request ${request.kind} requires a datagramTransport`),
+          );
+        }
+        return udpDispatch(request, datagramTransport);
+      }
+      if (transport === undefined) {
+        return Promise.reject(
+          new DinoeError(`TCP network request ${request.kind} requires a networkTransport`),
+        );
+      }
+      return tcpDispatch(request, transport);
     };
     const applyCompletions = (): void => {
       while (completionQueue.length > 0) {
@@ -1390,7 +1535,7 @@ export class Sandbox {
         applyCompletions();
         throwIfFailed();
         const closes = this.pendingNetworkRequests().filter(
-          (request) => request.kind === "close",
+          (request) => request.kind === "close" || request.kind === "udp_close",
         );
         if (closes.length === 0) return;
         const waits = closes

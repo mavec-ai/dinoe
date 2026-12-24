@@ -2,7 +2,7 @@
 // TypeScript SDK. This module is browser-safe (no Node imports).
 
 /** Stable transport error codes shared with the kernel codec. */
-export type NetErrorCode = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11;
+export type NetErrorCode = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
 
 /** One explicit literal destination allowed by the sandbox network policy. */
 export interface NetworkAllowEntry {
@@ -52,13 +52,52 @@ export interface NetworkCloseRequest {
   socketId: number;
 }
 
+/** UDP datagram socket open request (`IPV6_V6ONLY` applies to family 6). */
+export interface NetworkUdpOpenRequest {
+  kind: "udp_open";
+  requestId: number;
+  socketId: number;
+  family: 4 | 6;
+  v6only: boolean;
+}
+
+/** UDP datagram send request (zero-length payloads are real datagrams). */
+export interface NetworkUdpSendRequest {
+  kind: "udp_send";
+  requestId: number;
+  socketId: number;
+  family: 4 | 6;
+  address: string;
+  port: number;
+  data: Uint8Array;
+}
+
+/** UDP datagram receive request asking for up to `maxLen` bytes (1..=65536). */
+export interface NetworkUdpRecvRequest {
+  kind: "udp_recv";
+  requestId: number;
+  socketId: number;
+  maxLen: number;
+}
+
+/** UDP datagram socket close request cancelling pending operations. */
+export interface NetworkUdpCloseRequest {
+  kind: "udp_close";
+  requestId: number;
+  socketId: number;
+}
+
 /** Any kernel request decoded for a host transport. */
 export type NetworkRequest =
   | NetworkConnectRequest
   | NetworkSendRequest
   | NetworkRecvRequest
   | NetworkShutdownWriteRequest
-  | NetworkCloseRequest;
+  | NetworkCloseRequest
+  | NetworkUdpOpenRequest
+  | NetworkUdpSendRequest
+  | NetworkUdpRecvRequest
+  | NetworkUdpCloseRequest;
 
 /** Result of a host connect. */
 export interface NetworkConnectResult {
@@ -68,6 +107,19 @@ export interface NetworkConnectResult {
 
 /** Result of a host receive. */
 export type NetworkRecvResult = { data: Uint8Array } | { eof: true };
+
+/** Result of a host UDP socket open. */
+export interface NetworkUdpOpenResult {
+  localAddress: string;
+  localPort: number;
+}
+
+/** Result of a host UDP receive. */
+export interface NetworkUdpRecvResult {
+  sourceAddress: string;
+  sourcePort: number;
+  data: Uint8Array;
+}
 
 /**
  * Promise-based host transport interface. The SDK dispatches one promise per
@@ -87,6 +139,16 @@ export interface NetworkTransport {
   dispose?(): void | Promise<void>;
 }
 
+/** Promise-based host transport for outbound UDP datagram sockets. */
+export interface DatagramTransport {
+  open(request: NetworkUdpOpenRequest): Promise<NetworkUdpOpenResult>;
+  send(request: NetworkUdpSendRequest): Promise<void>;
+  recv(request: NetworkUdpRecvRequest): Promise<NetworkUdpRecvResult>;
+  close(request: NetworkUdpCloseRequest): Promise<void>;
+  /** Optional cleanup hook for abandoned/resumable runs. */
+  dispose?(): void | Promise<void>;
+}
+
 /** Completion passed to {@link Sandbox.completeNetworkRequest}. */
 export type NetworkCompletion =
   | {
@@ -103,7 +165,24 @@ export type NetworkCompletion =
   | { type: "recv_error"; requestId: number; error: NetErrorCode }
   | { type: "shutdown_ok"; requestId: number }
   | { type: "shutdown_error"; requestId: number; error: NetErrorCode }
-  | { type: "close_ok"; requestId: number };
+  | { type: "close_ok"; requestId: number }
+  | {
+      type: "udp_open_ok";
+      requestId: number;
+      localAddress: string;
+      localPort: number;
+    }
+  | { type: "udp_open_error"; requestId: number; error: NetErrorCode }
+  | { type: "udp_send_ok"; requestId: number }
+  | { type: "udp_send_error"; requestId: number; error: NetErrorCode }
+  | {
+      type: "udp_recv_data";
+      requestId: number;
+      sourceAddress: string;
+      sourcePort: number;
+      data: Uint8Array;
+    }
+  | { type: "udp_recv_error"; requestId: number; error: NetErrorCode };
 
 /** Error thrown for malformed network protocol data. */
 export class NetworkCodecError extends Error {
@@ -116,6 +195,12 @@ export class NetworkCodecError extends Error {
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_REQUESTS = 4096;
 const MAX_SAFE = Number.MAX_SAFE_INTEGER;
+const UDP_MAX_PAYLOAD_V4 = 65_507;
+const UDP_MAX_PAYLOAD_V6 = 65_527;
+
+function udpMaxPayload(family: 4 | 6): number {
+  return family === 4 ? UDP_MAX_PAYLOAD_V4 : UDP_MAX_PAYLOAD_V6;
+}
 
 const encoder = new TextEncoder();
 
@@ -292,6 +377,47 @@ export function localEndpointViolation(
   return endpointViolation(family, bytes, port, false);
 }
 
+/**
+ * Validate a host-reported UDP local endpoint with the same rules as the
+ * kernel's `validate_udp_local`: wildcard unspecified addresses
+ * (`0.0.0.0`/`::`) are allowed with a nonzero port; multicast, broadcast,
+ * IPv6 link-local and port 0 are rejected.
+ */
+export function udpLocalEndpointViolation(
+  family: 4 | 6,
+  bytes: Uint8Array,
+  port: number,
+): string | null {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    return "port must be in 1..65535";
+  }
+  let canonicalFamily: 4 | 6 = family;
+  let canonicalBytes = bytes;
+  if (family === 6 && isMappedV6(bytes)) {
+    canonicalFamily = 4;
+    canonicalBytes = bytes.slice(12, 16);
+  }
+  if (canonicalFamily === 4) {
+    if (canonicalBytes.length !== 4) return "invalid IPv4 address length";
+    if ((canonicalBytes[0]! & 0xf0) === 0xe0) return "multicast destination address is not allowed";
+    if (
+      canonicalBytes[0] === 255 &&
+      canonicalBytes[1] === 255 &&
+      canonicalBytes[2] === 255 &&
+      canonicalBytes[3] === 255
+    ) {
+      return "broadcast destination address is not allowed";
+    }
+    return null;
+  }
+  if (canonicalBytes.length !== 16) return "invalid IPv6 address length";
+  if (canonicalBytes[0] === 0xff) return "multicast destination address is not allowed";
+  if (canonicalBytes[0] === 0xfe && (canonicalBytes[1]! & 0xc0) === 0x80) {
+    return "IPv6 link-local destination is not supported";
+  }
+  return null;
+}
+
 function endpointViolation(
   family: 4 | 6,
   bytes: Uint8Array,
@@ -397,7 +523,7 @@ class Reader {
   }
 }
 
-/** Decode the kernel's pending request batch (WASM ABI 6 protocol). */
+/** Decode the kernel's pending request batch (WASM ABI 7 protocol). */
 export function parseNetworkRequests(bytes: Uint8Array): NetworkRequest[] {
   const reader = new Reader(bytes);
   const count = reader.u32();
@@ -457,6 +583,55 @@ export function parseNetworkRequests(bytes: Uint8Array): NetworkRequest[] {
       case 5:
         out.push({ kind: "close", requestId, socketId });
         break;
+      case 6: {
+        const family = reader.u8();
+        if (family !== 4 && family !== 6) fail("invalid udp open family");
+        const v6only = reader.u8();
+        if (v6only > 1 || (v6only === 1 && family === 4)) fail("invalid udp v6only");
+        out.push({
+          kind: "udp_open",
+          requestId,
+          socketId,
+          family,
+          v6only: v6only === 1,
+        });
+        break;
+      }
+      case 7: {
+        const endpoint = reader.endpoint();
+        if (endpoint.family === 6 && isMappedV6(endpoint.bytes)) {
+          fail("invalid udp send endpoint: endpoint is not canonical");
+        }
+        const violation = remoteEndpointViolation(
+          endpoint.family,
+          endpoint.bytes,
+          endpoint.port,
+        );
+        if (violation !== null) fail(`invalid udp send endpoint: ${violation}`);
+        const length = reader.u32();
+        if (length > MAX_MESSAGE_BYTES || length > udpMaxPayload(endpoint.family)) {
+          fail("invalid udp send payload length");
+        }
+        out.push({
+          kind: "udp_send",
+          requestId,
+          socketId,
+          family: endpoint.family,
+          address: formatIpAddress(endpoint.family, endpoint.bytes),
+          port: endpoint.port,
+          data: reader.take(length).slice(),
+        });
+        break;
+      }
+      case 8: {
+        const maxLen = reader.u32();
+        if (maxLen === 0 || maxLen > MAX_MESSAGE_BYTES) fail("invalid udp recv max length");
+        out.push({ kind: "udp_recv", requestId, socketId, maxLen });
+        break;
+      }
+      case 9:
+        out.push({ kind: "udp_close", requestId, socketId });
+        break;
       default:
         fail("invalid network request op");
     }
@@ -472,7 +647,7 @@ function assertId(value: number): void {
 }
 
 function assertErrorCode(value: number): asserts value is NetErrorCode {
-  if (!Number.isInteger(value) || value < 1 || value > 11) {
+  if (!Number.isInteger(value) || value < 1 || value > 12) {
     fail("invalid network error code");
   }
 }
@@ -573,6 +748,66 @@ export function encodeNetworkCompletion(completion: NetworkCompletion): Uint8Arr
       out.push(10);
       pushU64(out, completion.requestId);
       out.push(0);
+      break;
+    case "udp_open_ok": {
+      const parsed = parseIpLiteral(completion.localAddress);
+      if (parsed === null) fail("invalid udp open local address");
+      if (!Number.isInteger(completion.localPort) || completion.localPort < 1 || completion.localPort > 65535) {
+        fail("invalid udp open local port");
+      }
+      const violation = udpLocalEndpointViolation(
+        parsed.family,
+        parsed.bytes,
+        completion.localPort,
+      );
+      if (violation !== null) fail(`invalid udp open local endpoint: ${violation}`);
+      out.push(11);
+      pushU64(out, completion.requestId);
+      out.push(parsed.family);
+      out.push(...parsed.bytes);
+      pushU16(out, completion.localPort);
+      break;
+    }
+    case "udp_open_error":
+      out.push(12);
+      pushU64(out, completion.requestId);
+      pushErrorBody(completion.error);
+      break;
+    case "udp_send_ok":
+      out.push(13);
+      pushU64(out, completion.requestId);
+      out.push(0);
+      break;
+    case "udp_send_error":
+      out.push(14);
+      pushU64(out, completion.requestId);
+      pushErrorBody(completion.error);
+      break;
+    case "udp_recv_data": {
+      const parsed = parseIpLiteral(completion.sourceAddress);
+      if (parsed === null) fail("invalid udp recv source address");
+      if (!Number.isInteger(completion.sourcePort) || completion.sourcePort < 1 || completion.sourcePort > 65535) {
+        fail("invalid udp recv source port");
+      }
+      const violation = remoteEndpointViolation(parsed.family, parsed.bytes, completion.sourcePort);
+      if (violation !== null) fail(`invalid udp recv source endpoint: ${violation}`);
+      const length = completion.data.length;
+      if (length > MAX_MESSAGE_BYTES || length > udpMaxPayload(parsed.family)) {
+        fail("invalid udp recv data length");
+      }
+      out.push(15);
+      pushU64(out, completion.requestId);
+      out.push(parsed.family);
+      out.push(...parsed.bytes);
+      pushU16(out, completion.sourcePort);
+      pushU32(out, length);
+      for (let i = 0; i < length; i++) out.push(completion.data[i]!);
+      break;
+    }
+    case "udp_recv_error":
+      out.push(16);
+      pushU64(out, completion.requestId);
+      pushErrorBody(completion.error);
       break;
     default: {
       const exhaustive: never = completion;

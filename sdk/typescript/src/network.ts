@@ -5,12 +5,15 @@
 // transport they choose (or keep the default-deny policy).
 
 import { Socket } from "node:net";
+import { createSocket, type RemoteInfo, type Socket as DgramSocket } from "node:dgram";
 
 import {
   encodeUtf8,
   formatIpAddress,
   parseIpLiteral,
   remoteEndpointViolation,
+  udpLocalEndpointViolation,
+  type DatagramTransport,
   type NetErrorCode,
   type NetworkAllowEntry,
   type NetworkConnectRequest,
@@ -21,7 +24,23 @@ import {
   type NetworkShutdownWriteRequest,
   type NetworkCloseRequest,
   type NetworkTransport,
+  type NetworkUdpCloseRequest,
+  type NetworkUdpOpenRequest,
+  type NetworkUdpOpenResult,
+  type NetworkUdpRecvRequest,
+  type NetworkUdpRecvResult,
+  type NetworkUdpSendRequest,
 } from "./network-types";
+
+/** Options for the built-in Node/Bun UDP transport. */
+export interface UdpTransportOptions {
+  /**
+   * Exact literal UDP endpoints allowed by the host transport (defense in
+   * depth alongside the kernel policy, which is authoritative). Used for both
+   * outbound destinations and accepted datagram sources; default deny.
+   */
+  allowed?: readonly (NetworkAllowEntry | string)[];
+}
 
 /** Options for the built-in Node/Bun TCP transport. */
 export interface TcpTransportOptions {
@@ -104,6 +123,27 @@ function validatePort(port: number, label: string): void {
   }
 }
 
+function buildAllowedSet(entries: readonly (NetworkAllowEntry | string)[]): Set<string> {
+  const allowed = new Set<string>();
+  for (const raw of entries) {
+    const entry = parseAllowEntry(raw);
+    if (typeof entry.host !== "string" || entry.host.length === 0) {
+      throw new Error("allowed endpoint host must be non-empty");
+    }
+    validatePort(entry.port, "allowed endpoint port");
+    const parsed = parseIpLiteral(entry.host);
+    if (parsed === null) {
+      throw new Error(`allowed endpoint host must be a literal IP: ${entry.host}`);
+    }
+    const violation = remoteEndpointViolation(parsed.family, parsed.bytes, entry.port);
+    if (violation !== null) {
+      throw new Error(`invalid allowed endpoint ${entry.host}:${entry.port}: ${violation}`);
+    }
+    allowed.add(endpointKey(entry.host, entry.port));
+  }
+  return allowed;
+}
+
 /**
  * Promise-based TCP client transport backed by `node:net`.
  *
@@ -122,23 +162,7 @@ export class TcpTransport implements NetworkTransport {
       throw new Error("connectTimeoutMs must be an integer between 1 and 300000");
     }
     this.#connectTimeoutMs = timeout;
-    this.#allowed = new Set();
-    for (const raw of options.allowed ?? []) {
-      const entry = parseAllowEntry(raw);
-      if (typeof entry.host !== "string" || entry.host.length === 0) {
-        throw new Error("allowed endpoint host must be non-empty");
-      }
-      validatePort(entry.port, "allowed endpoint port");
-      const parsed = parseIpLiteral(entry.host);
-      if (parsed === null) {
-        throw new Error(`allowed endpoint host must be a literal IP: ${entry.host}`);
-      }
-      const violation = remoteEndpointViolation(parsed.family, parsed.bytes, entry.port);
-      if (violation !== null) {
-        throw new Error(`invalid allowed endpoint ${entry.host}:${entry.port}: ${violation}`);
-      }
-      this.#allowed.add(endpointKey(entry.host, entry.port));
-    }
+    this.#allowed = buildAllowedSet(options.allowed ?? []);
   }
 
   /** Number of currently tracked guest sockets (diagnostics/tests). */
@@ -434,6 +458,304 @@ export class TcpTransport implements NetworkTransport {
   }
 }
 
+
+interface QueuedDatagram {
+  sourceAddress: string;
+  sourcePort: number;
+  data: Uint8Array;
+}
+
+interface PendingUdpRecv {
+  maxLen: number;
+  resolve: (result: NetworkUdpRecvResult) => void;
+  reject: (error: unknown) => void;
+}
+
+interface UdpSocketState {
+  socket: DgramSocket;
+  family: 4 | 6;
+  v6only: boolean;
+  queue: QueuedDatagram[];
+  queuedBytes: number;
+  pendingRecv: PendingUdpRecv | null;
+  closed: boolean;
+}
+
+const MAX_UDP_QUEUE_PACKETS = 64;
+const MAX_UDP_QUEUE_BYTES = 256 * 1024;
+const UDP_MAX_PAYLOAD_V4 = 65_507;
+const UDP_MAX_PAYLOAD_V6 = 65_527;
+
+function udpMaxPayload(family: 4 | 6): number {
+  return family === 4 ? UDP_MAX_PAYLOAD_V4 : UDP_MAX_PAYLOAD_V6;
+}
+
+/**
+ * Promise-based UDP datagram transport backed by `node:dgram`.
+ *
+ * Each kernel UDP socket id maps to one nonblocking host datagram socket bound
+ * to a wildcard ephemeral port (`0.0.0.0` or `::`, honoring `ipv6Only`). A
+ * persistent message listener feeds a bounded queue so datagrams are never
+ * dropped merely because no receive promise was attached at delivery time.
+ * Outbound destinations and inbound sources are checked against the
+ * transport's own literal allowlist (default deny); disallowed sources are
+ * dropped. `dispose()`/`closeAll()` release every host socket.
+ */
+export class UdpTransport implements DatagramTransport {
+  readonly #allowed: Set<string>;
+  readonly #sockets = new Map<number, UdpSocketState>();
+
+  constructor(options: UdpTransportOptions = {}) {
+    this.#allowed = buildAllowedSet(options.allowed ?? []);
+  }
+
+  /** Number of currently tracked guest UDP sockets (diagnostics/tests). */
+  get openSockets(): number {
+    return this.#sockets.size;
+  }
+
+  #closeState(socketId: number, state: UdpSocketState): void {
+    if (this.#sockets.get(socketId) === state) {
+      this.#sockets.delete(socketId);
+    }
+    if (state.closed) return;
+    state.closed = true;
+    const pending = state.pendingRecv;
+    state.pendingRecv = null;
+    state.queue.length = 0;
+    state.queuedBytes = 0;
+    try {
+      state.socket.close();
+    } catch {
+      // Socket already closed or never bound.
+    }
+    if (pending !== null) {
+      pending.reject(transportError("ENOTCONN", "UDP socket closed"));
+    }
+  }
+
+  #deliverMessage(state: UdpSocketState, msg: Uint8Array, rinfo: RemoteInfo): void {
+    if (state.closed) return;
+    const parsed = parseIpLiteral(rinfo.address);
+    if (parsed === null) return;
+    if (state.family === 4 && parsed.family !== 4) return;
+    if (state.family === 6 && state.v6only && parsed.family !== 6) return;
+    const violation = remoteEndpointViolation(parsed.family, parsed.bytes, rinfo.port);
+    if (violation !== null) return;
+    const sourceAddress = formatIpAddress(parsed.family, parsed.bytes);
+    const key = endpointKey(sourceAddress, rinfo.port);
+    if (!this.#allowed.has(key)) return;
+    const data = new Uint8Array(msg);
+    if (state.pendingRecv !== null) {
+      const pending = state.pendingRecv;
+      state.pendingRecv = null;
+      const take = Math.min(pending.maxLen, data.length);
+      pending.resolve({
+        sourceAddress,
+        sourcePort: rinfo.port,
+        data: data.slice(0, take),
+      });
+      return;
+    }
+    if (
+      state.queue.length >= MAX_UDP_QUEUE_PACKETS ||
+      state.queuedBytes + data.length > MAX_UDP_QUEUE_BYTES
+    ) {
+      return;
+    }
+    state.queue.push({ sourceAddress, sourcePort: rinfo.port, data });
+    state.queuedBytes += data.length;
+  }
+
+  async open(request: NetworkUdpOpenRequest): Promise<NetworkUdpOpenResult> {
+    if (request.family !== 4 && request.family !== 6) {
+      throw transportError("EINVAL", "invalid UDP address family");
+    }
+    if (request.family === 4 && request.v6only) {
+      throw transportError("EINVAL", "IPv4 UDP socket cannot be IPv6-only");
+    }
+    const old = this.#sockets.get(request.socketId);
+    if (old !== undefined) this.#closeState(request.socketId, old);
+    const socket =
+      request.family === 6
+        ? createSocket({ type: "udp6", ipv6Only: request.v6only })
+        : createSocket({ type: "udp4" });
+    const state: UdpSocketState = {
+      socket,
+      family: request.family,
+      v6only: request.v6only,
+      queue: [],
+      queuedBytes: 0,
+      pendingRecv: null,
+      closed: false,
+    };
+    // Keep permanent listeners so idle socket errors cannot become uncaught
+    // EventEmitter errors between operations.
+    socket.on("error", () => {});
+    socket.on("message", (msg, rinfo) => this.#deliverMessage(state, msg, rinfo));
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (error: Error): void => {
+          cleanup();
+          reject(error);
+        };
+        const onListening = (): void => {
+          cleanup();
+          resolve();
+        };
+        const cleanup = (): void => {
+          socket.off("error", onError);
+          socket.off("listening", onListening);
+        };
+        socket.once("error", onError);
+        socket.once("listening", onListening);
+        try {
+          socket.bind({
+            port: 0,
+            address: request.family === 4 ? "0.0.0.0" : "::",
+          });
+        } catch (error) {
+          cleanup();
+          reject(error);
+        }
+      });
+      const address = socket.address();
+      if (typeof address === "string") {
+        throw transportError("EIO", "missing local address after UDP bind");
+      }
+      const parsed = parseIpLiteral(address.address);
+      if (parsed === null || parsed.family !== request.family) {
+        throw transportError("EIO", "invalid local address after UDP bind");
+      }
+      validatePort(address.port, "local UDP port");
+      const violation = udpLocalEndpointViolation(
+        parsed.family,
+        parsed.bytes,
+        address.port,
+      );
+      if (violation !== null) {
+        throw transportError("EIO", `invalid local UDP endpoint: ${violation}`);
+      }
+      const replaced = this.#sockets.get(request.socketId);
+      if (replaced !== undefined) this.#closeState(request.socketId, replaced);
+      this.#sockets.set(request.socketId, state);
+      return {
+        localAddress: formatIpAddress(parsed.family, parsed.bytes),
+        localPort: address.port,
+      };
+    } catch (error) {
+      state.closed = true;
+      try {
+        socket.close();
+      } catch {
+        // Never bound or already closed.
+      }
+      throw error;
+    }
+  }
+
+  async send(request: NetworkUdpSendRequest): Promise<void> {
+    if (request.family !== 4 && request.family !== 6) {
+      throw transportError("EINVAL", "invalid UDP address family");
+    }
+    const parsed = parseIpLiteral(request.address);
+    if (parsed === null || parsed.family !== request.family) {
+      throw transportError("EINVAL", "UDP send request address/family mismatch");
+    }
+    validatePort(request.port, "UDP send port");
+    const violation = remoteEndpointViolation(parsed.family, parsed.bytes, request.port);
+    if (violation !== null) {
+      throw transportError("EACCES", `invalid UDP send destination: ${violation}`);
+    }
+    const canonicalAddress = formatIpAddress(parsed.family, parsed.bytes);
+    if (!this.#allowed.has(endpointKey(canonicalAddress, request.port))) {
+      throw transportError("EACCES", "destination is not in transport allowlist");
+    }
+    if (request.data.length > udpMaxPayload(parsed.family)) {
+      throw transportError("EMSGSIZE", "UDP payload exceeds protocol maximum");
+    }
+    const state = this.#sockets.get(request.socketId);
+    if (state === undefined || state.closed) {
+      throw transportError("ENOTCONN", `unknown UDP socket ${request.socketId}`);
+    }
+    let destination = canonicalAddress;
+    if (state.family === 4) {
+      if (parsed.family !== 4) {
+        throw transportError("ENETUNREACH", "IPv6 destination on IPv4 UDP socket");
+      }
+    } else if (parsed.family === 4) {
+      if (state.v6only) {
+        throw transportError("ENETUNREACH", "IPv4 destination on IPv6-only UDP socket");
+      }
+      // Bun/node reject dotted IPv4 on udp6 sockets; send to the mapped form.
+      destination = `::ffff:${canonicalAddress}`;
+    }
+    await new Promise<void>((resolve, reject) => {
+      try {
+        state.socket.send(request.data, request.port, destination, (error) => {
+          if (error !== null && error !== undefined) reject(error);
+          else resolve();
+        });
+      } catch (error) {
+        reject(error);
+      }
+    });
+  }
+
+  recv(request: NetworkUdpRecvRequest): Promise<NetworkUdpRecvResult> {
+    try {
+      if (
+        !Number.isInteger(request.maxLen) ||
+        request.maxLen < 1 ||
+        request.maxLen > 64 * 1024
+      ) {
+        throw transportError("EINVAL", "invalid UDP recv maxLen");
+      }
+      const state = this.#sockets.get(request.socketId);
+      if (state === undefined || state.closed) {
+        throw transportError("ENOTCONN", `unknown UDP socket ${request.socketId}`);
+      }
+      if (state.pendingRecv !== null) {
+        throw transportError("EIO", "UDP recv already pending");
+      }
+      const queued = state.queue.shift();
+      if (queued !== undefined) {
+        state.queuedBytes -= queued.data.length;
+        const take = Math.min(request.maxLen, queued.data.length);
+        return Promise.resolve({
+          sourceAddress: queued.sourceAddress,
+          sourcePort: queued.sourcePort,
+          data: queued.data.slice(0, take),
+        });
+      }
+      return new Promise<NetworkUdpRecvResult>((resolve, reject) => {
+        state.pendingRecv = { maxLen: request.maxLen, resolve, reject };
+      });
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  }
+
+  close(request: NetworkUdpCloseRequest): Promise<void> {
+    const state = this.#sockets.get(request.socketId);
+    if (state !== undefined) this.#closeState(request.socketId, state);
+    return Promise.resolve();
+  }
+
+  /** Close every tracked host UDP socket and reject pending receives. */
+  closeAll(): void {
+    for (const [socketId, state] of Array.from(this.#sockets.entries())) {
+      this.#closeState(socketId, state);
+    }
+    this.#sockets.clear();
+  }
+
+  /** Alias for {@link closeAll} used by the optional transport dispose hook. */
+  dispose(): void {
+    this.closeAll();
+  }
+}
+
 /** Re-export the network protocols/types from the optional Node subpath. */
 export {
   encodeNetworkCompletion,
@@ -443,8 +765,10 @@ export {
   parseIpLiteral,
   parseNetworkRequests,
   remoteEndpointViolation,
+  udpLocalEndpointViolation,
 } from "./network-types";
 export type {
+  DatagramTransport,
   NetErrorCode,
   NetworkAllowEntry,
   NetworkCompletion,
@@ -457,4 +781,10 @@ export type {
   NetworkShutdownWriteRequest,
   NetworkCloseRequest,
   NetworkTransport,
+  NetworkUdpCloseRequest,
+  NetworkUdpOpenRequest,
+  NetworkUdpOpenResult,
+  NetworkUdpRecvRequest,
+  NetworkUdpRecvResult,
+  NetworkUdpSendRequest,
 } from "./network-types";

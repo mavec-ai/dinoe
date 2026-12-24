@@ -35,7 +35,7 @@ use dinoe_core::{
 };
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 6;
+pub const DINOE_WASM_ABI_VERSION: u32 = 7;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -764,6 +764,36 @@ pub unsafe extern "C" fn dinoe_sandbox_add_net_allow(
     host_len: u32,
     port: u32,
 ) -> i32 {
+    // SAFETY: caller upholds the pointer/length contract.
+    unsafe { add_net_allow_common(handle, host_ptr, host_len, port, false) }
+}
+
+/// Allow one exact literal UDP destination (`IP` plus `port`) for sandboxes
+/// built from this handle. Only valid while building. Shares the combined
+/// TCP+UDP policy rule limit with [`dinoe_sandbox_add_net_allow`]; hostnames
+/// and port 0 are rejected.
+///
+/// # Safety
+///
+/// `host_ptr..host_ptr+host_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_net_allow_udp(
+    handle: u32,
+    host_ptr: *const u8,
+    host_len: u32,
+    port: u32,
+) -> i32 {
+    // SAFETY: caller upholds the pointer/length contract.
+    unsafe { add_net_allow_common(handle, host_ptr, host_len, port, true) }
+}
+
+unsafe fn add_net_allow_common(
+    handle: u32,
+    host_ptr: *const u8,
+    host_len: u32,
+    port: u32,
+    udp: bool,
+) -> i32 {
     with_state(|state| {
         let Some(slot) = state.get_mut(handle) else {
             return ERR_INVALID_HANDLE;
@@ -788,11 +818,11 @@ pub unsafe extern "C" fn dinoe_sandbox_add_net_allow(
             slot.error = Some(format!("network port {port} must be 1..65535"));
             return ERR_INVALID_ARGUMENT;
         };
-        pending_net_allow(slot, &host, port)
+        pending_net_allow(slot, &host, port, udp)
     })
 }
 
-fn pending_net_allow(slot: &mut Slot, host: &str, port: u16) -> i32 {
+fn pending_net_allow(slot: &mut Slot, host: &str, port: u16, udp: bool) -> i32 {
     let ip: IpAddr = match host.parse() {
         Ok(ip) => ip,
         Err(_) => {
@@ -805,7 +835,12 @@ fn pending_net_allow(slot: &mut Slot, host: &str, port: u16) -> i32 {
     let Phase::Building(spec) = &mut slot.phase else {
         return ERR_WRONG_PHASE;
     };
-    match spec.network_policy.clone().allow_tcp(ip, port) {
+    let result = if udp {
+        spec.network_policy.clone().allow_udp(ip, port)
+    } else {
+        spec.network_policy.clone().allow_tcp(ip, port)
+    };
+    match result {
         Ok(policy) => {
             spec.network_policy = policy;
             slot.error = None;
@@ -1882,8 +1917,8 @@ mod tests {
     const HELLO: &[u8] = include_bytes!("../../../guest/fixtures/hello.elf");
 
     #[test]
-    fn abi_v6_credential_mode_and_device_exports_validate_errors_and_phases() {
-        assert_eq!(dinoe_abi_version(), 6);
+    fn abi_credential_mode_and_device_exports_validate_errors_and_phases() {
+        assert_eq!(dinoe_abi_version(), 7);
 
         let builder = dinoe_sandbox_new();
         assert_ne!(builder, 0);
@@ -2003,7 +2038,7 @@ mod tests {
         assert_eq!(dinoe_sandbox_close(fresh), OK);
     }
     #[test]
-    fn abi_v6_network_policy_pump_codec_and_wait_exports() {
+    fn abi_tcp_network_policy_pump_codec_and_wait_exports() {
         const NETWAIT: &[u8] = include_bytes!("../../../guest/fixtures/netwait.elf");
         let mut host = b"127.0.0.1".to_vec();
         let mut port = 8080u32;
@@ -2200,5 +2235,177 @@ mod tests {
         );
         assert_eq!(dinoe_sandbox_close(builder2), OK);
         let _ = &mut port;
+    }
+
+    #[test]
+    fn abi_v7_udp_allow_export_validates_phases_and_pumps_udp_fixture() {
+        const NETUDPWAIT: &[u8] = include_bytes!("../../../guest/fixtures/netudpwait.elf");
+        let host = b"127.0.0.1".to_vec();
+        let port = 8080u32;
+        let builder = dinoe_sandbox_new();
+        assert_ne!(builder, 0);
+        // SAFETY: test slices/pointers are valid native memory for FFI calls.
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_set_program(builder, NETUDPWAIT.as_ptr(), NETUDPWAIT.len() as u32)
+            },
+            OK
+        );
+        // Invalid hostname/UTF-8/null/port are rejected with error details.
+        let bad_host = b"localhost".to_vec();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_udp(builder, bad_host.as_ptr(), bad_host.len() as u32, port)
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("IP address"));
+        let bad_utf8 = [0xffu8];
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, bad_utf8.as_ptr(), 1, port) },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("UTF-8"));
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, std::ptr::null(), 1, port) },
+            ERR_NULL_POINTER
+        );
+        assert!(slot_error(builder).unwrap().contains("null"));
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, std::ptr::null(), 0, port) },
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, 0) },
+            ERR_INVALID_ARGUMENT
+        );
+        // Valid UDP rule (and a duplicate) clears the error slot.
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port) },
+            OK
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port) },
+            OK
+        );
+        assert!(slot_error(builder).is_none());
+        assert_eq!(dinoe_sandbox_build(builder), OK);
+        let error_before = slot_error(builder);
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port) },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, bad_utf8.as_ptr(), 1, 0) },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_udp(builder, std::ptr::null(), 1, 0) },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(slot_error(builder), error_before);
+
+        // Guest UDP connect+recv blocks on UdpOpen first.
+        assert_eq!(dinoe_sandbox_run(builder), STATUS_NETWORK_WAIT);
+        let len = dinoe_sandbox_network_pending_len(builder);
+        assert!(len > 0);
+        let mut encoded = vec![0u8; len as usize];
+        assert_eq!(
+            unsafe { dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32) },
+            len
+        );
+        let requests = dinoe_core::decode_requests(&encoded).unwrap();
+        let open_id = match &requests[..] {
+            [dinoe_core::NetworkRequest::UdpOpen {
+                request_id,
+                family: dinoe_core::NetDomain::Ipv4,
+                v6only: false,
+                ..
+            }] => *request_id,
+            other => panic!("unexpected UDP requests: {other:?}"),
+        };
+        let open_completion =
+            dinoe_core::encode_completion(&dinoe_core::NetworkCompletion::UdpOpen {
+                request_id: open_id,
+                result: Ok(dinoe_core::NetworkEndpoint::from_ip(
+                    "0.0.0.0".parse().unwrap(),
+                    40000,
+                )),
+            })
+            .unwrap();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_complete(
+                    builder,
+                    open_completion.as_ptr(),
+                    open_completion.len() as u32,
+                )
+            },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_run_steps(builder, 100_000), STATUS_NETWORK_WAIT);
+        let len = dinoe_sandbox_network_pending_len(builder);
+        let mut encoded = vec![0u8; len as usize];
+        assert_eq!(
+            unsafe { dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32) },
+            len
+        );
+        let requests = dinoe_core::decode_requests(&encoded).unwrap();
+        let recv_id = match &requests[..] {
+            [dinoe_core::NetworkRequest::UdpRecv { request_id, .. }] => *request_id,
+            other => panic!("unexpected UDP requests: {other:?}"),
+        };
+        let recv_completion =
+            dinoe_core::encode_completion(&dinoe_core::NetworkCompletion::UdpRecv {
+                request_id: recv_id,
+                result: Ok(dinoe_core::UdpDatagram {
+                    source: dinoe_core::NetworkEndpoint::from_ip(
+                        "127.0.0.1".parse().unwrap(),
+                        8080,
+                    ),
+                    data: b"hi".to_vec(),
+                }),
+            })
+            .unwrap();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_complete(
+                    builder,
+                    recv_completion.as_ptr(),
+                    recv_completion.len() as u32,
+                )
+            },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_run_steps(builder, 1_000_000), STATUS_EXITED);
+        assert_eq!(dinoe_sandbox_exit_code(builder), 0);
+        // Guest close queues UdpClose (CloseDone ack).
+        let len = dinoe_sandbox_network_pending_len(builder);
+        let mut encoded = vec![0u8; len as usize];
+        assert_eq!(
+            unsafe { dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32) },
+            len
+        );
+        let requests = dinoe_core::decode_requests(&encoded).unwrap();
+        let close_id = match &requests[..] {
+            [dinoe_core::NetworkRequest::UdpClose { request_id, .. }] => *request_id,
+            other => panic!("unexpected UDP close requests: {other:?}"),
+        };
+        let close_completion =
+            dinoe_core::encode_completion(&dinoe_core::NetworkCompletion::Close {
+                request_id: close_id,
+            })
+            .unwrap();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_network_complete(
+                    builder,
+                    close_completion.as_ptr(),
+                    close_completion.len() as u32,
+                )
+            },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_close(builder), OK);
     }
 }

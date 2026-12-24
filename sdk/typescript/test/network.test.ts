@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { createServer, type Server, type Socket } from "node:net";
+import { createSocket, type Socket as DgramSocket } from "node:dgram";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -11,11 +12,12 @@ import {
   formatIpAddress,
   parseIpLiteral,
   parseNetworkRequests,
+  type DatagramTransport,
   type NetworkCompletion,
   type NetworkRequest,
   type NetworkTransport,
 } from "../src/index";
-import { TcpTransport } from "../src/network";
+import { TcpTransport, UdpTransport } from "../src/network";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const fixtures = resolve(here, "../../../guest/fixtures");
@@ -131,6 +133,29 @@ async function startEchoServer(): Promise<EchoServer> {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     },
   };
+}
+
+async function bindUdpSocket(socket: DgramSocket, address: string): Promise<number> {
+  await new Promise<void>((resolve, reject) => {
+    const onError = (error: Error): void => {
+      socket.off("listening", onListening);
+      reject(error);
+    };
+    const onListening = (): void => {
+      socket.off("error", onError);
+      resolve();
+    };
+    socket.once("error", onError);
+    socket.once("listening", onListening);
+    socket.bind(0, address);
+  });
+  const addressInfo = socket.address();
+  if (typeof addressInfo === "string") throw new Error("missing UDP port");
+  return addressInfo.port;
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 describe("network codec and address literals", () => {
@@ -256,9 +281,249 @@ describe("network codec and address literals", () => {
       encodeNetworkCompletion({
         type: "send_error",
         requestId: 1,
-        error: 12 as never,
+        error: 13 as never,
       }),
     ).toThrow();
+  });
+
+  test("UDP request parsing and completion encoding matches ABI 7 codec", () => {
+    function rawRequest(op: number, requestId: number, socketId: number, body: number[]): Uint8Array {
+      const out = [1, 0, 0, 0, op];
+      for (const id of [requestId, socketId]) {
+        let value = BigInt(id);
+        for (let i = 0; i < 8; i++) {
+          out.push(Number(value & 0xffn));
+          value >>= 8n;
+        }
+      }
+      out.push(...body);
+      return new Uint8Array(out);
+    }
+    const pushPort = (port: number): number[] => [port & 0xff, (port >>> 8) & 0xff];
+    const pushU32 = (value: number): number[] => [
+      value & 0xff,
+      (value >>> 8) & 0xff,
+      (value >>> 16) & 0xff,
+      (value >>> 24) & 0xff,
+    ];
+
+    expect(parseNetworkRequests(rawRequest(6, 7, 8, [6, 1]))).toEqual([
+      { kind: "udp_open", requestId: 7, socketId: 8, family: 6, v6only: true },
+    ]);
+    expect(parseNetworkRequests(rawRequest(6, 7, 8, [4, 0]))).toEqual([
+      { kind: "udp_open", requestId: 7, socketId: 8, family: 4, v6only: false },
+    ]);
+    for (const body of [[4, 1], [6, 2], [5, 0], [6]]) {
+      expect(() => parseNetworkRequests(rawRequest(6, 7, 8, body))).toThrow();
+    }
+    expect(
+      parseNetworkRequests(
+        rawRequest(7, 9, 10, [4, 127, 0, 0, 1, ...pushPort(8080), ...pushU32(0)]),
+      ),
+    ).toEqual([
+      {
+        kind: "udp_send",
+        requestId: 9,
+        socketId: 10,
+        family: 4,
+        address: "127.0.0.1",
+        port: 8080,
+        data: new Uint8Array(0),
+      },
+    ]);
+    const zeroLen = parseNetworkRequests(
+      rawRequest(7, 9, 10, [4, 127, 0, 0, 1, ...pushPort(8080), ...pushU32(0)]),
+    );
+    expect(zeroLen[0]?.kind).toBe("udp_send");
+    if (zeroLen[0]?.kind === "udp_send") expect(zeroLen[0].data.length).toBe(0);
+    // Exact family payload bounds: 65507 v4 / 65527 v6 accepted, +1 rejected.
+    const v4Max = [
+      4,
+      127,
+      0,
+      0,
+      1,
+      ...pushPort(8080),
+      ...pushU32(65_507),
+      ...new Array<number>(65_507).fill(7),
+    ];
+    const parsedV4 = parseNetworkRequests(rawRequest(7, 1, 2, v4Max));
+    expect(parsedV4[0]?.kind === "udp_send" && parsedV4[0].data.length).toBe(65_507);
+    expect(() =>
+      parseNetworkRequests(
+        rawRequest(7, 1, 2, [
+          4,
+          127,
+          0,
+          0,
+          1,
+          ...pushPort(8080),
+          ...pushU32(65_508),
+          ...new Array<number>(65_508).fill(0),
+        ]),
+      ),
+    ).toThrow();
+    const v6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const v6Max = [6, ...v6, ...pushPort(8080), ...pushU32(65_527), ...new Array<number>(65_527).fill(0)];
+    const parsedV6 = parseNetworkRequests(rawRequest(7, 1, 2, v6Max));
+    expect(parsedV6[0]?.kind === "udp_send" && parsedV6[0].data.length).toBe(65_527);
+    expect(() =>
+      parseNetworkRequests(
+        rawRequest(7, 1, 2, [
+          6,
+          ...v6,
+          ...pushPort(8080),
+          ...pushU32(65_528),
+          ...new Array<number>(65_528).fill(0),
+        ]),
+      ),
+    ).toThrow();
+    for (const badBody of [
+      // mapped IPv6 destination is noncanonical
+      [6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1, ...pushPort(8080), ...pushU32(1), 1],
+      // port 0 / unspecified / multicast / broadcast / link-local
+      [4, 127, 0, 0, 1, ...pushPort(0), ...pushU32(0)],
+      [4, 0, 0, 0, 0, ...pushPort(80), ...pushU32(0)],
+      [4, 224, 0, 0, 1, ...pushPort(80), ...pushU32(0)],
+      [4, 255, 255, 255, 255, ...pushPort(80), ...pushU32(0)],
+      [6, 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, ...pushPort(80), ...pushU32(0)],
+    ]) {
+      expect(() => parseNetworkRequests(rawRequest(7, 1, 2, badBody))).toThrow();
+    }
+    expect(parseNetworkRequests(rawRequest(8, 11, 12, pushU32(65_536)))).toEqual([
+      { kind: "udp_recv", requestId: 11, socketId: 12, maxLen: 65_536 },
+    ]);
+    for (const maxLen of [0, 65_537]) {
+      expect(() => parseNetworkRequests(rawRequest(8, 1, 2, pushU32(maxLen)))).toThrow();
+    }
+    expect(parseNetworkRequests(rawRequest(9, 13, 14, []))).toEqual([
+      { kind: "udp_close", requestId: 13, socketId: 14 },
+    ]);
+    expect(() => parseNetworkRequests(rawRequest(10, 1, 2, []))).toThrow();
+    expect(() =>
+      parseNetworkRequests(new Uint8Array([...rawRequest(9, 1, 2, []), 0])),
+    ).toThrow();
+
+    // Completion encodings.
+    expect(
+      Array.from(
+        encodeNetworkCompletion({
+          type: "udp_open_ok",
+          requestId: 5,
+          localAddress: "0.0.0.0",
+          localPort: 40000,
+        }),
+      ),
+    ).toEqual([11, 5, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, ...pushPort(40_000)]);
+    expect(
+      Array.from(
+        encodeNetworkCompletion({
+          type: "udp_open_ok",
+          requestId: 5,
+          localAddress: "::",
+          localPort: 40000,
+        }),
+      ),
+    ).toEqual([11, 5, 0, 0, 0, 0, 0, 0, 0, 6, ...new Array<number>(16).fill(0), ...pushPort(40_000)]);
+    for (const badLocal of ["", "not-an-ip", "224.0.0.1", "255.255.255.255", "fe80::1"]) {
+      expect(() =>
+        encodeNetworkCompletion({
+          type: "udp_open_ok",
+          requestId: 1,
+          localAddress: badLocal,
+          localPort: 40000,
+        }),
+      ).toThrow();
+    }
+    expect(() =>
+      encodeNetworkCompletion({
+        type: "udp_open_ok",
+        requestId: 1,
+        localAddress: "127.0.0.1",
+        localPort: 0,
+      }),
+    ).toThrow();
+    expect(
+      Array.from(
+        encodeNetworkCompletion({ type: "udp_open_error", requestId: 2, error: 12 }),
+      ),
+    ).toEqual([12, 2, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+    expect(() =>
+      encodeNetworkCompletion({
+        type: "udp_open_error",
+        requestId: 2,
+        error: 13 as never,
+      }),
+    ).toThrow();
+    expect(Array.from(encodeNetworkCompletion({ type: "udp_send_ok", requestId: 3 }))).toEqual([
+      13, 3, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    expect(
+      Array.from(encodeNetworkCompletion({ type: "udp_send_error", requestId: 4, error: 12 })),
+    ).toEqual([14, 4, 0, 0, 0, 0, 0, 0, 0, 12, 0]);
+    expect(
+      Array.from(
+        encodeNetworkCompletion({
+          type: "udp_recv_data",
+          requestId: 6,
+          sourceAddress: "127.0.0.1",
+          sourcePort: 8080,
+          data: new Uint8Array(0),
+        }),
+      ),
+    ).toEqual([15, 6, 0, 0, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1, ...pushPort(8080), ...pushU32(0)]);
+    expect(
+      Array.from(
+        encodeNetworkCompletion({
+          type: "udp_recv_data",
+          requestId: 7,
+          sourceAddress: "::ffff:127.0.0.1",
+          sourcePort: 8080,
+          data: new Uint8Array([1]),
+        }),
+      ),
+    ).toEqual([
+      15, 7, 0, 0, 0, 0, 0, 0, 0, 4, 127, 0, 0, 1, ...pushPort(8080), ...pushU32(1), 1,
+    ]);
+    for (const badSource of [
+      { sourceAddress: "0.0.0.0", sourcePort: 8080 },
+      { sourceAddress: "224.0.0.1", sourcePort: 8080 },
+      { sourceAddress: "fe80::1", sourcePort: 8080 },
+      { sourceAddress: "127.0.0.1", sourcePort: 0 },
+    ]) {
+      expect(() =>
+        encodeNetworkCompletion({
+          type: "udp_recv_data",
+          requestId: 1,
+          sourceAddress: badSource.sourceAddress,
+          sourcePort: badSource.sourcePort,
+          data: new Uint8Array(0),
+        }),
+      ).toThrow();
+    }
+    expect(() =>
+      encodeNetworkCompletion({
+        type: "udp_recv_data",
+        requestId: 1,
+        sourceAddress: "127.0.0.1",
+        sourcePort: 8080,
+        data: new Uint8Array(65_508),
+      }),
+    ).toThrow();
+    expect(() =>
+      encodeNetworkCompletion({
+        type: "udp_recv_data",
+        requestId: 1,
+        sourceAddress: "::1",
+        sourcePort: 8080,
+        data: new Uint8Array(65_528),
+      }),
+    ).toThrow();
+    expect(
+      Array.from(
+        encodeNetworkCompletion({ type: "udp_recv_error", requestId: 8, error: 6 }),
+      ),
+    ).toEqual([16, 8, 0, 0, 0, 0, 0, 0, 0, 6, 0]);
   });
 });
 
@@ -719,6 +984,490 @@ describe("Node/Bun TcpTransport with the real guest fixture", () => {
     } finally {
       for (const socket of accepted) socket.destroy();
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
+  });
+});
+
+describe("SDK UDP pump and builder policy", () => {
+  function mockTcpTransport(): NetworkTransport {
+    return {
+      connect: async () => {
+        throw new Error("unexpected TCP connect");
+      },
+      send: async () => {
+        throw new Error("unexpected TCP send");
+      },
+      recv: async () => {
+        throw new Error("unexpected TCP recv");
+      },
+      shutdownWrite: async () => {
+        throw new Error("unexpected TCP shutdown");
+      },
+      close: async () => {},
+    };
+  }
+
+  function mockDatagramTransport(data: Uint8Array, calls: NetworkRequest[]): DatagramTransport {
+    return {
+      open: async (request) => {
+        calls.push(request);
+        return { localAddress: "0.0.0.0", localPort: 40000 };
+      },
+      send: async (request) => {
+        calls.push(request);
+      },
+      recv: async (request) => {
+        calls.push(request);
+        return { sourceAddress: "127.0.0.1", sourcePort: 8080, data };
+      },
+      close: async (request) => {
+        calls.push(request);
+      },
+    };
+  }
+
+  test("udp fixture pumps open/recv/close through static Sandbox.run options", async () => {
+    const program = await fixture("netudpwait");
+    for (const [payload, expected] of [
+      [new TextEncoder().encode("ok"), "recv=2 data=ok\n"],
+      [new Uint8Array(0), "recv=0 data=\n"],
+    ] as const) {
+      const calls: NetworkRequest[] = [];
+      const result = await Sandbox.run({
+        program,
+        networkUdpAllows: [{ host: "127.0.0.1", port: 8080 }],
+        datagramTransport: mockDatagramTransport(payload, calls),
+      });
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(new TextDecoder().decode(result.stdout)).toBe(expected);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      // The kernel keeps a standing UdpRecv armed after delivering a
+      // datagram, so the pump may submit a second receive before guest close.
+      const kinds = calls.map((call) => call.kind);
+      expect(kinds[0]).toBe("udp_open");
+      expect(kinds.at(-1)).toBe("udp_close");
+      expect(kinds.slice(1, -1).length).toBeGreaterThanOrEqual(1);
+      expect(kinds.slice(1, -1).every((kind) => kind === "udp_recv")).toBe(true);
+      const open = calls[0];
+      expect(open).toMatchObject({
+        kind: "udp_open",
+        family: 4,
+        v6only: false,
+      });
+      const recv = calls[1];
+      expect(recv).toMatchObject({ kind: "udp_recv", maxLen: 65_536 });
+    }
+  });
+
+  test("low-level UDP network_wait and typed completion flow works without a pump", async () => {
+    const program = await fixture("netudpwait");
+    const sandbox = await Sandbox.builder()
+      .program(program)
+      .allowUdp("127.0.0.1", 8080)
+      .create();
+    try {
+      const waiting = await sandbox.run();
+      expect(waiting.status).toBe("network_wait");
+      const open = sandbox.pendingNetworkRequests();
+      expect(open).toHaveLength(1);
+      expect(open[0]).toMatchObject({ kind: "udp_open", family: 4, v6only: false });
+      if (open[0]?.kind !== "udp_open") throw new Error("expected udp_open");
+      const openPort = 41234;
+      sandbox.completeNetworkRequest({
+        type: "udp_open_ok",
+        requestId: open[0].requestId,
+        localAddress: "0.0.0.0",
+        localPort: openPort,
+      });
+      const waiting2 = await sandbox.run();
+      expect(waiting2.status).toBe("network_wait");
+      const recv = sandbox.pendingNetworkRequests();
+      expect(recv).toHaveLength(1);
+      expect(recv[0]).toMatchObject({ kind: "udp_recv", maxLen: 65_536 });
+      if (recv[0]?.kind !== "udp_recv") throw new Error("expected udp_recv");
+      sandbox.completeNetworkRequest({
+        type: "udp_recv_data",
+        requestId: recv[0].requestId,
+        sourceAddress: "127.0.0.1",
+        sourcePort: 8080,
+        data: new TextEncoder().encode("hi"),
+      });
+      const done = await sandbox.run();
+      expect(done.status).toBe("exited");
+      expect(done.exitCode).toBe(0);
+      expect(new TextDecoder().decode(done.stdout)).toBe("recv=2 data=hi\n");
+      const close = sandbox.pendingNetworkRequests();
+      expect(close).toHaveLength(1);
+      expect(close[0]).toMatchObject({ kind: "udp_close" });
+      if (close[0]?.kind !== "udp_close") throw new Error("expected udp_close");
+      sandbox.completeNetworkRequest({ type: "close_ok", requestId: close[0].requestId });
+      expect(sandbox.pendingNetworkRequests()).toEqual([]);
+    } finally {
+      sandbox.close();
+    }
+  });
+
+  test("missing protocol transports fail with clear configuration errors", async () => {
+    const udpProgram = await fixture("netudpwait");
+    const sandbox = await Sandbox.builder()
+      .program(udpProgram)
+      .allowUdp("127.0.0.1", 8080)
+      .create();
+    try {
+      await expect(
+        sandbox.run({ networkTransport: mockTcpTransport() }),
+      ).rejects.toThrow(/datagramTransport/);
+    } finally {
+      sandbox.close();
+    }
+    const tcpProgram = await fixture("netwait");
+    const calls: NetworkRequest[] = [];
+    const sandbox2 = await Sandbox.builder()
+      .program(tcpProgram)
+      .allowTcp("127.0.0.1", 8080)
+      .create();
+    try {
+      await expect(
+        sandbox2.run({ datagramTransport: mockDatagramTransport(new Uint8Array(0), calls) }),
+      ).rejects.toThrow(/networkTransport/);
+    } finally {
+      sandbox2.close();
+    }
+  });
+
+  test("builder validates UDP allow entries and the combined 64-rule limit", async () => {
+    expect(() => Sandbox.builder().allowUdp("127.0.0.1", 0)).toThrow();
+    expect(() => Sandbox.builder().allowUdp("", 80)).toThrow();
+    expect(() => Sandbox.builder().allowUdp("127.0.0.1", 65_536)).toThrow();
+    const program = await fixture("netudpwait");
+    await expect(
+      Sandbox.builder().program(program).allowUdp("localhost", 80).create(),
+    ).rejects.toThrow(/literal IP/);
+    await expect(
+      Sandbox.builder().program(program).allowUdp("0.0.0.0", 80).create(),
+    ).rejects.toThrow();
+    const builder = Sandbox.builder().program(program);
+    for (let port = 1; port <= 33; port++) builder.allowTcp("127.0.0.1", port);
+    for (let port = 1; port <= 32; port++) builder.allowUdp("127.0.0.1", 1000 + port);
+    await expect(builder.create()).rejects.toThrow(/64|rule|policy/i);
+  });
+});
+
+describe("Node/Bun UdpTransport with real loopback sockets", () => {
+  test("UdpTransport opens, queues, filters sources, handles zero-length, and closes", async () => {
+    const server = createSocket({ type: "udp4" });
+    server.on("error", () => {});
+    const serverPort = await bindUdpSocket(server, "127.0.0.1");
+    const bad = createSocket({ type: "udp4" });
+    bad.on("error", () => {});
+    server.on("message", (msg, rinfo) => {
+      if (msg.length > 0 && msg.toString() === "ping") {
+        bad.send(Buffer.from("bad"), rinfo.port, rinfo.address);
+        server.send(Buffer.from("ok"), rinfo.port, rinfo.address);
+      } else if (msg.length === 0) {
+        server.send(Buffer.alloc(0), rinfo.port, rinfo.address);
+      }
+    });
+    const transport = new UdpTransport({ allowed: [{ host: "127.0.0.1", port: serverPort }] });
+    try {
+      const opened = await transport.open({
+        kind: "udp_open",
+        requestId: 1,
+        socketId: 10,
+        family: 4,
+        v6only: false,
+      });
+      expect(opened.localAddress).toBe("0.0.0.0");
+      expect(opened.localPort).toBeGreaterThan(0);
+      expect(transport.openSockets).toBe(1);
+
+      // Datagrams arriving while no recv promise is attached persist in the
+      // bounded host queue.
+      server.send(Buffer.from("q1"), opened.localPort, "127.0.0.1");
+      server.send(Buffer.from("q2"), opened.localPort, "127.0.0.1");
+      await sleep(30);
+      const q1 = await transport.recv({
+        kind: "udp_recv",
+        requestId: 2,
+        socketId: 10,
+        maxLen: 16,
+      });
+      expect(q1).toEqual({
+        sourceAddress: "127.0.0.1",
+        sourcePort: serverPort,
+        data: new TextEncoder().encode("q1"),
+      });
+      const q2 = await transport.recv({
+        kind: "udp_recv",
+        requestId: 3,
+        socketId: 10,
+        maxLen: 16,
+      });
+      expect(new TextDecoder().decode(q2.data)).toBe("q2");
+
+      await transport.send({
+        kind: "udp_send",
+        requestId: 4,
+        socketId: 10,
+        family: 4,
+        address: "127.0.0.1",
+        port: serverPort,
+        data: new TextEncoder().encode("ping"),
+      });
+      const reply = await transport.recv({
+        kind: "udp_recv",
+        requestId: 5,
+        socketId: 10,
+        maxLen: 16,
+      });
+      // The disallowed-source "bad" datagram from another port is filtered.
+      expect(reply).toEqual({
+        sourceAddress: "127.0.0.1",
+        sourcePort: serverPort,
+        data: new TextEncoder().encode("ok"),
+      });
+
+      // Zero-length datagrams are sent and received as real datagrams.
+      await transport.send({
+        kind: "udp_send",
+        requestId: 6,
+        socketId: 10,
+        family: 4,
+        address: "127.0.0.1",
+        port: serverPort,
+        data: new Uint8Array(0),
+      });
+      const empty = await transport.recv({
+        kind: "udp_recv",
+        requestId: 7,
+        socketId: 10,
+        maxLen: 16,
+      });
+      expect(empty.sourceAddress).toBe("127.0.0.1");
+      expect(empty.sourcePort).toBe(serverPort);
+      expect(empty.data.length).toBe(0);
+
+      await transport.close({ kind: "udp_close", requestId: 8, socketId: 10 });
+      expect(transport.openSockets).toBe(0);
+
+      // Pending receive is rejected on close; unknown sockets fail closed.
+      await transport.open({
+        kind: "udp_open",
+        requestId: 9,
+        socketId: 11,
+        family: 4,
+        v6only: false,
+      });
+      const pending = transport.recv({
+        kind: "udp_recv",
+        requestId: 10,
+        socketId: 11,
+        maxLen: 8,
+      });
+      await transport.close({ kind: "udp_close", requestId: 11, socketId: 11 });
+      await expect(pending).rejects.toMatchObject({ code: "ENOTCONN" });
+      await expect(
+        transport.send({
+          kind: "udp_send",
+          requestId: 12,
+          socketId: 99,
+          family: 4,
+          address: "127.0.0.1",
+          port: serverPort,
+          data: new Uint8Array(1),
+        }),
+      ).rejects.toMatchObject({ code: "ENOTCONN" });
+      await expect(
+        transport.recv({ kind: "udp_recv", requestId: 13, socketId: 99, maxLen: 8 }),
+      ).rejects.toMatchObject({ code: "ENOTCONN" });
+    } finally {
+      transport.dispose();
+      server.close();
+      bad.close();
+    }
+    expect(transport.openSockets).toBe(0);
+  });
+
+  test("UdpTransport enforces allowlist, payload bounds, and validation", async () => {
+    const transport = new UdpTransport({ allowed: [{ host: "127.0.0.1", port: 1 }] });
+    await transport.open({
+      kind: "udp_open",
+      requestId: 1,
+      socketId: 1,
+      family: 4,
+      v6only: false,
+    });
+    expect(transport.openSockets).toBe(1);
+    await expect(
+      transport.send({
+        kind: "udp_send",
+        requestId: 2,
+        socketId: 1,
+        family: 4,
+        address: "127.0.0.1",
+        port: 2,
+        data: new Uint8Array(1),
+      }),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    await expect(
+      transport.send({
+        kind: "udp_send",
+        requestId: 3,
+        socketId: 1,
+        family: 4,
+        address: "0.0.0.0",
+        port: 1,
+        data: new Uint8Array(1),
+      }),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    await expect(
+      transport.send({
+        kind: "udp_send",
+        requestId: 4,
+        socketId: 1,
+        family: 4,
+        address: "127.0.0.1",
+        port: 1,
+        data: new Uint8Array(65_508),
+      }),
+    ).rejects.toMatchObject({ code: "EMSGSIZE" });
+    await expect(
+      transport.send({
+        kind: "udp_send",
+        requestId: 5,
+        socketId: 1,
+        family: 6,
+        address: "127.0.0.1",
+        port: 1,
+        data: new Uint8Array(1),
+      }),
+    ).rejects.toMatchObject({ code: "EINVAL" });
+    await expect(
+      transport.open({
+        kind: "udp_open",
+        requestId: 6,
+        socketId: 2,
+        family: 4,
+        v6only: true,
+      }),
+    ).rejects.toMatchObject({ code: "EINVAL" });
+    await expect(
+      transport.recv({ kind: "udp_recv", requestId: 7, socketId: 1, maxLen: 0 }),
+    ).rejects.toMatchObject({ code: "EINVAL" });
+    transport.dispose();
+    expect(transport.openSockets).toBe(0);
+
+    // Allowlist constructor validation matches TcpTransport.
+    expect(() => new UdpTransport({ allowed: [{ host: "localhost", port: 1 }] })).toThrow();
+    expect(() => new UdpTransport({ allowed: ["::1:1"] })).toThrow();
+    expect(() => new UdpTransport({ allowed: ["0.0.0.0:80"] })).toThrow();
+    expect(() => new UdpTransport({ allowed: ["[::ffff:127.0.0.1]:1"] })).not.toThrow();
+  });
+
+  test("UdpTransport dual-stack udp6 maps IPv4 destinations and canonicalizes sources", async () => {
+    const server6 = createSocket({ type: "udp6" });
+    server6.on("error", () => {});
+    let port6: number;
+    try {
+      port6 = await bindUdpSocket(server6, "::1");
+    } catch {
+      server6.close();
+      return;
+    }
+    const server4 = createSocket({ type: "udp4" });
+    server4.on("error", () => {});
+    const port4 = await bindUdpSocket(server4, "127.0.0.1");
+    server6.on("message", (msg, rinfo) => {
+      if (msg.toString() === "v6") {
+        server6.send(Buffer.from("r6"), rinfo.port, rinfo.address);
+      }
+    });
+    server4.on("message", (msg, rinfo) => {
+      if (msg.toString() === "v4") {
+        server4.send(Buffer.from("r4"), rinfo.port, rinfo.address);
+      }
+    });
+    const transport = new UdpTransport({
+      allowed: [
+        { host: "::1", port: port6 },
+        { host: "127.0.0.1", port: port4 },
+      ],
+    });
+    try {
+      const opened = await transport.open({
+        kind: "udp_open",
+        requestId: 1,
+        socketId: 20,
+        family: 6,
+        v6only: false,
+      });
+      expect(opened.localAddress).toBe("::");
+      await transport.send({
+        kind: "udp_send",
+        requestId: 2,
+        socketId: 20,
+        family: 6,
+        address: "::1",
+        port: port6,
+        data: new TextEncoder().encode("v6"),
+      });
+      const reply6 = await transport.recv({
+        kind: "udp_recv",
+        requestId: 3,
+        socketId: 20,
+        maxLen: 16,
+      });
+      expect(reply6.sourceAddress).toBe("::1");
+      expect(reply6.sourcePort).toBe(port6);
+      expect(new TextDecoder().decode(reply6.data)).toBe("r6");
+
+      // Dual-stack udp6 maps a canonical IPv4 destination onto ::ffff:a.b.c.d
+      // and reports the mapped reply source as canonical IPv4.
+      await transport.send({
+        kind: "udp_send",
+        requestId: 4,
+        socketId: 20,
+        family: 4,
+        address: "127.0.0.1",
+        port: port4,
+        data: new TextEncoder().encode("v4"),
+      });
+      const reply4 = await transport.recv({
+        kind: "udp_recv",
+        requestId: 5,
+        socketId: 20,
+        maxLen: 16,
+      });
+      expect(reply4.sourceAddress).toBe("127.0.0.1");
+      expect(reply4.sourcePort).toBe(port4);
+      expect(new TextDecoder().decode(reply4.data)).toBe("r4");
+      await transport.close({ kind: "udp_close", requestId: 6, socketId: 20 });
+
+      const only = await transport.open({
+        kind: "udp_open",
+        requestId: 7,
+        socketId: 21,
+        family: 6,
+        v6only: true,
+      });
+      expect(only.localAddress).toBe("::");
+      await expect(
+        transport.send({
+          kind: "udp_send",
+          requestId: 8,
+          socketId: 21,
+          family: 4,
+          address: "127.0.0.1",
+          port: port4,
+          data: new TextEncoder().encode("v4"),
+        }),
+      ).rejects.toMatchObject({ code: "ENETUNREACH" });
+      await transport.close({ kind: "udp_close", requestId: 9, socketId: 21 });
+    } finally {
+      transport.dispose();
+      server6.close();
+      server4.close();
     }
   });
 });
