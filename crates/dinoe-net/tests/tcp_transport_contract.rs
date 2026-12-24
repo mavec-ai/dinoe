@@ -1,5 +1,5 @@
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, TcpStream};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -391,5 +391,419 @@ fn tcp_transport_huge_connect_timeout_fails_closed_without_panic() {
             request_id: 77,
             result: Err(NetError::TimedOut),
         }]
+    );
+}
+
+fn free_loopback_port() -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+    port
+}
+
+fn inbound_policy(port: u16) -> NetworkPolicy {
+    NetworkPolicy::new()
+        .allow_tcp_inbound("127.0.0.1".parse().unwrap(), port)
+        .unwrap()
+}
+
+#[test]
+fn tcp_transport_listener_accept_data_plane_close_and_duplicate() {
+    let port = free_loopback_port();
+    let mut transport = TcpTransport::new(inbound_policy(port), Duration::from_secs(2));
+    // Policy-denied listener never reaches the OS.
+    transport.submit(NetworkRequest::TcpListen {
+        request_id: 99,
+        socket_id: 99,
+        endpoint: localhost(port.wrapping_add(1).max(1)),
+        backlog: 4,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::TcpListen {
+            request_id: 99,
+            result: Err(NetError::Denied)
+        }]
+    );
+    transport.submit(NetworkRequest::TcpListen {
+        request_id: 1,
+        socket_id: 10,
+        endpoint: localhost(port),
+        backlog: 4,
+        nodelay: true,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::TcpListen {
+            request_id: 1,
+            result: Ok(())
+        }]
+    );
+    // A second live listener on the same endpoint maps host EADDRINUSE.
+    transport.submit(NetworkRequest::TcpListen {
+        request_id: 2,
+        socket_id: 12,
+        endpoint: localhost(port),
+        backlog: 1,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::TcpListen {
+            request_id: 2,
+            result: Err(NetError::AddrInUse)
+        }]
+    );
+    transport.submit(NetworkRequest::TcpAccept {
+        request_id: 3,
+        socket_id: 10,
+        accepted_socket_id: 11,
+    });
+    assert!(transport.poll(Duration::ZERO).is_empty());
+    let client = thread::spawn(move || {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stream.write_all(b"ping").unwrap();
+        let mut pong = [0u8; 4];
+        stream.read_exact(&mut pong).unwrap();
+        assert_eq!(&pong, b"pong");
+        let mut ok = [0u8; 2];
+        stream.read_exact(&mut ok).unwrap();
+        assert_eq!(&ok, b"ok");
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).unwrap();
+        assert!(rest.is_empty());
+    });
+    let accept = wait_for(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::TcpAccept { request_id: 3, .. }),
+        Duration::from_secs(2),
+    );
+    match accept {
+        NetworkCompletion::TcpAccept {
+            request_id: 3,
+            result: Ok(accepted),
+        } => {
+            assert_eq!(accepted.local, localhost(port));
+            assert!(matches!(accepted.peer.ip, dinoe_core::NetIp::V4([127, 0, 0, 1])));
+            assert_ne!(accepted.peer.port, 0);
+        }
+        other => panic!("unexpected accept completion: {other:?}"),
+    }
+    transport.submit(NetworkRequest::Send {
+        request_id: 4,
+        socket_id: 11,
+        data: b"pong".to_vec(),
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Send { request_id: 4, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Send {
+            request_id: 4,
+            result: Ok(4)
+        }
+    );
+    transport.submit(NetworkRequest::Recv {
+        request_id: 5,
+        socket_id: 11,
+        max_len: 8,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Recv { request_id: 5, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Recv {
+            request_id: 5,
+            result: Ok(Some(b"ping".to_vec()))
+        }
+    );
+    // Closing the listener leaves the accepted child stream active.
+    transport.submit(NetworkRequest::Close {
+        request_id: 6,
+        socket_id: 10,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 6 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 6 }
+    );
+    transport.submit(NetworkRequest::Send {
+        request_id: 7,
+        socket_id: 11,
+        data: b"ok".to_vec(),
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Send { request_id: 7, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Send {
+            request_id: 7,
+            result: Ok(2)
+        }
+    );
+    transport.submit(NetworkRequest::ShutdownWrite {
+        request_id: 8,
+        socket_id: 11,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::ShutdownWrite { request_id: 8, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::ShutdownWrite {
+            request_id: 8,
+            result: Ok(())
+        }
+    );
+    client.join().unwrap();
+    transport.submit(NetworkRequest::Close {
+        request_id: 9,
+        socket_id: 11,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 9 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 9 }
+    );
+}
+
+#[test]
+fn tcp_transport_listener_close_cancels_pending_accept_and_releases_port() {
+    let port = free_loopback_port();
+    let mut transport = TcpTransport::new(inbound_policy(port), Duration::from_secs(2));
+    transport.submit(NetworkRequest::TcpListen {
+        request_id: 1,
+        socket_id: 20,
+        endpoint: localhost(port),
+        backlog: 2,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: true,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::TcpListen {
+            request_id: 1,
+            result: Ok(())
+        }]
+    );
+    transport.submit(NetworkRequest::TcpAccept {
+        request_id: 2,
+        socket_id: 20,
+        accepted_socket_id: 21,
+    });
+    assert!(transport.poll(Duration::ZERO).is_empty());
+    transport.submit(NetworkRequest::Close {
+        request_id: 3,
+        socket_id: 20,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 3 }]
+    );
+    // Pending accept was cancelled and the listening port is immediately reusable.
+    assert!(transport.poll(Duration::from_millis(10)).is_empty());
+    let rebound = TcpListener::bind(("127.0.0.1", port));
+    assert!(rebound.is_ok(), "listener port not released after close");
+}
+
+#[test]
+fn tcp_transport_listener_rejects_invalid_requests_and_ipv6_loopback() {
+    let port = free_loopback_port();
+    let mut transport = TcpTransport::new(inbound_policy(port), Duration::from_secs(2));
+    let bad_requests = vec![
+        NetworkRequest::TcpListen {
+            request_id: 1,
+            socket_id: 1,
+            endpoint: NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), port),
+            backlog: 1,
+            nodelay: false,
+            keepalive: false,
+            reuseaddr: false,
+        },
+        NetworkRequest::TcpListen {
+            request_id: 2,
+            socket_id: 1,
+            endpoint: NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 0),
+            backlog: 1,
+            nodelay: false,
+            keepalive: false,
+            reuseaddr: false,
+        },
+        NetworkRequest::TcpListen {
+            request_id: 3,
+            socket_id: 1,
+            endpoint: localhost(port),
+            backlog: 128,
+            nodelay: false,
+            keepalive: false,
+            reuseaddr: false,
+        },
+        NetworkRequest::TcpListen {
+            request_id: 4,
+            socket_id: 1,
+            endpoint: NetworkEndpoint::new(
+                dinoe_core::NetIp::V6([
+                    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1,
+                ]),
+                port,
+            ),
+            backlog: 1,
+            nodelay: false,
+            keepalive: false,
+            reuseaddr: false,
+        },
+    ];
+    for request in bad_requests {
+        let request_id = request.request_id();
+        transport.submit(request);
+        assert_eq!(
+            transport.poll(Duration::ZERO),
+            vec![NetworkCompletion::TcpListen {
+                request_id,
+                result: Err(NetError::Denied)
+            }]
+        );
+    }
+    transport.submit(NetworkRequest::TcpAccept {
+        request_id: 5,
+        socket_id: 999,
+        accepted_socket_id: 1000,
+    });
+    transport.submit(NetworkRequest::TcpAccept {
+        request_id: 6,
+        socket_id: 10,
+        accepted_socket_id: 10,
+    });
+    let completions = transport.poll(Duration::ZERO);
+    assert_eq!(completions.len(), 2);
+    assert!(completions.iter().all(|c| matches!(
+        c,
+        NetworkCompletion::TcpAccept {
+            result: Err(NetError::Other),
+            ..
+        }
+    )));
+
+    // IPv6 single-stack loopback listener when the host supports it.
+    let Ok(probe) = TcpListener::bind("[::1]:0") else {
+        return;
+    };
+    let port6 = probe.local_addr().unwrap().port();
+    drop(probe);
+    let policy = NetworkPolicy::new()
+        .allow_tcp_inbound("::1".parse().unwrap(), port6)
+        .unwrap();
+    let mut transport6 = TcpTransport::new(policy, Duration::from_secs(2));
+    transport6.submit(NetworkRequest::TcpListen {
+        request_id: 1,
+        socket_id: 30,
+        endpoint: NetworkEndpoint::from_ip("::1".parse().unwrap(), port6),
+        backlog: 2,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert_eq!(
+        transport6.poll(Duration::ZERO),
+        vec![NetworkCompletion::TcpListen {
+            request_id: 1,
+            result: Ok(())
+        }]
+    );
+    transport6.submit(NetworkRequest::TcpAccept {
+        request_id: 2,
+        socket_id: 30,
+        accepted_socket_id: 31,
+    });
+    let client = thread::spawn(move || {
+        let _stream = TcpStream::connect(("::1", port6)).unwrap();
+        thread::sleep(Duration::from_millis(50));
+    });
+    let accept = wait_for(
+        &mut transport6,
+        |c| matches!(c, NetworkCompletion::TcpAccept { request_id: 2, .. }),
+        Duration::from_secs(2),
+    );
+    match accept {
+        NetworkCompletion::TcpAccept {
+            request_id: 2,
+            result: Ok(accepted),
+        } => {
+            assert!(matches!(accepted.local.ip, dinoe_core::NetIp::V6(_)));
+            assert!(matches!(accepted.peer.ip, dinoe_core::NetIp::V6(_)));
+            assert_eq!(accepted.local.port, port6);
+        }
+        other => panic!("unexpected ipv6 accept: {other:?}"),
+    }
+    client.join().unwrap();
+    transport6.submit(NetworkRequest::Close {
+        request_id: 3,
+        socket_id: 31,
+    });
+    assert_eq!(
+        transport6.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 3 }]
+    );
+    transport6.submit(NetworkRequest::Close {
+        request_id: 4,
+        socket_id: 30,
+    });
+    assert_eq!(
+        transport6.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 4 }]
+    );
+}
+
+#[test]
+fn host_transport_routes_tcp_listeners() {
+    let port = free_loopback_port();
+    let policy = inbound_policy(port);
+    let mut transport = dinoe_net::HostTransport::new(policy.clone(), Duration::from_secs(2));
+    assert_eq!(transport.policy(), &policy);
+    transport.submit(NetworkRequest::TcpListen {
+        request_id: 1,
+        socket_id: 40,
+        endpoint: localhost(port),
+        backlog: 1,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    let completions = transport.poll(Duration::ZERO);
+    assert_eq!(
+        completions,
+        vec![NetworkCompletion::TcpListen {
+            request_id: 1,
+            result: Ok(())
+        }]
+    );
+    transport.submit(NetworkRequest::Close {
+        request_id: 2,
+        socket_id: 40,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 2 }]
     );
 }

@@ -470,6 +470,18 @@ impl NetworkTransport for UdpTransport {
             NetworkRequest::Close { request_id, .. } => {
                 self.complete(NetworkCompletion::Close { request_id });
             }
+            NetworkRequest::TcpListen { request_id, .. } => {
+                self.complete(NetworkCompletion::TcpListen {
+                    request_id,
+                    result: Err(NetError::Other),
+                });
+            }
+            NetworkRequest::TcpAccept { request_id, .. } => {
+                self.complete(NetworkCompletion::TcpAccept {
+                    request_id,
+                    result: Err(NetError::Other),
+                });
+            }
         }
     }
 

@@ -245,6 +245,7 @@ fn run_net_allow_help_documents_explicit_ip_port() {
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("--net-allow"));
     assert!(text.contains("--net-allow-udp"));
+    assert!(text.contains("--net-allow-tcp-inbound"));
     assert!(text.contains("--net-connect-timeout-ms"));
 }
 
@@ -315,4 +316,105 @@ fn run_combined_tcp_and_udp_allowlists_share_the_64_rule_limit() {
     assert_eq!(out.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("--net-allow-udp"), "{stderr}");
+}
+
+#[test]
+fn run_rejects_invalid_inbound_allowlist_flags_before_running() {
+    let net = fixture("net");
+    for (args, needle) in [
+        (
+            vec![
+                "run",
+                "--net-allow-tcp-inbound",
+                "localhost:8080",
+                net.to_str().unwrap(),
+            ],
+            "literal IP",
+        ),
+        (
+            vec![
+                "run",
+                "--net-allow-tcp-inbound",
+                "127.0.0.1:0",
+                net.to_str().unwrap(),
+            ],
+            "--net-allow-tcp-inbound",
+        ),
+        (
+            vec![
+                "run",
+                "--net-allow-tcp-inbound",
+                "0.0.0.0:8080",
+                net.to_str().unwrap(),
+            ],
+            "unspecified",
+        ),
+        (
+            vec![
+                "run",
+                "--net-allow-tcp-inbound",
+                "[::]:8080",
+                net.to_str().unwrap(),
+            ],
+            "unspecified",
+        ),
+        (
+            vec![
+                "run",
+                "--net-allow-tcp-inbound",
+                "[::1:8080",
+                net.to_str().unwrap(),
+            ],
+            "--net-allow-tcp-inbound",
+        ),
+        (
+            vec![
+                "run",
+                "--net-allow-tcp-inbound",
+                "::1:8080",
+                net.to_str().unwrap(),
+            ],
+            "--net-allow-tcp-inbound",
+        ),
+        (
+            vec![
+                "run",
+                "--net-allow-tcp-inbound",
+                "224.0.0.1:8080",
+                net.to_str().unwrap(),
+            ],
+            "multicast",
+        ),
+    ] {
+        let out = dinoe(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn run_combined_inbound_allowlists_share_the_64_rule_limit() {
+    let net = fixture("net");
+    let mut args: Vec<String> = vec!["run".to_string()];
+    for port in 1..=22 {
+        args.push("--net-allow".to_string());
+        args.push(format!("127.0.0.1:{port}"));
+    }
+    for port in 1..=21 {
+        args.push("--net-allow-udp".to_string());
+        args.push(format!("127.0.0.1:{}", 1000 + port));
+    }
+    for port in 1..=22 {
+        args.push("--net-allow-tcp-inbound".to_string());
+        args.push(format!("127.0.0.1:{}", 2000 + port));
+    }
+    args.push(net.to_string_lossy().into_owned());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(&args)
+        .output()
+        .expect("failed to spawn dinoe");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--net-allow-tcp-inbound"), "{stderr}");
 }

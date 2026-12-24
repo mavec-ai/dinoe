@@ -6,8 +6,8 @@ use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::time::{Duration, Instant};
 
 use dinoe_core::{
-    NET_MAX_MESSAGE_BYTES, NetError, NetIp, NetworkCompletion, NetworkEndpoint, NetworkPolicy,
-    NetworkProtocol, NetworkRequest,
+    AcceptedConnection, NET_LISTEN_MAX_BACKLOG, NET_MAX_MESSAGE_BYTES, NetError, NetIp,
+    NetworkCompletion, NetworkEndpoint, NetworkPolicy, NetworkProtocol, NetworkRequest,
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
@@ -35,16 +35,32 @@ struct PendingRecv {
     max_len: usize,
 }
 
-/// Policy-aware nonblocking host TCP client transport.
+#[derive(Clone, Copy)]
+struct PendingAccept {
+    request_id: u64,
+    accepted_socket_id: u64,
+}
+
+struct Listener {
+    socket: Socket,
+    endpoint: NetworkEndpoint,
+    nodelay: bool,
+    keepalive: bool,
+    pending_accept: Option<PendingAccept>,
+}
+
+/// Policy-aware nonblocking host TCP client and listener transport.
 ///
-/// Uses `socket2` to create a nonblocking IPv4/IPv6 TCP socket, initiates the
-/// connect in `submit`, and polls connect/data readiness on a 1 ms slice in
-/// `poll` (bounded by the configured connect timeout). All OS resources are
-/// owned by `TcpStream` and released on close or drop.
+/// Uses `socket2` to create nonblocking IPv4/IPv6 TCP sockets, initiates
+/// client connects and exact-endpoint listeners in `submit`, accepts incoming
+/// connections into the shared connection map, and polls readiness on a 1 ms
+/// slice in `poll` (bounded by the configured connect timeout). All OS
+/// resources are owned by the transport and released on close or drop.
 pub struct TcpTransport {
     policy: NetworkPolicy,
     connect_timeout: Duration,
     connections: BTreeMap<u64, Connection>,
+    listeners: BTreeMap<u64, Listener>,
     ready: VecDeque<NetworkCompletion>,
 }
 
@@ -57,6 +73,7 @@ impl TcpTransport {
             policy,
             connect_timeout,
             connections: BTreeMap::new(),
+            listeners: BTreeMap::new(),
             ready: VecDeque::new(),
         }
     }
@@ -76,6 +93,215 @@ impl TcpTransport {
             request_id,
             result: Err(error),
         });
+    }
+
+    fn listen_failed(&mut self, request_id: u64, error: NetError) {
+        self.complete(NetworkCompletion::TcpListen {
+            request_id,
+            result: Err(error),
+        });
+    }
+
+    fn accept_failed(&mut self, request_id: u64, error: NetError) {
+        self.complete(NetworkCompletion::TcpAccept {
+            request_id,
+            result: Err(error),
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_listen(
+        &mut self,
+        request_id: u64,
+        socket_id: u64,
+        endpoint: NetworkEndpoint,
+        backlog: u16,
+        nodelay: bool,
+        keepalive: bool,
+        reuseaddr: bool,
+    ) {
+        if backlog > NET_LISTEN_MAX_BACKLOG
+            || endpoint.canonical() != endpoint
+            || endpoint.validate_remote().is_err()
+            || self.policy.validate().is_err()
+            || !self.policy.allows_tcp_inbound(endpoint)
+        {
+            self.listen_failed(request_id, NetError::Denied);
+            return;
+        }
+        // Socket ids are single-use in the kernel; replace stale host state.
+        self.listeners.remove(&socket_id);
+        self.connections.remove(&socket_id);
+        let domain = match endpoint.ip {
+            NetIp::V4(_) => Domain::IPV4,
+            NetIp::V6(_) => Domain::IPV6,
+        };
+        let socket = match Socket::new(domain, Type::STREAM, Some(Protocol::TCP)) {
+            Ok(socket) => socket,
+            Err(err) => {
+                self.listen_failed(request_id, map_io_error(&err));
+                return;
+            }
+        };
+        if let Err(err) = socket.set_nonblocking(true) {
+            self.listen_failed(request_id, map_io_error(&err));
+            return;
+        }
+        if domain == Domain::IPV6 && let Err(err) = socket.set_only_v6(true) {
+            self.listen_failed(request_id, map_io_error(&err));
+            return;
+        }
+        if reuseaddr && let Err(err) = socket.set_reuse_address(true) {
+            self.listen_failed(request_id, map_io_error(&err));
+            return;
+        }
+        let addr = SocketAddr::new(endpoint.ip.to_ip(), endpoint.port);
+        if let Err(err) = socket.bind(&SockAddr::from(addr)) {
+            self.listen_failed(request_id, map_io_error(&err));
+            return;
+        }
+        if let Err(err) = socket.listen(i32::from(backlog)) {
+            self.listen_failed(request_id, map_io_error(&err));
+            return;
+        }
+        let local = socket
+            .local_addr()
+            .ok()
+            .and_then(|addr| addr.as_socket())
+            .map(|addr| NetworkEndpoint::from_ip(addr.ip(), addr.port()).canonical());
+        if local != Some(endpoint) {
+            self.listen_failed(request_id, NetError::Other);
+            return;
+        }
+        self.listeners.insert(
+            socket_id,
+            Listener {
+                socket,
+                endpoint,
+                nodelay,
+                keepalive,
+                pending_accept: None,
+            },
+        );
+        self.complete(NetworkCompletion::TcpListen {
+            request_id,
+            result: Ok(()),
+        });
+    }
+
+    fn start_accept(&mut self, request_id: u64, listener_id: u64, accepted_socket_id: u64) {
+        if accepted_socket_id == 0 || accepted_socket_id == listener_id {
+            self.accept_failed(request_id, NetError::Other);
+            return;
+        }
+        let Some(listener) = self.listeners.get_mut(&listener_id) else {
+            self.accept_failed(request_id, NetError::Other);
+            return;
+        };
+        if listener.pending_accept.is_some() {
+            self.accept_failed(request_id, NetError::Other);
+            return;
+        }
+        listener.pending_accept = Some(PendingAccept {
+            request_id,
+            accepted_socket_id,
+        });
+        self.try_accept(listener_id);
+    }
+
+    fn try_accept(&mut self, listener_id: u64) {
+        let Some((pending, accept_result, nodelay, keepalive, endpoint)) =
+            self.listeners.get(&listener_id).map(|listener| {
+                (
+                    listener.pending_accept,
+                    listener.socket.accept(),
+                    listener.nodelay,
+                    listener.keepalive,
+                    listener.endpoint,
+                )
+            })
+        else {
+            return;
+        };
+        let Some(pending) = pending else {
+            return;
+        };
+        match accept_result {
+            Ok((accepted_socket, peer_addr)) => {
+                let prepared = (|| -> Result<(AcceptedConnection, TcpStream), NetError> {
+                    let peer_socket = peer_addr.as_socket().ok_or(NetError::Other)?;
+                    let local_socket = accepted_socket
+                        .local_addr()
+                        .map_err(|err| map_io_error(&err))?
+                        .as_socket()
+                        .ok_or(NetError::Other)?;
+                    let local = NetworkEndpoint::from_ip(local_socket.ip(), local_socket.port())
+                        .canonical();
+                    let peer =
+                        NetworkEndpoint::from_ip(peer_socket.ip(), peer_socket.port()).canonical();
+                    let same_family = matches!(
+                        (endpoint.ip, peer.ip),
+                        (NetIp::V4(_), NetIp::V4(_)) | (NetIp::V6(_), NetIp::V6(_))
+                    );
+                    if local != endpoint
+                        || !same_family
+                        || peer.validate_remote().is_err()
+                        || endpoint.validate_remote().is_err()
+                    {
+                        return Err(NetError::Other);
+                    }
+                    accepted_socket
+                        .set_nonblocking(true)
+                        .map_err(|err| map_io_error(&err))?;
+                    accepted_socket
+                        .set_tcp_nodelay(nodelay)
+                        .map_err(|err| map_io_error(&err))?;
+                    accepted_socket
+                        .set_keepalive(keepalive)
+                        .map_err(|err| map_io_error(&err))?;
+                    let stream: TcpStream = accepted_socket.into();
+                    Ok((AcceptedConnection { local, peer }, stream))
+                })();
+                if let Some(listener) = self.listeners.get_mut(&listener_id) {
+                    listener.pending_accept = None;
+                }
+                match prepared {
+                    Ok((accepted, stream)) => {
+                        self.connections.remove(&pending.accepted_socket_id);
+                        self.connections.insert(
+                            pending.accepted_socket_id,
+                            Connection {
+                                stream,
+                                state: ConnectionState::Connected,
+                                pending_send: None,
+                                pending_recv: None,
+                            },
+                        );
+                        self.complete(NetworkCompletion::TcpAccept {
+                            request_id: pending.request_id,
+                            result: Ok(accepted),
+                        });
+                    }
+                    Err(error) => {
+                        self.accept_failed(pending.request_id, error);
+                    }
+                }
+            }
+            Err(err) if is_would_block(&err) => {}
+            Err(err) => {
+                if let Some(listener) = self.listeners.get_mut(&listener_id) {
+                    listener.pending_accept = None;
+                }
+                self.accept_failed(pending.request_id, map_io_error(&err));
+            }
+        }
+    }
+
+    fn progress_accepts(&mut self) {
+        let listener_ids: Vec<u64> = self.listeners.keys().copied().collect();
+        for listener_id in listener_ids {
+            self.try_accept(listener_id);
+        }
     }
 
     fn start_connect(
@@ -324,6 +550,7 @@ impl TcpTransport {
     }
 
     fn progress(&mut self) {
+        self.progress_accepts();
         let keys: Vec<u64> = self.connections.keys().copied().collect();
         for socket_id in keys {
             match self.connections.get(&socket_id).map(|c| &c.state) {
@@ -338,11 +565,14 @@ impl TcpTransport {
     }
 
     pub(crate) fn has_pending_work(&self) -> bool {
-        self.connections.values().any(|conn| {
-            matches!(conn.state, ConnectionState::Connecting { .. })
-                || conn.pending_send.is_some()
-                || conn.pending_recv.is_some()
-        })
+        self.listeners
+            .values()
+            .any(|listener| listener.pending_accept.is_some())
+            || self.connections.values().any(|conn| {
+                matches!(conn.state, ConnectionState::Connecting { .. })
+                    || conn.pending_send.is_some()
+                    || conn.pending_recv.is_some()
+            })
     }
 
     fn take_ready(&mut self) -> Vec<NetworkCompletion> {
@@ -513,8 +743,42 @@ impl NetworkTransport for TcpTransport {
                 request_id,
                 socket_id,
             } => {
-                self.connections.remove(&socket_id);
+                if let Some(listener) = self.listeners.remove(&socket_id) {
+                    if let Some(pending) = listener.pending_accept {
+                        self.connections.remove(&pending.accepted_socket_id);
+                    }
+                } else {
+                    self.connections.remove(&socket_id);
+                    for listener in self.listeners.values_mut() {
+                        if listener
+                            .pending_accept
+                            .is_some_and(|pending| pending.accepted_socket_id == socket_id)
+                        {
+                            listener.pending_accept = None;
+                        }
+                    }
+                }
                 self.complete(NetworkCompletion::Close { request_id });
+            }
+            NetworkRequest::TcpListen {
+                request_id,
+                socket_id,
+                endpoint,
+                backlog,
+                nodelay,
+                keepalive,
+                reuseaddr,
+            } => {
+                self.start_listen(
+                    request_id, socket_id, endpoint, backlog, nodelay, keepalive, reuseaddr,
+                );
+            }
+            NetworkRequest::TcpAccept {
+                request_id,
+                socket_id,
+                accepted_socket_id,
+            } => {
+                self.start_accept(request_id, socket_id, accepted_socket_id);
             }
             NetworkRequest::UdpOpen { request_id, .. } => {
                 self.complete(NetworkCompletion::UdpOpen {
@@ -628,6 +892,9 @@ pub(crate) fn map_io_error(err: &io::Error) -> NetError {
         if code == libc::EADDRNOTAVAIL {
             return NetError::AddrNotAvail;
         }
+        if code == libc::EADDRINUSE {
+            return NetError::AddrInUse;
+        }
         if code == libc::ENOBUFS || code == libc::ENOMEM {
             return NetError::NoBuffer;
         }
@@ -674,6 +941,10 @@ mod tests {
         assert_eq!(
             map_io_error(&io::Error::from_raw_os_error(libc::EMSGSIZE)),
             NetError::MessageTooLarge
+        );
+        assert_eq!(
+            map_io_error(&io::Error::from_raw_os_error(libc::EADDRINUSE)),
+            NetError::AddrInUse
         );
     }
 }
