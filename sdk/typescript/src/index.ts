@@ -24,6 +24,7 @@ import {
   type NetworkShutdownWriteRequest,
   type NetworkCloseRequest,
   type NetworkTransport,
+  type NetworkUdpBindRequest,
 } from "./network-types";
 
 export {
@@ -53,6 +54,7 @@ export type {
   NetworkShutdownWriteRequest,
   NetworkCloseRequest,
   NetworkTransport,
+  NetworkUdpBindRequest,
   NetworkUdpCloseRequest,
   NetworkUdpOpenRequest,
   NetworkUdpOpenResult,
@@ -62,7 +64,7 @@ export type {
 } from "./network-types";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 8;
+const EXPECTED_ABI = 9;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MODE = 0o7777;
@@ -164,6 +166,8 @@ export interface SandboxRunOptions {
   networkUdpAllows?: readonly NetworkAllowEntry[];
   /** Explicit exact literal TCP inbound listener endpoints to allow (default deny). */
   networkTcpInboundAllows?: readonly NetworkAllowEntry[];
+  /** Explicit exact literal UDP inbound server endpoints to allow (default deny). */
+  networkUdpInboundAllows?: readonly NetworkAllowEntry[];
   /** Host TCP transport used to pump pending stream requests. */
   networkTransport?: NetworkTransport;
   /** Host UDP transport used to pump pending datagram requests. */
@@ -272,6 +276,12 @@ interface DinoeExports {
     port: number,
   ): number;
   dinoe_sandbox_add_net_allow_tcp_inbound(
+    handle: number,
+    hostPtr: number,
+    hostLen: number,
+    port: number,
+  ): number;
+  dinoe_sandbox_add_net_allow_udp_inbound(
     handle: number,
     hostPtr: number,
     hostLen: number,
@@ -684,6 +694,7 @@ export class SandboxBuilder {
   readonly #netAllows: NetworkAllowEntry[] = [];
   readonly #netUdpAllows: NetworkAllowEntry[] = [];
   readonly #netTcpInboundAllows: NetworkAllowEntry[] = [];
+  readonly #netUdpInboundAllows: NetworkAllowEntry[] = [];
 
   /** Supply the AArch64 Linux ELF64 guest executable. Required. */
   program(bytes: Uint8Array | ArrayBuffer): this {
@@ -880,6 +891,23 @@ export class SandboxBuilder {
     return this;
   }
 
+  /**
+   * Allow one explicit UDP server bind on an exact concrete literal
+   * `host:port` local endpoint. Shares the combined 64-rule policy limit
+   * with outbound TCP/UDP and inbound TCP; wildcards, hostnames, mapped or
+   * special addresses and port 0 are rejected. Default deny.
+   */
+  allowUdpInbound(host: string, port: number): this {
+    if (typeof host !== "string" || host.length === 0 || host.includes("\0")) {
+      throw new DinoeError("network UDP inbound allow host must be a non-empty literal IP");
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new DinoeError("network UDP inbound allow port must be an integer between 1 and 65535");
+    }
+    this.#netUdpInboundAllows.push({ host, port });
+    return this;
+  }
+
   /** Build the sandbox. No guest instruction has executed yet. */
   async create(): Promise<Sandbox> {
     const program = this.#program;
@@ -1053,6 +1081,18 @@ export class SandboxBuilder {
           );
         }
       }
+      for (const { host, port } of this.#netUdpInboundAllows) {
+        const hostBytes = encoder.encode(host);
+        const code = engine.withBytes(hostBytes, (ptr, len) =>
+          ex.dinoe_sandbox_add_net_allow_udp_inbound(handle, ptr, len, port),
+        );
+        if (code !== 0) {
+          const message = readError(engine, handle);
+          throw new DinoeError(
+            message === "" ? "invalid network UDP inbound allow entry" : message,
+          );
+        }
+      }
       if (!ok) {
         const message = readError(engine, handle);
         throw new DinoeError(
@@ -1143,6 +1183,11 @@ export class Sandbox {
     if (options.networkTcpInboundAllows) {
       for (const entry of options.networkTcpInboundAllows) {
         builder = builder.allowTcpInbound(entry.host, entry.port);
+      }
+    }
+    if (options.networkUdpInboundAllows) {
+      for (const entry of options.networkUdpInboundAllows) {
+        builder = builder.allowUdpInbound(entry.host, entry.port);
       }
     }
     const sandbox = await builder.create();
@@ -1487,6 +1532,9 @@ export class Sandbox {
               data: result.data,
             };
           }
+          case "udp_bind":
+            await udp.bind!(request);
+            return { type: "udp_bind_ok", requestId: request.requestId };
           case "udp_close":
             try {
               await udp.close(request);
@@ -1504,6 +1552,8 @@ export class Sandbox {
             return { type: "udp_send_error", requestId: request.requestId, error: code };
           case "udp_recv":
             return { type: "udp_recv_error", requestId: request.requestId, error: code };
+          case "udp_bind":
+            return { type: "udp_bind_error", requestId: request.requestId, error: code };
           case "udp_close":
             return { type: "close_ok", requestId: request.requestId };
         }
@@ -1514,11 +1564,17 @@ export class Sandbox {
         request.kind === "udp_open" ||
         request.kind === "udp_send" ||
         request.kind === "udp_recv" ||
+        request.kind === "udp_bind" ||
         request.kind === "udp_close"
       ) {
         if (datagramTransport === undefined) {
           return Promise.reject(
             new DinoeError(`UDP network request ${request.kind} requires a datagramTransport`),
+          );
+        }
+        if (request.kind === "udp_bind" && typeof datagramTransport.bind !== "function") {
+          return Promise.reject(
+            new DinoeError("UDP network request udp_bind requires datagramTransport.bind"),
           );
         }
         return udpDispatch(request, datagramTransport);

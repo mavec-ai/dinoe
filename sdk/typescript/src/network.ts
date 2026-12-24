@@ -27,6 +27,7 @@ import {
   type NetworkShutdownWriteRequest,
   type NetworkCloseRequest,
   type NetworkTransport,
+  type NetworkUdpBindRequest,
   type NetworkUdpCloseRequest,
   type NetworkUdpOpenRequest,
   type NetworkUdpOpenResult,
@@ -39,10 +40,20 @@ import {
 export interface UdpTransportOptions {
   /**
    * Exact literal UDP endpoints allowed by the host transport (defense in
-   * depth alongside the kernel policy, which is authoritative). Used for both
-   * outbound destinations and accepted datagram sources; default deny.
+   * depth alongside the kernel policy, which is authoritative). Used for
+   * outbound destinations and accepted datagram sources of non-inbound client
+   * sockets; explicit UDP server binds accept any valid canonical remote
+   * source and authorize replies through bounded learned peers. Default deny.
    */
   allowed?: readonly (NetworkAllowEntry | string)[];
+  /**
+   * Exact concrete literal local endpoints allowed for explicit UDP server
+   * binds. Default deny; wildcard/port-0/link-local/multicast/broadcast
+   * entries are rejected, and IPv4-mapped IPv6 entries canonicalize to IPv4
+   * (matching the kernel policy). Explicit bind requests carrying a mapped
+   * IPv6 literal are rejected as noncanonical.
+   */
+  allowedInbound?: readonly (NetworkAllowEntry | string)[];
 }
 
 /** Options for the built-in Node/Bun TCP transport. */
@@ -924,20 +935,26 @@ interface UdpSocketState {
   socket: DgramSocket;
   family: 4 | 6;
   v6only: boolean;
+  inbound: boolean;
+  boundKey: string | null;
+  learnedPeers: string[];
   queue: QueuedDatagram[];
   queuedBytes: number;
   pendingRecv: PendingUdpRecv | null;
   closed: boolean;
 }
 
-interface PendingUdpOpen {
+interface PendingUdpSetup {
   token: object;
   cancelled: boolean;
   cancel: () => void;
+  /** Exact concrete bind key while an explicit bind is in flight. */
+  boundKey: string | null;
 }
 
 const MAX_UDP_QUEUE_PACKETS = 64;
 const MAX_UDP_QUEUE_BYTES = 256 * 1024;
+const HOST_UDP_MAX_LEARNED_PEERS = 128;
 const UDP_MAX_PAYLOAD_V4 = 65_507;
 const UDP_MAX_PAYLOAD_V6 = 65_527;
 
@@ -948,21 +965,28 @@ function udpMaxPayload(family: 4 | 6): number {
 /**
  * Promise-based UDP datagram transport backed by `node:dgram`.
  *
- * Each kernel UDP socket id maps to one nonblocking host datagram socket bound
- * to a wildcard ephemeral port (`0.0.0.0` or `::`, honoring `ipv6Only`). A
- * persistent message listener feeds a bounded queue so datagrams are never
- * dropped merely because no receive promise was attached at delivery time.
- * Outbound destinations and inbound sources are checked against the
- * transport's own literal allowlist (default deny); disallowed sources are
- * dropped. `dispose()`/`closeAll()` release every host socket.
+ * Outbound sockets (`open`) bind a wildcard ephemeral port (`0.0.0.0` or `::`,
+ * honoring `ipv6Only`); explicit server sockets (`bind`) bind one exact
+ * concrete literal endpoint listed in `allowedInbound` and force IPv6-only for
+ * IPv6. Host binds never enable address reuse. A persistent message listener
+ * feeds a bounded queue so datagrams are never dropped merely because no
+ * receive promise was attached at delivery time.
+ *
+ * Outbound destinations and inbound sources of client sockets are checked
+ * against the transport's literal allowlist (default deny). Explicit server
+ * sockets accept any valid canonical remote source and may reply only to
+ * outbound-policy destinations or learned peers (bounded FIFO of 128).
+ * `dispose()`/`closeAll()` release every host socket and cancel pending setup.
  */
 export class UdpTransport implements DatagramTransport {
   readonly #allowed: Set<string>;
+  readonly #inboundAllowed: Set<string>;
   readonly #sockets = new Map<number, UdpSocketState>();
-  readonly #pendingOpens = new Map<number, PendingUdpOpen>();
+  readonly #pendingSetups = new Map<number, PendingUdpSetup>();
 
   constructor(options: UdpTransportOptions = {}) {
     this.#allowed = buildAllowedSet(options.allowed ?? []);
+    this.#inboundAllowed = buildAllowedSet(options.allowedInbound ?? []);
   }
 
   /** Number of currently tracked guest UDP sockets (diagnostics/tests). */
@@ -978,10 +1002,10 @@ export class UdpTransport implements DatagramTransport {
     }
   }
 
-  #cancelPendingOpen(socketId: number): void {
-    const pending = this.#pendingOpens.get(socketId);
+  #cancelPendingSetup(socketId: number): void {
+    const pending = this.#pendingSetups.get(socketId);
     if (pending === undefined) return;
-    this.#pendingOpens.delete(socketId);
+    this.#pendingSetups.delete(socketId);
     pending.cancel();
   }
 
@@ -995,6 +1019,7 @@ export class UdpTransport implements DatagramTransport {
     state.pendingRecv = null;
     state.queue.length = 0;
     state.queuedBytes = 0;
+    state.learnedPeers.length = 0;
     this.#closeSocketQuietly(state.socket);
     if (pending !== null) {
       pending.reject(transportError("ENOTCONN", "UDP socket closed"));
@@ -1011,8 +1036,16 @@ export class UdpTransport implements DatagramTransport {
     if (violation !== null) return;
     const sourceAddress = formatIpAddress(parsed.family, parsed.bytes);
     const key = endpointKey(sourceAddress, rinfo.port);
-    if (!this.#allowed.has(key)) return;
+    if (!state.inbound && !this.#allowed.has(key)) return;
     const data = new Uint8Array(msg);
+    if (state.inbound) {
+      if (!state.learnedPeers.includes(key)) {
+        if (state.learnedPeers.length >= HOST_UDP_MAX_LEARNED_PEERS) {
+          state.learnedPeers.shift();
+        }
+        state.learnedPeers.push(key);
+      }
+    }
     if (state.pendingRecv !== null) {
       const pending = state.pendingRecv;
       state.pendingRecv = null;
@@ -1034,26 +1067,25 @@ export class UdpTransport implements DatagramTransport {
     state.queuedBytes += data.length;
   }
 
-  async open(request: NetworkUdpOpenRequest): Promise<NetworkUdpOpenResult> {
-    if (request.family !== 4 && request.family !== 6) {
-      throw transportError("EINVAL", "invalid UDP address family");
-    }
-    if (request.family === 4 && request.v6only) {
-      throw transportError("EINVAL", "IPv4 UDP socket cannot be IPv6-only");
-    }
-    // A duplicate/open-while-pending replaces any previous socket or in-flight
-    // bind for this kernel socket id; the older open rejects cleanly.
-    this.#cancelPendingOpen(request.socketId);
-    const old = this.#sockets.get(request.socketId);
-    if (old !== undefined) this.#closeState(request.socketId, old);
+  #createState(
+    family: 4 | 6,
+    v6only: boolean,
+    inbound: boolean,
+    boundKey: string | null,
+  ): UdpSocketState {
+    // Never pass reuseAddr/SO_REUSEADDR: UDP reuse would permit live port
+    // sharing (even with exclusive), violating deterministic EADDRINUSE.
     const socket =
-      request.family === 6
-        ? createSocket({ type: "udp6", ipv6Only: request.v6only })
+      family === 6
+        ? createSocket({ type: "udp6", ipv6Only: v6only })
         : createSocket({ type: "udp4" });
     const state: UdpSocketState = {
       socket,
-      family: request.family,
-      v6only: request.v6only,
+      family,
+      v6only,
+      inbound,
+      boundKey,
+      learnedPeers: [],
       queue: [],
       queuedBytes: 0,
       pendingRecv: null,
@@ -1063,7 +1095,37 @@ export class UdpTransport implements DatagramTransport {
     // EventEmitter errors between operations.
     socket.on("error", () => {});
     socket.on("message", (msg, rinfo) => this.#deliverMessage(state, msg, rinfo));
+    return state;
+  }
 
+  async #startSocket(
+    socketId: number,
+    family: 4 | 6,
+    v6only: boolean,
+    inbound: boolean,
+    bindAddress: string,
+    bindPort: number,
+    boundKey: string | null,
+  ): Promise<NetworkUdpOpenResult> {
+    // A duplicate/setup request replaces any previous socket or in-flight
+    // setup for this kernel socket id; the older setup rejects cleanly.
+    this.#cancelPendingSetup(socketId);
+    const old = this.#sockets.get(socketId);
+    if (old !== undefined) this.#closeState(socketId, old);
+    if (boundKey !== null) {
+      for (const [otherId, other] of this.#sockets) {
+        if (otherId !== socketId && other.inbound && other.boundKey === boundKey) {
+          throw transportError("EADDRINUSE", "UDP endpoint is already bound");
+        }
+      }
+      for (const other of this.#pendingSetups.values()) {
+        if (other.boundKey === boundKey) {
+          throw transportError("EADDRINUSE", "UDP endpoint is already binding");
+        }
+      }
+    }
+    const state = this.#createState(family, v6only, inbound, boundKey);
+    const socket = state.socket;
     let settled = false;
     let resolveBind!: () => void;
     let rejectBind!: (error: unknown) => void;
@@ -1073,14 +1135,14 @@ export class UdpTransport implements DatagramTransport {
     });
     const token = {};
     let cleanupBind = (): void => {};
-    const pending: PendingUdpOpen = {
+    const pending: PendingUdpSetup = {
       token,
       cancelled: false,
       cancel: () => {
         pending.cancelled = true;
         state.closed = true;
-        if (this.#pendingOpens.get(request.socketId)?.token === token) {
-          this.#pendingOpens.delete(request.socketId);
+        if (this.#pendingSetups.get(socketId)?.token === token) {
+          this.#pendingSetups.delete(socketId);
         }
         // If close() throws because bind is still in progress, the listening
         // handler below closes the socket once it becomes bound.
@@ -1090,6 +1152,7 @@ export class UdpTransport implements DatagramTransport {
           rejectBind(transportError("ENOTCONN", "UDP socket closed"));
         }
       },
+      boundKey,
     };
     const onError = (error: Error): void => {
       cleanupBind();
@@ -1119,14 +1182,11 @@ export class UdpTransport implements DatagramTransport {
       socket.off("error", onError);
       socket.off("listening", onListening);
     };
-    this.#pendingOpens.set(request.socketId, pending);
+    this.#pendingSetups.set(socketId, pending);
     socket.once("error", onError);
     socket.once("listening", onListening);
     try {
-      socket.bind({
-        port: 0,
-        address: request.family === 4 ? "0.0.0.0" : "::",
-      });
+      socket.bind({ address: bindAddress, port: bindPort });
     } catch (error) {
       onError(error as Error);
     }
@@ -1135,7 +1195,7 @@ export class UdpTransport implements DatagramTransport {
       if (
         pending.cancelled ||
         state.closed ||
-        this.#pendingOpens.get(request.socketId)?.token !== token
+        this.#pendingSetups.get(socketId)?.token !== token
       ) {
         throw transportError("ENOTCONN", "UDP socket closed");
       }
@@ -1144,32 +1204,43 @@ export class UdpTransport implements DatagramTransport {
         throw transportError("EIO", "missing local address after UDP bind");
       }
       const parsed = parseIpLiteral(address.address);
-      if (parsed === null || parsed.family !== request.family) {
+      if (parsed === null || parsed.family !== family) {
         throw transportError("EIO", "invalid local address after UDP bind");
       }
       validatePort(address.port, "local UDP port");
-      const violation = udpLocalEndpointViolation(
-        parsed.family,
-        parsed.bytes,
-        address.port,
-      );
-      if (violation !== null) {
-        throw transportError("EIO", `invalid local UDP endpoint: ${violation}`);
+      if (boundKey !== null) {
+        if (endpointKey(formatIpAddress(parsed.family, parsed.bytes), address.port) !== boundKey) {
+          throw transportError("EIO", "UDP bind endpoint mismatch");
+        }
+        for (const [otherId, other] of this.#sockets) {
+          if (otherId !== socketId && other.inbound && other.boundKey === boundKey) {
+            throw transportError("EADDRINUSE", "UDP endpoint is already bound");
+          }
+        }
+      } else {
+        const violation = udpLocalEndpointViolation(
+          parsed.family,
+          parsed.bytes,
+          address.port,
+        );
+        if (violation !== null) {
+          throw transportError("EIO", `invalid local UDP endpoint: ${violation}`);
+        }
       }
-      const replaced = this.#sockets.get(request.socketId);
-      if (replaced !== undefined) this.#closeState(request.socketId, replaced);
-      if (this.#pendingOpens.get(request.socketId)?.token === token) {
-        this.#pendingOpens.delete(request.socketId);
+      const replaced = this.#sockets.get(socketId);
+      if (replaced !== undefined) this.#closeState(socketId, replaced);
+      if (this.#pendingSetups.get(socketId)?.token === token) {
+        this.#pendingSetups.delete(socketId);
       }
-      this.#sockets.set(request.socketId, state);
+      this.#sockets.set(socketId, state);
       return {
         localAddress: formatIpAddress(parsed.family, parsed.bytes),
         localPort: address.port,
       };
     } catch (error) {
       state.closed = true;
-      if (this.#pendingOpens.get(request.socketId)?.token === token) {
-        this.#pendingOpens.delete(request.socketId);
+      if (this.#pendingSetups.get(socketId)?.token === token) {
+        this.#pendingSetups.delete(socketId);
       }
       // When cancelled while binding, keep the once listeners attached so the
       // socket is closed if/when the asynchronous bind completes.
@@ -1177,6 +1248,71 @@ export class UdpTransport implements DatagramTransport {
       this.#closeSocketQuietly(socket);
       throw error;
     }
+  }
+
+  async open(request: NetworkUdpOpenRequest): Promise<NetworkUdpOpenResult> {
+    if (request.family !== 4 && request.family !== 6) {
+      throw transportError("EINVAL", "invalid UDP address family");
+    }
+    if (request.family === 4 && request.v6only) {
+      throw transportError("EINVAL", "IPv4 UDP socket cannot be IPv6-only");
+    }
+    const bindAddress = request.family === 4 ? "0.0.0.0" : "::";
+    return await this.#startSocket(
+      request.socketId,
+      request.family,
+      request.v6only,
+      false,
+      bindAddress,
+      0,
+      null,
+    );
+  }
+
+  bind(request: NetworkUdpBindRequest): Promise<void> {
+    let host: string;
+    let key: string;
+    try {
+      if (request.family !== 4 && request.family !== 6) {
+        throw transportError("EINVAL", "invalid UDP bind address family");
+      }
+      const parsed = parseIpLiteral(request.address);
+      if (parsed === null || parsed.family !== request.family) {
+        throw transportError("EINVAL", "UDP bind request address/family mismatch");
+      }
+      if (
+        (parsed.family === 4 && request.address.includes(":")) ||
+        (parsed.family === 6 && isMappedIpv6(parsed.bytes))
+      ) {
+        throw transportError("EACCES", "mapped IPv6 UDP bind endpoint is not allowed");
+      }
+      validatePort(request.port, "UDP bind port");
+      const violation = remoteEndpointViolation(parsed.family, parsed.bytes, request.port);
+      if (violation !== null) {
+        throw transportError("EACCES", `invalid UDP bind endpoint: ${violation}`);
+      }
+      host = formatIpAddress(parsed.family, parsed.bytes);
+      key = endpointKey(host, request.port);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (!this.#inboundAllowed.has(key)) {
+      return Promise.reject(
+        transportError("EACCES", "UDP bind endpoint is not in transport allowlist"),
+      );
+    }
+    // Explicit IPv6 server binds are always single-stack; IPv4 sockets use
+    // the udp4 family. No reuse option is ever passed to the host socket.
+    const v6only = request.family === 6;
+    return this.#startSocket(
+      request.socketId,
+      request.family,
+      v6only,
+      true,
+      host,
+      request.port,
+      key,
+    ).then(() => undefined);
   }
 
   async send(request: NetworkUdpSendRequest): Promise<void> {
@@ -1192,16 +1328,20 @@ export class UdpTransport implements DatagramTransport {
     if (violation !== null) {
       throw transportError("EACCES", `invalid UDP send destination: ${violation}`);
     }
-    const canonicalAddress = formatIpAddress(parsed.family, parsed.bytes);
-    if (!this.#allowed.has(endpointKey(canonicalAddress, request.port))) {
-      throw transportError("EACCES", "destination is not in transport allowlist");
-    }
     if (request.data.length > udpMaxPayload(parsed.family)) {
       throw transportError("EMSGSIZE", "UDP payload exceeds protocol maximum");
     }
+    const canonicalAddress = formatIpAddress(parsed.family, parsed.bytes);
+    const key = endpointKey(canonicalAddress, request.port);
     const state = this.#sockets.get(request.socketId);
     if (state === undefined || state.closed) {
       throw transportError("ENOTCONN", `unknown UDP socket ${request.socketId}`);
+    }
+    const destinationAllowed =
+      this.#allowed.has(key) ||
+      (state.inbound && state.learnedPeers.includes(key));
+    if (!destinationAllowed) {
+      throw transportError("EACCES", "destination is not in transport allowlist");
     }
     let destination = canonicalAddress;
     if (state.family === 4) {
@@ -1262,16 +1402,16 @@ export class UdpTransport implements DatagramTransport {
   }
 
   close(request: NetworkUdpCloseRequest): Promise<void> {
-    this.#cancelPendingOpen(request.socketId);
+    this.#cancelPendingSetup(request.socketId);
     const state = this.#sockets.get(request.socketId);
     if (state !== undefined) this.#closeState(request.socketId, state);
     return Promise.resolve();
   }
 
-  /** Close every tracked host UDP socket and cancel pending opens. */
+  /** Close every tracked host UDP socket and cancel pending setup. */
   closeAll(): void {
-    for (const socketId of Array.from(this.#pendingOpens.keys())) {
-      this.#cancelPendingOpen(socketId);
+    for (const socketId of Array.from(this.#pendingSetups.keys())) {
+      this.#cancelPendingSetup(socketId);
     }
     for (const [socketId, state] of Array.from(this.#sockets.entries())) {
       this.#closeState(socketId, state);
@@ -1313,6 +1453,7 @@ export type {
   NetworkShutdownWriteRequest,
   NetworkCloseRequest,
   NetworkTransport,
+  NetworkUdpBindRequest,
   NetworkUdpCloseRequest,
   NetworkUdpOpenRequest,
   NetworkUdpOpenResult,

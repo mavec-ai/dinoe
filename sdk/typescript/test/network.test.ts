@@ -286,7 +286,7 @@ describe("network codec and address literals", () => {
     ).toThrow();
   });
 
-  test("UDP request parsing and completion encoding matches ABI 7 codec", () => {
+  test("UDP request parsing and completion encoding matches UDP codec", () => {
     function rawRequest(op: number, requestId: number, socketId: number, body: number[]): Uint8Array {
       const out = [1, 0, 0, 0, op];
       for (const id of [requestId, socketId]) {
@@ -1739,7 +1739,7 @@ describe("TCP server codec, builder policy and TcpTransport listeners", () => {
     return socket;
   }
 
-  test("TCP listener request parsing and completion encoding matches ABI 8 codec", () => {
+  test("TCP listener request parsing and completion encoding matches TCP codec", () => {
     const listen = parseNetworkRequests(
       rawRequest(10, 1, 2, [4, 127, 0, 0, 1, ...pushPort(8080), 7, 0, 0b101]),
     );
@@ -2520,3 +2520,496 @@ describe("Node/Bun TcpTransport with real TCP server fixtures", () => {
     }
   });
 });
+
+describe("UDP server codec, builder policy and UdpTransport binds", () => {
+  const pushU64 = (value: number): number[] => {
+    const out: number[] = [];
+    let big = BigInt(value);
+    for (let i = 0; i < 8; i++) {
+      out.push(Number(big & 0xffn));
+      big >>= 8n;
+    }
+    return out;
+  };
+  const pushPort = (port: number): number[] => [port & 0xff, (port >>> 8) & 0xff];
+  function rawRequest(op: number, requestId: number, socketId: number, body: number[]): Uint8Array {
+    return new Uint8Array([1, 0, 0, 0, op, ...pushU64(requestId), ...pushU64(socketId), ...body]);
+  }
+  async function freeUdpPort(host = "127.0.0.1"): Promise<number> {
+    const probe = createSocket({ type: host.includes(":") ? "udp6" : "udp4" });
+    probe.on("error", () => {});
+    try {
+      return await bindUdpSocket(probe, host);
+    } finally {
+      probe.close();
+    }
+  }
+  async function makeUdpClient(host = "127.0.0.1"): Promise<{ socket: DgramSocket; port: number }> {
+    const socket = createSocket({ type: host.includes(":") ? "udp6" : "udp4" });
+    socket.on("error", () => {});
+    const port = await bindUdpSocket(socket, host);
+    return { socket, port };
+  }
+
+  test("UDP bind request parsing and completion encoding matches ABI 9 codec", () => {
+    const v6 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    expect(
+      parseNetworkRequests(
+        rawRequest(12, 1, 2, [4, 127, 0, 0, 1, ...pushPort(5353)]),
+      ),
+    ).toEqual([
+      {
+        kind: "udp_bind",
+        requestId: 1,
+        socketId: 2,
+        family: 4,
+        address: "127.0.0.1",
+        port: 5353,
+      },
+    ]);
+    expect(
+      parseNetworkRequests(rawRequest(12, 3, 4, [6, ...v6, ...pushPort(5353)])),
+    ).toEqual([
+      {
+        kind: "udp_bind",
+        requestId: 3,
+        socketId: 4,
+        family: 6,
+        address: "::1",
+        port: 5353,
+      },
+    ]);
+    for (const badBody of [
+      // unspecified / port 0 / multicast / broadcast
+      [4, 0, 0, 0, 0, ...pushPort(5353)],
+      [4, 127, 0, 0, 1, ...pushPort(0)],
+      [4, 224, 0, 0, 1, ...pushPort(5353)],
+      [4, 255, 255, 255, 255, ...pushPort(5353)],
+      // link-local and mapped IPv6 are not concrete canonical local endpoints
+      [6, 0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, ...pushPort(5353)],
+      [
+        6,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1,
+        ...pushPort(5353),
+      ],
+      [6, 0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, ...pushPort(5353)],
+      // invalid family
+      [5, 127, 0, 0, 1, ...pushPort(5353)],
+    ]) {
+      expect(() => parseNetworkRequests(rawRequest(12, 1, 2, badBody))).toThrow();
+    }
+    expect(Array.from(encodeNetworkCompletion({ type: "udp_bind_ok", requestId: 5 }))).toEqual([
+      21, ...pushU64(5), 0,
+    ]);
+    expect(
+      Array.from(encodeNetworkCompletion({ type: "udp_bind_error", requestId: 6, error: 13 })),
+    ).toEqual([22, ...pushU64(6), 13, 0]);
+    for (const error of [0, 14]) {
+      expect(() =>
+        encodeNetworkCompletion({
+          type: "udp_bind_error",
+          requestId: 6,
+          error: error as never,
+        }),
+      ).toThrow();
+    }
+  });
+
+  test("builder validates UDP inbound policy and combined 64-rule limit", async () => {
+    const program = await fixture("hello");
+    const ok = await Sandbox.builder()
+      .program(program)
+      .allowUdpInbound("127.0.0.1", 5353)
+      .create();
+    ok.close();
+    for (const bad of ["0.0.0.0", "::", "localhost", "224.0.0.1", "255.255.255.255", "fe80::1"]) {
+      await expect(
+        Sandbox.builder().program(program).allowUdpInbound(bad, 5353).create(),
+      ).rejects.toThrow();
+    }
+    expect(() => Sandbox.builder().allowUdpInbound("127.0.0.1", 0)).toThrow();
+    let builder = Sandbox.builder().program(program);
+    for (let port = 1; port <= 22; port++) builder = builder.allowTcp("127.0.0.1", port);
+    for (let port = 1; port <= 21; port++) builder = builder.allowUdp("127.0.0.1", 1000 + port);
+    for (let port = 1; port <= 22; port++) {
+      builder = builder.allowUdpInbound("127.0.0.1", 2000 + port);
+    }
+    await expect(builder.create()).rejects.toThrow(/exceeds|limit/i);
+    const result = await Sandbox.run({
+      program,
+      networkUdpInboundAllows: [{ host: "127.0.0.1", port: 5353 }],
+    });
+    expect(result.status).toBe("exited");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("UdpTransport binds exact endpoint, serves arbitrary sources and learned replies", async () => {
+    const port = await freeUdpPort();
+    const allowedTarget = createSocket({ type: "udp4" });
+    allowedTarget.on("error", () => {});
+    const actualAllowedTargetPort = await bindUdpSocket(allowedTarget, "127.0.0.1");
+    const transport = new UdpTransport({
+      allowed: [`127.0.0.1:${actualAllowedTargetPort}`],
+      allowedInbound: [`127.0.0.1:${port}`],
+    });
+    const clients: DgramSocket[] = [];
+    try {
+      // Constructor validates concrete inbound allow entries.
+      expect(() => new UdpTransport({ allowedInbound: ["0.0.0.0:80"] })).toThrow();
+      expect(() => new UdpTransport({ allowedInbound: ["localhost:80"] })).toThrow();
+      expect(() => new UdpTransport({ allowedInbound: ["127.0.0.1:0"] })).toThrow();
+      expect(
+        () => new UdpTransport({ allowedInbound: ["[::ffff:127.0.0.1]:80"] }),
+      ).not.toThrow();
+
+      const base = {
+        kind: "udp_bind" as const,
+        socketId: 10,
+        family: 4 as const,
+        address: "127.0.0.1",
+        port,
+      };
+      await expect(
+        transport.bind({ ...base, requestId: 1, port: port === 65535 ? 1 : port + 1 }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      await expect(
+        transport.bind({ ...base, requestId: 2, address: "0.0.0.0" }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      await expect(transport.bind({ ...base, requestId: 3, port: 0 })).rejects.toMatchObject({
+        code: "EINVAL",
+      });
+      await expect(
+        transport.bind({ ...base, requestId: 4, family: 6 }),
+      ).rejects.toMatchObject({ code: "EINVAL" });
+      await expect(
+        transport.bind({ ...base, requestId: 5, family: 4, address: "::ffff:127.0.0.1" }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      const outboundOnly = new UdpTransport({ allowed: [`127.0.0.1:${port}`] });
+      await expect(outboundOnly.bind({ ...base, requestId: 6 })).rejects.toMatchObject({
+        code: "EACCES",
+      });
+      outboundOnly.dispose();
+
+      await transport.bind({ ...base, requestId: 1 });
+      expect(transport.openSockets).toBe(1);
+      // Duplicate live bind in this transport is deterministic EADDRINUSE.
+      await expect(
+        transport.bind({ ...base, requestId: 2, socketId: 11 }),
+      ).rejects.toMatchObject({ code: "EADDRINUSE" });
+      expect(transport.openSockets).toBe(1);
+      // Duplicate bind from a separate transport is rejected by the host OS
+      // because reuse is never enabled.
+      const second = new UdpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+      try {
+        await expect(
+          second.bind({ ...base, requestId: 3, socketId: 12 }),
+        ).rejects.toMatchObject({ code: "EADDRINUSE" });
+      } finally {
+        second.dispose();
+      }
+
+      const client1 = await makeUdpClient();
+      clients.push(client1.socket);
+      const client2 = await makeUdpClient();
+      clients.push(client2.socket);
+      const receivedPromise = transport.recv({
+        kind: "udp_recv",
+        requestId: 4,
+        socketId: 10,
+        maxLen: 64,
+      });
+      client1.socket.send(Buffer.from("hello"), port, "127.0.0.1");
+      const received = await receivedPromise;
+      expect(received).toEqual({
+        sourceAddress: "127.0.0.1",
+        sourcePort: client1.port,
+        data: new TextEncoder().encode("hello"),
+      });
+      const replyPromise = new Promise<Buffer>((resolveMessage) => {
+        client1.socket.once("message", (msg) => resolveMessage(msg));
+      });
+      await transport.send({
+        kind: "udp_send",
+        requestId: 5,
+        socketId: 10,
+        family: 4,
+        address: received.sourceAddress,
+        port: received.sourcePort,
+        data: new TextEncoder().encode("world"),
+      });
+      expect((await replyPromise).toString()).toBe("world");
+      // Zero-length datagrams work in both directions from learned peers.
+      const zeroPromise = transport.recv({
+        kind: "udp_recv",
+        requestId: 6,
+        socketId: 10,
+        maxLen: 64,
+      });
+      client1.socket.send(Buffer.alloc(0), port, "127.0.0.1");
+      const zero = await zeroPromise;
+      expect(zero.data.length).toBe(0);
+      expect(zero.sourcePort).toBe(client1.port);
+      const zeroReply = new Promise<Buffer>((resolveMessage) => {
+        client1.socket.once("message", (msg) => resolveMessage(msg));
+      });
+      await transport.send({
+        kind: "udp_send",
+        requestId: 7,
+        socketId: 10,
+        family: 4,
+        address: "127.0.0.1",
+        port: client1.port,
+        data: new Uint8Array(0),
+      });
+      expect((await zeroReply).length).toBe(0);
+      // Unlearned sources remain denied.
+      await expect(
+        transport.send({
+          kind: "udp_send",
+          requestId: 8,
+          socketId: 10,
+          family: 4,
+          address: "127.0.0.1",
+          port: client2.port,
+          data: new TextEncoder().encode("no"),
+        }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      // Outbound-policy destinations still work from a bound socket.
+      const targetMessage = new Promise<Buffer>((resolveMessage) => {
+        allowedTarget.once("message", (msg) => resolveMessage(msg));
+      });
+      await transport.send({
+        kind: "udp_send",
+        requestId: 9,
+        socketId: 10,
+        family: 4,
+        address: "127.0.0.1",
+        port: actualAllowedTargetPort,
+        data: new TextEncoder().encode("out"),
+      });
+      expect((await targetMessage).toString()).toBe("out");
+
+      await transport.close({ kind: "udp_close", requestId: 10, socketId: 10 });
+      expect(transport.openSockets).toBe(0);
+      // Port release after close permits immediate rebind.
+      await transport.bind({ ...base, requestId: 11, socketId: 13 });
+      expect(transport.openSockets).toBe(1);
+      await transport.close({ kind: "udp_close", requestId: 12, socketId: 13 });
+      expect(transport.openSockets).toBe(0);
+    } finally {
+      for (const client of clients) client.close();
+      allowedTarget.close();
+      transport.dispose();
+    }
+  });
+
+  test("UdpTransport bind maps failures, retries and cancels pending setup", async () => {
+    const blocker = createSocket({ type: "udp4" });
+    blocker.on("error", () => {});
+    const port = await bindUdpSocket(blocker, "127.0.0.1");
+    const transport = new UdpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+    const request = {
+      kind: "udp_bind" as const,
+      requestId: 1,
+      socketId: 1,
+      family: 4 as const,
+      address: "127.0.0.1",
+      port,
+    };
+    try {
+      await expect(transport.bind(request)).rejects.toMatchObject({ code: "EADDRINUSE" });
+      expect(transport.openSockets).toBe(0);
+    } finally {
+      blocker.close();
+    }
+    try {
+      // Retrying the same transport socket id succeeds once the OS port frees.
+      await transport.bind({ ...request, requestId: 2 });
+      expect(transport.openSockets).toBe(1);
+      await transport.close({ kind: "udp_close", requestId: 3, socketId: 1 });
+      expect(transport.openSockets).toBe(0);
+
+      // A nonlocal concrete address surfaces synchronous host EADDRNOTAVAIL.
+      const unavailable = new UdpTransport({ allowedInbound: ["192.0.2.1:5353"] });
+      try {
+        await expect(
+          unavailable.bind({
+            kind: "udp_bind",
+            requestId: 4,
+            socketId: 2,
+            family: 4,
+            address: "192.0.2.1",
+            port: 5353,
+          }),
+        ).rejects.toMatchObject({ code: "EADDRNOTAVAIL" });
+        expect(unavailable.openSockets).toBe(0);
+      } finally {
+        unavailable.dispose();
+      }
+
+      for (const mode of ["close", "dispose"] as const) {
+        const cancelPort = await freeUdpPort();
+        const cancelling = new UdpTransport({
+          allowedInbound: [`127.0.0.1:${cancelPort}`],
+        });
+        try {
+          const bindRequest = {
+            kind: "udp_bind" as const,
+            requestId: 5,
+            socketId: 5,
+            family: 4 as const,
+            address: "127.0.0.1",
+            port: cancelPort,
+          };
+          const settled = cancelling.bind(bindRequest).then(
+            () => "resolved" as const,
+            (error: unknown) => error,
+          );
+          if (mode === "close") {
+            await cancelling.close({ kind: "udp_close", requestId: 6, socketId: 5 });
+          } else {
+            cancelling.dispose();
+          }
+          expect(await settled).toMatchObject({ code: "ENOTCONN" });
+          expect(cancelling.openSockets).toBe(0);
+          await sleep(20);
+          // Any late listening event closes the stale socket; the port is free.
+          const replacement = new UdpTransport({
+            allowedInbound: [`127.0.0.1:${cancelPort}`],
+          });
+          try {
+            await replacement.bind({ ...bindRequest, requestId: 7, socketId: 7 });
+            expect(replacement.openSockets).toBe(1);
+            await replacement.close({ kind: "udp_close", requestId: 8, socketId: 7 });
+          } finally {
+            replacement.dispose();
+          }
+          if (mode === "close") {
+            await cancelling.bind({ ...bindRequest, requestId: 9, socketId: 9 });
+            expect(cancelling.openSockets).toBe(1);
+            await cancelling.close({ kind: "udp_close", requestId: 10, socketId: 9 });
+          }
+        } finally {
+          cancelling.dispose();
+        }
+      }
+    } finally {
+      transport.dispose();
+    }
+  });
+
+  test("UdpTransport binds concrete IPv6 endpoints and serves learned replies", async () => {
+    let port6: number;
+    try {
+      port6 = await freeUdpPort("::1");
+    } catch {
+      return;
+    }
+    const transport = new UdpTransport({ allowedInbound: [`[::1]:${port6}`] });
+    const client = createSocket({ type: "udp6" });
+    client.on("error", () => {});
+    try {
+      await transport.bind({
+        kind: "udp_bind",
+        requestId: 1,
+        socketId: 20,
+        family: 6,
+        address: "::1",
+        port: port6,
+      });
+      expect(transport.openSockets).toBe(1);
+      const clientPort = await bindUdpSocket(client, "::1");
+      const receiving = transport.recv({
+        kind: "udp_recv",
+        requestId: 2,
+        socketId: 20,
+        maxLen: 64,
+      });
+      client.send(Buffer.from("v6"), port6, "::1");
+      const datagram = await receiving;
+      expect(datagram).toEqual({
+        sourceAddress: "::1",
+        sourcePort: clientPort,
+        data: new TextEncoder().encode("v6"),
+      });
+      const reply = new Promise<Buffer>((resolveMessage) => {
+        client.once("message", (msg) => resolveMessage(msg));
+      });
+      await transport.send({
+        kind: "udp_send",
+        requestId: 3,
+        socketId: 20,
+        family: 6,
+        address: "::1",
+        port: clientPort,
+        data: new TextEncoder().encode("ok"),
+      });
+      expect((await reply).toString()).toBe("ok");
+    } finally {
+      client.close();
+      transport.dispose();
+    }
+  });
+
+  test("UdpTransport bind learns at most 128 peers FIFO", async () => {
+    const port = await freeUdpPort();
+    const transport = new UdpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+    const clients: DgramSocket[] = [];
+    try {
+      await transport.bind({
+        kind: "udp_bind",
+        requestId: 1,
+        socketId: 30,
+        family: 4,
+        address: "127.0.0.1",
+        port,
+      });
+      let firstPort = 0;
+      let lastPort = 0;
+      for (let index = 0; index < 129; index++) {
+        const client = await makeUdpClient();
+        clients.push(client.socket);
+        if (index === 0) firstPort = client.port;
+        lastPort = client.port;
+        const receiving = transport.recv({
+          kind: "udp_recv",
+          requestId: 100 + index,
+          socketId: 30,
+          maxLen: 8,
+        });
+        client.socket.send(Buffer.from([index & 0xff]), port, "127.0.0.1");
+        const datagram = await receiving;
+        expect(datagram.sourcePort).toBe(client.port);
+      }
+      await expect(
+        transport.send({
+          kind: "udp_send",
+          requestId: 2,
+          socketId: 30,
+          family: 4,
+          address: "127.0.0.1",
+          port: firstPort,
+          data: new Uint8Array([1]),
+        }),
+      ).rejects.toMatchObject({ code: "EACCES" });
+      const newest = clients.at(-1)!;
+      const reply = new Promise<Buffer>((resolveMessage) => {
+        newest.once("message", (msg) => resolveMessage(msg));
+      });
+      await transport.send({
+        kind: "udp_send",
+        requestId: 3,
+        socketId: 30,
+        family: 4,
+        address: "127.0.0.1",
+        port: lastPort,
+        data: new Uint8Array([9]),
+      });
+      expect(Array.from(await reply)).toEqual([9]);
+    } finally {
+      for (const client of clients) client.close();
+      transport.dispose();
+    }
+  }, 15_000);
+});
+

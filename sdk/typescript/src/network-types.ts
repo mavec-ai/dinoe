@@ -80,6 +80,16 @@ export interface NetworkUdpRecvRequest {
   maxLen: number;
 }
 
+/** UDP server bind request for one exact concrete literal local endpoint. */
+export interface NetworkUdpBindRequest {
+  kind: "udp_bind";
+  requestId: number;
+  socketId: number;
+  family: 4 | 6;
+  address: string;
+  port: number;
+}
+
 /** TCP listener create/bind/listen request (exact concrete endpoint). */
 export interface NetworkListenRequest {
   kind: "listen";
@@ -119,6 +129,7 @@ export type NetworkRequest =
   | NetworkUdpOpenRequest
   | NetworkUdpSendRequest
   | NetworkUdpRecvRequest
+  | NetworkUdpBindRequest
   | NetworkUdpCloseRequest
   | NetworkListenRequest
   | NetworkAcceptRequest;
@@ -183,6 +194,12 @@ export interface DatagramTransport {
   open(request: NetworkUdpOpenRequest): Promise<NetworkUdpOpenResult>;
   send(request: NetworkUdpSendRequest): Promise<void>;
   recv(request: NetworkUdpRecvRequest): Promise<NetworkUdpRecvResult>;
+  /**
+   * Optional explicit UDP server bind. Custom client-only datagram transports
+   * may omit it; the SDK reports a clear configuration error if a bind request
+   * reaches such a transport.
+   */
+  bind?(request: NetworkUdpBindRequest): Promise<void>;
   close(request: NetworkUdpCloseRequest): Promise<void>;
   /** Optional cleanup hook for abandoned/resumable runs. */
   dispose?(): void | Promise<void>;
@@ -222,6 +239,8 @@ export type NetworkCompletion =
       data: Uint8Array;
     }
   | { type: "udp_recv_error"; requestId: number; error: NetErrorCode }
+  | { type: "udp_bind_ok"; requestId: number }
+  | { type: "udp_bind_error"; requestId: number; error: NetErrorCode }
   | { type: "listen_ok"; requestId: number }
   | { type: "listen_error"; requestId: number; error: NetErrorCode }
   | {
@@ -578,7 +597,7 @@ class Reader {
   }
 }
 
-/** Decode the kernel's pending request batch (WASM ABI 8 protocol). */
+/** Decode the kernel's pending request batch (WASM ABI 9 protocol). */
 export function parseNetworkRequests(bytes: Uint8Array): NetworkRequest[] {
   if (bytes.length > MAX_ENCODED_REQUESTS_BYTES) {
     fail("network request batch exceeds limit");
@@ -725,6 +744,27 @@ export function parseNetworkRequests(bytes: Uint8Array): NetworkRequest[] {
           fail("invalid tcp accepted socket id");
         }
         out.push({ kind: "accept", requestId, socketId, acceptedSocketId });
+        break;
+      }
+      case 12: {
+        const endpoint = reader.endpoint();
+        if (endpoint.family === 6 && isMappedV6(endpoint.bytes)) {
+          fail("invalid udp bind endpoint: endpoint is not canonical");
+        }
+        const violation = remoteEndpointViolation(
+          endpoint.family,
+          endpoint.bytes,
+          endpoint.port,
+        );
+        if (violation !== null) fail(`invalid udp bind endpoint: ${violation}`);
+        out.push({
+          kind: "udp_bind",
+          requestId,
+          socketId,
+          family: endpoint.family,
+          address: formatIpAddress(endpoint.family, endpoint.bytes),
+          port: endpoint.port,
+        });
         break;
       }
       default:
@@ -957,6 +997,16 @@ export function encodeNetworkCompletion(completion: NetworkCompletion): Uint8Arr
     }
     case "accept_error":
       out.push(20);
+      pushU64(out, completion.requestId);
+      pushErrorBody(completion.error);
+      break;
+    case "udp_bind_ok":
+      out.push(21);
+      pushU64(out, completion.requestId);
+      out.push(0);
+      break;
+    case "udp_bind_error":
+      out.push(22);
       pushU64(out, completion.requestId);
       pushErrorBody(completion.error);
       break;
