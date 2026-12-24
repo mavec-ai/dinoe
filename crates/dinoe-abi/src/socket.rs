@@ -5,8 +5,14 @@
 
 use crate::fcntl::{O_CLOEXEC, O_NONBLOCK};
 
+/// `AF_UNSPEC` wildcard/no family.
+pub const AF_UNSPEC: u32 = 0;
 /// `AF_UNIX` address family.
 pub const AF_UNIX: u32 = 1;
+/// `AF_INET` IPv4 address family.
+pub const AF_INET: u32 = 2;
+/// `AF_INET6` IPv6 address family.
+pub const AF_INET6: u32 = 10;
 /// `SOCK_STREAM` sequenced byte stream.
 pub const SOCK_STREAM: u32 = 1;
 /// `SOCK_DGRAM` unreliable datagrams (local delivery is reliable in Dinoe).
@@ -17,6 +23,13 @@ pub const SOCK_SEQPACKET: u32 = 5;
 pub const SOCK_NONBLOCK: u32 = O_NONBLOCK;
 /// Set close-on-exec on a new socket descriptor (`SOCK_CLOEXEC`).
 pub const SOCK_CLOEXEC: u32 = O_CLOEXEC;
+
+/// `IPPROTO_IP` pseudo protocol for IPv4 socket options.
+pub const IPPROTO_IP: u32 = 0;
+/// `IPPROTO_TCP` transmission control protocol.
+pub const IPPROTO_TCP: u32 = 6;
+/// `IPPROTO_IPV6` pseudo protocol for IPv6 socket options.
+pub const IPPROTO_IPV6: u32 = 41;
 
 /// `SOL_SOCKET` option level.
 pub const SOL_SOCKET: u32 = 1;
@@ -30,6 +43,18 @@ pub const SO_ERROR: u32 = 4;
 pub const SO_SNDBUF: u32 = 7;
 /// `SO_RCVBUF` (fixed 64 KiB bound).
 pub const SO_RCVBUF: u32 = 8;
+/// `SO_KEEPALIVE` (stored client-side; probing is host-mediated in M3h2b).
+pub const SO_KEEPALIVE: u32 = 9;
+/// `SO_REUSEPORT` (probed constant; not supported as a client option).
+pub const SO_REUSEPORT: u32 = 15;
+/// `SO_RCVLOWAT` (probed constant; fixed low-water behavior).
+pub const SO_RCVLOWAT: u32 = 18;
+/// `SO_SNDLOWAT` (probed constant; fixed low-water behavior).
+pub const SO_SNDLOWAT: u32 = 19;
+/// `SO_RCVTIMEO` (`struct timeval` receive timeout).
+pub const SO_RCVTIMEO: u32 = 20;
+/// `SO_SNDTIMEO` (`struct timeval` send timeout).
+pub const SO_SNDTIMEO: u32 = 21;
 /// `SO_PASSCRED` (accepted boolean; ancillary delivery is not implemented).
 pub const SO_PASSCRED: u32 = 16;
 /// `SO_PEERCRED` (read-only `struct ucred`: 12 bytes).
@@ -38,8 +63,34 @@ pub const SO_PEERCRED: u32 = 17;
 pub const SO_ACCEPTCONN: u32 = 30;
 /// `SO_PROTOCOL` (read-only int: zero for AF_UNIX).
 pub const SO_PROTOCOL: u32 = 38;
-/// `SO_DOMAIN` (read-only int: `AF_UNIX`).
+/// `SO_DOMAIN` (read-only int: `AF_UNIX`/`AF_INET`/`AF_INET6`).
 pub const SO_DOMAIN: u32 = 39;
+
+/// `TCP_NODELAY` (`IPPROTO_TCP` option, int boolean).
+pub const TCP_NODELAY: u32 = 1;
+/// `TCP_MAXSEG` (`IPPROTO_TCP` option, probed constant only).
+pub const TCP_MAXSEG: u32 = 2;
+/// `TCP_KEEPIDLE` (`IPPROTO_TCP` option, probed constant only).
+pub const TCP_KEEPIDLE: u32 = 4;
+/// `TCP_KEEPINTVL` (`IPPROTO_TCP` option, probed constant only).
+pub const TCP_KEEPINTVL: u32 = 5;
+/// `TCP_KEEPCNT` (`IPPROTO_TCP` option, probed constant only).
+pub const TCP_KEEPCNT: u32 = 6;
+/// `TCP_INFO` (`IPPROTO_TCP` option, probed constant only).
+pub const TCP_INFO: u32 = 11;
+/// `IPV6_V6ONLY` (`IPPROTO_IPV6` option, int boolean).
+pub const IPV6_V6ONLY: u32 = 26;
+
+/// `struct sockaddr_in` size on Linux AArch64.
+pub const SOCKADDR_IN_LEN: usize = 16;
+/// Minimum `sockaddr_in` length accepted by Linux connect (16 bytes).
+pub const SOCKADDR_IN_MIN_LEN: usize = 16;
+/// `struct sockaddr_in6` size on Linux AArch64.
+pub const SOCKADDR_IN6_LEN: usize = 28;
+/// Minimum `sockaddr_in6` length accepted by Linux connect (through `sin6_addr`).
+pub const SOCKADDR_IN6_MIN_LEN: usize = 24;
+/// `struct timeval` size (`SO_RCVTIMEO`/`SO_SNDTIMEO` payload).
+pub const INET_TIMEOUT_TIMEVAL_LEN: usize = 16;
 
 /// `SHUT_RD` shutdown flag.
 pub const SHUT_RD: u32 = 0;

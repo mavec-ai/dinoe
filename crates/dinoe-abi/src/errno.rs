@@ -101,6 +101,10 @@ pub enum Errno {
     AddrInUse = 98,
     /// Cannot assign requested address.
     AddrNotAvail = 99,
+    /// Network is unreachable.
+    NetUnreach = 101,
+    /// Software caused connection abort.
+    ConnAborted = 103,
     /// Connection reset by peer.
     ConnReset = 104,
     /// No buffer space available.
@@ -111,6 +115,8 @@ pub enum Errno {
     NotConn = 107,
     /// Connection refused.
     ConnRefused = 111,
+    /// No route to host.
+    HostUnreach = 113,
     /// Operation already in progress.
     Already = 114,
     /// Connection timed out / futex timeout expired.
@@ -181,12 +187,15 @@ impl Errno {
             97 => Self::AddrFamilySupport,
             98 => Self::AddrInUse,
             99 => Self::AddrNotAvail,
+            101 => Self::NetUnreach,
+            103 => Self::ConnAborted,
             104 => Self::ConnReset,
             105 => Self::NoBufs,
             106 => Self::IsConn,
             107 => Self::NotConn,
             110 => Self::TimedOut,
             111 => Self::ConnRefused,
+            113 => Self::HostUnreach,
             114 => Self::Already,
             115 => Self::InProgress,
             _ => return None,
@@ -245,12 +254,15 @@ impl Errno {
             Self::AddrFamilySupport => "EAFNOSUPPORT",
             Self::AddrInUse => "EADDRINUSE",
             Self::AddrNotAvail => "EADDRNOTAVAIL",
+            Self::NetUnreach => "ENETUNREACH",
+            Self::ConnAborted => "ECONNABORTED",
             Self::ConnReset => "ECONNRESET",
             Self::NoBufs => "ENOBUFS",
             Self::IsConn => "EISCONN",
             Self::NotConn => "ENOTCONN",
             Self::TimedOut => "ETIMEDOUT",
             Self::ConnRefused => "ECONNREFUSED",
+            Self::HostUnreach => "EHOSTUNREACH",
             Self::Already => "EALREADY",
             Self::InProgress => "EINPROGRESS",
         }

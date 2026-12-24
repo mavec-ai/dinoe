@@ -162,11 +162,14 @@ fn errno_values_and_negative_encoding_match_linux() {
         (Errno::AddrFamilySupport, 97, "EAFNOSUPPORT"),
         (Errno::AddrInUse, 98, "EADDRINUSE"),
         (Errno::AddrNotAvail, 99, "EADDRNOTAVAIL"),
+        (Errno::NetUnreach, 101, "ENETUNREACH"),
+        (Errno::ConnAborted, 103, "ECONNABORTED"),
         (Errno::ConnReset, 104, "ECONNRESET"),
         (Errno::NoBufs, 105, "ENOBUFS"),
         (Errno::IsConn, 106, "EISCONN"),
         (Errno::NotConn, 107, "ENOTCONN"),
         (Errno::ConnRefused, 111, "ECONNREFUSED"),
+        (Errno::HostUnreach, 113, "EHOSTUNREACH"),
         (Errno::Already, 114, "EALREADY"),
         (Errno::InProgress, 115, "EINPROGRESS"),
     ] {
@@ -238,7 +241,13 @@ fn clock_ids_and_page_size_match_linux() {
 #[test]
 fn socket_constants_match_linux_asm_generic_aarch64() {
     use dinoe_abi::socket::*;
+    assert_eq!(AF_UNSPEC, 0);
     assert_eq!(AF_UNIX, 1);
+    assert_eq!(AF_INET, 2);
+    assert_eq!(AF_INET6, 10);
+    assert_eq!(IPPROTO_IP, 0);
+    assert_eq!(IPPROTO_TCP, 6);
+    assert_eq!(IPPROTO_IPV6, 41);
     assert_eq!(SOCK_STREAM, 1);
     assert_eq!(SOCK_DGRAM, 2);
     assert_eq!(SOCK_SEQPACKET, 5);
@@ -250,11 +259,29 @@ fn socket_constants_match_linux_asm_generic_aarch64() {
     assert_eq!(SO_ERROR, 4);
     assert_eq!(SO_SNDBUF, 7);
     assert_eq!(SO_RCVBUF, 8);
+    assert_eq!(SO_KEEPALIVE, 9);
+    assert_eq!(SO_REUSEPORT, 15);
+    assert_eq!(SO_RCVLOWAT, 18);
+    assert_eq!(SO_SNDLOWAT, 19);
+    assert_eq!(SO_RCVTIMEO, 20);
+    assert_eq!(SO_SNDTIMEO, 21);
     assert_eq!(SO_PASSCRED, 16);
     assert_eq!(SO_PEERCRED, 17);
     assert_eq!(SO_ACCEPTCONN, 30);
     assert_eq!(SO_PROTOCOL, 38);
     assert_eq!(SO_DOMAIN, 39);
+    assert_eq!(TCP_NODELAY, 1);
+    assert_eq!(TCP_MAXSEG, 2);
+    assert_eq!(TCP_KEEPIDLE, 4);
+    assert_eq!(TCP_KEEPINTVL, 5);
+    assert_eq!(TCP_KEEPCNT, 6);
+    assert_eq!(TCP_INFO, 11);
+    assert_eq!(IPV6_V6ONLY, 26);
+    assert_eq!(SOCKADDR_IN_LEN, 16);
+    assert_eq!(SOCKADDR_IN_MIN_LEN, 16);
+    assert_eq!(SOCKADDR_IN6_LEN, 28);
+    assert_eq!(SOCKADDR_IN6_MIN_LEN, 24);
+    assert_eq!(INET_TIMEOUT_TIMEVAL_LEN, 16);
     assert_eq!(SHUT_RD, 0);
     assert_eq!(SHUT_WR, 1);
     assert_eq!(SHUT_RDWR, 2);
