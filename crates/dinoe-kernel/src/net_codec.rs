@@ -1,0 +1,813 @@
+//! Deterministic binary protocol between the kernel network state machine and
+//! a host transport (used by WASM ABI 6 and SDK hosts).
+//!
+//! All integers are little-endian. Requests:
+//!
+//! ```text
+//! u32 count
+//! repeat count:
+//!   u8 op (1=Connect, 2=Send, 3=Recv, 4=ShutdownWrite, 5=Close)
+//!   u64 request_id
+//!   u64 socket_id
+//!   Connect: u8 family (4|6), addr bytes (4|16), u16 port, u8 flags (bit0 nodelay, bit1 keepalive)
+//!   Send:    u32 len, len bytes (1..=65536)
+//!   Recv:    u32 max_len (1..=65536)
+//!   ShutdownWrite/Close: no body
+//! ```
+//!
+//! Completions (one per blob):
+//!
+//! ```text
+//! u8 tag
+//! u64 request_id
+//! 1 ConnectDone: u8 family (4|6), addr bytes, u16 port
+//! 2 ConnectError / 4 SendError / 7 RecvError / 9 ShutdownError: u8 error_code, u8 0
+//! 3 SendOk: u32 bytes_written (1..=request length)
+//! 5 RecvData: u32 len (1..=65536), len bytes
+//! 6 RecvEof: u8 0
+//! 8 ShutdownDone: u8 0
+//! 10 CloseDone: u8 0
+//! ```
+
+use std::fmt;
+
+use thiserror::Error;
+
+use crate::net::{
+    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NetError, NetIp, NetworkCompletion,
+    NetworkEndpoint, NetworkRequest,
+};
+
+/// Maximum encoded request batch size (bounded by request count and payloads).
+pub const MAX_ENCODED_REQUESTS_BYTES: usize =
+    4 + NET_MAX_PENDING_REQUESTS * (1 + 8 + 8 + 4 + NET_MAX_MESSAGE_BYTES);
+/// Maximum encoded single completion blob size.
+pub const MAX_ENCODED_COMPLETION_BYTES: usize = 1 + 8 + 4 + NET_MAX_MESSAGE_BYTES;
+
+const OP_CONNECT: u8 = 1;
+const OP_SEND: u8 = 2;
+const OP_RECV: u8 = 3;
+const OP_SHUTDOWN_WRITE: u8 = 4;
+const OP_CLOSE: u8 = 5;
+
+const TAG_CONNECT_DONE: u8 = 1;
+const TAG_CONNECT_ERROR: u8 = 2;
+const TAG_SEND_OK: u8 = 3;
+const TAG_SEND_ERROR: u8 = 4;
+const TAG_RECV_DATA: u8 = 5;
+const TAG_RECV_EOF: u8 = 6;
+const TAG_RECV_ERROR: u8 = 7;
+const TAG_SHUTDOWN_DONE: u8 = 8;
+const TAG_SHUTDOWN_ERROR: u8 = 9;
+const TAG_CLOSE_DONE: u8 = 10;
+
+/// Codec error for malformed/oversized host protocol data.
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NetCodecError {
+    /// Input ended before the declared field/body.
+    #[error("truncated network protocol data at offset {0}")]
+    Truncated(usize),
+    /// Trailing bytes remained after decoding.
+    #[error("trailing network protocol bytes at offset {0}")]
+    Trailing(usize),
+    /// Unknown operation/tag/family/error code/flag.
+    #[error("invalid network protocol value: {0}")]
+    Invalid(&'static str),
+    /// A list/field exceeded its configured bound.
+    #[error("network protocol bound exceeded: {0}")]
+    TooLarge(&'static str),
+}
+
+fn put_u16(out: &mut Vec<u8>, value: u16) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_endpoint(out: &mut Vec<u8>, endpoint: NetworkEndpoint) {
+    match endpoint.ip {
+        NetIp::V4(octets) => {
+            out.push(4);
+            out.extend_from_slice(&octets);
+        }
+        NetIp::V6(octets) => {
+            out.push(6);
+            out.extend_from_slice(&octets);
+        }
+    }
+    put_u16(out, endpoint.port);
+}
+
+struct Reader<'a> {
+    data: &'a [u8],
+    offset: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, offset: 0 }
+    }
+
+    fn take(&mut self, len: usize) -> Result<&'a [u8], NetCodecError> {
+        let end = self
+            .offset
+            .checked_add(len)
+            .ok_or(NetCodecError::TooLarge("field"))?;
+        if end > self.data.len() {
+            return Err(NetCodecError::Truncated(self.offset));
+        }
+        let slice = &self.data[self.offset..end];
+        self.offset = end;
+        Ok(slice)
+    }
+
+    fn u8(&mut self) -> Result<u8, NetCodecError> {
+        Ok(self.take(1)?[0])
+    }
+
+    fn u16(&mut self) -> Result<u16, NetCodecError> {
+        let raw: [u8; 2] = self
+            .take(2)?
+            .try_into()
+            .map_err(|_| NetCodecError::Truncated(self.offset))?;
+        Ok(u16::from_le_bytes(raw))
+    }
+
+    fn u32(&mut self) -> Result<u32, NetCodecError> {
+        let raw: [u8; 4] = self
+            .take(4)?
+            .try_into()
+            .map_err(|_| NetCodecError::Truncated(self.offset))?;
+        Ok(u32::from_le_bytes(raw))
+    }
+
+    fn u64(&mut self) -> Result<u64, NetCodecError> {
+        let raw: [u8; 8] = self
+            .take(8)?
+            .try_into()
+            .map_err(|_| NetCodecError::Truncated(self.offset))?;
+        Ok(u64::from_le_bytes(raw))
+    }
+
+    fn endpoint(&mut self) -> Result<NetworkEndpoint, NetCodecError> {
+        let family = self.u8()?;
+        let ip = match family {
+            4 => NetIp::V4(
+                self.take(4)?
+                    .try_into()
+                    .map_err(|_| NetCodecError::Truncated(self.offset))?,
+            ),
+            6 => NetIp::V6(
+                self.take(16)?
+                    .try_into()
+                    .map_err(|_| NetCodecError::Truncated(self.offset))?,
+            ),
+            _ => return Err(NetCodecError::Invalid("address family")),
+        };
+        let port = self.u16()?;
+        Ok(NetworkEndpoint::new(ip, port))
+    }
+
+    fn finish(&self) -> Result<(), NetCodecError> {
+        if self.offset == self.data.len() {
+            Ok(())
+        } else {
+            Err(NetCodecError::Trailing(self.offset))
+        }
+    }
+}
+
+/// Encode pending kernel requests deterministically (`request_id` order is the
+/// caller's responsibility; kernel maps are ordered by id).
+///
+/// # Errors
+///
+/// Returns [`NetCodecError`] if a request contains invalid data or bounds are
+/// exceeded.
+pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecError> {
+    if requests.len() > NET_MAX_PENDING_REQUESTS {
+        return Err(NetCodecError::TooLarge("request count"));
+    }
+    let mut out = Vec::new();
+    put_u32(&mut out, requests.len() as u32);
+    for request in requests {
+        out.push(request.op_code());
+        put_u64(&mut out, request.request_id());
+        put_u64(&mut out, request.socket_id());
+        match request {
+            NetworkRequest::Connect {
+                endpoint,
+                nodelay,
+                keepalive,
+                ..
+            } => {
+                let endpoint = endpoint.canonical();
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("connect endpoint"))?;
+                put_endpoint(&mut out, endpoint);
+                out.push(u8::from(*nodelay) | (u8::from(*keepalive) << 1));
+            }
+            NetworkRequest::Send { data, .. } => {
+                if data.is_empty() {
+                    return Err(NetCodecError::Invalid("empty send payload"));
+                }
+                if data.len() > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::TooLarge("send payload"));
+                }
+                put_u32(&mut out, data.len() as u32);
+                out.extend_from_slice(data);
+            }
+            NetworkRequest::Recv { max_len, .. } => {
+                if *max_len == 0 || *max_len as usize > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::TooLarge("recv max_len"));
+                }
+                put_u32(&mut out, *max_len);
+            }
+            NetworkRequest::ShutdownWrite { .. } | NetworkRequest::Close { .. } => {}
+        }
+    }
+    Ok(out)
+}
+
+/// Decode a request batch. Intended for tests/independent hosts; validates all
+/// bounds and exact length.
+///
+/// # Errors
+///
+/// Returns [`NetCodecError`] for malformed or oversized data.
+pub fn decode_requests(bytes: &[u8]) -> Result<Vec<NetworkRequest>, NetCodecError> {
+    if bytes.len() > MAX_ENCODED_REQUESTS_BYTES {
+        return Err(NetCodecError::TooLarge("request batch"));
+    }
+    let mut r = Reader::new(bytes);
+    let count = r.u32()? as usize;
+    if count > NET_MAX_PENDING_REQUESTS {
+        return Err(NetCodecError::TooLarge("request count"));
+    }
+    let mut out = Vec::with_capacity(count);
+    for _ in 0..count {
+        let op = r.u8()?;
+        let request_id = r.u64()?;
+        let socket_id = r.u64()?;
+        if request_id == 0 || socket_id == 0 {
+            return Err(NetCodecError::Invalid("zero request/socket id"));
+        }
+        let request = match op {
+            OP_CONNECT => {
+                let endpoint = r.endpoint()?;
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("connect endpoint"))?;
+                let flags = r.u8()?;
+                if flags & !0x03 != 0 {
+                    return Err(NetCodecError::Invalid("connect flags"));
+                }
+                NetworkRequest::Connect {
+                    request_id,
+                    socket_id,
+                    endpoint,
+                    nodelay: flags & 1 != 0,
+                    keepalive: flags & 2 != 0,
+                }
+            }
+            OP_SEND => {
+                let len = r.u32()? as usize;
+                if len == 0 {
+                    return Err(NetCodecError::Invalid("empty send payload"));
+                }
+                if len > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::TooLarge("send payload"));
+                }
+                let data = r.take(len)?.to_vec();
+                NetworkRequest::Send {
+                    request_id,
+                    socket_id,
+                    data,
+                }
+            }
+            OP_RECV => {
+                let max_len = r.u32()?;
+                if max_len == 0 || max_len as usize > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::TooLarge("recv max_len"));
+                }
+                NetworkRequest::Recv {
+                    request_id,
+                    socket_id,
+                    max_len,
+                }
+            }
+            OP_SHUTDOWN_WRITE => NetworkRequest::ShutdownWrite {
+                request_id,
+                socket_id,
+            },
+            OP_CLOSE => NetworkRequest::Close {
+                request_id,
+                socket_id,
+            },
+            _ => return Err(NetCodecError::Invalid("request op")),
+        };
+        out.push(request);
+    }
+    r.finish()?;
+    Ok(out)
+}
+
+fn push_error_body(out: &mut Vec<u8>, error: NetError) {
+    out.push(error.code());
+    out.push(0);
+}
+
+/// Encode one completion blob.
+///
+/// # Errors
+///
+/// Returns [`NetCodecError`] for invalid payload sizes/endpoints.
+pub fn encode_completion(completion: &NetworkCompletion) -> Result<Vec<u8>, NetCodecError> {
+    let mut out = Vec::new();
+    match completion {
+        NetworkCompletion::Connect { request_id, result } => match result {
+            Ok(local) => {
+                let local = local.canonical();
+                local
+                    .validate_local()
+                    .map_err(|_| NetCodecError::Invalid("local endpoint"))?;
+                out.push(TAG_CONNECT_DONE);
+                put_u64(&mut out, *request_id);
+                put_endpoint(&mut out, local);
+            }
+            Err(error) => {
+                out.push(TAG_CONNECT_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::Send { request_id, result } => match result {
+            Ok(bytes) => {
+                if *bytes == 0 || *bytes as usize > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::Invalid("send completion length"));
+                }
+                out.push(TAG_SEND_OK);
+                put_u64(&mut out, *request_id);
+                put_u32(&mut out, *bytes);
+            }
+            Err(error) => {
+                out.push(TAG_SEND_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::Recv { request_id, result } => match result {
+            Ok(Some(data)) => {
+                if data.is_empty() {
+                    return Err(NetCodecError::Invalid("empty recv data"));
+                }
+                if data.len() > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::TooLarge("recv data"));
+                }
+                out.push(TAG_RECV_DATA);
+                put_u64(&mut out, *request_id);
+                put_u32(&mut out, data.len() as u32);
+                out.extend_from_slice(data);
+            }
+            Ok(None) => {
+                out.push(TAG_RECV_EOF);
+                put_u64(&mut out, *request_id);
+                out.push(0);
+            }
+            Err(error) => {
+                out.push(TAG_RECV_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::ShutdownWrite { request_id, result } => match result {
+            Ok(()) => {
+                out.push(TAG_SHUTDOWN_DONE);
+                put_u64(&mut out, *request_id);
+                out.push(0);
+            }
+            Err(error) => {
+                out.push(TAG_SHUTDOWN_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::Close { request_id } => {
+            out.push(TAG_CLOSE_DONE);
+            put_u64(&mut out, *request_id);
+            out.push(0);
+        }
+    }
+    Ok(out)
+}
+
+fn read_error(r: &mut Reader<'_>) -> Result<NetError, NetCodecError> {
+    let code = r.u8()?;
+    let reserved = r.u8()?;
+    if reserved != 0 {
+        return Err(NetCodecError::Invalid("error reserved byte"));
+    }
+    NetError::from_code(code).ok_or(NetCodecError::Invalid("network error code"))
+}
+
+/// Decode one completion blob (no trailing bytes accepted).
+///
+/// # Errors
+///
+/// Returns [`NetCodecError`] for malformed or oversized host data.
+pub fn decode_completion(bytes: &[u8]) -> Result<NetworkCompletion, NetCodecError> {
+    if bytes.len() > MAX_ENCODED_COMPLETION_BYTES {
+        return Err(NetCodecError::TooLarge("completion"));
+    }
+    let mut r = Reader::new(bytes);
+    let tag = r.u8()?;
+    let request_id = r.u64()?;
+    if request_id == 0 {
+        return Err(NetCodecError::Invalid("zero request id"));
+    }
+    let completion = match tag {
+        TAG_CONNECT_DONE => {
+            let local = r.endpoint()?;
+            local
+                .validate_local()
+                .map_err(|_| NetCodecError::Invalid("local endpoint"))?;
+            NetworkCompletion::Connect {
+                request_id,
+                result: Ok(local),
+            }
+        }
+        TAG_CONNECT_ERROR => NetworkCompletion::Connect {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
+        TAG_SEND_OK => {
+            let bytes = r.u32()?;
+            if bytes == 0 || bytes as usize > NET_MAX_MESSAGE_BYTES {
+                return Err(NetCodecError::Invalid("send completion length"));
+            }
+            NetworkCompletion::Send {
+                request_id,
+                result: Ok(bytes),
+            }
+        }
+        TAG_SEND_ERROR => NetworkCompletion::Send {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
+        TAG_RECV_DATA => {
+            let len = r.u32()? as usize;
+            if len == 0 {
+                return Err(NetCodecError::Invalid("empty recv data"));
+            }
+            if len > NET_MAX_MESSAGE_BYTES {
+                return Err(NetCodecError::TooLarge("recv data"));
+            }
+            let data = r.take(len)?.to_vec();
+            NetworkCompletion::Recv {
+                request_id,
+                result: Ok(Some(data)),
+            }
+        }
+        TAG_RECV_EOF => {
+            if r.u8()? != 0 {
+                return Err(NetCodecError::Invalid("eof reserved byte"));
+            }
+            NetworkCompletion::Recv {
+                request_id,
+                result: Ok(None),
+            }
+        }
+        TAG_RECV_ERROR => NetworkCompletion::Recv {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
+        TAG_SHUTDOWN_DONE => {
+            if r.u8()? != 0 {
+                return Err(NetCodecError::Invalid("shutdown reserved byte"));
+            }
+            NetworkCompletion::ShutdownWrite {
+                request_id,
+                result: Ok(()),
+            }
+        }
+        TAG_SHUTDOWN_ERROR => NetworkCompletion::ShutdownWrite {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
+        TAG_CLOSE_DONE => {
+            if r.u8()? != 0 {
+                return Err(NetCodecError::Invalid("close reserved byte"));
+            }
+            NetworkCompletion::Close { request_id }
+        }
+        _ => return Err(NetCodecError::Invalid("completion tag")),
+    };
+    r.finish()?;
+    Ok(completion)
+}
+
+impl fmt::Display for NetworkEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.ip {
+            NetIp::V4(octets) => write!(
+                f,
+                "{}.{}.{}.{}:{}",
+                octets[0], octets[1], octets[2], octets[3], self.port
+            ),
+            NetIp::V6(_) => write!(f, "[{}]:{}", self.ip.to_ip(), self.port),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::net::NetIp;
+
+    fn v4(a: u8, b: u8, c: u8, d: u8, port: u16) -> NetworkEndpoint {
+        NetworkEndpoint::new(NetIp::V4([a, b, c, d]), port)
+    }
+
+    fn v6_lo(port: u16) -> NetworkEndpoint {
+        let mut octets = [0u8; 16];
+        octets[15] = 1;
+        NetworkEndpoint::new(NetIp::V6(octets), port)
+    }
+
+    fn all_requests() -> Vec<NetworkRequest> {
+        vec![
+            NetworkRequest::Connect {
+                request_id: 1,
+                socket_id: 2,
+                endpoint: v4(127, 0, 0, 1, 8080),
+                nodelay: true,
+                keepalive: false,
+            },
+            NetworkRequest::Send {
+                request_id: 3,
+                socket_id: 2,
+                data: b"hello".to_vec(),
+            },
+            NetworkRequest::Recv {
+                request_id: 4,
+                socket_id: 2,
+                max_len: 4096,
+            },
+            NetworkRequest::ShutdownWrite {
+                request_id: 5,
+                socket_id: 2,
+            },
+            NetworkRequest::Close {
+                request_id: 6,
+                socket_id: 2,
+            },
+        ]
+    }
+
+    fn all_completions() -> Vec<NetworkCompletion> {
+        vec![
+            NetworkCompletion::Connect {
+                request_id: 1,
+                result: Ok(v6_lo(50000)),
+            },
+            NetworkCompletion::Connect {
+                request_id: 2,
+                result: Err(NetError::Refused),
+            },
+            NetworkCompletion::Send {
+                request_id: 3,
+                result: Ok(5),
+            },
+            NetworkCompletion::Send {
+                request_id: 4,
+                result: Err(NetError::Reset),
+            },
+            NetworkCompletion::Recv {
+                request_id: 5,
+                result: Ok(Some(vec![1, 2, 3])),
+            },
+            NetworkCompletion::Recv {
+                request_id: 6,
+                result: Ok(None),
+            },
+            NetworkCompletion::Recv {
+                request_id: 7,
+                result: Err(NetError::TimedOut),
+            },
+            NetworkCompletion::ShutdownWrite {
+                request_id: 8,
+                result: Ok(()),
+            },
+            NetworkCompletion::ShutdownWrite {
+                request_id: 9,
+                result: Err(NetError::Other),
+            },
+            NetworkCompletion::Close { request_id: 10 },
+        ]
+    }
+
+    #[test]
+    fn requests_roundtrip_and_exact_connect_encoding() {
+        let requests = all_requests();
+        let encoded = encode_requests(&requests).unwrap();
+        assert_eq!(decode_requests(&encoded).unwrap(), requests);
+        let connect = encode_requests(&[requests[0].clone()]).unwrap();
+        assert_eq!(
+            connect,
+            vec![
+                1, 0, 0, 0, // count
+                1, // connect
+                1, 0, 0, 0, 0, 0, 0, 0, // request id
+                2, 0, 0, 0, 0, 0, 0, 0, // socket id
+                4, 127, 0, 0, 1, // family + ip
+                0x90, 0x1f, // port 8080 LE u16
+                1,    // nodelay
+            ]
+        );
+    }
+
+    #[test]
+    fn completions_roundtrip() {
+        for completion in all_completions() {
+            let encoded = encode_completion(&completion).unwrap();
+            assert_eq!(decode_completion(&encoded).unwrap(), completion);
+        }
+        let close = encode_completion(&NetworkCompletion::Close { request_id: 9 }).unwrap();
+        assert_eq!(close, vec![10, 9, 0, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn codec_rejects_malformed_requests() {
+        assert_eq!(decode_requests(&[]), Err(NetCodecError::Truncated(0)));
+        assert_eq!(decode_requests(&[0; 4]), Ok(Vec::new()));
+        assert_eq!(decode_requests(&[0; 5]), Err(NetCodecError::Trailing(4)));
+        let too_many = (NET_MAX_PENDING_REQUESTS as u32 + 1).to_le_bytes();
+        assert_eq!(
+            decode_requests(&too_many),
+            Err(NetCodecError::TooLarge("request count"))
+        );
+        // Zero ids, bad op, bad family, bad flags, zero send, oversized recv.
+        let mut zero_id = vec![1, 0, 0, 0, 4];
+        zero_id.extend_from_slice(&[0u8; 16]);
+        assert_eq!(
+            decode_requests(&zero_id),
+            Err(NetCodecError::Invalid("zero request/socket id"))
+        );
+        let mut bad_op = vec![1, 0, 0, 0, 99];
+        bad_op.extend_from_slice(&[1u8; 16]);
+        assert_eq!(
+            decode_requests(&bad_op),
+            Err(NetCodecError::Invalid("request op"))
+        );
+        let mut connect = vec![1, 0, 0, 0, OP_CONNECT];
+        connect.extend_from_slice(&[1u8; 16]);
+        connect.push(4);
+        connect.extend_from_slice(&[1, 2, 3, 4]);
+        connect.extend_from_slice(&80u16.to_le_bytes());
+        connect.push(0x04);
+        assert_eq!(
+            decode_requests(&connect),
+            Err(NetCodecError::Invalid("connect flags"))
+        );
+        let mut send0 = vec![1, 0, 0, 0, OP_SEND];
+        send0.extend_from_slice(&[1u8; 16]);
+        send0.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_requests(&send0),
+            Err(NetCodecError::Invalid("empty send payload"))
+        );
+        let mut recv0 = vec![1, 0, 0, 0, OP_RECV];
+        recv0.extend_from_slice(&[1u8; 16]);
+        recv0.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_requests(&recv0),
+            Err(NetCodecError::TooLarge("recv max_len"))
+        );
+        let mut recvbig = vec![1, 0, 0, 0, OP_RECV];
+        recvbig.extend_from_slice(&[1u8; 16]);
+        recvbig.extend_from_slice(&(NET_MAX_MESSAGE_BYTES as u32 + 1).to_le_bytes());
+        assert_eq!(
+            decode_requests(&recvbig),
+            Err(NetCodecError::TooLarge("recv max_len"))
+        );
+        // Invalid mapped/remote endpoint in a connect request.
+        let mut bad_ep = vec![1, 0, 0, 0, OP_CONNECT];
+        bad_ep.extend_from_slice(&[1u8; 16]);
+        bad_ep.push(4);
+        bad_ep.extend_from_slice(&[0, 0, 0, 0]);
+        bad_ep.extend_from_slice(&80u16.to_le_bytes());
+        bad_ep.push(0);
+        assert_eq!(
+            decode_requests(&bad_ep),
+            Err(NetCodecError::Invalid("connect endpoint"))
+        );
+    }
+
+    #[test]
+    fn codec_rejects_malformed_completions() {
+        assert_eq!(decode_completion(&[]), Err(NetCodecError::Truncated(0)));
+        let mut bad_tag = vec![99];
+        bad_tag.extend_from_slice(&[1u8; 8]);
+        assert_eq!(
+            decode_completion(&bad_tag),
+            Err(NetCodecError::Invalid("completion tag"))
+        );
+        let mut zero = vec![TAG_CLOSE_DONE];
+        zero.extend_from_slice(&[0u8; 9]);
+        assert_eq!(
+            decode_completion(&zero),
+            Err(NetCodecError::Invalid("zero request id"))
+        );
+        let mut bad_err = vec![TAG_SEND_ERROR];
+        bad_err.extend_from_slice(&[1u8; 8]);
+        bad_err.extend_from_slice(&[11, 0]);
+        assert_eq!(
+            decode_completion(&bad_err),
+            Err(NetCodecError::Invalid("network error code"))
+        );
+        let mut reserved = vec![TAG_RECV_EOF];
+        reserved.extend_from_slice(&[1u8; 8]);
+        reserved.push(1);
+        assert_eq!(
+            decode_completion(&reserved),
+            Err(NetCodecError::Invalid("eof reserved byte"))
+        );
+        let mut empty_recv = vec![TAG_RECV_DATA];
+        empty_recv.extend_from_slice(&[1u8; 8]);
+        empty_recv.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_completion(&empty_recv),
+            Err(NetCodecError::Invalid("empty recv data"))
+        );
+        let mut big_recv = vec![TAG_RECV_DATA];
+        big_recv.extend_from_slice(&[1u8; 8]);
+        big_recv.extend_from_slice(&(NET_MAX_MESSAGE_BYTES as u32 + 1).to_le_bytes());
+        assert_eq!(
+            decode_completion(&big_recv),
+            Err(NetCodecError::TooLarge("recv data"))
+        );
+        let mut trailing = vec![TAG_CLOSE_DONE];
+        trailing.extend_from_slice(&[1u8; 8]);
+        trailing.extend_from_slice(&[0, 7]);
+        assert_eq!(
+            decode_completion(&trailing),
+            Err(NetCodecError::Trailing(10))
+        );
+        let mut bad_local = vec![TAG_CONNECT_DONE];
+        bad_local.extend_from_slice(&[1u8; 8]);
+        bad_local.push(4);
+        bad_local.extend_from_slice(&[0, 0, 0, 0]);
+        bad_local.extend_from_slice(&50000u16.to_le_bytes());
+        assert_eq!(
+            decode_completion(&bad_local),
+            Err(NetCodecError::Invalid("local endpoint"))
+        );
+    }
+
+    #[test]
+    fn encode_rejects_invalid_payloads_and_endpoints() {
+        let request = NetworkRequest::Send {
+            request_id: 1,
+            socket_id: 1,
+            data: Vec::new(),
+        };
+        assert_eq!(
+            encode_requests(&[request]).unwrap_err(),
+            NetCodecError::Invalid("empty send payload")
+        );
+        let request = NetworkRequest::Connect {
+            request_id: 1,
+            socket_id: 1,
+            endpoint: v4(0, 0, 0, 0, 80),
+            nodelay: false,
+            keepalive: false,
+        };
+        assert_eq!(
+            encode_requests(&[request]).unwrap_err(),
+            NetCodecError::Invalid("connect endpoint")
+        );
+        assert_eq!(
+            encode_completion(&NetworkCompletion::Send {
+                request_id: 1,
+                result: Ok(0)
+            })
+            .unwrap_err(),
+            NetCodecError::Invalid("send completion length")
+        );
+        assert_eq!(
+            encode_completion(&NetworkCompletion::Recv {
+                request_id: 1,
+                result: Ok(Some(Vec::new()))
+            })
+            .unwrap_err(),
+            NetCodecError::Invalid("empty recv data")
+        );
+    }
+}

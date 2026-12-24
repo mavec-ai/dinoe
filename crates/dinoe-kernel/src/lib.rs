@@ -15,6 +15,8 @@
 pub mod credentials;
 pub mod epoll;
 pub mod eventfd;
+pub mod net;
+mod net_codec;
 pub mod pipe;
 pub mod process;
 pub mod procfs;
@@ -46,6 +48,13 @@ use crate::process::{
 };
 use crate::timer::TimerFd;
 use crate::vfs::MemFs;
+pub use net::{
+    NetError, NetIp, NetworkAddressError, NetworkCompletion, NetworkEndpoint, NetworkPolicy,
+    NetworkPolicyError, NetworkProtocol, NetworkRequest, NetworkRule,
+};
+pub use net_codec::{
+    NetCodecError, decode_completion, decode_requests, encode_completion, encode_requests,
+};
 pub use process::{
     BlockReason, CloneOutcome, DEFAULT_MEMFD_EXE, ExecMetadata, ExecRequest, ExitStatus,
     ProcessInit, ProcessStatus, SignalAction, SignalDelivery, SignalState, SyscallOutcome,
