@@ -2,9 +2,7 @@
 //! sockets.
 
 use std::collections::{BTreeMap, VecDeque};
-use std::net::{
-    IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket,
-};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
 
 use dinoe_core::{
@@ -13,8 +11,8 @@ use dinoe_core::{
 };
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-use crate::tcp::{is_interrupted, is_would_block, map_io_error};
 use crate::NetworkTransport;
+use crate::tcp::{is_interrupted, is_would_block, map_io_error};
 
 struct UdpConnection {
     socket: UdpSocket,
@@ -72,9 +70,7 @@ impl UdpTransport {
     }
 
     fn open_socket(&mut self, request_id: u64, socket_id: u64, family: NetDomain, v6only: bool) {
-        if self.policy.validate().is_err()
-            || (family == NetDomain::Ipv4 && v6only)
-        {
+        if self.policy.validate().is_err() || (family == NetDomain::Ipv4 && v6only) {
             self.complete(NetworkCompletion::UdpOpen {
                 request_id,
                 result: Err(NetError::Denied),
@@ -260,9 +256,9 @@ impl UdpTransport {
 
     fn progress_send(&mut self, socket_id: u64) {
         let completion = if let Some(conn) = self.sockets.get_mut(&socket_id) {
-            conn.pending_send.take().and_then(|pending| {
-                attempt_send(conn, pending)
-            })
+            conn.pending_send
+                .take()
+                .and_then(|pending| attempt_send(conn, pending))
         } else {
             None
         };
@@ -274,9 +270,9 @@ impl UdpTransport {
     fn progress_recv(&mut self, socket_id: u64) {
         let policy = &self.policy;
         let completion = if let Some(conn) = self.sockets.get_mut(&socket_id) {
-            conn.pending_recv.take().and_then(|pending| {
-                attempt_recv(conn, policy, pending)
-            })
+            conn.pending_recv
+                .take()
+                .and_then(|pending| attempt_recv(conn, policy, pending))
         } else {
             None
         };
@@ -401,10 +397,7 @@ fn attempt_recv(
                 buf.truncate(n);
                 return Some(NetworkCompletion::UdpRecv {
                     request_id: pending.request_id,
-                    result: Ok(UdpDatagram {
-                        source,
-                        data: buf,
-                    }),
+                    result: Ok(UdpDatagram { source, data: buf }),
                 });
             }
             Err(err) if is_interrupted(&err) => continue,

@@ -1292,45 +1292,50 @@ impl Kernel {
     /// reads and the `MSG_WAITALL` byte target while waiting for a full buffer;
     /// partial buffered data must not wake a waitall retry into spinning.
     pub(crate) fn net_read_wake_ready(&self, sock: u64, needed: usize) -> bool {
-        self.net_sockets.get(&sock).is_none_or(|socket| match socket.kind {
-            NetSocketKind::Datagram => {
-                !socket.udp_recv_queue.is_empty()
-                    || socket.udp_error.is_some()
-                    || socket.read_shutdown
-            }
-            NetSocketKind::Stream => {
-                if !matches!(socket.state, NetState::Connected) {
-                    return true;
+        self.net_sockets
+            .get(&sock)
+            .is_none_or(|socket| match socket.kind {
+                NetSocketKind::Datagram => {
+                    !socket.udp_recv_queue.is_empty()
+                        || socket.udp_error.is_some()
+                        || socket.read_shutdown
                 }
-                socket.recv_buf.len() >= needed.max(1)
-                    || socket.peer_closed
-                    || socket.read_shutdown
-                    || socket.reset.is_some()
-            }
-        })
+                NetSocketKind::Stream => {
+                    if !matches!(socket.state, NetState::Connected) {
+                        return true;
+                    }
+                    socket.recv_buf.len() >= needed.max(1)
+                        || socket.peer_closed
+                        || socket.read_shutdown
+                        || socket.reset.is_some()
+                }
+            })
     }
 
     /// Wake condition for a blocked TCP send/write.
     pub(crate) fn net_write_wake_ready(&self, sock: u64, needed: usize) -> bool {
-        self.net_sockets.get(&sock).is_none_or(|socket| match socket.kind {
-            NetSocketKind::Datagram => {
-                socket.write_shutdown
-                    || socket.udp_error.is_some()
-                    || (socket.udp_send_queue.len() < NET_UDP_QUEUE_PACKETS
-                        && socket.udp_send_bytes().saturating_add(needed) <= NET_UDP_QUEUE_BYTES)
-            }
-            NetSocketKind::Stream => {
-                if !matches!(socket.state, NetState::Connected) {
-                    return true;
+        self.net_sockets
+            .get(&sock)
+            .is_none_or(|socket| match socket.kind {
+                NetSocketKind::Datagram => {
+                    socket.write_shutdown
+                        || socket.udp_error.is_some()
+                        || (socket.udp_send_queue.len() < NET_UDP_QUEUE_PACKETS
+                            && socket.udp_send_bytes().saturating_add(needed)
+                                <= NET_UDP_QUEUE_BYTES)
                 }
-                socket.write_shutdown
-                    || socket.peer_closed
-                    || socket.reset.is_some()
-                    || socket.write_error.is_some()
-                    || socket.hup
-                    || socket.send_free() >= needed.max(1)
-            }
-        })
+                NetSocketKind::Stream => {
+                    if !matches!(socket.state, NetState::Connected) {
+                        return true;
+                    }
+                    socket.write_shutdown
+                        || socket.peer_closed
+                        || socket.reset.is_some()
+                        || socket.write_error.is_some()
+                        || socket.hup
+                        || socket.send_free() >= needed.max(1)
+                }
+            })
     }
 
     /// True when any blocked thread is waiting on host-mediated network I/O
@@ -1527,9 +1532,7 @@ impl Kernel {
                         ));
                     };
                     let valid_size = match socket.kind {
-                        NetSocketKind::Stream => {
-                            *needed > 0 && *needed <= NET_STREAM_BUFFER_BYTES
-                        }
+                        NetSocketKind::Stream => *needed > 0 && *needed <= NET_STREAM_BUFFER_BYTES,
                         NetSocketKind::Datagram => *needed <= NET_UDP_MAX_PAYLOAD_V6,
                     };
                     if !valid_size {
@@ -2063,13 +2066,7 @@ impl Kernel {
         args: [u64; 6],
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
-        if self
-            .net_sockets
-            .get(&id)
-            .ok_or(Errno::BadF)?
-            .kind
-            == NetSocketKind::Datagram
-        {
+        if self.net_sockets.get(&id).ok_or(Errno::BadF)?.kind == NetSocketKind::Datagram {
             return self.net_udp_connect(id, args, mem);
         }
         let retry_completed = self.active_thread().net_connect_completed;
@@ -2180,13 +2177,7 @@ impl Kernel {
         if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
             return Err(Errno::Inval);
         }
-        if self
-            .net_sockets
-            .get(&id)
-            .ok_or(Errno::BadF)?
-            .kind
-            == NetSocketKind::Datagram
-        {
+        if self.net_sockets.get(&id).ok_or(Errno::BadF)?.kind == NetSocketKind::Datagram {
             return self.net_udp_shutdown(id, how);
         }
         let state = self.net_sockets.get(&id).ok_or(Errno::BadF)?.state.clone();
@@ -2321,9 +2312,7 @@ impl Kernel {
         let user_len = read_u32_mem(mem, len_ptr)? as usize;
         let socket = self.net_sockets.get(&id).ok_or(Errno::BadF)?.clone();
         if socket.kind == NetSocketKind::Datagram {
-            return self.net_udp_getsockopt(
-                id, level, option, value_ptr, len_ptr, user_len, mem,
-            );
+            return self.net_udp_getsockopt(id, level, option, value_ptr, len_ptr, user_len, mem);
         }
         let value: Vec<u8> = match level {
             SOL_SOCKET => match option {
@@ -2417,13 +2406,7 @@ impl Kernel {
         dest_len: u64,
         mem: &mut GuestMemory,
     ) -> Result<IoOutcome, Errno> {
-        if self
-            .net_sockets
-            .get(&id)
-            .ok_or(Errno::BadF)?
-            .kind
-            == NetSocketKind::Datagram
-        {
+        if self.net_sockets.get(&id).ok_or(Errno::BadF)?.kind == NetSocketKind::Datagram {
             return self.net_udp_send_io(id, buf, count, flags, dest_ptr, dest_len, mem);
         }
         if flags & MSG_OOB != 0 {
@@ -2510,13 +2493,7 @@ impl Kernel {
         src_len_ptr: u64,
         mem: &mut GuestMemory,
     ) -> Result<IoOutcome, Errno> {
-        if self
-            .net_sockets
-            .get(&id)
-            .ok_or(Errno::BadF)?
-            .kind
-            == NetSocketKind::Datagram
-        {
+        if self.net_sockets.get(&id).ok_or(Errno::BadF)?.kind == NetSocketKind::Datagram {
             return self.net_udp_recv_io(id, buf, count, flags, src_ptr, src_len_ptr, mem);
         }
         if flags & MSG_OOB != 0 {
@@ -2614,13 +2591,7 @@ impl Kernel {
         count: usize,
         mem: &mut GuestMemory,
     ) -> Result<IoOutcome, Errno> {
-        if self
-            .net_sockets
-            .get(&id)
-            .ok_or(Errno::BadF)?
-            .kind
-            == NetSocketKind::Datagram
-        {
+        if self.net_sockets.get(&id).ok_or(Errno::BadF)?.kind == NetSocketKind::Datagram {
             return self.net_udp_writev_io(id, iov, count, mem);
         }
         let mut total = 0u64;
@@ -2663,13 +2634,7 @@ impl Kernel {
         count: usize,
         mem: &mut GuestMemory,
     ) -> Result<IoOutcome, Errno> {
-        if self
-            .net_sockets
-            .get(&id)
-            .ok_or(Errno::BadF)?
-            .kind
-            == NetSocketKind::Datagram
-        {
+        if self.net_sockets.get(&id).ok_or(Errno::BadF)?.kind == NetSocketKind::Datagram {
             return self.net_udp_readv_io(id, iov, count, mem);
         }
         let timed_out = self.active_thread().retry_timed_out;
@@ -3148,7 +3113,10 @@ mod tests {
         assert_eq!(entries[0].protocol, NetworkProtocol::Tcp);
         assert_eq!(entries[1].protocol, NetworkProtocol::Udp);
         assert_eq!(p2.validate(), Ok(()));
-        assert!(!p2.allows(NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 80), NetworkProtocol::Tcp));
+        assert!(!p2.allows(
+            NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 80),
+            NetworkProtocol::Tcp
+        ));
     }
 
     #[test]
@@ -3216,9 +3184,12 @@ mod tests {
             NetworkAddressError::Multicast
         );
         assert_eq!(
-            NetworkEndpoint::new(NetIp::V6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 53)
-                .validate_udp_local()
-                .unwrap_err(),
+            NetworkEndpoint::new(
+                NetIp::V6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]),
+                53
+            )
+            .validate_udp_local()
+            .unwrap_err(),
             NetworkAddressError::Ipv6LinkLocal
         );
     }

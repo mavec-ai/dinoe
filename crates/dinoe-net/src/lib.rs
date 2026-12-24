@@ -357,10 +357,7 @@ pub fn parse_allow_literal(spec: &str) -> Result<(std::net::IpAddr, u16), String
     parse_allow_literal_for(spec, "--net-allow")
 }
 
-fn parse_allow_literal_for(
-    spec: &str,
-    flag: &str,
-) -> Result<(std::net::IpAddr, u16), String> {
+fn parse_allow_literal_for(spec: &str, flag: &str) -> Result<(std::net::IpAddr, u16), String> {
     let (host, port_text) = if let Some(rest) = spec.strip_prefix('[') {
         let Some((host, tail)) = rest.split_once(']') else {
             return Err(format!("invalid {flag} {spec:?}: missing closing ']'"));
@@ -515,11 +512,13 @@ mod tests {
         // A duplicate within the full policy deduplicates without overflow.
         let mut duplicate = udp_specs.clone();
         duplicate.push("127.0.0.1:1001".to_string());
-        assert!(policy_from_allow_literals_with_udp(
-            tcp_specs.iter().map(String::as_str),
-            duplicate.iter().map(String::as_str),
-        )
-        .is_ok());
+        assert!(
+            policy_from_allow_literals_with_udp(
+                tcp_specs.iter().map(String::as_str),
+                duplicate.iter().map(String::as_str),
+            )
+            .is_ok()
+        );
         // One new combined rule overflows the shared 64-rule limit.
         let mut overflow = udp_specs.clone();
         overflow.push("127.0.0.1:2001".to_string());
@@ -529,8 +528,7 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("--net-allow-udp"), "{err}");
-        let err =
-            policy_from_allow_literals_with_udp([], ["localhost:53"]).unwrap_err();
+        let err = policy_from_allow_literals_with_udp([], ["localhost:53"]).unwrap_err();
         assert!(err.contains("--net-allow-udp"), "{err}");
         assert!(err.contains("literal IP"), "{err}");
         let err = policy_from_allow_literals_with_udp([], ["127.0.0.1:0"]).unwrap_err();

@@ -1,6 +1,6 @@
 {
   "name": "@mavec/dinoe",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "description": "TypeScript SDK for Dinoe: a portable, Apache-2.0, gVisor-style Linux ABI sandbox engine in WebAssembly",
   "license": "Apache-2.0",
   "private": true,

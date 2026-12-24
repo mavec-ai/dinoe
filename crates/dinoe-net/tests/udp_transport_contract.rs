@@ -43,7 +43,8 @@ impl Collect {
     ) -> Vec<NetworkCompletion> {
         let deadline = Instant::now() + timeout;
         while self.completions.len() < count {
-            self.completions.extend(transport.poll(Duration::from_millis(5)));
+            self.completions
+                .extend(transport.poll(Duration::from_millis(5)));
             assert!(
                 Instant::now() < deadline,
                 "timed out waiting for {count} completion(s), have {:?}",
@@ -64,7 +65,8 @@ impl Collect {
             if let Some(index) = self.completions.iter().position(&predicate) {
                 return self.completions.remove(index).unwrap();
             }
-            self.completions.extend(transport.poll(Duration::from_millis(5)));
+            self.completions
+                .extend(transport.poll(Duration::from_millis(5)));
             if let Some(index) = self.completions.iter().position(&predicate) {
                 return self.completions.remove(index).unwrap();
             }

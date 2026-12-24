@@ -53,7 +53,9 @@ impl Kernel {
     }
 
     fn net_udp_take_error(&mut self, id: u64) -> Option<NetError> {
-        self.net_sockets.get_mut(&id).and_then(|socket| socket.udp_error.take())
+        self.net_sockets
+            .get_mut(&id)
+            .and_then(|socket| socket.udp_error.take())
     }
 
     fn net_udp_ensure_open(&mut self, id: u64) -> Result<(), Errno> {
@@ -251,8 +253,14 @@ impl Kernel {
                 Errno::Fault
             });
         }
-        let parsed =
-            Self::parse_udp_sockaddr(mem, addr, addrlen, socket.domain, socket.v6only, UdpAddrOp::Connect)?;
+        let parsed = Self::parse_udp_sockaddr(
+            mem,
+            addr,
+            addrlen,
+            socket.domain,
+            socket.v6only,
+            UdpAddrOp::Connect,
+        )?;
         let Some(parsed) = parsed else {
             // AF_UNSPEC disconnect: clear peer/flags but keep any host binding.
             if let Some(socket) = self.net_sockets.get_mut(&id) {
@@ -424,7 +432,9 @@ impl Kernel {
         let socket = self.net_udp_socket(id)?;
         let value: Vec<u8> = match level {
             SOL_SOCKET => match option {
-                SO_TYPE => (dinoe_abi::socket::SOCK_DGRAM as i32).to_le_bytes().to_vec(),
+                SO_TYPE => (dinoe_abi::socket::SOCK_DGRAM as i32)
+                    .to_le_bytes()
+                    .to_vec(),
                 SO_DOMAIN => (socket.domain.code() as i32).to_le_bytes().to_vec(),
                 SO_PROTOCOL => (IPPROTO_UDP as i32).to_le_bytes().to_vec(),
                 SO_ACCEPTCONN => 0i32.to_le_bytes().to_vec(),
@@ -480,7 +490,9 @@ impl Kernel {
     ) -> Result<(), Errno> {
         self.net_udp_ensure_open(id)?;
         if let Some(socket) = self.net_sockets.get_mut(&id) {
-            socket.udp_send_queue.push_back(UdpOutbound { endpoint, data });
+            socket
+                .udp_send_queue
+                .push_back(UdpOutbound { endpoint, data });
         }
         self.net_udp_maybe_enqueue_send(id);
         Ok(())
@@ -879,16 +891,12 @@ impl Kernel {
                     socket.recv_request = None;
                     match result {
                         Ok(datagram) => {
-                            let peer_ok = socket
-                                .peer
-                                .is_none_or(|peer| peer == datagram.source);
+                            let peer_ok = socket.peer.is_none_or(|peer| peer == datagram.source);
                             let policy_ok = self
                                 .network_policy
                                 .allows(datagram.source, NetworkProtocol::Udp);
                             let room = socket.udp_recv_queue.len() < NET_UDP_QUEUE_PACKETS
-                                && socket
-                                    .udp_recv_bytes()
-                                    .saturating_add(datagram.data.len())
+                                && socket.udp_recv_bytes().saturating_add(datagram.data.len())
                                     <= NET_UDP_QUEUE_BYTES;
                             if peer_ok && policy_ok && room {
                                 socket.udp_recv_queue.push_back(datagram);
@@ -1199,9 +1207,10 @@ impl Kernel {
                     || socket.local.is_none()
                     || socket.send_request != Some(request_id)
                     || !udp_endpoint_fits_family(socket, *endpoint)
-                    || socket.udp_send_queue.front().is_none_or(|front| {
-                        front.endpoint != *endpoint || front.data != *data
-                    })
+                    || socket
+                        .udp_send_queue
+                        .front()
+                        .is_none_or(|front| front.endpoint != *endpoint || front.data != *data)
                 {
                     return Err(format!(
                         "UDP send request {request_id} lacks matching socket state"
@@ -1217,9 +1226,7 @@ impl Kernel {
                 socket_id, max_len, ..
             } => {
                 if *max_len == 0 || *max_len as usize > NET_MAX_MESSAGE_BYTES {
-                    return Err(format!(
-                        "UDP recv request {request_id} has invalid max_len"
-                    ));
+                    return Err(format!("UDP recv request {request_id} has invalid max_len"));
                 }
                 let Some(socket) = self.net_sockets.get(socket_id) else {
                     return Err(format!(

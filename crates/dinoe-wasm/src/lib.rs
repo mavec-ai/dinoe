@@ -2255,7 +2255,12 @@ mod tests {
         let bad_host = b"localhost".to_vec();
         assert_eq!(
             unsafe {
-                dinoe_sandbox_add_net_allow_udp(builder, bad_host.as_ptr(), bad_host.len() as u32, port)
+                dinoe_sandbox_add_net_allow_udp(
+                    builder,
+                    bad_host.as_ptr(),
+                    bad_host.len() as u32,
+                    port,
+                )
             },
             ERR_INVALID_ARGUMENT
         );
@@ -2276,23 +2281,31 @@ mod tests {
             ERR_INVALID_ARGUMENT
         );
         assert_eq!(
-            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, 0) },
+            unsafe {
+                dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, 0)
+            },
             ERR_INVALID_ARGUMENT
         );
         // Valid UDP rule (and a duplicate) clears the error slot.
         assert_eq!(
-            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port) },
+            unsafe {
+                dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port)
+            },
             OK
         );
         assert_eq!(
-            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port) },
+            unsafe {
+                dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port)
+            },
             OK
         );
         assert!(slot_error(builder).is_none());
         assert_eq!(dinoe_sandbox_build(builder), OK);
         let error_before = slot_error(builder);
         assert_eq!(
-            unsafe { dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port) },
+            unsafe {
+                dinoe_sandbox_add_net_allow_udp(builder, host.as_ptr(), host.len() as u32, port)
+            },
             ERR_WRONG_PHASE
         );
         assert_eq!(
@@ -2311,17 +2324,21 @@ mod tests {
         assert!(len > 0);
         let mut encoded = vec![0u8; len as usize];
         assert_eq!(
-            unsafe { dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32) },
+            unsafe {
+                dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32)
+            },
             len
         );
         let requests = dinoe_core::decode_requests(&encoded).unwrap();
         let open_id = match &requests[..] {
-            [dinoe_core::NetworkRequest::UdpOpen {
-                request_id,
-                family: dinoe_core::NetDomain::Ipv4,
-                v6only: false,
-                ..
-            }] => *request_id,
+            [
+                dinoe_core::NetworkRequest::UdpOpen {
+                    request_id,
+                    family: dinoe_core::NetDomain::Ipv4,
+                    v6only: false,
+                    ..
+                },
+            ] => *request_id,
             other => panic!("unexpected UDP requests: {other:?}"),
         };
         let open_completion =
@@ -2343,11 +2360,16 @@ mod tests {
             },
             OK
         );
-        assert_eq!(dinoe_sandbox_run_steps(builder, 100_000), STATUS_NETWORK_WAIT);
+        assert_eq!(
+            dinoe_sandbox_run_steps(builder, 100_000),
+            STATUS_NETWORK_WAIT
+        );
         let len = dinoe_sandbox_network_pending_len(builder);
         let mut encoded = vec![0u8; len as usize];
         assert_eq!(
-            unsafe { dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32) },
+            unsafe {
+                dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32)
+            },
             len
         );
         let requests = dinoe_core::decode_requests(&encoded).unwrap();
@@ -2383,7 +2405,9 @@ mod tests {
         let len = dinoe_sandbox_network_pending_len(builder);
         let mut encoded = vec![0u8; len as usize];
         assert_eq!(
-            unsafe { dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32) },
+            unsafe {
+                dinoe_sandbox_network_pending_copy(builder, encoded.as_mut_ptr(), len as u32)
+            },
             len
         );
         let requests = dinoe_core::decode_requests(&encoded).unwrap();

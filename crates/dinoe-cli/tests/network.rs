@@ -153,7 +153,6 @@ fn run_rejects_invalid_network_flags_before_running() {
     }
 }
 
-
 fn start_udp_echo_server() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
     let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
     socket
@@ -254,11 +253,21 @@ fn run_rejects_invalid_udp_allowlist_flags_before_running() {
     let net = fixture("net");
     for (args, needle) in [
         (
-            vec!["run", "--net-allow-udp", "localhost:53", net.to_str().unwrap()],
+            vec![
+                "run",
+                "--net-allow-udp",
+                "localhost:53",
+                net.to_str().unwrap(),
+            ],
             "literal IP",
         ),
         (
-            vec!["run", "--net-allow-udp", "127.0.0.1:0", net.to_str().unwrap()],
+            vec![
+                "run",
+                "--net-allow-udp",
+                "127.0.0.1:0",
+                net.to_str().unwrap(),
+            ],
             "--net-allow-udp",
         ),
         (
@@ -270,7 +279,12 @@ fn run_rejects_invalid_udp_allowlist_flags_before_running() {
             "--net-allow-udp",
         ),
         (
-            vec!["run", "--net-allow-udp", "127.0.0.1:99999", net.to_str().unwrap()],
+            vec![
+                "run",
+                "--net-allow-udp",
+                "127.0.0.1:99999",
+                net.to_str().unwrap(),
+            ],
             "--net-allow-udp",
         ),
     ] {

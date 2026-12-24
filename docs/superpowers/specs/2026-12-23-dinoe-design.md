@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1 and M3h2a implemented and verified (0.14.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls) and §21 the authoritative M3h2a addendum (host-mediated TCP client, network policy/transport pump, snapshot v12, WASM ABI 6, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a and M3h2b implemented and verified (0.15.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls) and §22 the authoritative M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -415,9 +415,18 @@ Ordered after M0, each as its own design + plan:
      TypeScript `allowTcp`/`TcpTransport`/async pumped run, virtual socket timeouts,
      snapshot v12 rejecting live network state, TCP/deny fixtures and real Linux/Alpine
      differential verification. No raw host passthrough; UDP/server/DNS deferred.
-   - **M3h2b+ — Remaining networking and capabilities (next):** UDP/datagram and TCP server
-     sockets, DNS/hostname policy if ever added, raw/ICMP or further transports (no raw host
-     passthrough); each remaining slice gets its own design/plan.
+   - **M3h2b — Host-mediated UDP client, unified TCP+UDP policy and transports (done; see §22):**
+     `AF_INET`/`AF_INET6` `SOCK_DGRAM` UDP client-only state machine, shared default-deny
+     exact literal IP+port+protocol policy (combined max 64), bounded 32-datagram/64 KiB
+     queues, max payload 65507/65527, zero-length/peek/trunc/readv/writev semantics,
+     `UdpOpen`/`UdpSend`/`UdpRecv`/`UdpClose` codec/ABI 7, native `UdpTransport` +
+     `HostTransport` and CLI `--net-allow-udp`, TypeScript `allowUdp`/`DatagramTransport`/
+     `UdpTransport` pump, snapshot v13 rejecting live UDP state, UDP fixtures/default-deny
+     and real Linux/Alpine root+uid65534 differential verification.
+  - **M3h2c+ — Remaining networking and capabilities (next):** TCP/UDP server sockets and
+     guest `bind`/`listen`/`accept` with an explicit inbound policy model, DNS/hostname
+     policy if ever added, raw/ICMP sockets or further transports (no raw host passthrough);
+     each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -2373,3 +2382,188 @@ network call in the guest kernel or in the WASM engine:
   validation, TS/Rust allowlist/codec validation parity, codec canonicality, retry-marker
   clearing, connect-deadline overflow, TS dispose/drain cleanup, WASM error/phase precedence,
   static-run option forwarding and docs/plan parity).
+
+## 22. M3h2b addendum — host-mediated UDP datagram client, UDP policy and transport (authoritative)
+
+### 22.1 Scope and architecture
+
+M3h2b adds outbound UDP datagrams on the same host-mediated seam as M3h2a, without adding
+any host network/socket call to the kernel or WASM imports:
+
+- **Guest-visible surface:** `AF_INET` (2) and `AF_INET6` (10), `SOCK_DGRAM` (2), protocol
+  `0` or `IPPROTO_UDP` (17): `socket`, `connect`, `sendto`, `send`/`write`, `recvfrom`/
+  `recv`/`read`, `readv`/`writev`, `shutdown`, `getsockname`/`getpeername`, socket
+  options, `fcntl` `O_NONBLOCK`, `dup`/`dup3`, `CLOEXEC`, `fork(2)`, `fstat`,
+  `/proc/<pid>/fd`, `ppoll`/`epoll`, blocking/EINTR/`SIGPIPE`. `SOCK_STREAM` remains the
+  M3h2a TCP client; `SOCK_SEQPACKET`/`SOCK_RAW` and protocol mismatches are rejected per
+  probes (`ESOCKTNOSUPPORT`/`EPROTONOSUPPORT`); `socketpair(AF_INET*)` stays
+  `EOPNOTSUPP`. `bind`/`listen`/`accept`/`accept4` remain `EOPNOTSUPP` for UDP and TCP
+  (explicit guest UDP `bind` is deferred to the server/listener slice; host transport
+  auto-binds an ephemeral wildcard UDP socket when first needed).
+- **Explicit policy:** `NetworkProtocol::{Tcp,Udp}` and `NetworkPolicy::{allow_tcp,
+  allow_udp}` share one exact canonical literal endpoint rule set (max 64 combined
+  entries; duplicates deduplicated; no DNS/hostnames/wildcards/CIDR/proxy/env). Loopback,
+  private, link-local and metadata destinations require explicit rules. Kernel checks
+  destination policy before enqueueing host requests (`EACCES` on denial); host transports
+  independently re-check outbound endpoints and their own allowlists. Received datagrams
+  are accepted only when their canonical source endpoint is allowed by a UDP rule
+  (connected sockets additionally require source == peer); disallowed sources are dropped
+  and the standing receive re-armed. Source filtering is enforced in kernel and native/TS
+  datagram transports.
+- **Address model:** existing `sockaddr_in`/`sockaddr_in6` parsing plus UDP probes:
+  family-aware minimum lengths (AF_INET >=16, AF_INET6 >=24; short 15/16/23 `EINVAL`,
+  wrong-family after minimum `EAFNOSUPPORT`), AF_INET6 dual-stack (`IPV6_V6ONLY=0`) accepts
+  AF_INET sockaddr and v4-mapped addresses with mapped formatting on output/source;
+  `IPV6_V6ONLY=1` returns `EAFNOSUPPORT` for AF_INET sockaddr connect and `ENETUNREACH`
+  for AF_INET sendto / mapped destinations. Remote endpoints use M3h2a deterministic
+  validation (port 0 `EINVAL`, unspecified/multicast/broadcast/IPv6 link-local
+  `ENETUNREACH`, no broadcast/multicast/multicast sends even if `SO_BROADCAST` stored).
+  `connect` with `AF_UNSPEC` length >=2 disconnects peer; destination NULL in sendto means
+  use peer (`EDESTADDRREQ` if unconnected); malformed pointers/lengths follow probes.
+- **UDP kernel state:** `NetSocketKind::{Stream,Datagram}` and `NetState::Datagram` reuse
+  `FdEntry::NetSocket`, fd/dup/epoll/procfs/fstat/refcount machinery and shared
+  `max_sockets`. Per-socket bounded queues hold at most **32 datagrams / 64 KiB** in each
+  direction; maximum payload is **65507 bytes (IPv4)** / **65527 bytes (IPv6)** (excess
+  `EMSGSIZE`); zero-length datagrams are real datagrams. At most one in-flight `UdpOpen`,
+  `UdpSend`, `UdpRecv` per socket plus the shared 4096 pending-request budget with the
+  existing per-host-attached-socket Close reservation (`ENOBUFS` at cap). Host open is
+  lazy on policy-approved `connect` or `sendto` (not on fresh `recvfrom`/`read`, matching
+  Linux not binding an unbound socket on receive); queued sends/standing receives are
+  armed via rescan-on-completion. `UdpOpen` returns the host-bound wildcard local endpoint
+  (`0.0.0.0`/`::` + assigned port) which becomes visible through `getsockname`/peer names
+  after completion; auto-bind/connect is asynchronous host state.
+- **Data plane semantics:** one datagram per receive; `recvfrom` source rules (NULL addr
+  ignores addrlen; non-NULL addr+lenptr writes `min(cap,16/28)` and full outlen; non-NULL
+  addr with NULL lenptr `EFAULT`; data/source memory faults consume non-PEEK datagram as
+  probed). `MSG_PEEK` leaves datagram/source, `MSG_TRUNC` returns full length while
+  copying prefix, `MSG_TRUNC|MSG_PEEK` leaves it queued, `MSG_WAITALL` ignored, count 0
+  consumes and returns 0 (or full length with `MSG_TRUNC`). `readv` scatters prefix across
+  iovecs and discards remainder; `writev` gathers one datagram (empty total returns 0
+  without sending, over max `EMSGSIZE`); `write`/`sendto` len 0 sends zero-length datagram.
+  `sendto` with explicit destination while connected overrides that datagram only; peer
+  filter drops non-peer datagrams; `connect` again replaces peer; disconnect clears peer
+  but keeps local host binding/port (documented deviation from Linux unbind).
+- **Blocking/readiness/timeouts/options:** unbound/bound/connected/fresh/datagram poll and
+  epoll masks follow probes: requested `POLLOUT` always set for UDP; `POLLIN` when queue
+  non-empty or read shutdown; requested `POLLRDHUP` when read shutdown; `POLLHUP` when
+  both read and write shutdown; `POLLERR` when async UDP error pending. Connected UDP
+  `shutdown(RD)` marks read shutdown (queued data still readable; empty recv returns 0
+  with zero-length source; poll IN/RDHUP), `shutdown(WR)` makes later sends `EPIPE`/
+  `SIGPIPE` while receive still works, `shutdown(RDWR)` both; unconnected/failed shutdown
+  returns `ENOTCONN` side-effect-free (Linux failed-shutdown poll mutation documented
+  deviation). `SO_RCVTIMEO`/`SO_SNDTIMEO` are virtual-clock deadlines enforced by native/TS
+  drivers tracking real wait across host progress (M3h2a tracker); timeout returns `EAGAIN`
+  (partial/datagram semantics); `SO_RCVBUF`/`SO_SNDBUF` fixed 65536; stored booleans
+  `SO_REUSEADDR`/`SO_KEEPALIVE`/`SO_BROADCAST`; `IPV6_V6ONLY` settable only before host
+  open (after `EINVAL`); `SO_TYPE=2`, `SO_PROTOCOL=17`, `SO_DOMAIN`, `SO_ACCEPTCONN=0`,
+  `SO_ERROR` read-clear of one-shot `udp_error`. Unsupported UDP options (`UDP_CORK`,
+  `SO_RCVLOWAT`/`SO_SNDLOWAT`, `SO_REUSEPORT`, `TCP_NODELAY` on UDP) return
+  `ENOPROTOOPT`/probed level errors; Linux `TCP_NODELAY` getsockopt AF_INET/6 difference is
+  normalized to `ENOPROTOOPT` (documented).
+- **Host protocol/codec:** additive request ops on the existing `NetworkRequest` batch
+  (little-endian, length-bounded, strict validation): 6=`UdpOpen{socket_id,family,v6only}`,
+  7=`UdpSend{endpoint,data(0..=65536)}`, 8=`UdpRecv{max_len 1..=65536}`,
+  9=`UdpClose`. Completions: 11/12=`UdpOpen` done (canonical wildcard/unicast local
+  endpoint with nonzero port allowed) / error; 13/14=`UdpSend` done / error; 15/16=
+  `UdpRecv` data (canonical remote source endpoint + 0..=max_len bytes, family max
+  enforced) / error; `UdpClose` ack reuses CloseDone tag 10. Error codes extend through
+  `NetError::MessageTooLarge=12` (`EMSGSIZE`); malformed/noncanonical/oversized/trailing
+  data rejected without panic; unknown future/stale completions rejected/ignored as in
+  M3h2a. `NetworkCompletion` validation rejects mismatched request kinds, invalid source
+  endpoints, oversized payloads and wrong-family local endpoints before state mutation.
+- **Native/CLI:** `dinoe-net` adds `UdpTransport` (safe nonblocking `socket2`/std
+  `UdpSocket`, wildcard ephemeral bind, `IPV6_V6ONLY`, mapped v4 destinations on udp6,
+  pending send/recv retry, policy double-check, host-side source allowlist filter, Close
+  cancellation, Drop cleanup, error mapping) and `HostTransport` composing `TcpTransport` +
+  `UdpTransport` by request variant; wrong-protocol requests fail closed. CLI `dinoe run`
+  keeps `--net-allow` for TCP and adds repeatable `--net-allow-udp IP:PORT` (IPv4 or
+  `[IPv6]:PORT`, exact literal, combined policy max 64, default deny), uses
+  `HostTransport` for non-empty policy. Named-store `create`/`exec`, MCP and
+  `LocalSandboxStore` remain network-free/default-deny.
+- **WASM ABI 7/TypeScript SDK:** ABI version 7 adds `dinoe_sandbox_add_net_allow_udp`
+  (same builder-only literal/host/port validation + error slot semantics as TCP allow),
+  reuses pending/completion/codec/run_steps/deadline exports; no imports; 70+1=71 exports
+  (measured in verification). TS SDK adds UDP request/completion types and codec,
+  `.allowUdp(host,port)`, static `networkUdpAllows`, `DatagramTransport` interface, built-in
+  `UdpTransport` using `node:dgram` (bounded persistent message queue, wildcard bind,
+  mapped destination handling, canonical source decoding, own allowlist/source filter,
+  dispose), pumped `Sandbox.run({ networkTransport?, datagramTransport? })` routing request
+  kinds and `close` vs `udp_close`, clear config errors for missing protocol transport,
+  and static-run option forwarding. Browser-safe root remains free of `node:*` imports.
+- **Core/snapshot v13:** `SNAPSHOT_VERSION=13`; snapshot/fork/restore reject all live UDP
+  state (host open pending/attached, local/peer, queues, requests, pending errors, blocked
+  network waiters); unconnected UDP sockets with options and shared TCP+UDP policy
+  roundtrip byte-identically; snapshot v13 rejects v12 and earlier. `RunStatus::
+  NetworkWait`, virtual deadlines, request capacity/Close reservation, validation of
+  blocked NetRead/NetWrite on Datagram (NetWrite `needed` 0..=65527 allowed for zero-length
+  datagrams) and guest `fork(2)` shared UDP descriptors/queues work as in M3h2a.
+- **Version matrix:** workspace/SDK 0.15.0; snapshot v13; WASM ABI 7 (0 imports); 128
+  syscalls unchanged; `DINOEFS` v3/manifest format 2 unchanged.
+
+### 22.2 Deviations and explicit non-goals
+
+- **UDP client only:** no `bind`/`listen`/`accept` (all `EOPNOTSUPP`); host UDP socket is
+  always bound wildcard ephemeral, so guest cannot select local address/port and
+  `getsockname` after auto-bind/connect reports wildcard address+assigned port (Linux
+  connect reports concrete route-selected local address). No UDP server/listener or
+  explicit local bind until a later listener slice with an inbound policy model.
+- **No DNS/raw/ICMP/ancillary:** no hostname resolution, multicast/broadcast/destination
+  routes, raw sockets, ICMP errors/error queue, `sendmsg`/`recvmsg`, ancillary data,
+  `IP_PKTINFO`, `UDP_CORK`, `SO_RCVLOWAT`/`SO_SNDLOWAT`, `SO_REUSEPORT`. `SO_BROADCAST` is
+  stored but broadcast/multicast/unspecified/port-0 destinations fail deterministic
+  `ENETUNREACH`/`EINVAL`; exact source policy filter requires UDP allow rules (Linux
+  unconnected UDP receives any source; replies from a different source port are dropped
+  unless allowed by a UDP rule).
+- **Async host model:** `connect`/`sendto` return without waiting for host open/send;
+  local endpoint updates when `UdpOpen` completes via pump; host open/send/recv errors are
+  one-shot `udp_error` surfaced through `SO_ERROR`, poll `POLLERR` and next recv/send
+  (originating syscall already returned success). Asynchronous ICMP port-unreachable is
+  not modeled; connected UDP to a closed port does not produce Linux's ECONNREFUSED/error
+  queue. `connect(AF_UNSPEC)` keeps the host/local binding (Linux unbinds/reset port 0).
+  Failed write on unconnected UDP and failed shutdown are side-effect-free (Linux
+  auto-binds on failed write and mutates poll bits on failed shutdown; fixture orders
+  checks accordingly). Unbound blocking recv with no timeout ends as deterministic
+  `Deadlock` (no host request can wake it).
+- **Option/buffer deviations:** `SO_SNDBUF`/`SO_RCVBUF` fixed 65536 (Linux dynamic
+  212992/doubling not modeled); `TCP_NODELAY` getsockopt on UDP returns ENOPROTOOPT
+  consistently; unsupported UDP options return ENOPROTOOPT/probed level errors;
+  `SO_BROADCAST` stored only. Bounds: 32 datagrams/64 KiB per direction, max datagram
+  65507 v4/65527 v6, 64 combined policy rules, 4096 pending requests, shared 64 sockets.
+- **Snapshot/fork/control plane:** snapshot v13 rejects live UDP state; no UDP migration;
+  guest `fork(2)` shares descriptors/queues; named store/MCP remain default-deny/network-
+  free with no UDP policy/transport.
+- **Versions:** workspace/SDK **0.15.0**, snapshot **v13**, WASM ABI **7**, 128 syscalls,
+  `DINOEFS` v3, manifest format 2.
+
+### 22.3 Verification
+
+All gates were run on the final tree (macOS arm64 workspace; release artifacts rebuilt
+after version bump; Linux differential in Docker arm64 `python:3.11-alpine3.22` = Alpine
+3.22.4 `/etc/alpine-release`, `uname -m` aarch64):
+
+- `cargo fmt --all -- --check` — clean.
+- `cargo clippy --workspace --all-targets -- -D warnings` and
+  `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings` — clean.
+- `cargo test --workspace` — **447 tests pass**, 0 failures (ABI 5, memory 12, ELF 12,
+  CPU 28, kernel 185 including 6 UDP kernel contract tests, core 93 including 29 unit tests
+  with snapshot v13/UDP pump/deadline/fork/deadlock coverage, CLI 35 including 8 network
+  tests with real loopback TCP+UDP fixtures, control 11, MCP 11, `dinoe-net` 24 including
+  4 UDP transport/composite and 2 UDP fixture contract tests, OCI 28, WASM ABI 7 unit 3).
+- Bun 1.3.14 in `sdk/typescript`: `bun run typecheck` clean; `bun test` — **65 tests pass**
+  across 4 files (23 network tests including UDP codec/bounds, mock UDP pump, missing
+  transport errors, static option forwarding, real `node:dgram` `UdpTransport` loopback/
+  source filter/zero-length dual-stack mapped/v6only, and `netudp.elf`/`netudpdeny.elf` over
+  real loopback).
+- Release WASM ABI 7 (`cargo build -p dinoe-wasm --target wasm32-unknown-unknown
+  --release`, embedded via `scripts/build.ts`): **1,528,330 bytes**, **0 imports**,
+  **71 exports** (includes `dinoe_sandbox_add_net_allow_udp`), ABI version **7**; snapshot
+  **v13**; 128 syscalls unchanged; `DINOEFS` v3/manifest format 2 unchanged.
+- Release CLI `dinoe 0.15.0` (`--version`): `guest/fixtures/netudp.elf` passes all 28
+  checks with zero unsupported syscalls under release CLI + `HostTransport`, native
+  `UdpTransport` + `NetworkPump`, WASM ABI 7 + Bun `UdpTransport`, and real Linux arm64
+  Alpine 3.22.4 as root and uid 65534 with byte-identical stdout; `netudpdeny.elf` prints
+  `deny=1`/`done=1` under core/CLI/TCP-only-rule/WASM default deny. Linux differential:
+  root, uid65534 and release CLI outputs are byte-identical (28 lines). Existing TCP
+  `net.elf` differential and all other workspace/Bun gates remain green.
+- Independent review findings/fixes are recorded in
+  `docs/research/2026-12-24-m3h2b-host-mediated-udp.md` §7 and summarized below.

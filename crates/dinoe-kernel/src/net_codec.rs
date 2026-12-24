@@ -43,8 +43,8 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::net::{
-    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NetDomain, NetError, NetIp,
-    NetworkCompletion, NetworkEndpoint, NetworkRequest, UdpDatagram,
+    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NetDomain, NetError, NetIp, NetworkCompletion,
+    NetworkEndpoint, NetworkRequest, UdpDatagram,
 };
 
 /// Maximum encoded request batch size (bounded by request count and payloads).
@@ -267,18 +267,14 @@ pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecE
             NetworkRequest::ShutdownWrite { .. }
             | NetworkRequest::Close { .. }
             | NetworkRequest::UdpClose { .. } => {}
-            NetworkRequest::UdpOpen {
-                family, v6only, ..
-            } => {
+            NetworkRequest::UdpOpen { family, v6only, .. } => {
                 if *v6only && *family == NetDomain::Ipv4 {
                     return Err(NetCodecError::Invalid("udp v6only"));
                 }
                 put_family(&mut out, *family);
                 out.push(u8::from(*v6only));
             }
-            NetworkRequest::UdpSend {
-                endpoint, data, ..
-            } => {
+            NetworkRequest::UdpSend { endpoint, data, .. } => {
                 let endpoint = endpoint.canonical();
                 endpoint
                     .validate_remote()
@@ -1187,9 +1183,8 @@ mod tests {
         let mut udp_source_mapped = vec![TAG_UDP_RECV_DATA];
         udp_source_mapped.extend_from_slice(&[1u8; 8]);
         udp_source_mapped.push(6);
-        udp_source_mapped.extend_from_slice(&[
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1,
-        ]);
+        udp_source_mapped
+            .extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]);
         udp_source_mapped.extend_from_slice(&53u16.to_le_bytes());
         udp_source_mapped.extend_from_slice(&0u32.to_le_bytes());
         assert_eq!(

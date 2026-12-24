@@ -2635,9 +2635,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         )));
                     };
                     let size_ok = match socket.kind {
-                        NetSocketKind::Stream => {
-                            *needed > 0 && *needed <= NET_STREAM_BUFFER_BYTES
-                        }
+                        NetSocketKind::Stream => *needed > 0 && *needed <= NET_STREAM_BUFFER_BYTES,
                         NetSocketKind::Datagram => *needed <= NET_UDP_MAX_PAYLOAD_V6,
                     };
                     if !size_ok {
@@ -4504,8 +4502,8 @@ mod net_core_tests {
     use super::*;
     use dinoe_abi::PAGE_SIZE;
     use dinoe_abi::socket::{
-        AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, SOCK_DGRAM, SOCK_NONBLOCK,
-        SOCK_STREAM, SO_BROADCAST, SO_KEEPALIVE, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDTIMEO, SOL_SOCKET,
+        AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, SO_BROADCAST, SO_KEEPALIVE,
+        SO_RCVTIMEO, SO_REUSEADDR, SO_SNDTIMEO, SOCK_DGRAM, SOCK_NONBLOCK, SOCK_STREAM, SOL_SOCKET,
     };
     use dinoe_abi::sysno::Sysno;
     use dinoe_mem::Prot;
@@ -4572,7 +4570,14 @@ mod net_core_tests {
         let (outcome, fd) = inject(
             sb,
             Sysno::Socket,
-            [u64::from(domain), u64::from(flags), u64::from(IPPROTO_UDP), 0, 0, 0],
+            [
+                u64::from(domain),
+                u64::from(flags),
+                u64::from(IPPROTO_UDP),
+                0,
+                0,
+                0,
+            ],
         );
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert!(fd >= 0, "udp socket failed: {fd}");
@@ -4621,7 +4626,14 @@ mod net_core_tests {
         let (outcome, result, _) = inject_io(
             sb,
             Sysno::Setsockopt,
-            [fd as u64, u64::from(SOL_SOCKET), u64::from(opt), DATA, 16, 0],
+            [
+                fd as u64,
+                u64::from(SOL_SOCKET),
+                u64::from(opt),
+                DATA,
+                16,
+                0,
+            ],
             &[(DATA, &raw)],
             &[],
         );
@@ -4970,11 +4982,7 @@ mod net_core_tests {
         let mut sb = sandbox_with(M2A, "/bin/m2a", policy.clone());
         let fd4 = inject_socket_udp(&mut sb, AF_INET, true);
         let fd6 = inject_socket_udp(&mut sb, AF_INET6, true);
-        for (opt, value) in [
-            (SO_REUSEADDR, 1),
-            (SO_BROADCAST, 1),
-            (SO_KEEPALIVE, 1),
-        ] {
+        for (opt, value) in [(SO_REUSEADDR, 1), (SO_BROADCAST, 1), (SO_KEEPALIVE, 1)] {
             inject_set_opt_int(&mut sb, fd4, SOL_SOCKET, opt, value);
         }
         inject_set_timeval(&mut sb, fd4, SO_RCVTIMEO, 1, 500_000);
@@ -5099,10 +5107,7 @@ mod net_core_tests {
         // Completed open leaves a standing UdpRecv pending; still live.
         sb.complete_network_request(NetworkCompletion::UdpOpen {
             request_id: open_id,
-            result: Ok(NetworkEndpoint::from_ip(
-                "0.0.0.0".parse().unwrap(),
-                40000,
-            )),
+            result: Ok(NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), 40000)),
         })
         .unwrap();
         let pending = sb.pending_network_requests();
@@ -5171,9 +5176,7 @@ mod net_core_tests {
             matches!(err, Error::Snapshot(ref msg) if msg.contains("live network socket")),
             "{err:?}"
         );
-        assert!(
-            matches!(sb.fork(), Err(Error::Fork(ref msg)) if msg.contains("live network"))
-        );
+        assert!(matches!(sb.fork(), Err(Error::Fork(ref msg)) if msg.contains("live network")));
         // Detached (never attached) close needs no host UdpClose request.
         closed_fd(&mut sb, fd2);
         assert_eq!(sb.pending_network_count(), 0);
@@ -5198,10 +5201,7 @@ mod net_core_tests {
             };
             sb.complete_network_request(NetworkCompletion::UdpOpen {
                 request_id: open_id,
-                result: Ok(NetworkEndpoint::from_ip(
-                    "0.0.0.0".parse().unwrap(),
-                    40000,
-                )),
+                result: Ok(NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), 40000)),
             })
             .unwrap();
             let pending = sb.pending_network_requests();
@@ -5236,10 +5236,11 @@ mod net_core_tests {
             assert_eq!(String::from_utf8_lossy(&result.stdout), expected);
             assert!(result.stderr.is_empty());
             assert!(result.unsupported_syscalls.is_empty());
-            assert!(sb
-                .pending_network_requests()
-                .iter()
-                .all(|r| matches!(r, NetworkRequest::UdpClose { .. })));
+            assert!(
+                sb.pending_network_requests()
+                    .iter()
+                    .all(|r| matches!(r, NetworkRequest::UdpClose { .. }))
+            );
             drain_udp_close(&mut sb);
             assert!(sb.state.kernel.validate_network_state().is_ok());
         }
@@ -5258,10 +5259,7 @@ mod net_core_tests {
         };
         sb.complete_network_request(NetworkCompletion::UdpOpen {
             request_id: open_id,
-            result: Ok(NetworkEndpoint::from_ip(
-                "0.0.0.0".parse().unwrap(),
-                40000,
-            )),
+            result: Ok(NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), 40000)),
         })
         .unwrap();
         assert!(matches!(
@@ -5280,7 +5278,10 @@ mod net_core_tests {
             "stdout={}",
             String::from_utf8_lossy(&result.stdout)
         );
-        assert_eq!(String::from_utf8_lossy(&result.stdout), "deadline=errno=11\n");
+        assert_eq!(
+            String::from_utf8_lossy(&result.stdout),
+            "deadline=errno=11\n"
+        );
         assert!(result.stderr.is_empty());
         assert!(result.unsupported_syscalls.is_empty());
         drain_udp_close(&mut sb);
@@ -5299,17 +5300,16 @@ mod net_core_tests {
         };
         sb.complete_network_request(NetworkCompletion::UdpOpen {
             request_id: open_id,
-            result: Ok(NetworkEndpoint::from_ip(
-                "0.0.0.0".parse().unwrap(),
-                40000,
-            )),
+            result: Ok(NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), 40000)),
         })
         .unwrap();
         let pending = sb.pending_network_requests();
         assert_eq!(pending.len(), 2);
-        assert!(pending
-            .iter()
-            .any(|r| matches!(r, NetworkRequest::UdpRecv { .. })));
+        assert!(
+            pending
+                .iter()
+                .any(|r| matches!(r, NetworkRequest::UdpRecv { .. }))
+        );
         let send_id = pending
             .iter()
             .find_map(|r| match r {
@@ -5340,9 +5340,11 @@ mod net_core_tests {
         .unwrap();
         let pending = sb.pending_network_requests();
         assert_eq!(pending.len(), 2);
-        assert!(pending
-            .iter()
-            .any(|r| matches!(r, NetworkRequest::UdpSend { .. })));
+        assert!(
+            pending
+                .iter()
+                .any(|r| matches!(r, NetworkRequest::UdpSend { .. }))
+        );
         let result = sb.run_steps(1_000_000);
         assert_eq!(
             result.status,
@@ -5369,10 +5371,7 @@ mod net_core_tests {
         };
         sb.complete_network_request(NetworkCompletion::UdpOpen {
             request_id: open_id,
-            result: Ok(NetworkEndpoint::from_ip(
-                "0.0.0.0".parse().unwrap(),
-                40000,
-            )),
+            result: Ok(NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), 40000)),
         })
         .unwrap();
         let pending = sb.pending_network_requests();
@@ -5402,9 +5401,11 @@ mod net_core_tests {
                 _ => None,
             })
             .unwrap();
-        assert!(pending
-            .iter()
-            .any(|r| matches!(r, NetworkRequest::UdpRecv { .. })));
+        assert!(
+            pending
+                .iter()
+                .any(|r| matches!(r, NetworkRequest::UdpRecv { .. }))
+        );
         sb.complete_network_request(NetworkCompletion::UdpSend {
             request_id: head_id,
             result: Ok(()),
