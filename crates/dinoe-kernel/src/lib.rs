@@ -16,6 +16,7 @@ pub mod credentials;
 pub mod epoll;
 pub mod eventfd;
 pub mod net;
+mod net_udp;
 mod net_codec;
 pub mod pipe;
 pub mod process;
@@ -49,9 +50,9 @@ use crate::process::{
 use crate::timer::TimerFd;
 use crate::vfs::MemFs;
 pub use net::{
-    NetDomain, NetError, NetIp, NetSocket, NetState, NetworkAddressError, NetworkCompletion,
-    NetworkEndpoint, NetworkPolicy, NetworkPolicyError, NetworkProtocol, NetworkRequest,
-    NetworkRule,
+    NetDomain, NetError, NetIp, NetSocket, NetSocketKind, NetState, NetworkAddressError,
+    NetworkCompletion, NetworkEndpoint, NetworkPolicy, NetworkPolicyError, NetworkProtocol,
+    NetworkRequest, NetworkRule, UdpDatagram, UdpOutbound,
 };
 pub use net_codec::{
     NetCodecError, decode_completion, decode_requests, encode_completion, encode_requests,

@@ -351,11 +351,23 @@ fn socket_creation_validation_family_type_protocol_and_limits() {
         h.socket(AF_INET6, SOCK_STREAM, 100),
         neg(Errno::ProtoNoSupport)
     );
-    for typ in [SOCK_DGRAM, SOCK_SEQPACKET, SOCK_RAW] {
+    for typ in [SOCK_SEQPACKET, SOCK_RAW] {
         assert_eq!(
             h.socket(AF_INET, typ, 0),
             neg(Errno::SockTypeNoSupport),
             "{typ}"
+        );
+    }
+    for domain in [AF_INET, AF_INET6] {
+        let dgram = h.socket(domain, SOCK_DGRAM, 0);
+        assert!(dgram >= 0);
+        h.close(dgram);
+        let dgram = h.socket(domain, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 17);
+        assert!(dgram >= 0);
+        h.close(dgram);
+        assert_eq!(
+            h.socket(domain, SOCK_DGRAM, IPPROTO_TCP),
+            neg(Errno::ProtoNoSupport)
         );
     }
     assert_eq!(
