@@ -35,7 +35,7 @@ use dinoe_core::{
 };
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 7;
+pub const DINOE_WASM_ABI_VERSION: u32 = 8;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -765,7 +765,7 @@ pub unsafe extern "C" fn dinoe_sandbox_add_net_allow(
     port: u32,
 ) -> i32 {
     // SAFETY: caller upholds the pointer/length contract.
-    unsafe { add_net_allow_common(handle, host_ptr, host_len, port, false) }
+    unsafe { add_net_allow_common(handle, host_ptr, host_len, port, NetAllowKind::Tcp) }
 }
 
 /// Allow one exact literal UDP destination (`IP` plus `port`) for sandboxes
@@ -784,7 +784,35 @@ pub unsafe extern "C" fn dinoe_sandbox_add_net_allow_udp(
     port: u32,
 ) -> i32 {
     // SAFETY: caller upholds the pointer/length contract.
-    unsafe { add_net_allow_common(handle, host_ptr, host_len, port, true) }
+    unsafe { add_net_allow_common(handle, host_ptr, host_len, port, NetAllowKind::Udp) }
+}
+
+/// Allow one exact literal TCP inbound listener endpoint (`IP` plus `port`)
+/// for sandboxes built from this handle. Only valid while building. Shares the
+/// combined 64-rule policy limit with outbound TCP/UDP rules; hostnames,
+/// wildcards and port 0 are rejected.
+///
+/// # Safety
+///
+/// `host_ptr..host_ptr+host_len` must be a readable region of linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_add_net_allow_tcp_inbound(
+    handle: u32,
+    host_ptr: *const u8,
+    host_len: u32,
+    port: u32,
+) -> i32 {
+    // SAFETY: caller upholds the pointer/length contract.
+    unsafe {
+        add_net_allow_common(handle, host_ptr, host_len, port, NetAllowKind::TcpInbound)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum NetAllowKind {
+    Tcp,
+    Udp,
+    TcpInbound,
 }
 
 unsafe fn add_net_allow_common(
@@ -792,7 +820,7 @@ unsafe fn add_net_allow_common(
     host_ptr: *const u8,
     host_len: u32,
     port: u32,
-    udp: bool,
+    kind: NetAllowKind,
 ) -> i32 {
     with_state(|state| {
         let Some(slot) = state.get_mut(handle) else {
@@ -818,11 +846,11 @@ unsafe fn add_net_allow_common(
             slot.error = Some(format!("network port {port} must be 1..65535"));
             return ERR_INVALID_ARGUMENT;
         };
-        pending_net_allow(slot, &host, port, udp)
+        pending_net_allow(slot, &host, port, kind)
     })
 }
 
-fn pending_net_allow(slot: &mut Slot, host: &str, port: u16, udp: bool) -> i32 {
+fn pending_net_allow(slot: &mut Slot, host: &str, port: u16, kind: NetAllowKind) -> i32 {
     let ip: IpAddr = match host.parse() {
         Ok(ip) => ip,
         Err(_) => {
@@ -835,10 +863,10 @@ fn pending_net_allow(slot: &mut Slot, host: &str, port: u16, udp: bool) -> i32 {
     let Phase::Building(spec) = &mut slot.phase else {
         return ERR_WRONG_PHASE;
     };
-    let result = if udp {
-        spec.network_policy.clone().allow_udp(ip, port)
-    } else {
-        spec.network_policy.clone().allow_tcp(ip, port)
+    let result = match kind {
+        NetAllowKind::Udp => spec.network_policy.clone().allow_udp(ip, port),
+        NetAllowKind::Tcp => spec.network_policy.clone().allow_tcp(ip, port),
+        NetAllowKind::TcpInbound => spec.network_policy.clone().allow_tcp_inbound(ip, port),
     };
     match result {
         Ok(policy) => {
@@ -1918,7 +1946,7 @@ mod tests {
 
     #[test]
     fn abi_credential_mode_and_device_exports_validate_errors_and_phases() {
-        assert_eq!(dinoe_abi_version(), 7);
+        assert_eq!(dinoe_abi_version(), 8);
 
         let builder = dinoe_sandbox_new();
         assert_ne!(builder, 0);
@@ -2235,6 +2263,147 @@ mod tests {
         );
         assert_eq!(dinoe_sandbox_close(builder2), OK);
         let _ = &mut port;
+    }
+
+    #[test]
+    fn abi_v8_inbound_allow_export_validates_phases_limits_and_builds() {
+        let host = b"127.0.0.1".to_vec();
+        let port = 8080u32;
+        let builder = dinoe_sandbox_new();
+        assert_ne!(builder, 0);
+        let bad_host = b"localhost".to_vec();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    bad_host.as_ptr(),
+                    bad_host.len() as u32,
+                    port,
+                )
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("IP address"));
+        let bad_utf8 = [0xffu8];
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(builder, bad_utf8.as_ptr(), 1, port)
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("UTF-8"));
+        assert_eq!(
+            unsafe { dinoe_sandbox_add_net_allow_tcp_inbound(builder, std::ptr::null(), 1, port) },
+            ERR_NULL_POINTER
+        );
+        assert!(slot_error(builder).unwrap().contains("null"));
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(builder, std::ptr::null(), 0, port)
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(builder, host.as_ptr(), host.len() as u32, 0)
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        let wildcard = b"0.0.0.0".to_vec();
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    wildcard.as_ptr(),
+                    wildcard.len() as u32,
+                    port,
+                )
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("unspecified"));
+        // Valid rule and duplicate clear error state.
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    host.as_ptr(),
+                    host.len() as u32,
+                    port,
+                )
+            },
+            OK
+        );
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    host.as_ptr(),
+                    host.len() as u32,
+                    port,
+                )
+            },
+            OK
+        );
+        assert!(slot_error(builder).is_none());
+        // Add one inbound rule for each port until the combined 64 cap, then overflow.
+        for port in 1..=63u32 {
+            assert_eq!(
+                unsafe {
+                    dinoe_sandbox_add_net_allow_tcp_inbound(
+                        builder,
+                        host.as_ptr(),
+                        host.len() as u32,
+                        9000 + port,
+                    )
+                },
+                OK
+            );
+        }
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(
+                    builder,
+                    host.as_ptr(),
+                    host.len() as u32,
+                    9999,
+                )
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(builder).unwrap().contains("exceeds"));
+        assert_eq!(
+            unsafe { dinoe_sandbox_set_program(builder, HELLO.as_ptr(), HELLO.len() as u32) },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_build(builder), OK);
+        let error_before = slot_error(builder);
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(builder, host.as_ptr(), host.len() as u32, port)
+            },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(builder, bad_utf8.as_ptr(), 1, 0)
+            },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(builder, std::ptr::null(), 1, 0)
+            },
+            ERR_WRONG_PHASE
+        );
+        assert_eq!(slot_error(builder), error_before);
+        assert_eq!(dinoe_sandbox_close(builder), OK);
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_add_net_allow_tcp_inbound(builder, host.as_ptr(), host.len() as u32, port)
+            },
+            ERR_INVALID_HANDLE
+        );
     }
 
     #[test]

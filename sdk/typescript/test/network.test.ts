@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createServer, type Server, type Socket } from "node:net";
+import { Socket, createServer, type Server } from "node:net";
 import { createSocket, type Socket as DgramSocket } from "node:dgram";
 import { readFile } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
@@ -281,7 +281,7 @@ describe("network codec and address literals", () => {
       encodeNetworkCompletion({
         type: "send_error",
         requestId: 1,
-        error: 13 as never,
+        error: 14 as never,
       }),
     ).toThrow();
   });
@@ -461,7 +461,7 @@ describe("network codec and address literals", () => {
       encodeNetworkCompletion({
         type: "udp_open_error",
         requestId: 2,
-        error: 13 as never,
+        error: 14 as never,
       }),
     ).toThrow();
     expect(Array.from(encodeNetworkCompletion({ type: "udp_send_ok", requestId: 3 }))).toEqual([
@@ -1695,5 +1695,326 @@ describe("Node/Bun UdpTransport with the real UDP guest fixture", () => {
       transport.dispose();
       server.close();
     }
+  });
+});
+
+describe("TCP server codec, builder policy and TcpTransport listeners", () => {
+  const pushU64 = (value: number): number[] => {
+    const out: number[] = [];
+    let big = BigInt(value);
+    for (let i = 0; i < 8; i++) {
+      out.push(Number(big & 0xffn));
+      big >>= 8n;
+    }
+    return out;
+  };
+  const pushPort = (port: number): number[] => [port & 0xff, (port >>> 8) & 0xff];
+  function rawRequest(op: number, requestId: number, socketId: number, body: number[]): Uint8Array {
+    return new Uint8Array([1, 0, 0, 0, op, ...pushU64(requestId), ...pushU64(socketId), ...body]);
+  }
+  async function freeTcpPort(host = "127.0.0.1"): Promise<number> {
+    const probe = createServer();
+    try {
+      const port = await new Promise<number>((resolve, reject) => {
+        probe.once("error", reject);
+        probe.listen(0, host, () => {
+          const addr = probe.address();
+          if (addr === null || typeof addr === "string") reject(new Error("no address"));
+          else resolve(addr.port);
+        });
+      });
+      return port;
+    } finally {
+      await new Promise<void>((resolveClose) => probe.close(() => resolveClose()));
+    }
+  }
+  async function connectClient(host: string, port: number, family: 4 | 6): Promise<Socket> {
+    const socket = new Socket();
+    socket.on("error", () => {});
+    await new Promise<void>((resolveConnect, reject) => {
+      socket.once("error", reject);
+      socket.once("connect", () => resolveConnect());
+      socket.connect({ host, port, family });
+    });
+    return socket;
+  }
+
+  test("TCP listener request parsing and completion encoding matches ABI 8 codec", () => {
+    const listen = parseNetworkRequests(
+      rawRequest(10, 1, 2, [4, 127, 0, 0, 1, ...pushPort(8080), 7, 0, 0b101]),
+    );
+    expect(listen).toEqual([
+      {
+        kind: "listen",
+        requestId: 1,
+        socketId: 2,
+        family: 4,
+        address: "127.0.0.1",
+        port: 8080,
+        backlog: 7,
+        nodelay: true,
+        keepalive: false,
+        reuseaddr: true,
+      },
+    ]);
+    const accept = parseNetworkRequests(rawRequest(11, 3, 2, pushU64(4)));
+    expect(accept).toEqual([
+      { kind: "accept", requestId: 3, socketId: 2, acceptedSocketId: 4 },
+    ]);
+    for (const bad of [
+      rawRequest(10, 1, 2, [4, 127, 0, 0, 1, ...pushPort(8080), 128, 0, 0]),
+      rawRequest(10, 1, 2, [4, 127, 0, 0, 1, ...pushPort(8080), 1, 0, 0x08]),
+      rawRequest(10, 1, 2, [4, 0, 0, 0, 0, ...pushPort(8080), 1, 0, 0]),
+      rawRequest(10, 1, 2, [4, 127, 0, 0, 1, ...pushPort(0), 1, 0, 0]),
+      rawRequest(10, 1, 2, [
+        6,
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1,
+        ...pushPort(8080),
+        1,
+        0,
+        0,
+      ]),
+      rawRequest(11, 3, 2, pushU64(0)),
+      rawRequest(11, 3, 2, pushU64(2)),
+    ]) {
+      expect(() => parseNetworkRequests(bad)).toThrow();
+    }
+    expect(
+      Array.from(encodeNetworkCompletion({ type: "listen_ok", requestId: 1 })),
+    ).toEqual([17, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
+    expect(
+      Array.from(
+        encodeNetworkCompletion({ type: "listen_error", requestId: 2, error: 13 }),
+      ),
+    ).toEqual([18, 2, 0, 0, 0, 0, 0, 0, 0, 13, 0]);
+    const acceptDone = encodeNetworkCompletion({
+      type: "accept_ok",
+      requestId: 3,
+      localAddress: "127.0.0.1",
+      localPort: 8080,
+      peerAddress: "127.0.0.1",
+      peerPort: 40000,
+    });
+    expect(Array.from(acceptDone)).toEqual([
+      19,
+      ...pushU64(3),
+      4, 127, 0, 0, 1, ...pushPort(8080),
+      4, 127, 0, 0, 1, ...pushPort(40000),
+    ]);
+    expect(
+      Array.from(encodeNetworkCompletion({ type: "accept_error", requestId: 4, error: 13 })),
+    ).toEqual([20, 4, 0, 0, 0, 0, 0, 0, 0, 13, 0]);
+    for (const bad of [
+      { type: "listen_error" as const, requestId: 1, error: 14 as never },
+      { type: "accept_error" as const, requestId: 1, error: 0 as never },
+      {
+        type: "accept_ok" as const,
+        requestId: 1,
+        localAddress: "0.0.0.0",
+        localPort: 8080,
+        peerAddress: "127.0.0.1",
+        peerPort: 40000,
+      },
+      {
+        type: "accept_ok" as const,
+        requestId: 1,
+        localAddress: "127.0.0.1",
+        localPort: 8080,
+        peerAddress: "::1",
+        peerPort: 40000,
+      },
+      {
+        type: "accept_ok" as const,
+        requestId: 1,
+        localAddress: "::ffff:127.0.0.1",
+        localPort: 8080,
+        peerAddress: "::ffff:127.0.0.1",
+        peerPort: 40000,
+      },
+    ]) {
+      expect(() => encodeNetworkCompletion(bad)).toThrow();
+    }
+  });
+
+  test("builder validates TCP inbound policy and combined 64-rule limit", async () => {
+    const program = await fixture("hello");
+    const ok = await Sandbox.builder()
+      .program(program)
+      .allowTcpInbound("127.0.0.1", 8080)
+      .create();
+    ok.close();
+    await expect(
+      Sandbox.builder().program(program).allowTcpInbound("0.0.0.0", 8080).create(),
+    ).rejects.toThrow(/unspecified/i);
+    await expect(
+      Sandbox.builder().program(program).allowTcpInbound("localhost", 8080).create(),
+    ).rejects.toThrow(/literal IP/i);
+    let builder = Sandbox.builder().program(program);
+    for (let port = 1; port <= 22; port++) builder = builder.allowTcp("127.0.0.1", port);
+    for (let port = 1; port <= 21; port++) builder = builder.allowUdp("127.0.0.1", 1000 + port);
+    for (let port = 1; port <= 22; port++) {
+      builder = builder.allowTcpInbound("127.0.0.1", 2000 + port);
+    }
+    await expect(builder.create()).rejects.toThrow(/exceeds|limit/i);
+    const result = await Sandbox.run({
+      program,
+      networkTcpInboundAllows: [{ host: "127.0.0.1", port: 8080 }],
+    });
+    expect(result.status).toBe("exited");
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("TcpTransport listens, accepts, transfers data, enforces policy and survives listener close", async () => {
+    const port = await freeTcpPort();
+    const transport = new TcpTransport({
+      allowedInbound: [`127.0.0.1:${port}`],
+    });
+    const base = {
+      kind: "listen" as const,
+      socketId: 10,
+      family: 4 as const,
+      address: "127.0.0.1",
+      port,
+      backlog: 4,
+      nodelay: true,
+      keepalive: false,
+      reuseaddr: false,
+    };
+    await expect(
+      transport.listen({ ...base, requestId: 90, port: port === 65535 ? 1 : port + 1 }),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    await expect(
+      transport.listen({ ...base, requestId: 91, address: "0.0.0.0" }),
+    ).rejects.toMatchObject({ code: "EACCES" });
+    await expect(
+      transport.listen({ ...base, requestId: 92, backlog: 128 }),
+    ).rejects.toMatchObject({ code: "EINVAL" });
+    await transport.listen({ ...base, requestId: 1 });
+    expect(transport.openListeners).toBe(1);
+    // Duplicate live listener maps EADDRINUSE.
+    await expect(
+      transport.listen({ ...base, requestId: 2, socketId: 12, reuseaddr: true }),
+    ).rejects.toMatchObject({ code: "EADDRINUSE" });
+    expect(transport.openListeners).toBe(1);
+
+    const acceptPromise = transport.accept({
+      kind: "accept",
+      requestId: 3,
+      socketId: 10,
+      acceptedSocketId: 11,
+    });
+    const client = await connectClient("127.0.0.1", port, 4);
+    const accepted = await acceptPromise;
+    expect(accepted.localAddress).toBe("127.0.0.1");
+    expect(accepted.localPort).toBe(port);
+    expect(accepted.peerAddress).toBe("127.0.0.1");
+    expect(accepted.peerPort).toBeGreaterThan(0);
+    expect(transport.openSockets).toBe(1);
+    expect(
+      await transport.send({
+        kind: "send",
+        requestId: 4,
+        socketId: 11,
+        data: new TextEncoder().encode("hello"),
+      }),
+    ).toBe(5);
+    const first = await new Promise<string>((resolveData) => {
+      client.once("data", (chunk: Buffer) => resolveData(chunk.toString()));
+    });
+    expect(first).toBe("hello");
+    client.write("world");
+    const received = await transport.recv({
+      kind: "recv",
+      requestId: 5,
+      socketId: 11,
+      maxLen: 16,
+    });
+    expect("data" in received).toBe(true);
+    if ("data" in received) {
+      expect(new TextDecoder().decode(received.data)).toBe("world");
+    }
+    // Closing the listener leaves the delivered accepted child stream active.
+    await transport.close({ kind: "close", requestId: 6, socketId: 10 });
+    expect(transport.openListeners).toBe(0);
+    const second = new Promise<string>((resolveData) => {
+      client.once("data", (chunk: Buffer) => resolveData(chunk.toString()));
+    });
+    await transport.send({
+      kind: "send",
+      requestId: 7,
+      socketId: 11,
+      data: new TextEncoder().encode("still-open"),
+    });
+    expect(await second).toBe("still-open");
+    const ended = new Promise<void>((resolveEnd) => client.once("end", () => resolveEnd()));
+    await transport.shutdownWrite({ kind: "shutdown_write", requestId: 8, socketId: 11 });
+    await ended;
+    await transport.close({ kind: "close", requestId: 9, socketId: 11 });
+    client.destroy();
+    expect(transport.openSockets).toBe(0);
+
+    // Cancel a pending accept by closing its listener, then reuse the port.
+    await transport.listen({ ...base, requestId: 10, socketId: 20, reuseaddr: true });
+    const pendingAccept = transport.accept({
+      kind: "accept",
+      requestId: 11,
+      socketId: 20,
+      acceptedSocketId: 21,
+    });
+    await transport.close({ kind: "close", requestId: 12, socketId: 20 });
+    await expect(pendingAccept).rejects.toMatchObject({ code: "ENOTCONN" });
+    expect(transport.openListeners).toBe(0);
+    await transport.listen({ ...base, requestId: 13, socketId: 30, reuseaddr: true });
+    expect(transport.openListeners).toBe(1);
+    await transport.close({ kind: "close", requestId: 14, socketId: 30 });
+    transport.dispose();
+    expect(transport.openListeners).toBe(0);
+    expect(transport.openSockets).toBe(0);
+  });
+
+  test("TcpTransport IPv6 listener and dispose cancel pending listener state", async () => {
+    let port6: number;
+    try {
+      port6 = await freeTcpPort("::1");
+    } catch {
+      return;
+    }
+    const transport = new TcpTransport({
+      allowedInbound: [`[::1]:${port6}`],
+    });
+    await transport.listen({
+      kind: "listen",
+      requestId: 1,
+      socketId: 40,
+      family: 6,
+      address: "::1",
+      port: port6,
+      backlog: 2,
+      nodelay: false,
+      keepalive: true,
+      reuseaddr: false,
+    });
+    const acceptPromise = transport.accept({
+      kind: "accept",
+      requestId: 2,
+      socketId: 40,
+      acceptedSocketId: 41,
+    });
+    const client = await connectClient("::1", port6, 6);
+    const accepted = await acceptPromise;
+    expect(accepted.localAddress).toBe("::1");
+    expect(accepted.localPort).toBe(port6);
+    expect(accepted.peerAddress).toBe("::1");
+    const pendingAccept = transport.accept({
+      kind: "accept",
+      requestId: 3,
+      socketId: 40,
+      acceptedSocketId: 42,
+    });
+    transport.dispose();
+    await expect(pendingAccept).rejects.toMatchObject({ code: "ENOTCONN" });
+    expect(transport.openListeners).toBe(0);
+    expect(transport.openSockets).toBe(0);
+    client.destroy();
   });
 });

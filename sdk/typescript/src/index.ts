@@ -11,10 +11,12 @@ import {
   parseNetworkRequests,
   type DatagramTransport,
   type NetErrorCode,
+  type NetworkAcceptRequest,
   type NetworkAllowEntry,
   type NetworkCompletion,
   type NetworkConnectRequest,
   type NetworkConnectResult,
+  type NetworkListenRequest,
   type NetworkRecvRequest,
   type NetworkRecvResult,
   type NetworkRequest,
@@ -37,10 +39,13 @@ export {
 export type {
   DatagramTransport,
   NetErrorCode,
+  NetworkAcceptRequest,
+  NetworkAcceptResult,
   NetworkAllowEntry,
   NetworkCompletion,
   NetworkConnectRequest,
   NetworkConnectResult,
+  NetworkListenRequest,
   NetworkRecvRequest,
   NetworkRecvResult,
   NetworkRequest,
@@ -57,7 +62,7 @@ export type {
 } from "./network-types";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 7;
+const EXPECTED_ABI = 8;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MODE = 0o7777;
@@ -157,6 +162,8 @@ export interface SandboxRunOptions {
   networkAllows?: readonly NetworkAllowEntry[];
   /** Explicit exact literal UDP destinations to allow (default deny). */
   networkUdpAllows?: readonly NetworkAllowEntry[];
+  /** Explicit exact literal TCP inbound listener endpoints to allow (default deny). */
+  networkTcpInboundAllows?: readonly NetworkAllowEntry[];
   /** Host TCP transport used to pump pending stream requests. */
   networkTransport?: NetworkTransport;
   /** Host UDP transport used to pump pending datagram requests. */
@@ -259,6 +266,12 @@ interface DinoeExports {
     port: number,
   ): number;
   dinoe_sandbox_add_net_allow_udp(
+    handle: number,
+    hostPtr: number,
+    hostLen: number,
+    port: number,
+  ): number;
+  dinoe_sandbox_add_net_allow_tcp_inbound(
     handle: number,
     hostPtr: number,
     hostLen: number,
@@ -471,6 +484,8 @@ function netErrorCodeFromError(error: unknown): NetErrorCode {
       return 11;
     case "EMSGSIZE":
       return 12;
+    case "EADDRINUSE":
+      return 13;
     default:
       return 10;
   }
@@ -668,6 +683,7 @@ export class SandboxBuilder {
   #maxOutputBytes: number | undefined;
   readonly #netAllows: NetworkAllowEntry[] = [];
   readonly #netUdpAllows: NetworkAllowEntry[] = [];
+  readonly #netTcpInboundAllows: NetworkAllowEntry[] = [];
 
   /** Supply the AArch64 Linux ELF64 guest executable. Required. */
   program(bytes: Uint8Array | ArrayBuffer): this {
@@ -848,6 +864,22 @@ export class SandboxBuilder {
     return this;
   }
 
+  /**
+   * Allow TCP inbound listeners on one exact concrete literal `host:port`
+   * local endpoint. Shares the combined 64-rule policy limit; wildcards,
+   * hostnames and port 0 are rejected. The default policy denies all inbound.
+   */
+  allowTcpInbound(host: string, port: number): this {
+    if (typeof host !== "string" || host.length === 0 || host.includes("\0")) {
+      throw new DinoeError("network TCP inbound allow host must be a non-empty literal IP");
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new DinoeError("network TCP inbound allow port must be an integer between 1 and 65535");
+    }
+    this.#netTcpInboundAllows.push({ host, port });
+    return this;
+  }
+
   /** Build the sandbox. No guest instruction has executed yet. */
   async create(): Promise<Sandbox> {
     const program = this.#program;
@@ -1009,6 +1041,18 @@ export class SandboxBuilder {
           );
         }
       }
+      for (const { host, port } of this.#netTcpInboundAllows) {
+        const hostBytes = encoder.encode(host);
+        const code = engine.withBytes(hostBytes, (ptr, len) =>
+          ex.dinoe_sandbox_add_net_allow_tcp_inbound(handle, ptr, len, port),
+        );
+        if (code !== 0) {
+          const message = readError(engine, handle);
+          throw new DinoeError(
+            message === "" ? "invalid network TCP inbound allow entry" : message,
+          );
+        }
+      }
       if (!ok) {
         const message = readError(engine, handle);
         throw new DinoeError(
@@ -1094,6 +1138,11 @@ export class Sandbox {
     if (options.networkUdpAllows) {
       for (const entry of options.networkUdpAllows) {
         builder = builder.allowUdp(entry.host, entry.port);
+      }
+    }
+    if (options.networkTcpInboundAllows) {
+      for (const entry of options.networkTcpInboundAllows) {
+        builder = builder.allowTcpInbound(entry.host, entry.port);
       }
     }
     const sandbox = await builder.create();
@@ -1336,7 +1385,7 @@ export class Sandbox {
     };
     type TcpNetworkRequest = Extract<
       NetworkRequest,
-      { kind: "connect" | "send" | "recv" | "shutdown_write" | "close" }
+      { kind: "connect" | "send" | "recv" | "shutdown_write" | "close" | "listen" | "accept" }
     >;
     type UdpNetworkRequest = Exclude<NetworkRequest, TcpNetworkRequest>;
     const tcpDispatch = async (
@@ -1368,6 +1417,20 @@ export class Sandbox {
           case "shutdown_write":
             await tcp.shutdownWrite(request);
             return { type: "shutdown_ok", requestId: request.requestId };
+          case "listen":
+            await tcp.listen!(request);
+            return { type: "listen_ok", requestId: request.requestId };
+          case "accept": {
+            const result = await tcp.accept!(request);
+            return {
+              type: "accept_ok",
+              requestId: request.requestId,
+              localAddress: result.localAddress,
+              localPort: result.localPort,
+              peerAddress: result.peerAddress,
+              peerPort: result.peerPort,
+            };
+          }
           case "close":
             try {
               await tcp.close(request);
@@ -1387,6 +1450,10 @@ export class Sandbox {
             return { type: "recv_error", requestId: request.requestId, error: code };
           case "shutdown_write":
             return { type: "shutdown_error", requestId: request.requestId, error: code };
+          case "listen":
+            return { type: "listen_error", requestId: request.requestId, error: code };
+          case "accept":
+            return { type: "accept_error", requestId: request.requestId, error: code };
           case "close":
             return { type: "close_ok", requestId: request.requestId };
         }
@@ -1459,6 +1526,16 @@ export class Sandbox {
       if (transport === undefined) {
         return Promise.reject(
           new DinoeError(`TCP network request ${request.kind} requires a networkTransport`),
+        );
+      }
+      if (request.kind === "listen" && typeof transport.listen !== "function") {
+        return Promise.reject(
+          new DinoeError("TCP network request listen requires networkTransport.listen"),
+        );
+      }
+      if (request.kind === "accept" && typeof transport.accept !== "function") {
+        return Promise.reject(
+          new DinoeError("TCP network request accept requires networkTransport.accept"),
         );
       }
       return tcpDispatch(request, transport);

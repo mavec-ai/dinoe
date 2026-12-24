@@ -2,7 +2,7 @@
 // TypeScript SDK. This module is browser-safe (no Node imports).
 
 /** Stable transport error codes shared with the kernel codec. */
-export type NetErrorCode = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12;
+export type NetErrorCode = 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 | 10 | 11 | 12 | 13;
 
 /** One explicit literal destination allowed by the sandbox network policy. */
 export interface NetworkAllowEntry {
@@ -80,6 +80,28 @@ export interface NetworkUdpRecvRequest {
   maxLen: number;
 }
 
+/** TCP listener create/bind/listen request (exact concrete endpoint). */
+export interface NetworkListenRequest {
+  kind: "listen";
+  requestId: number;
+  socketId: number;
+  family: 4 | 6;
+  address: string;
+  port: number;
+  backlog: number;
+  nodelay: boolean;
+  keepalive: boolean;
+  reuseaddr: boolean;
+}
+
+/** TCP accept request with a pre-allocated kernel child socket id. */
+export interface NetworkAcceptRequest {
+  kind: "accept";
+  requestId: number;
+  socketId: number;
+  acceptedSocketId: number;
+}
+
 /** UDP datagram socket close request cancelling pending operations. */
 export interface NetworkUdpCloseRequest {
   kind: "udp_close";
@@ -97,7 +119,9 @@ export type NetworkRequest =
   | NetworkUdpOpenRequest
   | NetworkUdpSendRequest
   | NetworkUdpRecvRequest
-  | NetworkUdpCloseRequest;
+  | NetworkUdpCloseRequest
+  | NetworkListenRequest
+  | NetworkAcceptRequest;
 
 /** Result of a host connect. */
 export interface NetworkConnectResult {
@@ -121,6 +145,14 @@ export interface NetworkUdpRecvResult {
   data: Uint8Array;
 }
 
+/** Result of a host TCP accept: exact local and peer endpoints. */
+export interface NetworkAcceptResult {
+  localAddress: string;
+  localPort: number;
+  peerAddress: string;
+  peerPort: number;
+}
+
 /**
  * Promise-based host transport interface. The SDK dispatches one promise per
  * kernel request; each method must resolve with the operation result or reject
@@ -132,6 +164,13 @@ export interface NetworkTransport {
   recv(request: NetworkRecvRequest): Promise<NetworkRecvResult>;
   shutdownWrite(request: NetworkShutdownWriteRequest): Promise<void>;
   close(request: NetworkCloseRequest): Promise<void>;
+  /**
+   * Optional listener methods used when a guest has an explicit inbound
+   * policy. Custom client-only transports may omit them; the SDK reports a
+   * clear configuration error if a listener request reaches such a transport.
+   */
+  listen?(request: NetworkListenRequest): Promise<void>;
+  accept?(request: NetworkAcceptRequest): Promise<NetworkAcceptResult>;
   /**
    * Optional cleanup hook for abandoned/resumable runs (for example after a
    * `step_limit` stop). Built-in transports release all host resources.
@@ -182,7 +221,18 @@ export type NetworkCompletion =
       sourcePort: number;
       data: Uint8Array;
     }
-  | { type: "udp_recv_error"; requestId: number; error: NetErrorCode };
+  | { type: "udp_recv_error"; requestId: number; error: NetErrorCode }
+  | { type: "listen_ok"; requestId: number }
+  | { type: "listen_error"; requestId: number; error: NetErrorCode }
+  | {
+      type: "accept_ok";
+      requestId: number;
+      localAddress: string;
+      localPort: number;
+      peerAddress: string;
+      peerPort: number;
+    }
+  | { type: "accept_error"; requestId: number; error: NetErrorCode };
 
 /** Error thrown for malformed network protocol data. */
 export class NetworkCodecError extends Error {
@@ -194,6 +244,7 @@ export class NetworkCodecError extends Error {
 
 const MAX_MESSAGE_BYTES = 64 * 1024;
 const MAX_REQUESTS = 4096;
+const MAX_LISTEN_BACKLOG = 127;
 // Mirrors Rust net_codec::MAX_ENCODED_REQUESTS_BYTES: worst case is a
 // 65527-byte IPv6 UdpSend (op + ids + endpoint + u32 length + payload).
 const MAX_ENCODED_REQUESTS_BYTES =
@@ -527,7 +578,7 @@ class Reader {
   }
 }
 
-/** Decode the kernel's pending request batch (WASM ABI 7 protocol). */
+/** Decode the kernel's pending request batch (WASM ABI 8 protocol). */
 export function parseNetworkRequests(bytes: Uint8Array): NetworkRequest[] {
   if (bytes.length > MAX_ENCODED_REQUESTS_BYTES) {
     fail("network request batch exceeds limit");
@@ -639,6 +690,43 @@ export function parseNetworkRequests(bytes: Uint8Array): NetworkRequest[] {
       case 9:
         out.push({ kind: "udp_close", requestId, socketId });
         break;
+      case 10: {
+        const endpoint = reader.endpoint();
+        if (endpoint.family === 6 && isMappedV6(endpoint.bytes)) {
+          fail("invalid tcp listen endpoint: endpoint is not canonical");
+        }
+        const violation = remoteEndpointViolation(
+          endpoint.family,
+          endpoint.bytes,
+          endpoint.port,
+        );
+        if (violation !== null) fail(`invalid tcp listen endpoint: ${violation}`);
+        const backlog = reader.u16();
+        if (backlog > MAX_LISTEN_BACKLOG) fail("invalid tcp listen backlog");
+        const flags = reader.u8();
+        if ((flags & ~7) !== 0) fail("invalid tcp listen flags");
+        out.push({
+          kind: "listen",
+          requestId,
+          socketId,
+          family: endpoint.family,
+          address: formatIpAddress(endpoint.family, endpoint.bytes),
+          port: endpoint.port,
+          backlog,
+          nodelay: (flags & 1) !== 0,
+          keepalive: (flags & 2) !== 0,
+          reuseaddr: (flags & 4) !== 0,
+        });
+        break;
+      }
+      case 11: {
+        const acceptedSocketId = reader.u64();
+        if (acceptedSocketId === 0 || acceptedSocketId === socketId) {
+          fail("invalid tcp accepted socket id");
+        }
+        out.push({ kind: "accept", requestId, socketId, acceptedSocketId });
+        break;
+      }
       default:
         fail("invalid network request op");
     }
@@ -654,7 +742,7 @@ function assertId(value: number): void {
 }
 
 function assertErrorCode(value: number): asserts value is NetErrorCode {
-  if (!Number.isInteger(value) || value < 1 || value > 12) {
+  if (!Number.isInteger(value) || value < 1 || value > 13) {
     fail("invalid network error code");
   }
 }
@@ -673,6 +761,27 @@ function pushU64(out: number[], value: number): void {
     out.push(Number(big & 0xffn));
     big >>= 8n;
   }
+}
+
+function parseAcceptEndpoint(
+  address: string,
+  port: number,
+  label: string,
+): { family: 4 | 6; bytes: Uint8Array; port: number } {
+  const parsed = parseIpLiteral(address);
+  if (parsed === null) fail(`invalid tcp accept ${label} address`);
+  if (
+    (parsed.family === 4 && address.includes(":")) ||
+    (parsed.family === 6 && isMappedV6(parsed.bytes))
+  ) {
+    fail(`invalid tcp accept ${label} endpoint: endpoint is not canonical`);
+  }
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    fail(`invalid tcp accept ${label} port`);
+  }
+  const violation = remoteEndpointViolation(parsed.family, parsed.bytes, port);
+  if (violation !== null) fail(`invalid tcp accept ${label} endpoint: ${violation}`);
+  return { family: parsed.family, bytes: parsed.bytes, port };
 }
 
 /** Encode one completion blob for the WASM completion import export. */
@@ -813,6 +922,41 @@ export function encodeNetworkCompletion(completion: NetworkCompletion): Uint8Arr
     }
     case "udp_recv_error":
       out.push(16);
+      pushU64(out, completion.requestId);
+      pushErrorBody(completion.error);
+      break;
+    case "listen_ok":
+      out.push(17);
+      pushU64(out, completion.requestId);
+      out.push(0);
+      break;
+    case "listen_error":
+      out.push(18);
+      pushU64(out, completion.requestId);
+      pushErrorBody(completion.error);
+      break;
+    case "accept_ok": {
+      const local = parseAcceptEndpoint(
+        completion.localAddress,
+        completion.localPort,
+        "local",
+      );
+      const peer = parseAcceptEndpoint(completion.peerAddress, completion.peerPort, "peer");
+      if (local.family !== peer.family) {
+        fail("invalid tcp accept endpoint family mismatch");
+      }
+      out.push(19);
+      pushU64(out, completion.requestId);
+      out.push(local.family);
+      out.push(...local.bytes);
+      pushU16(out, local.port);
+      out.push(peer.family);
+      out.push(...peer.bytes);
+      pushU16(out, peer.port);
+      break;
+    }
+    case "accept_error":
+      out.push(20);
       pushU64(out, completion.requestId);
       pushErrorBody(completion.error);
       break;

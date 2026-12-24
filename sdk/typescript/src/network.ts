@@ -4,7 +4,7 @@
 // Node networking APIs. Browser hosts can implement NetworkTransport with any
 // transport they choose (or keep the default-deny policy).
 
-import { Socket } from "node:net";
+import { Socket, createServer, type Server } from "node:net";
 import { createSocket, type RemoteInfo, type Socket as DgramSocket } from "node:dgram";
 
 import {
@@ -15,9 +15,12 @@ import {
   udpLocalEndpointViolation,
   type DatagramTransport,
   type NetErrorCode,
+  type NetworkAcceptRequest,
+  type NetworkAcceptResult,
   type NetworkAllowEntry,
   type NetworkConnectRequest,
   type NetworkConnectResult,
+  type NetworkListenRequest,
   type NetworkRecvRequest,
   type NetworkRecvResult,
   type NetworkSendRequest,
@@ -50,6 +53,11 @@ export interface TcpTransportOptions {
    * `{host, port}` objects or `"IP:PORT"` / `"[IPv6]:PORT"` strings.
    */
   allowed?: readonly (NetworkAllowEntry | string)[];
+  /**
+   * Exact literal concrete local endpoints allowed for TCP inbound listeners.
+   * Default deny; wildcard/mapped/port-0 entries are rejected.
+   */
+  allowedInbound?: readonly (NetworkAllowEntry | string)[];
   /** Nonblocking connect timeout in milliseconds (1..=300000, default 10000). */
   connectTimeoutMs?: number;
 }
@@ -144,17 +152,56 @@ function buildAllowedSet(entries: readonly (NetworkAllowEntry | string)[]): Set<
   return allowed;
 }
 
+function isMappedIpv6(bytes: Uint8Array): boolean {
+  if (bytes.length !== 16) return false;
+  for (let i = 0; i < 10; i++) {
+    if (bytes[i] !== 0) return false;
+  }
+  return bytes[10] === 0xff && bytes[11] === 0xff;
+}
+
+interface PendingTcpAccept {
+  request: NetworkAcceptRequest;
+  resolve: (result: NetworkAcceptResult) => void;
+  reject: (error: unknown) => void;
+}
+
+interface PendingTcpListen {
+  cancelled: boolean;
+  cancel: (error: unknown) => void;
+}
+
+interface TcpListenerState {
+  server: Server;
+  family: 4 | 6;
+  address: string;
+  port: number;
+  backlog: number;
+  nodelay: boolean;
+  keepalive: boolean;
+  capacity: number;
+  queue: Socket[];
+  pendingAccept: PendingTcpAccept | null;
+  pendingListen: PendingTcpListen | null;
+  closed: boolean;
+}
+
+const MAX_LISTEN_BACKLOG = 127;
+
 /**
- * Promise-based TCP client transport backed by `node:net`.
+ * Promise-based TCP client and listener transport backed by `node:net`.
  *
- * One socket is kept per kernel socket id. All destinations are literal IP
- * addresses (never hostnames/DNS). The transport is intentionally default
- * deny when `allowed` is omitted or empty.
+ * One socket is kept per kernel socket id; accepted sockets are inserted into
+ * the same map so existing send/recv/shutdown/close methods serve them. All
+ * destinations are literal IP addresses (never hostnames/DNS). The transport
+ * is intentionally default deny when `allowed`/`allowedInbound` are omitted.
  */
 export class TcpTransport implements NetworkTransport {
   readonly #allowed: Set<string>;
+  readonly #inboundAllowed: Set<string>;
   readonly #connectTimeoutMs: number;
   readonly #sockets = new Map<number, Socket>();
+  readonly #listeners = new Map<number, TcpListenerState>();
 
   constructor(options: TcpTransportOptions = {}) {
     const timeout = options.connectTimeoutMs ?? 10_000;
@@ -163,11 +210,17 @@ export class TcpTransport implements NetworkTransport {
     }
     this.#connectTimeoutMs = timeout;
     this.#allowed = buildAllowedSet(options.allowed ?? []);
+    this.#inboundAllowed = buildAllowedSet(options.allowedInbound ?? []);
   }
 
   /** Number of currently tracked guest sockets (diagnostics/tests). */
   get openSockets(): number {
     return this.#sockets.size;
+  }
+
+  /** Number of currently tracked guest listeners (diagnostics/tests). */
+  get openListeners(): number {
+    return this.#listeners.size;
   }
 
   #requireSocket(socketId: number): Socket {
@@ -272,6 +325,347 @@ export class TcpTransport implements NetworkTransport {
         fail(error);
       }
     });
+  }
+
+  listen(request: NetworkListenRequest): Promise<void> {
+    let host: string;
+    let key: string;
+    try {
+      if (
+        request.family !== 4 &&
+        request.family !== 6
+      ) {
+        throw transportError("EINVAL", "listen request has invalid family");
+      }
+      const parsed = parseIpLiteral(request.address);
+      if (parsed === null || parsed.family !== request.family) {
+        throw transportError("EINVAL", "listen request address/family mismatch");
+      }
+      if (
+        (parsed.family === 4 && request.address.includes(":")) ||
+        (parsed.family === 6 && isMappedIpv6(parsed.bytes))
+      ) {
+        throw transportError("EACCES", "mapped IPv6 listen endpoint is not allowed");
+      }
+      validatePort(request.port, "listen port");
+      const violation = remoteEndpointViolation(
+        parsed.family,
+        parsed.bytes,
+        request.port,
+      );
+      if (violation !== null) {
+        throw transportError("EACCES", `invalid listen endpoint: ${violation}`);
+      }
+      if (
+        !Number.isInteger(request.backlog) ||
+        request.backlog < 0 ||
+        request.backlog > MAX_LISTEN_BACKLOG
+      ) {
+        throw transportError("EINVAL", "listen backlog must be an integer between 0 and 127");
+      }
+      if (
+        typeof request.nodelay !== "boolean" ||
+        typeof request.keepalive !== "boolean" ||
+        typeof request.reuseaddr !== "boolean"
+      ) {
+        throw transportError("EINVAL", "listen request has invalid option flags");
+      }
+      host = formatIpAddress(parsed.family, parsed.bytes);
+      key = endpointKey(host, request.port);
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    if (!this.#inboundAllowed.has(key)) {
+      return Promise.reject(
+        transportError("EACCES", "listener endpoint is not in transport allowlist"),
+      );
+    }
+    this.#dropListener(
+      request.socketId,
+      transportError("ENOTCONN", "listener replaced"),
+    );
+    const oldSocket = this.#sockets.get(request.socketId);
+    if (oldSocket !== undefined) {
+      this.#sockets.delete(request.socketId);
+      oldSocket.destroy();
+    }
+    const server = createServer({ allowHalfOpen: true });
+    // Keep a permanent error listener so post-listen resets cannot become
+    // uncaught EventEmitter errors; per-request listeners still observe them.
+    server.on("error", () => {});
+    const state: TcpListenerState = {
+      server,
+      family: request.family,
+      address: host,
+      port: request.port,
+      backlog: request.backlog,
+      nodelay: request.nodelay,
+      keepalive: request.keepalive,
+      capacity: request.backlog + 1,
+      queue: [],
+      pendingAccept: null,
+      pendingListen: null,
+      closed: false,
+    };
+    this.#listeners.set(request.socketId, state);
+    return new Promise<void>((resolve, reject) => {
+      let settled = false;
+      let pending: PendingTcpListen;
+      let cleanup = (): void => {};
+      const fail = (error: unknown): void => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (state.pendingListen === pending) state.pendingListen = null;
+        reject(error);
+      };
+      const onError = (error: unknown): void => {
+        if (settled) return;
+        if (this.#listeners.get(request.socketId) === state) {
+          this.#listeners.delete(request.socketId);
+        }
+        state.closed = true;
+        try {
+          server.close();
+        } catch {
+          // Not listening yet.
+        }
+        fail(error);
+      };
+      const onListening = (): void => {
+        if (settled) return;
+        if (pending.cancelled || state.closed) {
+          try {
+            server.close();
+          } catch {
+            // Already closed.
+          }
+          fail(transportError("ENOTCONN", "listener closed"));
+          return;
+        }
+        const addr = server.address();
+        const matches =
+          addr !== null &&
+          typeof addr === "object" &&
+          addr.address === host &&
+          addr.port === request.port &&
+          ((request.family === 4 && addr.family === "IPv4") ||
+            (request.family === 6 && addr.family === "IPv6"));
+        if (!matches) {
+          if (this.#listeners.get(request.socketId) === state) {
+            this.#listeners.delete(request.socketId);
+          }
+          state.closed = true;
+          try {
+            server.close();
+          } catch {
+            // Already closed.
+          }
+          fail(transportError("EIO", "listener address mismatch"));
+          return;
+        }
+        cleanup();
+        if (state.pendingListen === pending) state.pendingListen = null;
+        settled = true;
+        resolve();
+      };
+      cleanup = (): void => {
+        server.off("listening", onListening);
+        server.off("error", onError);
+      };
+      pending = { cancelled: false, cancel: fail };
+      state.pendingListen = pending;
+      server.on("connection", (socket) => this.#handleConnection(state, socket));
+      server.once("listening", onListening);
+      server.once("error", onError);
+      const options = {
+        host,
+        port: request.port,
+        backlog: request.backlog,
+        exclusive: true,
+        ipv6Only: request.family === 6,
+      };
+      try {
+        // host is a validated literal IP; Node does not perform DNS lookup.
+        server.listen(options);
+      } catch (error) {
+        onError(error);
+      }
+    });
+  }
+
+  accept(request: NetworkAcceptRequest): Promise<NetworkAcceptResult> {
+    let state: TcpListenerState;
+    try {
+      if (
+        !Number.isSafeInteger(request.socketId) ||
+        !Number.isSafeInteger(request.acceptedSocketId) ||
+        request.socketId <= 0 ||
+        request.acceptedSocketId <= 0 ||
+        request.acceptedSocketId === request.socketId
+      ) {
+        throw transportError("EINVAL", "invalid accept request ids");
+      }
+      const found = this.#listeners.get(request.socketId);
+      if (found === undefined || found.closed) {
+        throw transportError("ENOTCONN", `unknown listener ${request.socketId}`);
+      }
+      if (found.pendingAccept !== null) {
+        throw transportError("EIO", `listener ${request.socketId} already has a pending accept`);
+      }
+      state = found;
+    } catch (error) {
+      return Promise.reject(error);
+    }
+    return new Promise<NetworkAcceptResult>((resolve, reject) => {
+      const pending: PendingTcpAccept = { request, resolve, reject };
+      const queued = state.queue.shift();
+      if (queued !== undefined) {
+        this.#resolveAccept(state, pending, queued);
+      } else {
+        state.pendingAccept = pending;
+      }
+    });
+  }
+
+  #handleConnection(state: TcpListenerState, socket: Socket): void {
+    socket.on("error", () => {});
+    if (state.closed) {
+      socket.destroy();
+      return;
+    }
+    if (state.nodelay) socket.setNoDelay(true);
+    if (state.keepalive) socket.setKeepAlive(true);
+    if (state.pendingAccept !== null) {
+      const pending = state.pendingAccept;
+      state.pendingAccept = null;
+      this.#resolveAccept(state, pending, socket);
+      return;
+    }
+    if (state.queue.length < state.capacity) {
+      state.queue.push(socket);
+    } else {
+      socket.destroy();
+    }
+  }
+
+  #resolveAccept(
+    state: TcpListenerState,
+    pending: PendingTcpAccept,
+    socket: Socket,
+  ): void {
+    const fail = (error: unknown): void => {
+      socket.destroy();
+      pending.reject(error);
+    };
+    if (state.closed) {
+      fail(transportError("ENOTCONN", "listener closed"));
+      return;
+    }
+    const localAddress = socket.localAddress;
+    const localPort = socket.localPort;
+    const peerAddress = socket.remoteAddress;
+    const peerPort = socket.remotePort;
+    if (
+      localAddress === undefined ||
+      localAddress === "" ||
+      peerAddress === undefined ||
+      peerAddress === "" ||
+      localPort === undefined ||
+      peerPort === undefined
+    ) {
+      fail(transportError("EIO", "accepted socket missing endpoints"));
+      return;
+    }
+    try {
+      const localParsed = parseIpLiteral(localAddress);
+      const peerParsed = parseIpLiteral(peerAddress);
+      if (
+        localParsed === null ||
+        peerParsed === null ||
+        localParsed.family !== state.family ||
+        peerParsed.family !== state.family
+      ) {
+        throw transportError("EIO", "accepted socket family mismatch");
+      }
+      if (isMappedIpv6(localParsed.bytes) || isMappedIpv6(peerParsed.bytes)) {
+        throw transportError("EIO", "accepted socket has mapped IPv6 endpoint");
+      }
+      validatePort(localPort, "accepted local port");
+      validatePort(peerPort, "accepted peer port");
+      const localViolation = remoteEndpointViolation(
+        localParsed.family,
+        localParsed.bytes,
+        localPort,
+      );
+      const peerViolation = remoteEndpointViolation(
+        peerParsed.family,
+        peerParsed.bytes,
+        peerPort,
+      );
+      if (localViolation !== null || peerViolation !== null) {
+        throw transportError("EIO", "accepted socket has invalid endpoint");
+      }
+      if (
+        endpointKey(localAddress, localPort) !== endpointKey(state.address, state.port)
+      ) {
+        throw transportError("EIO", "accepted socket local endpoint mismatch");
+      }
+      const existing = this.#sockets.get(pending.request.acceptedSocketId);
+      if (existing !== undefined) {
+        existing.destroy();
+      }
+      this.#sockets.set(pending.request.acceptedSocketId, socket);
+      pending.resolve({
+        localAddress: formatIpAddress(localParsed.family, localParsed.bytes),
+        localPort,
+        peerAddress: formatIpAddress(peerParsed.family, peerParsed.bytes),
+        peerPort,
+      });
+    } catch (error) {
+      fail(error);
+    }
+  }
+
+  #closeListenerState(state: TcpListenerState, error: unknown): void {
+    if (state.closed) return;
+    state.closed = true;
+    if (state.pendingListen !== null) {
+      const pending = state.pendingListen;
+      state.pendingListen = null;
+      pending.cancelled = true;
+      pending.cancel(error);
+      // If the stale listen completes binding later, close it immediately.
+      state.server.once("listening", () => {
+        try {
+          state.server.close();
+        } catch {
+          // Already closed.
+        }
+      });
+    }
+    if (state.pendingAccept !== null) {
+      const pending = state.pendingAccept;
+      state.pendingAccept = null;
+      pending.reject(error);
+    }
+    for (const socket of state.queue) {
+      socket.destroy();
+    }
+    state.queue.length = 0;
+    try {
+      state.server.close();
+    } catch {
+      // Not listening yet; a pending listen handler will close it.
+    }
+  }
+
+  #dropListener(socketId: number, error: unknown): boolean {
+    const state = this.#listeners.get(socketId);
+    if (state === undefined) return false;
+    this.#listeners.delete(socketId);
+    this.#closeListenerState(state, error);
+    return true;
   }
 
   send(request: NetworkSendRequest): Promise<number> {
@@ -432,20 +826,42 @@ export class TcpTransport implements NetworkTransport {
   }
 
   close(request: NetworkCloseRequest): Promise<void> {
+    if (
+      this.#dropListener(
+        request.socketId,
+        transportError("ENOTCONN", "listener closed"),
+      )
+    ) {
+      return Promise.resolve();
+    }
     const socket = this.#sockets.get(request.socketId);
     if (socket !== undefined) {
       this.#sockets.delete(request.socketId);
       socket.destroy();
+    } else {
+      for (const state of this.#listeners.values()) {
+        if (state.pendingAccept?.request.acceptedSocketId === request.socketId) {
+          const pending = state.pendingAccept;
+          state.pendingAccept = null;
+          pending.reject(transportError("ENOTCONN", "accepted child closed"));
+        }
+      }
     }
     return Promise.resolve();
   }
 
   /**
-   * Destroy every host socket still tracked by this transport. Call this
-   * after an abandoned/resumable run (for example a `step_limit` result) or
-   * whenever a sandbox is closed while live network state remains.
+   * Destroy every host socket and listener still tracked by this transport.
+   * Call this after an abandoned/resumable run (for example a `step_limit`
+   * result) or whenever a sandbox is closed while live network state remains.
    */
   closeAll(): void {
+    for (const listenerId of Array.from(this.#listeners.keys())) {
+      this.#dropListener(
+        listenerId,
+        transportError("ENOTCONN", "transport disposed"),
+      );
+    }
     for (const socket of this.#sockets.values()) {
       socket.destroy();
     }
@@ -850,10 +1266,13 @@ export {
 export type {
   DatagramTransport,
   NetErrorCode,
+  NetworkAcceptRequest,
+  NetworkAcceptResult,
   NetworkAllowEntry,
   NetworkCompletion,
   NetworkConnectRequest,
   NetworkConnectResult,
+  NetworkListenRequest,
   NetworkRecvRequest,
   NetworkRecvResult,
   NetworkRequest,
