@@ -239,5 +239,5 @@ plan checkboxes.
 - [x] Step 5: independent review with 2 fresh read-only subagents (kernel/security/
   transport/snapshot; ABI/TS/fixtures/docs); fix every finding with regression tests,
   rerun gates, final clean status, commit review/docs fixes.
-- [ ] Step 6: push `main`, watch GitHub Actions CI green, update plan delivery checkboxes,
+- [x] Step 6: push `main`, watch GitHub Actions CI green, update plan delivery checkboxes,
   final commit/push/CI if needed, report concise Indonesian summary with evidence.
