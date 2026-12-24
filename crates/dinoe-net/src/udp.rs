@@ -442,6 +442,12 @@ impl NetworkTransport for UdpTransport {
                 self.sockets.remove(&socket_id);
                 self.complete(NetworkCompletion::Close { request_id });
             }
+            NetworkRequest::UdpBind { request_id, .. } => {
+                self.complete(NetworkCompletion::UdpBind {
+                    request_id,
+                    result: Err(NetError::Other),
+                });
+            }
             // Wrong-protocol requests fail closed.
             NetworkRequest::Connect { request_id, .. } => {
                 self.complete(NetworkCompletion::Connect {

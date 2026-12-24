@@ -400,6 +400,17 @@ impl NetworkPolicy {
         self.allow_protocol(ip, port, NetworkProtocol::Tcp, NetworkDirection::Inbound)
     }
 
+    /// Add one exact UDP inbound server rule for a concrete local endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkPolicyError`] when the local endpoint is not a concrete
+    /// canonical unicast endpoint with a nonzero port or the policy would exceed
+    /// [`NET_MAX_POLICY_ENTRIES`].
+    pub fn allow_udp_inbound(self, ip: IpAddr, port: u16) -> Result<Self, NetworkPolicyError> {
+        self.allow_protocol(ip, port, NetworkProtocol::Udp, NetworkDirection::Inbound)
+    }
+
     fn allow_protocol(
         mut self,
         ip: IpAddr,
@@ -447,6 +458,18 @@ impl NetworkPolicy {
         self.rules.contains(&rule)
     }
 
+    /// Return true when `endpoint` (canonicalized) is explicitly allowed as a
+    /// concrete UDP inbound server endpoint.
+    #[must_use]
+    pub fn allows_udp_inbound(&self, endpoint: NetworkEndpoint) -> bool {
+        let rule = NetworkRule {
+            endpoint: endpoint.canonical(),
+            protocol: NetworkProtocol::Udp,
+            direction: NetworkDirection::Inbound,
+        };
+        self.rules.contains(&rule)
+    }
+
     /// Iterate rules in deterministic sorted order.
     pub fn entries(&self) -> impl Iterator<Item = &NetworkRule> {
         self.rules.iter()
@@ -480,10 +503,6 @@ impl NetworkPolicy {
             let canonical = rule.endpoint.canonical();
             if rule.endpoint != canonical {
                 return Err("network policy rule endpoint is not canonical".to_string());
-            }
-            if rule.direction == NetworkDirection::Inbound && rule.protocol != NetworkProtocol::Tcp
-            {
-                return Err("inbound network policy rule must use TCP".to_string());
             }
             rule.endpoint
                 .validate_remote()
@@ -673,6 +692,15 @@ pub enum NetworkRequest {
         /// Socket id being destroyed.
         socket_id: u64,
     },
+    /// Create and bind a datagram host socket to a concrete local endpoint.
+    UdpBind {
+        /// Request id.
+        request_id: u64,
+        /// Owning kernel server socket id.
+        socket_id: u64,
+        /// Concrete canonical local endpoint.
+        endpoint: NetworkEndpoint,
+    },
     /// Create, bind and listen on a concrete TCP listener endpoint.
     TcpListen {
         /// Request id.
@@ -715,6 +743,7 @@ impl NetworkRequest {
             | Self::UdpSend { request_id, .. }
             | Self::UdpRecv { request_id, .. }
             | Self::UdpClose { request_id, .. }
+            | Self::UdpBind { request_id, .. }
             | Self::TcpListen { request_id, .. }
             | Self::TcpAccept { request_id, .. } => *request_id,
         }
@@ -733,6 +762,7 @@ impl NetworkRequest {
             | Self::UdpSend { socket_id, .. }
             | Self::UdpRecv { socket_id, .. }
             | Self::UdpClose { socket_id, .. }
+            | Self::UdpBind { socket_id, .. }
             | Self::TcpListen { socket_id, .. }
             | Self::TcpAccept { socket_id, .. } => *socket_id,
         }
@@ -753,6 +783,7 @@ impl NetworkRequest {
             Self::UdpClose { .. } => 9,
             Self::TcpListen { .. } => 10,
             Self::TcpAccept { .. } => 11,
+            Self::UdpBind { .. } => 12,
         }
     }
 }
@@ -832,6 +863,13 @@ pub enum NetworkCompletion {
         /// Received datagram/source (`Ok`) or failure.
         result: Result<UdpDatagram, NetError>,
     },
+    /// UDP server bind create/bind completed or failed.
+    UdpBind {
+        /// Request id.
+        request_id: u64,
+        /// Success or failure.
+        result: Result<(), NetError>,
+    },
     /// TCP listener create/bind/listen completed or failed.
     TcpListen {
         /// Request id.
@@ -861,6 +899,7 @@ impl NetworkCompletion {
             | Self::UdpOpen { request_id, .. }
             | Self::UdpSend { request_id, .. }
             | Self::UdpRecv { request_id, .. }
+            | Self::UdpBind { request_id, .. }
             | Self::TcpListen { request_id, .. }
             | Self::TcpAccept { request_id, .. } => *request_id,
         }
@@ -2100,7 +2139,8 @@ impl Kernel {
                 NetworkRequest::UdpOpen { .. }
                 | NetworkRequest::UdpSend { .. }
                 | NetworkRequest::UdpRecv { .. }
-                | NetworkRequest::UdpClose { .. } => {
+                | NetworkRequest::UdpClose { .. }
+                | NetworkRequest::UdpBind { .. } => {
                     self.net_udp_validate_request(request_id, request)?;
                 }
                 NetworkRequest::Connect {
@@ -3251,6 +3291,7 @@ impl Kernel {
                 | NetworkRequest::UdpSend { .. }
                 | NetworkRequest::UdpRecv { .. }
                 | NetworkRequest::UdpClose { .. }
+                | NetworkRequest::UdpBind { .. }
         ) {
             return self.net_udp_complete_request(request_id, &request, completion);
         }
@@ -3635,12 +3676,7 @@ mod tests {
             protocol: NetworkProtocol::Udp,
             direction: NetworkDirection::Inbound,
         });
-        assert!(
-            NetworkPolicy { rules }
-                .validate()
-                .unwrap_err()
-                .contains("must use TCP")
-        );
+        assert_eq!(NetworkPolicy { rules }.validate(), Ok(()));
     }
 
     #[test]
@@ -3674,6 +3710,43 @@ mod tests {
             .allow_udp(v4(127, 0, 0, 1), 8080)
             .unwrap();
         assert!(!udp.allows_tcp_inbound(local));
+        assert!(!udp.allows_udp_inbound(local));
+        assert!(udp.allows(local, NetworkProtocol::Udp));
+
+        let udp_inbound = NetworkPolicy::new()
+            .allow_udp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        assert!(udp_inbound.allows_udp_inbound(local));
+        assert!(!udp_inbound.allows_tcp_inbound(local));
+        assert!(!udp_inbound.allows(local, NetworkProtocol::Tcp));
+        assert!(!udp_inbound.allows(local, NetworkProtocol::Udp));
+        assert!(udp_inbound.validate().is_ok());
+
+        let tcp_inbound = NetworkPolicy::new()
+            .allow_tcp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        assert!(!tcp_inbound.allows_udp_inbound(local));
+        let both_inbound = tcp_inbound
+            .clone()
+            .allow_udp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        assert_eq!(both_inbound.len(), 2);
+        assert!(both_inbound.allows_tcp_inbound(local));
+        assert!(both_inbound.allows_udp_inbound(local));
+        assert!(both_inbound.validate().is_ok());
+        let mapped_udp_inbound = NetworkPolicy::new()
+            .allow_udp_inbound(v6("::ffff:127.0.0.1"), 8080)
+            .unwrap();
+        assert_eq!(
+            mapped_udp_inbound.entries().next().unwrap().endpoint,
+            NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 8080)
+        );
+        assert!(mapped_udp_inbound.allows_udp_inbound(local));
+        assert!(
+            !mapped_udp_inbound
+                .allows_udp_inbound(NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 8081))
+        );
+        assert!(!mapped_udp_inbound.allows(local, NetworkProtocol::Udp));
 
         let mut combined = NetworkPolicy::new();
         for octet in 1..=32u8 {
@@ -3709,6 +3782,10 @@ mod tests {
         assert_eq!(entries[0].direction, NetworkDirection::Outbound);
         assert_eq!(entries[1].direction, NetworkDirection::Inbound);
 
+        assert!(matches!(
+            combined.clone().allow_udp_inbound(v4(127, 0, 0, 1), 8080),
+            Err(NetworkPolicyError::TooManyEntries)
+        ));
         for (ip, port, expected) in [
             (v4(0, 0, 0, 0), 80, NetworkAddressError::Unspecified),
             (v6("::"), 80, NetworkAddressError::Unspecified),
@@ -3723,7 +3800,14 @@ mod tests {
                     .allow_tcp_inbound(ip, port)
                     .unwrap_err(),
                 NetworkPolicyError::InvalidEndpoint(expected),
-                "{ip}:{port}"
+                "tcp {ip}:{port}"
+            );
+            assert_eq!(
+                NetworkPolicy::new()
+                    .allow_udp_inbound(ip, port)
+                    .unwrap_err(),
+                NetworkPolicyError::InvalidEndpoint(expected),
+                "udp {ip}:{port}"
             );
         }
     }

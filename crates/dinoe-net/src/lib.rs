@@ -88,7 +88,8 @@ impl NetworkTransport for HostTransport {
             NetworkRequest::UdpOpen { .. }
             | NetworkRequest::UdpSend { .. }
             | NetworkRequest::UdpRecv { .. }
-            | NetworkRequest::UdpClose { .. } => self.udp.submit(request),
+            | NetworkRequest::UdpClose { .. }
+            | NetworkRequest::UdpBind { .. } => self.udp.submit(request),
         }
     }
 

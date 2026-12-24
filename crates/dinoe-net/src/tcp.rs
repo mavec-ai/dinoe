@@ -803,6 +803,12 @@ impl NetworkTransport for TcpTransport {
             NetworkRequest::UdpClose { request_id, .. } => {
                 self.complete(NetworkCompletion::Close { request_id });
             }
+            NetworkRequest::UdpBind { request_id, .. } => {
+                self.complete(NetworkCompletion::UdpBind {
+                    request_id,
+                    result: Err(NetError::Other),
+                });
+            }
         }
     }
 

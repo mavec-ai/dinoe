@@ -359,8 +359,21 @@ fn bind_parser_policy_conflicts_and_v6_normalization() {
 
     // Family/length matrix on fresh sockets.
     let f = h.tcp();
+    // IPv4 sockets check sockaddr_in length before family (Linux probe).
+    assert_eq!(
+        h.bind_sys(f, &sockaddr_v6([0; 16], 8443), 15),
+        neg(Errno::Inval)
+    );
+    assert_eq!(
+        h.bind_sys(f, &sockaddr_v6([0; 16], 8443), 2),
+        neg(Errno::Inval)
+    );
     assert_eq!(
         h.bind_sys(f, &sockaddr_v6([0; 16], 8443), 28),
+        neg(Errno::AddrFamilySupport)
+    );
+    assert_eq!(
+        h.bind_sys(f, &sockaddr_v6([0; 16], 8443), 16),
         neg(Errno::AddrFamilySupport)
     );
     let fam0 = {

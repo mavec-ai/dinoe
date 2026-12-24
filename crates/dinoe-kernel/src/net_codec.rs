@@ -8,7 +8,7 @@
 //! repeat count:
 //!   u8 op (1=Connect, 2=Send, 3=Recv, 4=ShutdownWrite, 5=Close,
 //!          6=UdpOpen, 7=UdpSend, 8=UdpRecv, 9=UdpClose,
-//!          10=TcpListen, 11=TcpAccept)
+//!          10=TcpListen, 11=TcpAccept, 12=UdpBind)
 //!   u64 request_id
 //!   u64 socket_id
 //!   Connect: u8 family (4|6), addr bytes (4|16), u16 port, u8 flags (bit0 nodelay, bit1 keepalive)
@@ -22,6 +22,7 @@
 //!   TcpListen: endpoint family/bytes/port, u16 backlog (0..=127),
 //!              u8 flags (bit0 nodelay, bit1 keepalive, bit2 reuseaddr)
 //!   TcpAccept: u64 accepted_socket_id (nonzero, != socket_id)
+//!   UdpBind: endpoint family/bytes/port (concrete canonical local endpoint)
 //! ```
 //!
 //! Completions (one per blob):
@@ -43,6 +44,8 @@
 //! 15 UdpRecvData: endpoint source family/bytes/port, u32 len (0..=65527), len bytes
 //! 17 TcpListenDone: u8 0
 //! 19 TcpAcceptDone: local endpoint family/bytes/port, peer endpoint family/bytes/port
+//! 21 UdpBindDone: u8 0
+//! 2 ConnectError / ... / 20 TcpAcceptError / 22 UdpBindError: error body
 //! ```
 
 use std::fmt;
@@ -76,6 +79,7 @@ const OP_UDP_RECV: u8 = 8;
 const OP_UDP_CLOSE: u8 = 9;
 const OP_TCP_LISTEN: u8 = 10;
 const OP_TCP_ACCEPT: u8 = 11;
+const OP_UDP_BIND: u8 = 12;
 
 const TAG_CONNECT_DONE: u8 = 1;
 const TAG_CONNECT_ERROR: u8 = 2;
@@ -97,6 +101,8 @@ const TAG_TCP_LISTEN_DONE: u8 = 17;
 const TAG_TCP_LISTEN_ERROR: u8 = 18;
 const TAG_TCP_ACCEPT_DONE: u8 = 19;
 const TAG_TCP_ACCEPT_ERROR: u8 = 20;
+const TAG_UDP_BIND_DONE: u8 = 21;
+const TAG_UDP_BIND_ERROR: u8 = 22;
 
 /// Codec error for malformed/oversized host protocol data.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -285,6 +291,15 @@ pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecE
             NetworkRequest::ShutdownWrite { .. }
             | NetworkRequest::Close { .. }
             | NetworkRequest::UdpClose { .. } => {}
+            NetworkRequest::UdpBind { endpoint, .. } => {
+                if endpoint.canonical() != *endpoint {
+                    return Err(NetCodecError::Invalid("udp bind endpoint"));
+                }
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("udp bind endpoint"))?;
+                put_endpoint(&mut out, *endpoint);
+            }
             NetworkRequest::TcpListen {
                 endpoint,
                 backlog,
@@ -481,6 +496,20 @@ pub fn decode_requests(bytes: &[u8]) -> Result<Vec<NetworkRequest>, NetCodecErro
                 request_id,
                 socket_id,
             },
+            OP_UDP_BIND => {
+                let endpoint = r.endpoint()?;
+                if endpoint.canonical() != endpoint {
+                    return Err(NetCodecError::Invalid("udp bind endpoint"));
+                }
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("udp bind endpoint"))?;
+                NetworkRequest::UdpBind {
+                    request_id,
+                    socket_id,
+                    endpoint,
+                }
+            }
             OP_TCP_LISTEN => {
                 let endpoint = r.endpoint()?;
                 if endpoint.canonical() != endpoint {
@@ -658,6 +687,18 @@ pub fn encode_completion(completion: &NetworkCompletion) -> Result<Vec<u8>, NetC
             }
             Err(error) => {
                 out.push(TAG_UDP_RECV_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::UdpBind { request_id, result } => match result {
+            Ok(()) => {
+                out.push(TAG_UDP_BIND_DONE);
+                put_u64(&mut out, *request_id);
+                out.push(0);
+            }
+            Err(error) => {
+                out.push(TAG_UDP_BIND_ERROR);
                 put_u64(&mut out, *request_id);
                 push_error_body(&mut out, *error);
             }
@@ -861,6 +902,19 @@ pub fn decode_completion(bytes: &[u8]) -> Result<NetworkCompletion, NetCodecErro
             request_id,
             result: Err(read_error(&mut r)?),
         },
+        TAG_UDP_BIND_DONE => {
+            if r.u8()? != 0 {
+                return Err(NetCodecError::Invalid("udp bind reserved byte"));
+            }
+            NetworkCompletion::UdpBind {
+                request_id,
+                result: Ok(()),
+            }
+        }
+        TAG_UDP_BIND_ERROR => NetworkCompletion::UdpBind {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
         TAG_TCP_LISTEN_DONE => {
             if r.u8()? != 0 {
                 return Err(NetCodecError::Invalid("tcp listen reserved byte"));
@@ -1017,6 +1071,16 @@ mod tests {
                 socket_id: 5,
                 accepted_socket_id: 7,
             },
+            NetworkRequest::UdpBind {
+                request_id: 16,
+                socket_id: 8,
+                endpoint: v4(127, 0, 0, 1, 5353),
+            },
+            NetworkRequest::UdpBind {
+                request_id: 17,
+                socket_id: 9,
+                endpoint: v6_lo(5354),
+            },
         ]
     }
 
@@ -1118,6 +1182,14 @@ mod tests {
             NetworkCompletion::TcpAccept {
                 request_id: 22,
                 result: Err(NetError::Aborted),
+            },
+            NetworkCompletion::UdpBind {
+                request_id: 23,
+                result: Ok(()),
+            },
+            NetworkCompletion::UdpBind {
+                request_id: 24,
+                result: Err(NetError::AddrInUse),
             },
         ]
     }
@@ -1774,6 +1846,93 @@ mod tests {
             .unwrap_err(),
             NetCodecError::TooLarge("udp recv data")
         );
+    }
+
+    #[test]
+    fn udp_bind_codec_roundtrip_and_validation() {
+        let request = NetworkRequest::UdpBind {
+            request_id: 9,
+            socket_id: 8,
+            endpoint: v4(127, 0, 0, 1, 5353),
+        };
+        let encoded = encode_requests(std::slice::from_ref(&request)).unwrap();
+        assert_eq!(encoded[4], OP_UDP_BIND);
+        assert_eq!(encoded.len(), 4 + 1 + 8 + 8 + 1 + 4 + 2);
+        assert_eq!(decode_requests(&encoded).unwrap(), vec![request]);
+        let v6_encoded = encode_requests(&[NetworkRequest::UdpBind {
+            request_id: 10,
+            socket_id: 8,
+            endpoint: v6_lo(5353),
+        }])
+        .unwrap();
+        assert!(matches!(
+            decode_requests(&v6_encoded).unwrap()[0],
+            NetworkRequest::UdpBind { endpoint, .. } if endpoint == v6_lo(5353)
+        ));
+        let mut trailing = encoded.clone();
+        trailing.push(0);
+        assert_eq!(
+            decode_requests(&trailing),
+            Err(NetCodecError::Trailing(encoded.len()))
+        );
+        for endpoint in [
+            v4(0, 0, 0, 0, 5353),
+            v4(127, 0, 0, 1, 0),
+            v4(224, 0, 0, 1, 5353),
+            v4(255, 255, 255, 255, 5353),
+            NetworkEndpoint::new(
+                NetIp::V6([0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]),
+                5353,
+            ),
+        ] {
+            assert_eq!(
+                encode_requests(&[NetworkRequest::UdpBind {
+                    request_id: 1,
+                    socket_id: 2,
+                    endpoint,
+                }])
+                .unwrap_err(),
+                NetCodecError::Invalid("udp bind endpoint")
+            );
+        }
+        let done = encode_completion(&NetworkCompletion::UdpBind {
+            request_id: 7,
+            result: Ok(()),
+        })
+        .unwrap();
+        assert_eq!(done[0], TAG_UDP_BIND_DONE);
+        assert_eq!(
+            decode_completion(&done).unwrap(),
+            NetworkCompletion::UdpBind {
+                request_id: 7,
+                result: Ok(())
+            }
+        );
+        let mut bad_reserved = done.clone();
+        bad_reserved[9] = 1;
+        assert_eq!(
+            decode_completion(&bad_reserved),
+            Err(NetCodecError::Invalid("udp bind reserved byte"))
+        );
+        let err = encode_completion(&NetworkCompletion::UdpBind {
+            request_id: 8,
+            result: Err(NetError::AddrInUse),
+        })
+        .unwrap();
+        assert_eq!(err[0], TAG_UDP_BIND_ERROR);
+        assert_eq!(
+            decode_completion(&err).unwrap(),
+            NetworkCompletion::UdpBind {
+                request_id: 8,
+                result: Err(NetError::AddrInUse)
+            }
+        );
+        for len in [0, 4, 9] {
+            assert!(matches!(
+                decode_requests(&encoded[..len]),
+                Err(NetCodecError::Truncated(_))
+            ));
+        }
     }
 
     #[test]

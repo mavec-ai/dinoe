@@ -23,7 +23,7 @@ fn native_concrete_endpoint(domain: NetDomain, endpoint: NetworkEndpoint) -> boo
     }
 }
 
-fn parse_bind_sockaddr(
+pub(crate) fn parse_bind_sockaddr(
     mem: &GuestMemory,
     addr: u64,
     addrlen: u64,
@@ -49,11 +49,12 @@ fn parse_bind_sockaddr(
     let family = u16::from_le_bytes([raw[0], raw[1]]);
     match domain {
         NetDomain::Ipv4 => {
-            if family != AF_INET as u16 {
-                return Err(Errno::AddrFamilySupport);
-            }
+            // Linux checks sockaddr_in length before family on IPv4 sockets.
             if len < 16 {
                 return Err(Errno::Inval);
+            }
+            if family != AF_INET as u16 {
+                return Err(Errno::AddrFamilySupport);
             }
             let port = u16::from_be_bytes([raw[2], raw[3]]);
             let ip = NetIp::V4([raw[4], raw[5], raw[6], raw[7]]);
