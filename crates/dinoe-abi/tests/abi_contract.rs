@@ -67,6 +67,20 @@ fn syscall_numbers_match_linux_asm_generic() {
         (Sysno::TimerGetoverrun, 109),
         (Sysno::TimerSettime, 110),
         (Sysno::TimerDelete, 111),
+        (Sysno::Socket, 198),
+        (Sysno::Socketpair, 199),
+        (Sysno::Bind, 200),
+        (Sysno::Listen, 201),
+        (Sysno::Accept, 202),
+        (Sysno::Connect, 203),
+        (Sysno::Getsockname, 204),
+        (Sysno::Getpeername, 205),
+        (Sysno::Sendto, 206),
+        (Sysno::Recvfrom, 207),
+        (Sysno::Setsockopt, 208),
+        (Sysno::Getsockopt, 209),
+        (Sysno::Shutdown, 210),
+        (Sysno::Accept4, 242),
     ];
     for (sysno, expected) in cases {
         assert_eq!(sysno.as_u64(), expected, "{sysno:?}");
@@ -92,6 +106,20 @@ fn syscall_numbers_match_linux_asm_generic() {
     assert_eq!(Sysno::TimerGetoverrun.name(), "timer_getoverrun");
     assert_eq!(Sysno::TimerSettime.name(), "timer_settime");
     assert_eq!(Sysno::TimerDelete.name(), "timer_delete");
+    assert_eq!(Sysno::Socket.name(), "socket");
+    assert_eq!(Sysno::Socketpair.name(), "socketpair");
+    assert_eq!(Sysno::Bind.name(), "bind");
+    assert_eq!(Sysno::Listen.name(), "listen");
+    assert_eq!(Sysno::Accept.name(), "accept");
+    assert_eq!(Sysno::Connect.name(), "connect");
+    assert_eq!(Sysno::Getsockname.name(), "getsockname");
+    assert_eq!(Sysno::Getpeername.name(), "getpeername");
+    assert_eq!(Sysno::Sendto.name(), "sendto");
+    assert_eq!(Sysno::Recvfrom.name(), "recvfrom");
+    assert_eq!(Sysno::Setsockopt.name(), "setsockopt");
+    assert_eq!(Sysno::Getsockopt.name(), "getsockopt");
+    assert_eq!(Sysno::Shutdown.name(), "shutdown");
+    assert_eq!(Sysno::Accept4.name(), "accept4");
     assert_eq!(dinoe_abi::AT_SYMLINK_FOLLOW, 0x400);
     assert_eq!(dinoe_abi::UTIME_NOW, 0x3fff_ffff);
     assert_eq!(dinoe_abi::UTIME_OMIT, 0x3fff_fffe);
@@ -121,6 +149,31 @@ fn errno_values_and_negative_encoding_match_linux() {
     assert_eq!(Errno::NoSys as i32, 38);
     assert_eq!(Errno::NotEmpty as i32, 39);
     assert_eq!(Errno::TimedOut as i32, 110);
+    for (errno, code, name) in [
+        (Errno::Proto, 71, "EPROTO"),
+        (Errno::NotSock, 88, "ENOTSOCK"),
+        (Errno::DestAddrReq, 89, "EDESTADDRREQ"),
+        (Errno::MsgSize, 90, "EMSGSIZE"),
+        (Errno::ProtoType, 91, "EPROTOTYPE"),
+        (Errno::NoProtoOpt, 92, "ENOPROTOOPT"),
+        (Errno::ProtoNoSupport, 93, "EPROTONOSUPPORT"),
+        (Errno::SockTypeNoSupport, 94, "ESOCKTNOSUPPORT"),
+        (Errno::NotSup, 95, "EOPNOTSUPP"),
+        (Errno::AddrFamilySupport, 97, "EAFNOSUPPORT"),
+        (Errno::AddrInUse, 98, "EADDRINUSE"),
+        (Errno::AddrNotAvail, 99, "EADDRNOTAVAIL"),
+        (Errno::ConnReset, 104, "ECONNRESET"),
+        (Errno::NoBufs, 105, "ENOBUFS"),
+        (Errno::IsConn, 106, "EISCONN"),
+        (Errno::NotConn, 107, "ENOTCONN"),
+        (Errno::ConnRefused, 111, "ECONNREFUSED"),
+        (Errno::Already, 114, "EALREADY"),
+        (Errno::InProgress, 115, "EINPROGRESS"),
+    ] {
+        assert_eq!(errno as i32, code, "{name}");
+        assert_eq!(errno.name(), name);
+        assert_eq!(Errno::from_return_value(-i64::from(code)), Some(errno));
+    }
     assert_eq!(Errno::TimedOut.name(), "ETIMEDOUT");
     assert_eq!(Errno::from_return_value(-110), Some(Errno::TimedOut));
     assert_eq!(Errno::Fault.return_value(), -14);
@@ -163,7 +216,7 @@ fn fcntl_and_mman_constants_match_linux_aarch64() {
     let syscall_count = (0..=1000u64)
         .filter(|nr| Sysno::from_u64(*nr).is_some())
         .count();
-    assert_eq!(syscall_count, 114);
+    assert_eq!(syscall_count, 128);
 }
 
 #[test]
@@ -180,4 +233,42 @@ fn clock_ids_and_page_size_match_linux() {
     assert_eq!(dinoe_abi::timerfd::TFD_CLOEXEC, fcntl::O_CLOEXEC);
     assert_eq!(dinoe_abi::PAGE_SIZE, 4096);
     assert_eq!(dinoe_abi::UTSNAME_LEN, 65);
+}
+
+#[test]
+fn socket_constants_match_linux_asm_generic_aarch64() {
+    use dinoe_abi::socket::*;
+    assert_eq!(AF_UNIX, 1);
+    assert_eq!(SOCK_STREAM, 1);
+    assert_eq!(SOCK_DGRAM, 2);
+    assert_eq!(SOCK_SEQPACKET, 5);
+    assert_eq!(SOCK_NONBLOCK, fcntl::O_NONBLOCK);
+    assert_eq!(SOCK_CLOEXEC, fcntl::O_CLOEXEC);
+    assert_eq!(SOL_SOCKET, 1);
+    assert_eq!(SO_REUSEADDR, 2);
+    assert_eq!(SO_TYPE, 3);
+    assert_eq!(SO_ERROR, 4);
+    assert_eq!(SO_SNDBUF, 7);
+    assert_eq!(SO_RCVBUF, 8);
+    assert_eq!(SO_PASSCRED, 16);
+    assert_eq!(SO_PEERCRED, 17);
+    assert_eq!(SO_ACCEPTCONN, 30);
+    assert_eq!(SO_PROTOCOL, 38);
+    assert_eq!(SO_DOMAIN, 39);
+    assert_eq!(SHUT_RD, 0);
+    assert_eq!(SHUT_WR, 1);
+    assert_eq!(SHUT_RDWR, 2);
+    assert_eq!(MSG_OOB, 1);
+    assert_eq!(MSG_PEEK, 2);
+    assert_eq!(MSG_TRUNC, 0x20);
+    assert_eq!(MSG_DONTWAIT, 0x40);
+    assert_eq!(MSG_WAITALL, 0x100);
+    assert_eq!(MSG_NOSIGNAL, 0x4000);
+    assert_eq!(SUN_PATH_MAX, 108);
+    assert_eq!(UNIX_SOCKADDR_MAX, 110);
+    assert_eq!(SOCKET_STREAM_BUFFER_BYTES, 64 * 1024);
+    assert_eq!(SOCKET_PACKET_MAX_BYTES, 32 * 1024);
+    assert_eq!(SOCKET_PACKET_QUEUE_PACKETS, 32);
+    assert_eq!(SOCKET_PACKET_QUEUE_BYTES, 64 * 1024);
+    assert_eq!(SOCKET_MAX_BACKLOG, 127);
 }

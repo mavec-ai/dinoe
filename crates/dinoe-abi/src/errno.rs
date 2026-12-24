@@ -75,12 +75,48 @@ pub enum Errno {
     NotEmpty = 39,
     /// Too many levels of symbolic links.
     Loop = 40,
+    /// Protocol error.
+    Proto = 71,
     /// Value too large for defined data type.
     Overflow = 75,
+    /// Socket operation on non-socket.
+    NotSock = 88,
+    /// Destination address required.
+    DestAddrReq = 89,
+    /// Message too long.
+    MsgSize = 90,
+    /// Protocol wrong type for socket.
+    ProtoType = 91,
+    /// Protocol not available.
+    NoProtoOpt = 92,
+    /// Protocol not supported.
+    ProtoNoSupport = 93,
+    /// Socket type not supported.
+    SockTypeNoSupport = 94,
     /// Operation not supported.
     NotSup = 95,
+    /// Address family not supported by protocol.
+    AddrFamilySupport = 97,
+    /// Address already in use.
+    AddrInUse = 98,
+    /// Cannot assign requested address.
+    AddrNotAvail = 99,
+    /// Connection reset by peer.
+    ConnReset = 104,
+    /// No buffer space available.
+    NoBufs = 105,
+    /// Transport endpoint is already connected.
+    IsConn = 106,
+    /// Transport endpoint is not connected.
+    NotConn = 107,
+    /// Connection refused.
+    ConnRefused = 111,
+    /// Operation already in progress.
+    Already = 114,
     /// Connection timed out / futex timeout expired.
     TimedOut = 110,
+    /// Operation now in progress.
+    InProgress = 115,
 }
 
 impl Errno {
@@ -132,9 +168,27 @@ impl Errno {
             38 => Self::NoSys,
             39 => Self::NotEmpty,
             40 => Self::Loop,
+            71 => Self::Proto,
             75 => Self::Overflow,
+            88 => Self::NotSock,
+            89 => Self::DestAddrReq,
+            90 => Self::MsgSize,
+            91 => Self::ProtoType,
+            92 => Self::NoProtoOpt,
+            93 => Self::ProtoNoSupport,
+            94 => Self::SockTypeNoSupport,
             95 => Self::NotSup,
+            97 => Self::AddrFamilySupport,
+            98 => Self::AddrInUse,
+            99 => Self::AddrNotAvail,
+            104 => Self::ConnReset,
+            105 => Self::NoBufs,
+            106 => Self::IsConn,
+            107 => Self::NotConn,
             110 => Self::TimedOut,
+            111 => Self::ConnRefused,
+            114 => Self::Already,
+            115 => Self::InProgress,
             _ => return None,
         };
         Some(errno)
@@ -178,9 +232,27 @@ impl Errno {
             Self::NoSys => "ENOSYS",
             Self::NotEmpty => "ENOTEMPTY",
             Self::Loop => "ELOOP",
+            Self::Proto => "EPROTO",
             Self::Overflow => "EOVERFLOW",
+            Self::NotSock => "ENOTSOCK",
+            Self::DestAddrReq => "EDESTADDRREQ",
+            Self::MsgSize => "EMSGSIZE",
+            Self::ProtoType => "EPROTOTYPE",
+            Self::NoProtoOpt => "ENOPROTOOPT",
+            Self::ProtoNoSupport => "EPROTONOSUPPORT",
+            Self::SockTypeNoSupport => "ESOCKTNOSUPPORT",
             Self::NotSup => "EOPNOTSUPP",
+            Self::AddrFamilySupport => "EAFNOSUPPORT",
+            Self::AddrInUse => "EADDRINUSE",
+            Self::AddrNotAvail => "EADDRNOTAVAIL",
+            Self::ConnReset => "ECONNRESET",
+            Self::NoBufs => "ENOBUFS",
+            Self::IsConn => "EISCONN",
+            Self::NotConn => "ENOTCONN",
             Self::TimedOut => "ETIMEDOUT",
+            Self::ConnRefused => "ECONNREFUSED",
+            Self::Already => "EALREADY",
+            Self::InProgress => "EINPROGRESS",
         }
     }
 }

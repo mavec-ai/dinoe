@@ -9,6 +9,7 @@
 pub mod errno;
 pub mod fcntl;
 pub mod mman;
+pub mod socket;
 pub mod sysno;
 pub mod time;
 pub mod timerfd;

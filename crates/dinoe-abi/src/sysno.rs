@@ -238,6 +238,34 @@ pub enum Sysno {
     EpollPwait2 = 441,
     /// `fchmodat2(2)` (flags-aware mode change)
     Fchmodat2 = 452,
+    /// `socket(2)` (`AF_UNIX` only)
+    Socket = 198,
+    /// `socketpair(2)` (`AF_UNIX` only)
+    Socketpair = 199,
+    /// `bind(2)` (`AF_UNIX` pathname/abstract)
+    Bind = 200,
+    /// `listen(2)` (`AF_UNIX` stream/seqpacket)
+    Listen = 201,
+    /// `accept(2)`
+    Accept = 202,
+    /// `connect(2)` (`AF_UNIX`)
+    Connect = 203,
+    /// `getsockname(2)`
+    Getsockname = 204,
+    /// `getpeername(2)`
+    Getpeername = 205,
+    /// `sendto(2)` (also send without destination)
+    Sendto = 206,
+    /// `recvfrom(2)` (also recv without source address)
+    Recvfrom = 207,
+    /// `setsockopt(2)` (SOL_SOCKET subset)
+    Setsockopt = 208,
+    /// `getsockopt(2)` (SOL_SOCKET subset)
+    Getsockopt = 209,
+    /// `shutdown(2)` (`SHUT_RD`/`SHUT_WR`/`SHUT_RDWR`)
+    Shutdown = 210,
+    /// `accept4(2)` (SOCK_NONBLOCK/SOCK_CLOEXEC flags)
+    Accept4 = 242,
 }
 
 impl Sysno {
@@ -360,6 +388,20 @@ impl Sysno {
             98 => Some(Self::Futex),
             441 => Some(Self::EpollPwait2),
             452 => Some(Self::Fchmodat2),
+            198 => Some(Self::Socket),
+            199 => Some(Self::Socketpair),
+            200 => Some(Self::Bind),
+            201 => Some(Self::Listen),
+            202 => Some(Self::Accept),
+            203 => Some(Self::Connect),
+            204 => Some(Self::Getsockname),
+            205 => Some(Self::Getpeername),
+            206 => Some(Self::Sendto),
+            207 => Some(Self::Recvfrom),
+            208 => Some(Self::Setsockopt),
+            209 => Some(Self::Getsockopt),
+            210 => Some(Self::Shutdown),
+            242 => Some(Self::Accept4),
             _ => None,
         }
     }
@@ -488,6 +530,20 @@ impl Sysno {
             Self::EpollPwait2 => "epoll_pwait2",
             Self::Futex => "futex",
             Self::Fchmodat2 => "fchmodat2",
+            Self::Socket => "socket",
+            Self::Socketpair => "socketpair",
+            Self::Bind => "bind",
+            Self::Listen => "listen",
+            Self::Accept => "accept",
+            Self::Connect => "connect",
+            Self::Getsockname => "getsockname",
+            Self::Getpeername => "getpeername",
+            Self::Sendto => "sendto",
+            Self::Recvfrom => "recvfrom",
+            Self::Setsockopt => "setsockopt",
+            Self::Getsockopt => "getsockopt",
+            Self::Shutdown => "shutdown",
+            Self::Accept4 => "accept4",
         }
     }
 }
