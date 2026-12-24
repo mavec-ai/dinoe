@@ -73,7 +73,7 @@ fn timer_fixture_cpu_timers_fire_during_instruction_execution() {
 }
 
 #[test]
-fn timer_fixture_is_deterministic_and_snapshot_version_is_v10() {
+fn timer_fixture_is_deterministic_and_snapshot_version_is_v11() {
     let mut first = timer_sandbox(&[]);
     let a = first.run();
     let mut second = timer_sandbox(&[]);
@@ -84,16 +84,16 @@ fn timer_fixture_is_deterministic_and_snapshot_version_is_v10() {
     assert_eq!(a.stdout, b.stdout);
     assert_eq!(a.stderr, b.stderr);
     assert_eq!(a.unsupported_syscalls, b.unsupported_syscalls);
-    // Initial snapshots are canonical and carry version 10.
+    // Initial snapshots are canonical and carry version 11.
     let mut initial = timer_sandbox(&[]);
     let blob = initial.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 10u16.to_le_bytes());
+    assert_eq!(blob[8..10], 11u16.to_le_bytes());
     let restored = Sandbox::restore(&blob).unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
-    // v9 snapshots are intentionally rejected.
+    // v10 snapshots are intentionally rejected.
     let mut old = blob.clone();
-    old[8] = 9;
+    old[8] = 10;
     old[9] = 0;
     assert!(matches!(Sandbox::restore(&old), Err(Error::Snapshot(_))));
     // Corrupt payload is rejected via checksum.

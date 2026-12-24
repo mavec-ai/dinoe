@@ -1240,6 +1240,19 @@ impl MemFs {
         self.socket_owner_by_inode(id)
     }
 
+    /// All socket nodes `(inode_id, owner_socket_id)` sorted by inode id,
+    /// used by snapshot validation to cross-check bindings.
+    #[must_use]
+    pub fn socket_bindings(&self) -> Vec<(InodeId, Option<u64>)> {
+        self.inodes
+            .iter()
+            .filter_map(|(id, inode)| match &inode.node {
+                Node::Socket(owner) => Some((*id, *owner)),
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Set or clear a socket node's owning kernel socket id. Returns true when
     /// a live socket inode changed owner. Updates ctime.
     pub fn set_socket_owner_by_inode(

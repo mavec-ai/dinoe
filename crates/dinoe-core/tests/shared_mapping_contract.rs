@@ -84,7 +84,7 @@ fn shared_fixture_runs_deterministically_and_exercises_writeback() {
 }
 
 #[test]
-fn staged_shared_snapshot_v10_preserves_fork_file_and_anonymous_aliases() {
+fn staged_shared_snapshot_v11_preserves_fork_file_and_anonymous_aliases() {
     let mut baseline = shared_sandbox(&["staged"]);
     let base = baseline.run();
     assert_eq!(
@@ -116,7 +116,7 @@ fn staged_shared_snapshot_v10_preserves_fork_file_and_anonymous_aliases() {
     assert!(!first_text.contains("stage=end\n"));
     let blob = split.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 10u16.to_le_bytes());
+    assert_eq!(blob[8..10], 11u16.to_le_bytes());
     let mut restored = Sandbox::restore(&blob).unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
     let second = restored.run();

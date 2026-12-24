@@ -70,7 +70,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 10;
+const SNAPSHOT_VERSION: u16 = 11;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -2027,6 +2027,10 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             limits.max_file_bytes
         )));
     }
+    state
+        .kernel
+        .validate_socket_state()
+        .map_err(Error::Snapshot)?;
     if state.scheduler.quantum_used > SCHED_QUANTUM {
         return Err(Error::Snapshot(
             "scheduler quantum exceeds SCHED_QUANTUM".to_string(),
@@ -2692,11 +2696,11 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     *eventfd_refs.entry(*id).or_insert(0) += 1;
                 }
                 FdEntry::TimerFd { .. } | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {}
+                FdEntry::Socket { .. } => {}
                 FdEntry::File(_)
                 | FdEntry::Dir(_)
                 | FdEntry::CharDevice(_)
                 | FdEntry::ProcFile(_)
-                | FdEntry::Socket { .. }
                 | FdEntry::Epoll { .. } => {
                     return Err(Error::Snapshot(format!(
                         "epoll {epoll_id} interest {fd} has unsupported target"
@@ -2861,6 +2865,211 @@ mod validation_tests {
         assert_eq!(result.status, RunStatus::StepLimit);
         assert_eq!(sb.state.tasks.len(), 2, "step 20 has parent and child");
         sb.state
+    }
+
+    #[test]
+    fn socket_snapshot_v11_roundtrip_fork_and_v10_rejection() {
+        use dinoe_abi::PAGE_SIZE;
+        use dinoe_abi::socket::{AF_UNIX, SOCK_DGRAM, SOCK_STREAM};
+        use dinoe_abi::sysno::Sysno;
+        use dinoe_mem::{GuestMemory, Prot};
+
+        fn call(
+            sb: &mut Sandbox,
+            cpu: &mut CpuState,
+            mem: &mut GuestMemory,
+            nr: Sysno,
+            args: [u64; 6],
+        ) -> (SyscallOutcome, i64) {
+            cpu.set_pc(0x1_0000);
+            cpu.set_reg(8, nr.as_u64());
+            for (i, arg) in args.iter().enumerate() {
+                cpu.set_reg(i, *arg);
+            }
+            let pages = mem.page_count();
+            let outcome = sb.state.kernel.service_syscall(1, cpu, mem, pages);
+            (outcome, cpu.reg(0) as i64)
+        }
+
+        let mut sb = Sandbox::builder()
+            .program(M2A)
+            .program_name("/bin/m2a")
+            .build()
+            .unwrap();
+        let mut cpu = CpuState::new(0x1_0000, 0x4f000);
+        let mut mem = GuestMemory::new();
+        mem.map(0x4_0000, 8 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+        let base = 0x4_0000u64;
+        // Stream pair with queued data.
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Socketpair,
+                [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, base, 0, 0],
+            )
+            .1,
+            0
+        );
+        let raw = mem.read(base, 8).unwrap();
+        let a = i32::from_le_bytes(raw[0..4].try_into().unwrap()) as i64;
+        let b = i32::from_le_bytes(raw[4..8].try_into().unwrap()) as i64;
+        mem.write(base + 0x100, b"hello").unwrap();
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Sendto,
+                [a as u64, base + 0x100, 5, 0, 0, 0],
+            )
+            .1,
+            5
+        );
+        // Listener with one queued unaccepted client connection.
+        let listener = call(
+            &mut sb,
+            &mut cpu,
+            &mut mem,
+            Sysno::Socket,
+            [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+        )
+        .1;
+        let mut addr = (AF_UNIX as u16).to_le_bytes().to_vec();
+        addr.extend_from_slice(b"/m3h.sock");
+        addr.push(0);
+        mem.write(base + 0x200, &addr).unwrap();
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Bind,
+                [listener as u64, base + 0x200, addr.len() as u64, 0, 0, 0],
+            )
+            .1,
+            0
+        );
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Listen,
+                [listener as u64, 1, 0, 0, 0, 0],
+            )
+            .1,
+            0
+        );
+        let client = call(
+            &mut sb,
+            &mut cpu,
+            &mut mem,
+            Sysno::Socket,
+            [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+        )
+        .1;
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Connect,
+                [client as u64, base + 0x200, addr.len() as u64, 0, 0, 0],
+            )
+            .1,
+            0
+        );
+        // Datagram pair with one queued zero-length packet.
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Socketpair,
+                [
+                    u64::from(AF_UNIX),
+                    u64::from(SOCK_DGRAM),
+                    0,
+                    base + 0x10,
+                    0,
+                    0,
+                ],
+            )
+            .1,
+            0
+        );
+        let dg = mem.read(base + 0x10, 8).unwrap();
+        let da = i32::from_le_bytes(dg[0..4].try_into().unwrap()) as i64;
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Sendto,
+                [da as u64, base + 0x100, 0, 0, 0, 0],
+            )
+            .1,
+            0
+        );
+        // A blocked accept pins its listener and must survive serialization.
+        let idle = call(
+            &mut sb,
+            &mut cpu,
+            &mut mem,
+            Sysno::Socket,
+            [u64::from(AF_UNIX), u64::from(SOCK_STREAM), 0, 0, 0, 0],
+        )
+        .1;
+        let mut addr2 = (AF_UNIX as u16).to_le_bytes().to_vec();
+        addr2.extend_from_slice(b"/m3h-idle.sock");
+        addr2.push(0);
+        mem.write(base + 0x300, &addr2).unwrap();
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Bind,
+                [idle as u64, base + 0x300, addr2.len() as u64, 0, 0, 0],
+            )
+            .1,
+            0
+        );
+        assert_eq!(
+            call(
+                &mut sb,
+                &mut cpu,
+                &mut mem,
+                Sysno::Listen,
+                [idle as u64, 1, 0, 0, 0, 0],
+            )
+            .1,
+            0
+        );
+        let (outcome, _) = call(
+            &mut sb,
+            &mut cpu,
+            &mut mem,
+            Sysno::Accept4,
+            [idle as u64, 0, 0, 0, 0, 0],
+        );
+        assert_eq!(outcome, SyscallOutcome::Blocked);
+
+        validate_machine(&sb.state).unwrap();
+        let blob = sb.snapshot().unwrap();
+        assert_eq!(&blob[..8], b"DINOESNP");
+        assert_eq!(blob[8..10], 11u16.to_le_bytes());
+        let restored = Sandbox::restore(&blob).unwrap();
+        assert_eq!(restored.snapshot().unwrap(), blob);
+        let forked = sb.fork();
+        assert_eq!(forked.snapshot().unwrap(), blob);
+        let mut v10 = blob.clone();
+        v10[8] = 10;
+        v10[9] = 0;
+        assert!(matches!(Sandbox::restore(&v10), Err(Error::Snapshot(_))));
+        let _ = (b, client);
     }
 
     #[test]
@@ -3462,7 +3671,7 @@ mod m3e_validation_tests {
             .unwrap();
         assert!(validate_machine(&sb.state).is_ok());
         let blob = sb.snapshot().unwrap();
-        assert_eq!(blob[8..10], 10u16.to_le_bytes());
+        assert_eq!(blob[8..10], 11u16.to_le_bytes());
         assert!(Sandbox::restore(&blob).is_ok());
         let proc = sb.state.kernel.process(1).unwrap();
         assert!(proc.exe_path.is_some());
@@ -3529,7 +3738,7 @@ mod m3e_validation_tests {
         assert!(zombie.vm_regions.is_empty());
         assert!(!zombie.comm.is_empty());
         let blob = finished.snapshot().unwrap();
-        assert_eq!(blob[8..10], 10u16.to_le_bytes());
+        assert_eq!(blob[8..10], 11u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let restored_zombie = restored.state.kernel.process(1).unwrap();
