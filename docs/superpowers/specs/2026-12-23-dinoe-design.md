@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a and M3h2b implemented and verified (0.15.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls) and §22 the authoritative M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a and M3h2b implemented and verified (0.15.0). M3h2c (host-mediated TCP server/listener sockets and explicit inbound policy) is designed and planned in §23 and is **not yet implemented**. Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the authoritative M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), and §23 the authoritative planned M3h2c addendum (host-mediated TCP server/listener sockets, inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -423,8 +423,16 @@ Ordered after M0, each as its own design + plan:
      `HostTransport` and CLI `--net-allow-udp`, TypeScript `allowUdp`/`DatagramTransport`/
      `UdpTransport` pump, snapshot v13 rejecting live UDP state, UDP fixtures/default-deny
      and real Linux/Alpine root+uid65534 differential verification.
-  - **M3h2c+ — Remaining networking and capabilities (next):** TCP/UDP server sockets and
-     guest `bind`/`listen`/`accept` with an explicit inbound policy model, DNS/hostname
+  - **M3h2c — Host-mediated TCP server/listener sockets and explicit inbound policy
+     (planned; see §23, not yet implemented):** guest-visible `AF_INET`/`AF_INET6`
+     `SOCK_STREAM` `bind`/`listen`/`accept`/`accept4` with concrete literal local
+     endpoints, default-deny exact literal inbound policy (combined TCP/UDP TCP-inbound
+     cap 64), bounded deterministic backlog/accept queue with standing `TcpAccept`/
+     preallocated child ids, `TcpListen`/`TcpAccept` codec ops and `AddrInUse` error,
+     native/CLI/TS/WASM inbound configuration, snapshot v14 live-state rejection, and
+     Linux/Alpine differential fixtures.
+  - **M3h2d+ — Remaining networking and capabilities (later):** UDP server sockets and
+     guest UDP `bind`/`listen`/`accept` with the explicit inbound policy model, DNS/hostname
      policy if ever added, raw/ICMP sockets or further transports (no raw host passthrough);
      each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
@@ -2580,3 +2588,253 @@ after version bump; Linux differential in Docker arm64 `python:3.11-alpine3.22` 
   batch size bound for worst-case IPv6 `UdpSend`, host OS `maxdgram` mapping/platform
   tests and docs, TS `validatePort` `EINVAL` code, and stale ABI 7/TCP+UDP docs/codec-bound
   wording. All gates were rerun green after fixes (final counts/size above).
+
+## 23. M3h2c addendum — host-mediated TCP server/listener sockets and explicit inbound policy (authoritative planned design; not yet implemented)
+
+### 23.1 Scope and architecture
+
+M3h2c adds guest-visible TCP servers on the same host-mediated seam as M3h2a/M3h2b,
+without adding any host network/socket/path/process/DNS call to the kernel or WASM imports:
+
+- **Guest-visible surface:** `AF_INET` (2) and `AF_INET6` (10), `SOCK_STREAM` protocol
+  `0|IPPROTO_TCP` (0/6): `socket`, `bind`, `listen`, `accept`, `accept4`,
+  `getsockname`/`getpeername`, `sendto`/`recvfrom`/`send`/`recv`/`read`/`write`/`readv`/
+  `writev`, `shutdown`, socket options, `fcntl` `O_NONBLOCK`, `dup`/`dup3`, `CLOEXEC`,
+  guest `fork(2)`, `fstat`, `/proc/<pid>/fd`, `ppoll`/`epoll`, blocking/wakeup/`EINTR`/
+  `SIGPIPE`. Accepted sockets reuse the existing `Connected` stream data plane, 64 KiB
+  buffers, options, timeouts and close semantics. UDP `bind`/`listen`/`accept`/`accept4`
+  remain `EOPNOTSUPP` (M3h2d); existing TCP client and UDP client behavior is preserved.
+- **Explicit default-deny inbound policy:** `NetworkDirection::{Outbound, Inbound}` added
+  to `NetworkRule { endpoint, protocol, direction }` in the existing single bounded rule
+  set (max 64 combined rules, sorted/deduplicated). `NetworkPolicy::allow_tcp_inbound(ip,
+  port)` accepts only exact canonical concrete literal local IPv4/IPv6 endpoints with port
+  1..=65535 (no DNS, hostnames, wildcards, CIDR, ranges, proxy or environment inputs;
+  unspecified/multicast/broadcast/IPv6 link-local/port 0 rejected; mapped IPv6 input
+  canonicalizes to IPv4 as existing outbound rules). `allows(endpoint, protocol)` matches
+  outbound rules only; `allows_tcp_inbound(endpoint)` matches inbound TCP rules only.
+  `validate()` rejects non-canonical/invalid endpoints, inbound non-TCP rules and >64
+  rules. An inbound rule authorizes binding/listening on that exact concrete local
+  endpoint; it does not authorize outbound connections and vice versa. Accepted peers are
+  not port-matched (TCP client source ports are ephemeral); kernel completion validation
+  requires host-accepted local == listener local and peer canonical valid remote of the
+  listener family; host transports independently re-check endpoint concreteness/canonical
+  form and `allows_tcp_inbound` before creating a host listener (policy double enforcement).
+- **Address/bind model:** `bind` is synchronous kernel-only reservation on a fresh
+  Unconnected TCP stream. Sockaddr parsing follows fresh-socket Linux probes: declared
+  length interpreted as signed 32-bit 0..=128 (`<0`/`>128` `EINVAL`); length 0 `EINVAL`;
+  non-zero length copies all declared bytes (`EFAULT` on fault); v4 family mismatch
+  `EAFNOSUPPORT`, v4 `len<16` `EINVAL`; v6 `len<24` `EINVAL` then wrong-family
+  `EAFNOSUPPORT`, v6 `len>=24` accepted; flowinfo/scoped control ignored and output zero
+  as in M3h2a; AF_UNSPEC rejected `EAFNOSUPPORT` (Linux v4 legacy wildcard quirk is a
+  documented deviation). Local endpoint must be a native-family concrete canonical
+  endpoint (no wildcard `0.0.0.0`/`::`, no IPv4-mapped IPv6, no port 0) and satisfy
+  `allows_tcp_inbound` else `EACCES`; conflict with any live guest `Bound`/
+  `ListenPending`/`ListenFailed`/`Listening` endpoint returns `EADDRINUSE` regardless of
+  `SO_REUSEADDR`; success sets `Bound`, `local=Some(endpoint)`, forces `v6only=true` for
+  IPv6, leaves `host_attached=false`, returns 0. Other states (bound/listening/connected/
+  failed/connected child) return `EINVAL`. `SO_REUSEPORT` remains unsupported
+  (`ENOPROTOOPT`); `SO_REUSEADDR` is stored and passed to host listener setup.
+- **Listen model:** `listen` requires explicit `Bound`; unbound listen returns `EINVAL`
+  (no wildcard auto-bind). Backlog is clamped from `args[1] as u32` to
+  `NET_LISTEN_MAX_BACKLOG=127`; effective queue capacity is `backlog+1`, hard queue bound
+  128. On first listen from `Bound` (when request/socket capacity allows, else `ENOBUFS`):
+  emit `TcpListen { request_id, socket_id, endpoint, backlog, nodelay, keepalive,
+  reuseaddr }`, set state `ListenPending { request_id }`, `host_attached=true`, and block
+  the calling thread on `BlockReason::NetListen { sock }` (even for `O_NONBLOCK`
+  sockets; bind/listen are synchronous Linux operations) until `TcpListen` completion.
+  Success transitions to `Listening` and arms standing Accept; error transitions to
+  `ListenFailed { error }`, `host_attached=false` (host drops partial listener) and wakes
+  waiters; a woken/next `listen` returns the error once (transition to `Bound`).
+  Repeated `listen` while `Listening` updates `listen_backlog` and returns 0 immediately
+  without a host request (host OS backlog fixed at first listen); while `ListenPending`
+  blocks/waits the existing request; other states return `EOPNOTSUPP` for Datagram,
+  `EINVAL` otherwise. Signal `EINTR` clears the blocked wait and returns `EINTR`, leaving
+  `ListenPending` coherent for later wait/close/completion. `listen` on connected/dgram
+  errors follow probes (`EINVAL`/`EOPNOTSUPP`).
+- **Accept model and queue:** listener state carries `listen_backlog`, bounded
+  `accept_queue: VecDeque<u64>`, `pending_accept: Option<PendingAccept { request_id,
+  child_socket_id }>`, `listener_error: Option<NetError>`. When `Listening`, no pending
+  accept/error, `accept_queue.len() < capacity`, a socket slot is reserved
+  (`total_socket_count` includes pending accepts < `max_sockets`) and request budget
+  allows a prospective host-attached child + request (`net_can_attach_host_socket()`),
+  allocate an increasing request id and pre-allocated child socket id (skipping live and
+  reserved ids) and emit `TcpAccept { request_id, socket_id: listener_id,
+  accepted_socket_id }`. A listener has at most one pending Accept. `TcpAcceptDone
+  { local, peer }` validation requires pending request/listener match, child id not live,
+  local canonical concrete equal to listener local, peer canonical valid remote of the
+  listener family; malformed/mismatched completions are rejected without mutation. On
+  success create child `NetSocket { refs: 1, state: AcceptedPending, local, peer,
+  host_attached: true }` with listener options copied (keepalive, nodelay, reuseaddr,
+  recv/send timeouts, `v6only=true` for IPv6; fixed 65536 buffers), append child to
+  accept queue, clear pending and arm next Accept. `AcceptedPending` children are not
+  armed for Recv/Send until guest accept; queue holds their single ref. `TcpAcceptError`
+  clears pending and sets `listener_error` (stops further Accept arming until consumed).
+  `accept`/`accept4`: validate fd (`EBADF`), flags (`EINVAL` outside
+  `SOCK_NONBLOCK|SOCK_CLOEXEC`), kind (`Datagram` `EOPNOTSUPP`), then state: `Listening`
+  consumes `listener_error` once (returning its errno and re-arming Accept), empty queue
+  returns `EAGAIN` when nonblocking or retry timeout expired, otherwise blocks on
+  `BlockReason::NetAccept { sock, deadline: net_deadline(recv_timeout_ns) }` (Linux
+  `SO_RCVTIMEO` accept timeout); `ListenPending` nonblock `EAGAIN` / blocking waits state
+  change; `ListenFailed` consumes error once to `Bound` and returns errno; other states
+  `EINVAL`. On child selection allocate fd first (`EMFILE` leaves queue intact), pop
+  front, write peer sockaddr with Linux rules (NULL addr ignores lenptr including invalid
+  pointer; non-NULL addr + NULL/bad lenptr or bad addr `EFAULT`; both valid write
+  `min(cap,16/28)` raw prefix bytes leaving bytes beyond cap untouched and write full
+  16/28 to lenptr); **any address-copy fault releases the popped child queue ref and
+  queues Close(child) (consumes/drops connection like Linux)**; on success set child
+  nonblock from accept4 `SOCK_NONBLOCK`, install fd with optional `CLOEXEC`, transition
+  child `AcceptedPending` -> `Connected`, arm child Recv and next Accept. Listener
+  `O_NONBLOCK` does not propagate; accepted child defaults blocking with no CLOEXEC.
+- **Listener operations/options/poll:** `connect` on `Listening` -> `EISCONN` (other
+  reserved/bound states `EINVAL`); `send` -> `EPIPE` (+SIGPIPE without `MSG_NOSIGNAL`);
+  `recv` -> `ENOTCONN`; `shutdown(SHUT_RD)` on `Listening` -> 0 without side effects,
+  `shutdown(SHUT_WR|RDWR)` and non-listening `shutdown` -> `ENOTCONN` side-effect-free
+  (Linux failed-shutdown poll mutation is a documented deviation); `getpeername` on
+  non-connected -> `ENOTCONN`; `getsockname` reports bound/local endpoint (wildcard 0:0
+  for fresh unconnected). Options: `SO_TYPE=1`, `SO_DOMAIN=2/10`, `SO_PROTOCOL=6`,
+  `SO_ACCEPTCONN=1` only in `Listening` (0 Bound/ListenPending/ListenFailed/accepted),
+  `SO_ERROR` consumes `ListenFailed`/`listener_error` and re-arms Accept where
+  applicable, otherwise 0; `SO_SNDBUF/RCVBUF` fixed 65536; `SO_REUSEADDR`/`SO_KEEPALIVE`/
+  `TCP_NODELAY`/`SO_RCVTIMEO`/`SO_SNDTIMEO` stored (timeouts validated 16-byte timevals);
+  `IPV6_V6ONLY` on IPv6 settable only before bound/listening (`EINVAL` after bind,
+  effective true forced at concrete IPv6 bind; getsockopt reports true afterward);
+  unsupported options/levels follow M3h2a. Poll/epoll: fresh/`Bound`/`ListenPending`
+  follow fresh masks (`POLLOUT|POLLHUP` when requested, `POLLHUP` for IN-only);
+  `Listening` empty/no error -> 0/`[]`, `listener_error` -> `POLLERR`, queued
+  connection -> `POLLIN` only when requested; `ListenFailed` -> `POLLERR`;
+  `AcceptedPending` not exposed. After guest accept, child readiness follows existing
+  Connected semantics (underlying host data arrives via standing Recv).
+- **Blocking/wait/snapshot validation:** add `BlockReason::NetListen { sock }` and
+  `BlockReason::NetAccept { sock, deadline }`; both pin/release a net socket ref,
+  participate in `has_network_waiter`, `poll_wakeups` (accept deadline sets
+  `retry_timed_out`) and `next_wake_deadline_ns`. `NetListen` validation requires
+  `ListenPending`; `NetAccept` requires `Listening` or `ListenPending`. Listener close/
+  last-ref cleanup cancels pending `TcpListen`/`TcpAccept` requests, queues
+  `Close(listener)` then a preemptive `Close(pending child id)` if any, then releases each
+  queued child (queue ref -> removal/Close(child)); active connected children remain
+  independent. `total_socket_count` includes pending accepts for every socket-allocation
+  limit; request budget uses existing 3-per-host-attached-socket reservation and
+  `net_can_attach_host_socket()` gates first listen and each Accept. `validate_network_state`
+  exhaustively checks states/requests/refcounts/queue bounds/queued-child exposure/pending
+  accept ids/options/listener errors, and `validate_network_snapshotable` rejects every
+  live listener/queued/accepted/host-attached/request/blocked-NetListen/NetAccept state.
+- **Host protocol/codec:** additive requests on the existing batch (little-endian,
+  length-bounded, strict): op 10 `TcpListen { request_id, socket_id, endpoint, backlog:
+  u16, nodelay, keepalive, reuseaddr }` (endpoint = family 4/6 + bytes + u16 port; u16
+  backlog <=127; flags bit0 nodelay, bit1 keepalive, bit2 reuseaddr; invalid trailing/
+  noncanonical/mapped/wildcard/port0/flag bits rejected), op 11 `TcpAccept { request_id,
+  socket_id: listener_id, accepted_socket_id }` (u64 body; both ids nonzero and distinct).
+  Completions: tag 17 `TcpListenDone` (`u8 0`), 18 `TcpListenError` (code+reserved),
+  19 `TcpAcceptDone` (local endpoint + peer endpoint; both canonical concrete
+  remote-valid same-family non-mapped endpoints), 20 `TcpAcceptError`. Error codes extend
+  through `NetError::AddrInUse=13` (`EADDRINUSE`); unknown codes/tags/malformed endpoints/
+  trailing bytes rejected. `Close` tag 10 acknowledges listener/child closes. Request
+  batch bound remains the worst-case IPv6 `UdpSend` formula.
+- **Native/CLI:** `dinoe-net::TcpTransport` gains listener map and handling for
+  `TcpListen`/`TcpAccept`/listener `Close`; policy/endpoint/backlog re-check; exact
+  concrete bind with nonblocking stream socket, `set_only_v6(true)` for IPv6,
+  `set_reuse_address` when requested, `listen(backlog)`, stores nodelay/keepalive for
+  accepted streams; `TcpAccept` registers one pending accept and retries nonblocking OS
+  accept in `poll`, inserts accepted stream keyed by `accepted_socket_id` into existing
+  connections map, returns canonical local/peer; `Close(listener)` cancels pending accept
+  and closes listener without touching active accepted streams; `Close(child)` removes its
+  stream/pending accept; OS EADDRINUSE maps `AddrInUse`; errors drop partial socket.
+  `HostTransport` routes new variants to TCP (wrong protocol fails closed) and polls
+  pending accepts. CLI `dinoe run` adds repeatable `--net-allow-tcp-inbound IP:PORT`
+  (exact literal IPv4/`[IPv6]`, port 1..=65535, combined max 64 with `--net-allow` and
+  `--net-allow-udp`, default deny) and passes the combined policy to `HostTransport`;
+  named-store/MCP remain network-free/default-deny.
+- **WASM ABI 8/TypeScript SDK:** ABI version 8 adds
+  `dinoe_sandbox_add_net_allow_tcp_inbound(handle, host_ptr, host_len, port)` with the
+  existing builder-phase/UTF-8/NULL/error-slot/literal/64-combined-rule semantics; reuses
+  pump/completion/deadline exports, **0 imports**, planned 72 exports. TS codec adds
+  `NetErrorCode=13`, `listen`/`accept` request parse (op 10/11) and `listen_ok`/
+  `listen_error`/`accept_ok`/`accept_error` completion encode (tags 17..20) with matching
+  checks; `NetworkTransport` gains optional `listen(request): Promise<void>` and
+  `accept(request): Promise<NetworkAcceptResult>` methods (custom client-only transports
+  remain type-compatible; missing methods yield a clear `DinoeError` when a listener
+  request is dispatched); built-in `TcpTransport` adds `allowedInbound` constructor
+  allowlist (default deny), literal policy re-check, exact `node:net` server listen with
+  IPv6 `ipv6Only:true`, bounded per-listener accepted-socket queue (capacity backlog+1,
+  excess destroyed), pending accept delivery, accepted sockets inserted into `#sockets`
+  so existing send/recv/shutdownWrite/close work, synchronous listener close that stops
+  accepting/destroys queued undelivered sockets/settles pending listen/accept/leaves
+  delivered streams, and dispose cleanup. Builder `allowTcpInbound`, static option
+  `networkTcpInboundAllows`, pump routing through `tcpDispatch` with clear missing-method/
+  missing-transport errors; browser-safe root remains free of `node:*` imports.
+- **Core/snapshot v14:** `SNAPSHOT_VERSION=14`; snapshot/fork/restore reject all live
+  TCP server state (Bound/ListenPending/Listening/ListenFailed/AcceptedPending, accept
+  queues/pending accepts/listener errors, host attachments/requests/queues, blocked
+  NetListen/NetAccept waiters, close tombstones) and remain compatible with M3h2b pumped
+  TCP/UDP client behavior; unconnected TCP/UDP option sockets and outbound+inbound policy
+  roundtrip/fork byte-identically; snapshot v14 rejects v13 and earlier; crafted dirty
+  v14 blobs rejected; guest `fork(2)` shares listener and accepted descriptors/queues;
+  `RunStatus::NetworkWait`, virtual deadlines, request/budget reservations and `Send/Recv`/
+  `MSG_WAITALL` behavior unchanged for connected/accepted streams.
+- **Version matrix:** workspace/SDK 0.16.0; snapshot v14; WASM ABI 8 (0 imports);
+  128 syscalls unchanged; `DINOEFS` v3/manifest format 2 unchanged.
+
+### 23.2 Deviations and explicit non-goals
+
+- **TCP server/listener slice only:** UDP `bind`/`listen`/`accept` remain
+  `EOPNOTSUPP` (UDP server deferred to M3h2d). No DNS/hostnames, raw/ICMP, multicast/
+  broadcast, ancillary/`sendmsg`/`recvmsg`, `SO_REUSEPORT`, peer-address/subnet filtering,
+  proxy/env network configuration, or client local-source bind/connect-after-bind.
+- **Concrete literal listeners only:** wildcard `0.0.0.0`/`::`, IPv4-mapped IPv6, scoped
+  link-local, and port-0 binds are denied (`EACCES`); no unbound `listen` auto-bind
+  (`EINVAL`); IPv6 listeners are single-stack `IPV6_V6ONLY=1`, forced at concrete bind,
+  `setsockopt(IPV6_V6ONLY)` after bind/listen `EINVAL`; dual-stack mapped accepted/local
+  names are not produced. Linux accepts wildcard/mapped/port0/dual-stack binds; excluding
+  them keeps every listener an explicit exact literal capability with no ambient exposure.
+- **Async host timing and backlog limits:** guest-vs-guest `EADDRINUSE`, malformed
+  sockaddr and policy `EACCES` are synchronous at `bind`; host OS bind/listen errors
+  (external process conflict/nonlocal interface) surface synchronously from blocking
+  `listen` (kernel state `ListenPending`; `EINTR` leaves it coherent), unlike Linux where
+  `bind` may report a host conflict immediately. Backlog clamps to 127 (effective capacity
+  `backlog+1`, hard 128) instead of Linux `somaxconn=4096`; repeated `listen` updates
+  kernel capacity only (host backlog fixed at first listen); excess host connections
+  follow OS backlog (native) or bounded host queue with excess dropped (TS runtime).
+  Accepted options inherit listener values at host accept completion (host nodelay/
+  keepalive/reuseaddr captured at first listen); buffers stay fixed 65536 rather than
+  Linux dynamic sizes.
+- **Listener edge deviations:** failed listener `shutdown` is side-effect-free (Linux
+  mutates poll bits); `shutdown(SHUT_RD)` listener returns 0 without side effects; closing
+  a listener resets/drops queued unaccepted children via host Close (client may observe
+  FIN/EOF or reset depending host OS unread data; Linux probe showed reset), while active
+  accepted children remain usable; `SO_REUSEADDR` does not permit two live guest
+  listeners on one endpoint; Node/Bun `net.Server` always enables reuse-address and
+  auto-accepts connections (TS transport bounds its own queue), and Bun's M3h2a half-open
+  caveat applies to differential fixtures using Bun transports.
+- **Snapshot/fork/control plane/versions:** live listener/accepted state cannot be
+  snapshotted or host-forked; only unconnected sockets and policy roundtrip v14; guest
+  `fork(2)` shares descriptors/queues; named store/MCP remain network-free/default deny.
+  Workspace/SDK 0.16.0, snapshot v14, WASM ABI 8, 128 syscalls, `DINOEFS` v3, manifest 2.
+
+### 23.3 Verification (planned; to be updated with final evidence after implementation)
+
+Planned final gates before push/CI:
+
+- `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
+  `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings` clean.
+- `cargo test --workspace` includes new kernel server contract tests (policy/codec,
+  bind/listen/accept state machine, sockaddr lengths/families/faults, options/names/poll/
+  epoll, accept timeout/EINTR, queue/backlog bounds, refcounts/budget/pending accept
+  reservations, close/cleanup, stale/malformed completions, snapshot validation), core
+  snapshot v14 tests (policy/unconnected roundtrip, live listener/queued/accepted/
+  blocked waiter rejection, crafted dirty blob/v13 rejection, NetworkWait/deadline/fork),
+  native listener transport/HostTransport contract tests, CLI flag/policy/default-deny/
+  loopback fixture tests; existing M3h2a/M3h2b counts remain green.
+- Bun `bun run typecheck` + `bun test` includes listener codec malformed/roundtrip, mock
+  pump/static options/missing listener method errors, real `node:net` loopback listener
+  tests (queue/policy denial/close-rebind/child reuse), fixture differentials and existing
+  network tests.
+- Release WASM ABI 8 built/embedded: 0 imports, expected 72 exports, exact byte size and
+  snapshot/version/CLI `dinoe 0.16.0` measurements recorded; 128 syscalls; `DINOEFS` v3/
+  manifest 2.
+- Real Linux Alpine 3.22.4 arm64 root+uid65534 differential: new IPv4/IPv6 server fixture
+  output byte-identical to release CLI/native/WASM; default-deny fixture proves `EACCES`
+  with no host requests; existing `net.elf`/`netudp.elf` differentials remain green.
+- Two independent fresh read-only reviews (kernel/security/snapshot; host/CLI/TS/ABI/
+  fixtures/docs) with every concrete finding fixed and regression-tested; final counts,
+  exact WASM size/exports, review findings and CI references are filled in at completion
+  and mirrored in `docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md`.
