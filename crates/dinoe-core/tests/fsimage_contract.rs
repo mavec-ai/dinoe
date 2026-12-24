@@ -820,7 +820,7 @@ mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
 
     let snapshot = second.snapshot().unwrap();
     assert_eq!(&snapshot[..8], b"DINOESNP");
-    assert_eq!(snapshot[8..10], 14u16.to_le_bytes());
+    assert_eq!(snapshot[8..10], 15u16.to_le_bytes());
     let restored = Sandbox::restore(&snapshot).unwrap();
     assert_eq!(restored.snapshot().unwrap(), snapshot);
     assert_eq!(
