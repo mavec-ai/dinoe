@@ -1471,3 +1471,88 @@ describe("Node/Bun UdpTransport with real loopback sockets", () => {
     }
   });
 });
+
+describe("Node/Bun UdpTransport with the real UDP guest fixture", () => {
+  test("netudp fixture passes every check over real loopback UDP", async () => {
+    const echoServer = createSocket({ type: "udp4" });
+    const otherServer = createSocket({ type: "udp4" });
+    echoServer.on("error", () => {});
+    otherServer.on("error", () => {});
+    const echoPort = await bindUdpSocket(echoServer, "127.0.0.1");
+    const otherPort = await bindUdpSocket(otherServer, "127.0.0.1");
+    echoServer.on("message", (msg, rinfo) => {
+      echoServer.send(msg, rinfo.port, rinfo.address);
+    });
+    otherServer.on("message", (msg, rinfo) => {
+      otherServer.send(msg, rinfo.port, rinfo.address);
+    });
+    const transport = new UdpTransport({
+      allowed: [
+        { host: "127.0.0.1", port: echoPort },
+        { host: "127.0.0.1", port: otherPort },
+        { host: "127.0.0.1", port: 1 },
+      ],
+    });
+    try {
+      const program = await fixture("netudp");
+      const sandbox = await Sandbox.builder()
+        .program(program)
+        .arg(String(echoPort))
+        .arg(String(otherPort))
+        .allowUdp("127.0.0.1", echoPort)
+        .allowUdp("127.0.0.1", otherPort)
+        .allowUdp("127.0.0.1", 1)
+        .create();
+      const result = await sandbox.run({ datagramTransport: transport });
+      sandbox.close();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      const lines = new TextDecoder().decode(result.stdout).trimEnd().split("\n");
+      expect(lines).toEqual([
+        "socket=1",
+        "options=1",
+        "names=1",
+        "malformed=1",
+        "unconnected=1",
+        "source=1",
+        "zero=1",
+        "peek=1",
+        "trunc=1",
+        "count0=1",
+        "waitall=1",
+        "efault=1",
+        "fresh_poll=1",
+        "poll=1",
+        "epoll=1",
+        "timeout=1",
+        "max=1",
+        "closed=1",
+        "rw=1",
+        "rwv=1",
+        "connect=1",
+        "override=1",
+        "reconnect=1",
+        "disconnect=1",
+        "shutdown_wr=1",
+        "shutdown_rd=1",
+        "shutdown_rdwr=1",
+        "done=1",
+      ]);
+      expect(transport.openSockets).toBe(0);
+    } finally {
+      transport.dispose();
+      echoServer.close();
+      otherServer.close();
+    }
+  });
+
+  test("netudpdeny default-deny fixture exits with deny=1", async () => {
+    const program = await fixture("netudpdeny");
+    const result = await Sandbox.run({ program });
+    expect(result.status).toBe("exited");
+    expect(result.exitCode).toBe(0);
+    expect(new TextDecoder().decode(result.stdout)).toBe("deny=1\ndone=1\n");
+    expect(result.unsupportedSyscalls).toEqual([]);
+  });
+});

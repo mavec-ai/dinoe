@@ -1,8 +1,11 @@
 use std::io::{Read, Write};
-use std::net::TcpListener;
+use std::net::{TcpListener, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
+use std::time::Duration;
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -148,6 +151,92 @@ fn run_rejects_invalid_network_flags_before_running() {
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(stderr.contains(needle), "{args:?}: {stderr}");
     }
+}
+
+
+fn start_udp_echo_server() -> (u16, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_millis(50)))
+        .unwrap();
+    let port = socket.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_thread = Arc::clone(&stop);
+    let handle = thread::spawn(move || {
+        let mut buf = [0u8; 65_535];
+        while !stop_thread.load(Ordering::Relaxed) {
+            match socket.recv_from(&mut buf) {
+                Ok((len, peer)) => {
+                    let _ = socket.send_to(&buf[..len], peer);
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::TimedOut
+                        || err.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, stop, handle)
+}
+
+const NETUDP_EXPECTED: &str = "socket=1\noptions=1\nnames=1\nmalformed=1\nunconnected=1\nsource=1\nzero=1\npeek=1\ntrunc=1\ncount0=1\nwaitall=1\nefault=1\nfresh_poll=1\npoll=1\nepoll=1\ntimeout=1\nmax=1\nclosed=1\nrw=1\nrwv=1\nconnect=1\noverride=1\nreconnect=1\ndisconnect=1\nshutdown_wr=1\nshutdown_rd=1\nshutdown_rdwr=1\ndone=1\n";
+
+#[test]
+fn run_explicit_udp_allowlist_fixture_over_loopback() {
+    let (echo_port, echo_stop, echo_thread) = start_udp_echo_server();
+    let (other_port, other_stop, other_thread) = start_udp_echo_server();
+    let net = fixture("netudp");
+    let echo_allow = format!("127.0.0.1:{echo_port}");
+    let other_allow = format!("127.0.0.1:{other_port}");
+    let out = dinoe(&[
+        "run",
+        "--net-allow-udp",
+        &echo_allow,
+        "--net-allow-udp",
+        &other_allow,
+        "--net-allow-udp",
+        "127.0.0.1:1",
+        "--net-connect-timeout-ms",
+        "2000",
+        net.to_str().unwrap(),
+        "--",
+        &echo_port.to_string(),
+        &other_port.to_string(),
+    ]);
+    echo_stop.store(true, Ordering::Relaxed);
+    other_stop.store(true, Ordering::Relaxed);
+    echo_thread.join().unwrap();
+    other_thread.join().unwrap();
+    assert!(
+        out.status.success(),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), NETUDP_EXPECTED);
+    assert!(out.stderr.is_empty());
+}
+
+#[test]
+fn run_default_deny_udp_fixture_without_udp_allowlist() {
+    let deny = fixture("netudpdeny");
+    let out = dinoe(&["run", deny.to_str().unwrap()]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "deny=1\ndone=1\n");
+    assert!(out.stderr.is_empty());
+    // A TCP-only rule does not allow UDP.
+    let out = dinoe(&[
+        "run",
+        "--net-allow",
+        "127.0.0.1:8080",
+        deny.to_str().unwrap(),
+    ]);
+    assert!(out.status.success());
+    assert_eq!(String::from_utf8(out.stdout).unwrap(), "deny=1\ndone=1\n");
+    assert!(out.stderr.is_empty());
 }
 
 #[test]
