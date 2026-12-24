@@ -36,9 +36,11 @@ use dinoe_kernel::epoll::{
 use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
 pub use dinoe_kernel::net::{
     NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NET_MAX_POLICY_ENTRIES,
-    NET_STREAM_BUFFER_BYTES, NET_TIMEOUT_BYTES, NetDomain, NetError, NetIp, NetSocket, NetState,
-    NetworkAddressError, NetworkCompletion, NetworkEndpoint, NetworkPolicy, NetworkPolicyError,
-    NetworkProtocol, NetworkRequest, NetworkRule,
+    NET_STREAM_BUFFER_BYTES, NET_TIMEOUT_BYTES, NET_UDP_MAX_PAYLOAD_V4, NET_UDP_MAX_PAYLOAD_V6,
+    NET_UDP_QUEUE_BYTES, NET_UDP_QUEUE_PACKETS, NetDomain, NetError, NetIp, NetSocket,
+    NetSocketKind, NetState, NetworkAddressError, NetworkCompletion, NetworkEndpoint,
+    NetworkPolicy, NetworkPolicyError, NetworkProtocol, NetworkRequest, NetworkRule, UdpDatagram,
+    UdpOutbound,
 };
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{
@@ -79,7 +81,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 12;
+const SNAPSHOT_VERSION: u16 = 13;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -2598,7 +2600,9 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                             "thread {tid} blocks on missing network socket {sock}"
                         )));
                     };
-                    if !matches!(socket.state, NetState::Connecting { .. }) {
+                    if socket.kind != NetSocketKind::Stream
+                        || !matches!(socket.state, NetState::Connecting { .. })
+                    {
                         return Err(Error::Snapshot(format!(
                             "thread {tid} network connect wait targets non-connecting socket {sock}"
                         )));
@@ -2615,26 +2619,38 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                             "thread {tid} blocks on missing network socket {sock}"
                         )));
                     };
-                    if !matches!(socket.state, NetState::Connected) {
+                    if !match socket.kind {
+                        NetSocketKind::Stream => matches!(socket.state, NetState::Connected),
+                        NetSocketKind::Datagram => matches!(socket.state, NetState::Datagram),
+                    } {
                         return Err(Error::Snapshot(format!(
-                            "thread {tid} network read wait targets non-connected socket {sock}"
+                            "thread {tid} network read wait targets invalid socket {sock}"
                         )));
                     }
                 }
                 BlockReason::NetWrite { sock, needed, .. } => {
-                    if *needed == 0 || *needed > NET_STREAM_BUFFER_BYTES {
-                        return Err(Error::Snapshot(format!(
-                            "thread {tid} has invalid network write wait size"
-                        )));
-                    }
                     let Some(socket) = state.kernel.net_sockets().get(sock) else {
                         return Err(Error::Snapshot(format!(
                             "thread {tid} blocks on missing network socket {sock}"
                         )));
                     };
-                    if !matches!(socket.state, NetState::Connected) {
+                    let size_ok = match socket.kind {
+                        NetSocketKind::Stream => {
+                            *needed > 0 && *needed <= NET_STREAM_BUFFER_BYTES
+                        }
+                        NetSocketKind::Datagram => *needed <= NET_UDP_MAX_PAYLOAD_V6,
+                    };
+                    if !size_ok {
                         return Err(Error::Snapshot(format!(
-                            "thread {tid} network write wait targets non-connected socket {sock}"
+                            "thread {tid} has invalid network write wait size"
+                        )));
+                    }
+                    if !match socket.kind {
+                        NetSocketKind::Stream => matches!(socket.state, NetState::Connected),
+                        NetSocketKind::Datagram => matches!(socket.state, NetState::Datagram),
+                    } {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} network write wait targets invalid socket {sock}"
                         )));
                     }
                 }
@@ -3282,7 +3298,7 @@ mod validation_tests {
         validate_machine(&sb.state).unwrap();
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 12u16.to_le_bytes());
+        assert_eq!(blob[8..10], 13u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let forked = sb.fork().unwrap();
@@ -4118,7 +4134,7 @@ mod m3e_validation_tests {
             .unwrap();
         assert!(validate_machine(&sb.state).is_ok());
         let blob = sb.snapshot().unwrap();
-        assert_eq!(blob[8..10], 12u16.to_le_bytes());
+        assert_eq!(blob[8..10], 13u16.to_le_bytes());
         assert!(Sandbox::restore(&blob).is_ok());
         let proc = sb.state.kernel.process(1).unwrap();
         assert!(proc.exe_path.is_some());
@@ -4185,7 +4201,7 @@ mod m3e_validation_tests {
         assert!(zombie.vm_regions.is_empty());
         assert!(!zombie.comm.is_empty());
         let blob = finished.snapshot().unwrap();
-        assert_eq!(blob[8..10], 12u16.to_le_bytes());
+        assert_eq!(blob[8..10], 13u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let restored_zombie = restored.state.kernel.process(1).unwrap();
@@ -4487,13 +4503,164 @@ mod m3f_validation_tests {
 mod net_core_tests {
     use super::*;
     use dinoe_abi::PAGE_SIZE;
-    use dinoe_abi::socket::{AF_INET, SOCK_NONBLOCK, SOCK_STREAM};
+    use dinoe_abi::socket::{
+        AF_INET, AF_INET6, IPPROTO_IPV6, IPPROTO_UDP, IPV6_V6ONLY, SOCK_DGRAM, SOCK_NONBLOCK,
+        SOCK_STREAM, SO_BROADCAST, SO_KEEPALIVE, SO_RCVTIMEO, SO_REUSEADDR, SO_SNDTIMEO, SOL_SOCKET,
+    };
     use dinoe_abi::sysno::Sysno;
     use dinoe_mem::Prot;
 
     const M2A: &[u8] = include_bytes!("../../../guest/fixtures/m2a.elf");
+    const NETUDPWAIT: &[u8] = include_bytes!("../../../guest/fixtures/netudpwait.elf");
+    const NETUDPDEADLINE: &[u8] = include_bytes!("../../../guest/fixtures/netudpdeadline.elf");
+    const NETUDPSENDQUEUE: &[u8] = include_bytes!("../../../guest/fixtures/netudpsendqueue.elf");
+    const NETUDPFORK: &[u8] = include_bytes!("../../../guest/fixtures/netudpfork.elf");
+    const NETUDPFRESHRECV: &[u8] = include_bytes!("../../../guest/fixtures/netudpfreshrecv.elf");
     const CODE: u64 = 0x1_0000;
     const DATA: u64 = 0x4_0000;
+
+    fn udp_policy(port: u16) -> NetworkPolicy {
+        NetworkPolicy::new()
+            .allow_udp("127.0.0.1".parse().unwrap(), port)
+            .unwrap()
+    }
+
+    fn sandbox_with(program: &[u8], name: &str, policy: NetworkPolicy) -> Sandbox {
+        Sandbox::builder()
+            .program(program)
+            .program_name(name)
+            .network_policy(policy)
+            .build()
+            .unwrap()
+    }
+
+    fn inject_io(
+        sb: &mut Sandbox,
+        nr: Sysno,
+        args: [u64; 6],
+        writes: &[(u64, &[u8])],
+        reads: &[(u64, usize)],
+    ) -> (SyscallOutcome, i64, Vec<Vec<u8>>) {
+        let mut cpu = CpuState::new(CODE, DATA + 0xf000);
+        cpu.set_reg(8, nr.as_u64());
+        for (i, arg) in args.iter().enumerate() {
+            cpu.set_reg(i, *arg);
+        }
+        let mut mem = GuestMemory::new();
+        mem.map(DATA, 8 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+        for (addr, bytes) in writes {
+            mem.write(*addr, bytes).unwrap();
+        }
+        let pages = mem.page_count();
+        let outcome = sb
+            .state
+            .kernel
+            .service_syscall(1, &mut cpu, &mut mem, pages);
+        let read_back = reads
+            .iter()
+            .map(|(addr, len)| mem.read(*addr, *len).unwrap())
+            .collect();
+        let (outcome, value) = (outcome, cpu.reg(0) as i64);
+        (outcome, value, read_back)
+    }
+
+    fn inject_socket_udp(sb: &mut Sandbox, domain: u32, nonblock: bool) -> i64 {
+        let mut flags = SOCK_DGRAM;
+        if nonblock {
+            flags |= SOCK_NONBLOCK;
+        }
+        let (outcome, fd) = inject(
+            sb,
+            Sysno::Socket,
+            [u64::from(domain), u64::from(flags), u64::from(IPPROTO_UDP), 0, 0, 0],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert!(fd >= 0, "udp socket failed: {fd}");
+        fd
+    }
+
+    fn inject_connect_v4(sb: &mut Sandbox, fd: i64, port: u16) -> (SyscallOutcome, i64) {
+        let mut raw = Vec::with_capacity(16);
+        raw.extend_from_slice(&(AF_INET as u16).to_le_bytes());
+        raw.extend_from_slice(&port.to_be_bytes());
+        raw.extend_from_slice(&[127, 0, 0, 1]);
+        raw.extend_from_slice(&[0u8; 8]);
+        let mut cpu = CpuState::new(CODE, DATA + 0xf000);
+        cpu.set_reg(8, Sysno::Connect.as_u64());
+        cpu.set_reg(0, fd as u64);
+        cpu.set_reg(1, DATA);
+        cpu.set_reg(2, 16);
+        let mut mem = GuestMemory::new();
+        mem.map(DATA, 8 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+        mem.write(DATA, &raw).unwrap();
+        let pages = mem.page_count();
+        let outcome = sb
+            .state
+            .kernel
+            .service_syscall(1, &mut cpu, &mut mem, pages);
+        (outcome, cpu.reg(0) as i64)
+    }
+
+    fn inject_set_opt_int(sb: &mut Sandbox, fd: i64, level: u32, opt: u32, value: i32) {
+        let bytes = value.to_le_bytes();
+        let (outcome, result, _) = inject_io(
+            sb,
+            Sysno::Setsockopt,
+            [fd as u64, u64::from(level), u64::from(opt), DATA, 4, 0],
+            &[(DATA, &bytes)],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0, "setsockopt level {level} opt {opt}");
+    }
+
+    fn inject_set_timeval(sb: &mut Sandbox, fd: i64, opt: u32, sec: i64, usec: i64) {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&sec.to_le_bytes());
+        raw[8..16].copy_from_slice(&usec.to_le_bytes());
+        let (outcome, result, _) = inject_io(
+            sb,
+            Sysno::Setsockopt,
+            [fd as u64, u64::from(SOL_SOCKET), u64::from(opt), DATA, 16, 0],
+            &[(DATA, &raw)],
+            &[],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0, "setsockopt timeout {opt}");
+    }
+
+    fn crafted_envelope_blob(sb: &Sandbox) -> Vec<u8> {
+        let envelope = SnapshotEnvelope {
+            step_limit: sb.step_limit,
+            state: sb.state.clone(),
+        };
+        let payload = postcard::to_stdvec(&envelope).unwrap();
+        let mut blob = Vec::new();
+        blob.extend_from_slice(SNAPSHOT_MAGIC);
+        blob.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
+        blob.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
+        blob.extend_from_slice(&payload);
+        blob
+    }
+
+    fn closed_fd(sb: &mut Sandbox, fd: i64) {
+        let (outcome, result) = inject(sb, Sysno::Close, [fd as u64, 0, 0, 0, 0, 0]);
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+    }
+
+    fn drain_udp_close(sb: &mut Sandbox) {
+        while let Some(request) = sb.pending_network_requests().first().cloned() {
+            assert!(
+                matches!(request, NetworkRequest::UdpClose { .. }),
+                "unexpected pending request {request:?}"
+            );
+            sb.complete_network_request(NetworkCompletion::Close {
+                request_id: request.request_id(),
+            })
+            .unwrap();
+        }
+    }
 
     fn policy() -> NetworkPolicy {
         NetworkPolicy::new()
@@ -4585,7 +4752,7 @@ mod net_core_tests {
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, -(dinoe_abi::errno::Errno::InProgress as i64));
         assert_eq!(sb.pending_network_count(), 1);
-        // A crafted v12 blob containing live network state is rejected on restore.
+        // A crafted v13 blob containing live network state is rejected on restore.
         let live_envelope = SnapshotEnvelope {
             step_limit: sb.step_limit,
             state: sb.state.clone(),
@@ -4647,12 +4814,12 @@ mod net_core_tests {
         assert_eq!(restored.snapshot().unwrap(), blob);
         assert!(sb.fork().is_ok());
 
-        // v11 snapshots are rejected by v12 restore.
-        let mut v11 = blob.clone();
-        v11[8..10].copy_from_slice(&11u16.to_le_bytes());
-        assert!(matches!(Sandbox::restore(&v11), Err(Error::Snapshot(_))));
+        // v12 snapshots are rejected by v13 restore.
+        let mut v12 = blob.clone();
+        v12[8..10].copy_from_slice(&12u16.to_le_bytes());
+        assert!(matches!(Sandbox::restore(&v12), Err(Error::Snapshot(_))));
 
-        // After live-state cleanup, a fresh v12 envelope round-trips exactly.
+        // After live-state cleanup, a fresh v13 envelope round-trips exactly.
         let envelope = SnapshotEnvelope {
             step_limit: sb.step_limit,
             state: sb.state.clone(),
@@ -4775,5 +4942,555 @@ mod net_core_tests {
             })
             .unwrap();
         }
+    }
+
+    #[test]
+    fn udp_policy_options_snapshot_v13_and_fork_roundtrip() {
+        let policy = NetworkPolicy::new()
+            .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
+            .unwrap()
+            .allow_udp("127.0.0.1".parse().unwrap(), 9090)
+            .unwrap()
+            .allow_udp("127.0.0.1".parse().unwrap(), 9091)
+            .unwrap()
+            .allow_udp("::1".parse().unwrap(), 9090)
+            .unwrap();
+        assert!(policy.allows(
+            NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 9090),
+            NetworkProtocol::Udp
+        ));
+        assert!(!policy.allows(
+            NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 9090),
+            NetworkProtocol::Tcp
+        ));
+        assert!(!policy.allows(
+            NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080),
+            NetworkProtocol::Udp
+        ));
+        let mut sb = sandbox_with(M2A, "/bin/m2a", policy.clone());
+        let fd4 = inject_socket_udp(&mut sb, AF_INET, true);
+        let fd6 = inject_socket_udp(&mut sb, AF_INET6, true);
+        for (opt, value) in [
+            (SO_REUSEADDR, 1),
+            (SO_BROADCAST, 1),
+            (SO_KEEPALIVE, 1),
+        ] {
+            inject_set_opt_int(&mut sb, fd4, SOL_SOCKET, opt, value);
+        }
+        inject_set_timeval(&mut sb, fd4, SO_RCVTIMEO, 1, 500_000);
+        inject_set_timeval(&mut sb, fd4, SO_SNDTIMEO, 2, 0);
+        inject_set_opt_int(&mut sb, fd6, IPPROTO_IPV6, IPV6_V6ONLY, 1);
+
+        let blob = sb.snapshot().unwrap();
+        assert_eq!(&blob[..8], b"DINOESNP");
+        assert_eq!(blob[8..10], 13u16.to_le_bytes());
+        let mut restored = Sandbox::restore(&blob).unwrap();
+        assert_eq!(restored.state.kernel.network_policy(), &policy);
+        assert_eq!(restored.snapshot().unwrap(), blob);
+        let forked = sb.fork().unwrap();
+        assert_eq!(forked.snapshot().unwrap(), blob);
+
+        for state in [&restored, &forked] {
+            let socks = state.state.kernel.net_sockets();
+            assert_eq!(socks.len(), 2);
+            let s4 = socks
+                .values()
+                .find(|s| s.domain == NetDomain::Ipv4)
+                .unwrap();
+            assert_eq!(s4.kind, NetSocketKind::Datagram);
+            assert_eq!(s4.state, NetState::Datagram);
+            assert!(s4.nonblock);
+            assert!(s4.reuseaddr && s4.broadcast && s4.keepalive);
+            assert_eq!(s4.recv_timeout_ns, 1_500_000_000);
+            assert_eq!(s4.send_timeout_ns, 2_000_000_000);
+            assert!(!s4.v6only);
+            let s6 = socks
+                .values()
+                .find(|s| s.domain == NetDomain::Ipv6)
+                .unwrap();
+            assert_eq!(s6.kind, NetSocketKind::Datagram);
+            assert_eq!(s6.state, NetState::Datagram);
+            assert!(s6.v6only);
+            assert_eq!(state.state.kernel.validate_network_state(), Ok(()));
+        }
+
+        let len_bytes = 4u32.to_le_bytes();
+        let (outcome, result, reads) = inject_io(
+            &mut restored,
+            Sysno::Getsockopt,
+            [
+                fd4 as u64,
+                u64::from(SOL_SOCKET),
+                u64::from(SO_BROADCAST),
+                DATA,
+                DATA + 0x100,
+                0,
+            ],
+            &[(DATA + 0x100, &len_bytes)],
+            &[(DATA, 4), (DATA + 0x100, 4)],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        assert_eq!(reads[0], 1i32.to_le_bytes());
+        assert_eq!(reads[1], 4u32.to_le_bytes());
+        let (outcome, result, reads) = inject_io(
+            &mut restored,
+            Sysno::Getsockopt,
+            [
+                fd6 as u64,
+                u64::from(IPPROTO_IPV6),
+                u64::from(IPV6_V6ONLY),
+                DATA,
+                DATA + 0x100,
+                0,
+            ],
+            &[(DATA + 0x100, &len_bytes)],
+            &[(DATA, 4)],
+        );
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        assert_eq!(reads[0], 1i32.to_le_bytes());
+
+        for old_version in [12u16, 11u16] {
+            let mut bad = blob.clone();
+            bad[8..10].copy_from_slice(&old_version.to_le_bytes());
+            let err = Sandbox::restore(&bad).unwrap_err();
+            assert!(
+                matches!(err, Error::Snapshot(ref message)
+                    if message.contains("unsupported version")
+                        && message.contains(&old_version.to_string())
+                        && message.contains("expected 13")),
+                "{err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn udp_live_states_reject_snapshot_fork_and_crafted_restore() {
+        let mut sb = sandbox_with(M2A, "/bin/m2a", udp_policy(9090));
+        let fd = inject_socket_udp(&mut sb, AF_INET, true);
+        assert!(sb.snapshot().is_ok());
+        let (outcome, result) = inject_connect_v4(&mut sb, fd, 9090);
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        assert_eq!(sb.pending_network_count(), 1);
+        let open = sb.pending_network_requests().remove(0);
+        let open_id = match open {
+            NetworkRequest::UdpOpen {
+                request_id,
+                family: NetDomain::Ipv4,
+                v6only: false,
+                ..
+            } => request_id,
+            other => panic!("unexpected request {other:?}"),
+        };
+        for err in [
+            sb.snapshot().unwrap_err(),
+            Sandbox::restore(&crafted_envelope_blob(&sb)).unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::Snapshot(ref msg)
+                    if msg.contains("pending network") || msg.contains("live network")),
+                "{err:?}"
+            );
+        }
+        assert!(matches!(sb.fork(), Err(Error::Fork(_))));
+
+        // Completed open leaves a standing UdpRecv pending; still live.
+        sb.complete_network_request(NetworkCompletion::UdpOpen {
+            request_id: open_id,
+            result: Ok(NetworkEndpoint::from_ip(
+                "0.0.0.0".parse().unwrap(),
+                40000,
+            )),
+        })
+        .unwrap();
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 1);
+        let recv_id = match pending[0] {
+            NetworkRequest::UdpRecv { request_id, .. } => request_id,
+            ref other => panic!("unexpected request {other:?}"),
+        };
+        assert!(sb.snapshot().is_err());
+        assert!(matches!(sb.fork(), Err(Error::Fork(_))));
+        assert!(Sandbox::restore(&crafted_envelope_blob(&sb)).is_err());
+
+        // Queued datagram + rearmed receive still rejects snapshot/fork.
+        sb.complete_network_request(NetworkCompletion::UdpRecv {
+            request_id: recv_id,
+            result: Ok(UdpDatagram {
+                source: NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 9090),
+                data: b"queued".to_vec(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(sb.pending_network_count(), 1);
+        assert!(sb.snapshot().is_err());
+        assert!(Sandbox::restore(&crafted_envelope_blob(&sb)).is_err());
+
+        // Close cancels the standing receive and queues only UdpClose.
+        closed_fd(&mut sb, fd);
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 1);
+        assert!(matches!(pending[0], NetworkRequest::UdpClose { .. }));
+        assert!(sb.snapshot().is_err());
+        sb.complete_network_request(NetworkCompletion::Close {
+            request_id: pending[0].request_id(),
+        })
+        .unwrap();
+        assert_eq!(sb.pending_network_count(), 0);
+        let blob = sb.snapshot().unwrap();
+        assert_eq!(Sandbox::restore(&blob).unwrap().snapshot().unwrap(), blob);
+        assert!(sb.fork().is_ok());
+
+        // A failed host open leaves a live socket (peer + one-shot error) with
+        // no pending requests; snapshot/fork/crafted restore still reject it
+        // through live-socket validation rather than the request budget.
+        let fd2 = inject_socket_udp(&mut sb, AF_INET, true);
+        let (outcome, result) = inject_connect_v4(&mut sb, fd2, 9090);
+        assert_eq!(outcome, SyscallOutcome::Completed);
+        assert_eq!(result, 0);
+        let open = sb.pending_network_requests().remove(0);
+        let open_id = match open {
+            NetworkRequest::UdpOpen { request_id, .. } => request_id,
+            other => panic!("unexpected request {other:?}"),
+        };
+        sb.complete_network_request(NetworkCompletion::UdpOpen {
+            request_id: open_id,
+            result: Err(NetError::NoBuffer),
+        })
+        .unwrap();
+        assert_eq!(sb.pending_network_count(), 0);
+        let err = sb.snapshot().unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg) if msg.contains("live network socket")),
+            "{err:?}"
+        );
+        let err = Sandbox::restore(&crafted_envelope_blob(&sb)).unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg) if msg.contains("live network socket")),
+            "{err:?}"
+        );
+        assert!(
+            matches!(sb.fork(), Err(Error::Fork(ref msg)) if msg.contains("live network"))
+        );
+        // Detached (never attached) close needs no host UdpClose request.
+        closed_fd(&mut sb, fd2);
+        assert_eq!(sb.pending_network_count(), 0);
+        assert!(sb.snapshot().is_ok());
+    }
+
+    #[test]
+    fn udp_wait_fixture_pump_data_and_zero_length_datagrams() {
+        for data in [b"ok".as_slice(), b"".as_slice()] {
+            let mut sb = sandbox_with(NETUDPWAIT, "/bin/netudpwait", udp_policy(8080));
+            let result = sb.run_steps(100_000);
+            assert_eq!(result.status, RunStatus::NetworkWait, "{result:?}");
+            let open = sb.pending_network_requests().remove(0);
+            let open_id = match open {
+                NetworkRequest::UdpOpen {
+                    request_id,
+                    family: NetDomain::Ipv4,
+                    v6only: false,
+                    ..
+                } => request_id,
+                other => panic!("unexpected request {other:?}"),
+            };
+            sb.complete_network_request(NetworkCompletion::UdpOpen {
+                request_id: open_id,
+                result: Ok(NetworkEndpoint::from_ip(
+                    "0.0.0.0".parse().unwrap(),
+                    40000,
+                )),
+            })
+            .unwrap();
+            let pending = sb.pending_network_requests();
+            assert_eq!(pending.len(), 1);
+            let recv_id = match pending[0] {
+                NetworkRequest::UdpRecv { request_id, .. } => request_id,
+                ref other => panic!("unexpected request {other:?}"),
+            };
+            let result = sb.run_steps(100);
+            assert_eq!(result.status, RunStatus::NetworkWait);
+            assert_eq!(result.steps, 0);
+            sb.complete_network_request(NetworkCompletion::UdpRecv {
+                request_id: recv_id,
+                result: Ok(UdpDatagram {
+                    source: NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080),
+                    data: data.to_vec(),
+                }),
+            })
+            .unwrap();
+            let result = sb.run_steps(1_000_000);
+            assert_eq!(
+                result.status,
+                RunStatus::Exited(0),
+                "stdout={}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            let expected = if data.is_empty() {
+                "recv=0 data=\n"
+            } else {
+                "recv=2 data=ok\n"
+            };
+            assert_eq!(String::from_utf8_lossy(&result.stdout), expected);
+            assert!(result.stderr.is_empty());
+            assert!(result.unsupported_syscalls.is_empty());
+            assert!(sb
+                .pending_network_requests()
+                .iter()
+                .all(|r| matches!(r, NetworkRequest::UdpClose { .. })));
+            drain_udp_close(&mut sb);
+            assert!(sb.state.kernel.validate_network_state().is_ok());
+        }
+    }
+
+    #[test]
+    fn udp_rcvtimeo_deadline_advances_and_returns_eagain() {
+        let mut sb = sandbox_with(NETUDPDEADLINE, "/bin/netudpdeadline", udp_policy(8080));
+        let result = sb.run_steps(100_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(sb.next_wait_deadline_ns(), Some(1_000_000_000));
+        let open = sb.pending_network_requests().remove(0);
+        let open_id = match open {
+            NetworkRequest::UdpOpen { request_id, .. } => request_id,
+            other => panic!("unexpected request {other:?}"),
+        };
+        sb.complete_network_request(NetworkCompletion::UdpOpen {
+            request_id: open_id,
+            result: Ok(NetworkEndpoint::from_ip(
+                "0.0.0.0".parse().unwrap(),
+                40000,
+            )),
+        })
+        .unwrap();
+        assert!(matches!(
+            sb.pending_network_requests().as_slice(),
+            [NetworkRequest::UdpRecv { .. }]
+        ));
+        let result = sb.run_steps(100);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(result.steps, 0);
+        assert_eq!(sb.next_wait_deadline_ns(), Some(1_000_000_000));
+        assert!(sb.expire_next_deadline());
+        let result = sb.run_steps(1_000_000);
+        assert_eq!(
+            result.status,
+            RunStatus::Exited(0),
+            "stdout={}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "deadline=errno=11\n");
+        assert!(result.stderr.is_empty());
+        assert!(result.unsupported_syscalls.is_empty());
+        drain_udp_close(&mut sb);
+        assert!(sb.state.kernel.validate_network_state().is_ok());
+    }
+
+    #[test]
+    fn udp_send_queue_backpressure_blocks_and_resumes_with_network_wait() {
+        let mut sb = sandbox_with(NETUDPSENDQUEUE, "/bin/netudpsendqueue", udp_policy(8080));
+        let result = sb.run_steps(100_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        let open = sb.pending_network_requests().remove(0);
+        let open_id = match open {
+            NetworkRequest::UdpOpen { request_id, .. } => request_id,
+            other => panic!("unexpected request {other:?}"),
+        };
+        sb.complete_network_request(NetworkCompletion::UdpOpen {
+            request_id: open_id,
+            result: Ok(NetworkEndpoint::from_ip(
+                "0.0.0.0".parse().unwrap(),
+                40000,
+            )),
+        })
+        .unwrap();
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 2);
+        assert!(pending
+            .iter()
+            .any(|r| matches!(r, NetworkRequest::UdpRecv { .. })));
+        let send_id = pending
+            .iter()
+            .find_map(|r| match r {
+                NetworkRequest::UdpSend {
+                    request_id, data, ..
+                } => {
+                    assert!(data.is_empty(), "zero-length datagram");
+                    Some(*request_id)
+                }
+                _ => None,
+            })
+            .expect("head UdpSend");
+        let result = sb.run_steps(100);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(result.steps, 0);
+        assert_eq!(sb.state.kernel.validate_network_state(), Ok(()));
+        let err = Sandbox::restore(&crafted_envelope_blob(&sb)).unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg)
+                if msg.contains("pending network") || msg.contains("blocked network")),
+            "{err:?}"
+        );
+
+        sb.complete_network_request(NetworkCompletion::UdpSend {
+            request_id: send_id,
+            result: Ok(()),
+        })
+        .unwrap();
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 2);
+        assert!(pending
+            .iter()
+            .any(|r| matches!(r, NetworkRequest::UdpSend { .. })));
+        let result = sb.run_steps(1_000_000);
+        assert_eq!(
+            result.status,
+            RunStatus::Exited(0),
+            "stdout={}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "sent=33\n");
+        assert!(result.stderr.is_empty());
+        assert!(result.unsupported_syscalls.is_empty());
+        drain_udp_close(&mut sb);
+        assert!(sb.state.kernel.validate_network_state().is_ok());
+    }
+
+    #[test]
+    fn udp_guest_fork_shares_descriptor_and_queues() {
+        let mut sb = sandbox_with(NETUDPFORK, "/bin/netudpfork", udp_policy(8080));
+        let result = sb.run_steps(100_000);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        let open = sb.pending_network_requests().remove(0);
+        let open_id = match open {
+            NetworkRequest::UdpOpen { request_id, .. } => request_id,
+            other => panic!("unexpected request {other:?}"),
+        };
+        sb.complete_network_request(NetworkCompletion::UdpOpen {
+            request_id: open_id,
+            result: Ok(NetworkEndpoint::from_ip(
+                "0.0.0.0".parse().unwrap(),
+                40000,
+            )),
+        })
+        .unwrap();
+        let pending = sb.pending_network_requests();
+        let mut sends: Vec<(u64, NetworkEndpoint, Vec<u8>)> = pending
+            .iter()
+            .filter_map(|r| match r {
+                NetworkRequest::UdpSend {
+                    socket_id,
+                    endpoint,
+                    data,
+                    ..
+                } => Some((*socket_id, *endpoint, data.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sends.len(), 1);
+        assert_eq!(sends[0].2, b"child\n");
+        assert_eq!(
+            sends[0].1,
+            NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080)
+        );
+        let socket_id = sends[0].0;
+        let head_id = pending
+            .iter()
+            .find_map(|r| match r {
+                NetworkRequest::UdpSend { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        assert!(pending
+            .iter()
+            .any(|r| matches!(r, NetworkRequest::UdpRecv { .. })));
+        sb.complete_network_request(NetworkCompletion::UdpSend {
+            request_id: head_id,
+            result: Ok(()),
+        })
+        .unwrap();
+        let pending = sb.pending_network_requests();
+        for request in &pending {
+            if let NetworkRequest::UdpSend {
+                socket_id: sid,
+                endpoint,
+                data,
+                ..
+            } = request
+            {
+                sends.push((*sid, *endpoint, data.clone()));
+            }
+        }
+        assert_eq!(sends.len(), 2);
+        assert_eq!(sends[1].0, socket_id);
+        assert_eq!(sends[1].1, sends[0].1);
+        assert_eq!(sends[1].2, b"parent\n");
+        let second_send_id = pending
+            .iter()
+            .find_map(|r| match r {
+                NetworkRequest::UdpSend { request_id, .. } => Some(*request_id),
+                _ => None,
+            })
+            .unwrap();
+        sb.complete_network_request(NetworkCompletion::UdpSend {
+            request_id: second_send_id,
+            result: Ok(()),
+        })
+        .unwrap();
+        let pending = sb.pending_network_requests();
+        assert_eq!(pending.len(), 1);
+        let recv_id = match pending[0] {
+            NetworkRequest::UdpRecv { request_id, .. } => request_id,
+            ref other => panic!("unexpected request {other:?}"),
+        };
+        let result = sb.run_steps(100);
+        assert_eq!(result.status, RunStatus::NetworkWait);
+        assert_eq!(result.steps, 0);
+        sb.complete_network_request(NetworkCompletion::UdpRecv {
+            request_id: recv_id,
+            result: Ok(UdpDatagram {
+                source: sends[0].1,
+                data: b"ack\n".to_vec(),
+            }),
+        })
+        .unwrap();
+        let result = sb.run_steps(1_000_000);
+        assert_eq!(
+            result.status,
+            RunStatus::Exited(0),
+            "stdout={}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(String::from_utf8_lossy(&result.stdout), "fork_share=1\n");
+        assert!(result.stderr.is_empty());
+        assert!(result.unsupported_syscalls.is_empty());
+        drain_udp_close(&mut sb);
+        assert!(sb.state.kernel.validate_network_state().is_ok());
+    }
+
+    #[test]
+    fn unbound_blocking_udp_recv_deadlocks_and_rejects_snapshot_fork() {
+        let mut sb = sandbox_with(
+            NETUDPFRESHRECV,
+            "/bin/netudpfreshrecv",
+            NetworkPolicy::new(),
+        );
+        let result = sb.run_steps(100_000);
+        assert_eq!(result.status, RunStatus::Deadlock);
+        assert!(result.stdout.is_empty());
+        assert_eq!(sb.pending_network_count(), 0);
+        assert_eq!(sb.state.kernel.validate_network_state(), Ok(()));
+        let err = sb.snapshot().unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg) if msg.contains("blocked network")),
+            "{err:?}"
+        );
+        assert!(matches!(sb.fork(), Err(Error::Fork(_))));
+        let err = Sandbox::restore(&crafted_envelope_blob(&sb)).unwrap_err();
+        assert!(
+            matches!(err, Error::Snapshot(ref msg) if msg.contains("blocked network")),
+            "{err:?}"
+        );
     }
 }
