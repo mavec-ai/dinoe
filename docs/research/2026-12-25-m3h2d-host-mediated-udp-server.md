@@ -17,8 +17,8 @@ Probe rootfs: `python:3.11-alpine3.22` = Alpine 3.22.4, Python 3.11.15. All Linu
 used `--security-opt apparmor=unconfined`.
 **Probe artifacts:** git-ignored `target/m3h2d-probe/` (`probe_udp_bind.py`,
 `probe_udp_ops.py`, `probe_udp_disconnect.py`, `probe_udp_extra.py`,
-`probe_udp_bind_fail.py`, `probe_bun_udp_bind.ts`, `probe_bun_udp_bind2.ts`, and
-`out_*.txt`). Linux probes reuse `target/m3h2b-probe/udplib.py` + `netlib.py` mounted at
+`probe_udp_bind_fail.py`, `probe_udp_v6only_fail.py`, `probe_bun_udp_bind.ts`,
+`probe_bun_udp_bind2.ts`, and `out_*.txt`). Linux probes reuse `target/m3h2b-probe/udplib.py` + `netlib.py` mounted at
 `/probe`.
 
 ## 1. Goal and non-goals
@@ -137,7 +137,10 @@ M3h2d delivers the remaining host-mediated networking slice after M3h2c:
 - **Bind state errors:** second `bind` on a bound socket returns `EINVAL` (local unchanged);
   bind after `connect` (connect implicitly bound) returns `EINVAL`; failed bind
   (`EADDRINUSE`, `EADDRNOTAVAIL`) leaves the socket unbound (`getsockname` wildcard:0) and
-  a later bind to another endpoint succeeds (`out_udp_bind_fail.txt`).
+  a later bind to another endpoint succeeds (`out_udp_bind_fail.txt`). Failed IPv6 bind
+  also preserves the prior `IPV6_V6ONLY` value and leaves it settable (`v6only=0` stays 0
+  after a failed `::1` bind, `setsockopt` still succeeds, and a later successful concrete
+  bind then forces `v6only=1`; `out_udp_v6only_fail.txt`).
 - **Bind parser precedence note:** Linux copies/validates declared length and family
   before endpoint availability; host conflict/nonlocal errors happen after parse. Dinoe
   should keep parse -> policy (`EACCES`) -> guest conflict (`EADDRINUSE`) -> blocking host

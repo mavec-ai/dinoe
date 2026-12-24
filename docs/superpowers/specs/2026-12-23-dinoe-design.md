@@ -2893,3 +2893,290 @@ Final gates (all clean, including after review fixes):
   https://github.com/mavec-ai/dinoe/actions/runs/51663031208 (`rust-and-sdk`: fmt,
   native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
   and SDK tests all green).
+
+## 24. M3h2d addendum — host-mediated UDP server sockets and explicit inbound UDP policy (authoritative planned design; not yet implemented)
+
+### 24.1 Scope and architecture
+
+M3h2d adds guest-visible UDP server sockets (`SOCK_DGRAM` `bind`) on the M3h2a/M3h2b/
+M3h2c host-mediated seam, with an explicit default-deny inbound UDP policy, without
+adding host socket/path/process/DNS calls to the kernel or WASM imports (still 0
+imports):
+
+- **Guest-visible surface:** `AF_INET` (2) / `AF_INET6` (10), `SOCK_DGRAM` protocol
+  `0|IPPROTO_UDP` (0/17): `bind` to an exact concrete local endpoint, `getsockname`/
+  `getpeername`, `connect` (including `AF_UNSPEC` disconnect), `sendto`/`recvfrom`/
+  `send`/`recv`/`read`/`write`/`readv`/`writev`, `shutdown`, socket options, `fcntl`
+  `O_NONBLOCK`, `dup`/`dup3`/`CLOEXEC`, guest `fork(2)`, `fstat`, `/proc/<pid>/fd`,
+  `ppoll`/`epoll`, blocking/wakeup/`EINTR`/`SIGPIPE`. `listen`/`accept`/`accept4`
+  remain `EOPNOTSUPP` for UDP; `accept4` validates invalid flags first (`EINVAL`).
+  Existing TCP client/server and UDP client behavior is preserved.
+- **Exact concrete inbound UDP policy:** `NetworkPolicy::allow_udp_inbound(ip, port)`
+  and `allows_udp_inbound(endpoint)` add exact canonical concrete literal local IPv4/
+  IPv6 + UDP rules to the existing single bounded rule set (combined max 64 rules across
+  outbound TCP/UDP and inbound TCP/UDP; sorted/deduplicated). `NetworkPolicy::validate()`
+  permits inbound rules with protocol TCP or UDP; rejects noncanonical/invalid endpoints
+  and >64 rules. `allows()` remains outbound-only; `allows_tcp_inbound` and
+  `allows_udp_inbound` are direction/protocol-specific and never cross-authorize.
+  Inbound endpoints reject unspecified/wildcard, multicast, broadcast, IPv6 link-local
+  and port 0 (`validate_remote`); mapped IPv6 inputs canonicalize to IPv4 as existing
+  helpers. Same endpoint may be authorized independently for TCP and UDP, and TCP/UDP
+  guest endpoints are independent.
+- **Shared bind sockaddr parsing:** extract the M3h2c bind parser into a shared helper
+  used by TCP and UDP. Preserve Linux-probed rules: declared `addrlen` interpreted as
+  signed 32-bit `0..=128`; `<0`/`>128` `EINVAL`; `len=0` `EINVAL`; `NULL` pointer with
+  `len>0` `EFAULT`; full declared-length copy before protocol checks (page-crossing copy
+  fault `EFAULT`); non-NULL len `<2` invalid; on IPv4 sockets `len<16` is `EINVAL`
+  before family handling, `len>=16` wrong family `EAFNOSUPPORT`; on IPv6 sockets
+  `len<24` `EINVAL` before family handling, `len>=24` wrong family `EAFNOSUPPORT`;
+  `AF_UNSPEC` rejected `EAFNOSUPPORT` (Linux v4 wildcard quirk is a documented
+  deviation). Fix the existing M3h2c IPv4 family/length ordering edge when extracting.
+- **UDP `bind` model:** `bind` is valid only on a fresh unconnected/unattached UDP socket
+  with no local/peer/open/bind state and no pending queues; otherwise `EINVAL` (second
+  bind, bind after connect/sendto open, bind on bound/connected, bind after failed
+  kernel? failed host bind leaves fresh unbound state except one-shot error delivery).
+  Parse sockaddr; endpoint must be canonical concrete native-family unicast with
+  nonzero port and `allows_udp_inbound(endpoint)` (else `EACCES`; wildcard/mapped/
+  broadcast/multicast/link-local/port-0 are `EACCES`). Any other live `Datagram` socket
+  with the same `local` endpoint (bound, bind-pending, or connected) conflicts
+  `EADDRINUSE` regardless of `SO_REUSEADDR`; TCP endpoints never conflict with UDP
+  endpoints. Require `net_can_attach_host_socket()` (request budget, 3-slot host
+  reservation + +1 request) else `ENOBUFS`. Emit explicit `UdpBind` request (op 12):
+  `{ request_id, socket_id, endpoint }` (concrete canonical endpoint), set
+  `bind_request=Some(request_id)`, `host_attached=true`, `local=Some(endpoint)`,
+  `inbound_bound=true`, leaving stored `v6only` unchanged while pending; block the
+  calling thread on new `BlockReason::NetBind { sock }` even for `O_NONBLOCK` (bind is a
+  synchronous host operation). A thread wake marker `net_bind_completed` distinguishes
+  the blocked syscall retry; retry returns 0 on success or the one-shot host error on
+  failure. `EINTR` clears the blocked wait and leaves `bind_request`/state coherent for a
+  later `bind`/close/completion. Other UDP I/O syscalls (`connect`, `sendto`/write/
+  writev, `recvfrom`/read/readv) on a socket while `bind_request.is_some()` return
+  `EINVAL`; `getsockname` reports the reserved endpoint, `getpeername` `ENOTCONN`,
+  poll reports the bound UDP mask, options remain accessible, `IPV6_V6ONLY`
+  `setsockopt` returns `EINVAL` (pending counts as bound), and close cancels the
+  pending request and queues host `UdpClose` cleanup. Completion validation requires
+  matching request/socket/endpoint and pending state; on `Ok(())` clear
+  `bind_request`, set `v6only=true` for IPv6 (single-stack), keep `local`/
+  `host_attached`/`inbound_bound`, and call `net_enqueue_due_requests()` (which arms the
+  standing `UdpRecv` immediately). On `Err(error)` clear pending/host attachment/local/
+  inbound state (leaving stored `v6only` unchanged so a failed bind preserves
+  Linux-probed `IPV6_V6ONLY` and retry/`setsockopt` behavior), clear learned/queues, and
+  store one-shot `udp_bind_error=Some(error)` consumed by the blocked retry (or next
+  `bind`); mapped errno: `AddrInUse -> EADDRINUSE`, `AddrNotAvail -> EADDRNOTAVAIL`,
+  `Denied -> EACCES`, `NoBuffer -> ENOBUFS`, `Other -> EIO`. Failed bind leaves a usable
+  unbound socket allowing a later `bind`.
+- **Bound UDP operation model:** after bind success the socket is host-attached with a
+  bound host socket; `UdpOpen` is never emitted for it. `connect`/disconnect/`sendto`/
+  `recvfrom`/read/readv/write/writev/shutdown/options/poll/epoll/timeouts/queue bounds
+  reuse the existing UDP data plane and M3h2b semantics:
+  - `connect` to a success destination still requires outbound `allows(endpoint, Udp)`
+    and family/v6only compatibility; connect on a bound socket keeps the concrete local
+    endpoint/port. `AF_UNSPEC` disconnect clears peer/shutdown flags while preserving the
+    bound local endpoint/host binding/port (M3h2b documented deviation; Linux resets the
+    bound port to 0 and rebinds ephemeral on next send). Second connect updates peer;
+    `bind` after connect `EINVAL`; connected receive filters datagrams to the peer only
+    (existing M3h2b peer filter; non-peer datagrams dropped) while allowing explicit
+    `sendto` override to an allowed destination.
+  - **Source filtering and bounded learned-peer replies:** for an `inbound_bound` socket,
+    received datagrams may come from any valid canonical remote endpoint of the socket
+    family (the host socket is bound to the exact local endpoint; source is not required
+    to be in outbound policy; still peer-filtered when connected and still validated as
+    canonical remote with nonzero port, not unspecified/multicast/broadcast/link-local;
+    IPv6 sockets are v6only so mapped sources never occur). Non-inbound auto-open client
+    sockets retain M3h2b `allows(source, Udp)` source filtering. To support normal UDP
+    replies without cross-authorizing arbitrary outbound sends, maintain a bounded
+    deterministic learned-peer set per inbound-bound socket:
+    `NET_UDP_MAX_LEARNED_PEERS = 64` distinct canonical valid remote endpoints in FIFO
+    order (`VecDeque<NetworkEndpoint>`; adding a new source when full pops the front;
+    duplicate existing source is not reordered/duplicated). On processing a valid
+    `UdpRecv` completion for an inbound-bound socket with peer filter satisfied, insert
+    the datagram source into the learned set (unique, bounded) before queue-room
+    handling; queue enqueue still obeys existing 32-datagram/64 KiB bounds (full queue
+    drops without error). Destination authorization helper for a UDP socket:
+    `policy.allows(endpoint, Udp) || (inbound_bound && learned_peers.contains(endpoint))`.
+    Use it for `sendto`/writev/queued send validation; `connect` still requires outbound
+    policy. `NetSocket::learned_peers` is empty unless inbound-bound and non-empty; it is
+    rejected while bind-pending; validation checks uniqueness, canonical remote-valid
+    family endpoints and the 64 cap. Host transports mirror source tracking for
+    inbound-bound sockets (`UDP_MAX_LEARNED_PEERS=128` host capacity to cover host queue
+    slack; same FIFO-unique rule; host sends allowed if outbound policy allows or inbound
+    learned contains destination; host receive for inbound requires only valid canonical
+    remote source/family, not outbound policy; client auto-open keeps existing policy
+    filtering). Host transports never know kernel UDP peer state (host sockets remain
+    unconnected), so kernel continues to enforce connected-peer filtering.
+  - `sendto`/`sendto` override destination from inbound-bound socket uses the helper
+    above; unbound/auto-open client behavior unchanged; `send`/`write` without peer
+    remains `EDESTADDRREQ`; zero-length datagrams, max payload 65507/65527, `MSG_PEEK`/
+    `MSG_TRUNC`/count0/`MSG_WAITALL`/readv/writev, copy/fault sockaddr rules, async
+    `udp_error` one-shot semantics, nonblocking/blocking send/recv backpressure,
+    timeouts/deadlines and `SIGPIPE`/`MSG_NOSIGNAL` remain as M3h2b. `shutdown` bound but
+    unconnected returns `ENOTCONN` side-effect-free (Linux poll-bit mutation is a
+    deviation); connected bound socket shutdown behaves as M3h2b.
+  - Socket options: `SO_TYPE=2`, `SO_DOMAIN=2/10`, `SO_PROTOCOL=17`, `SO_ACCEPTCONN=0`,
+    `SO_ERROR` one-shot error read-clear, `SO_REUSEADDR`/`SO_BROADCAST`/`SO_KEEPALIVE`
+    stored (no live endpoint sharing; `SO_REUSEADDR` is never passed to host UDP bind;
+    `SO_REUSEPORT` remains `ENOPROTOOPT`), fixed 65536 send/recv buffers, timeouts
+    validated, `IPV6_V6ONLY` settable only before bound/bind-pending/open/peer (`EINVAL`
+    after; successful concrete IPv6 bind forces true; failed bind preserves previous
+    value). `SO_BROADCAST` remains stored-only (broadcast destinations policy-invalid).
+  - Poll/epoll: bound UDP follows existing UDP poll masks (`POLLOUT` when requested,
+    `POLLIN` when queue nonempty/read-shutdown requested, errors `POLLERR`); bind-pending
+    uses bound-like UDP mask; bound socket after bind arms standing Recv via
+    `net_enqueue_due_requests`. Close/last-ref cleanup cancels pending requests, removes
+    host socket via `UdpClose`, releases port immediately; guest `dup`/`fork(2)` share
+    socket/learned state; `EMFILE` not applicable to bind; validation rejects stream
+    sockets with any new UDP-only fields.
+- **Request budget/slots/cleanup:** `total_net_socket_count()` unchanged; explicit UDP
+  bind counts as host attachment (`host_attached=true`) from request emission, and
+  `net_can_attach_host_socket()` gates bind emission. `UdpBind` request counts toward
+  the 4096 request budget; close while pending removes stale `UdpBind` and queues
+  `UdpClose` to clean up a late host bind; M3h2c review invariants (pending attachment
+  reservation, `net_request_capacity_used`, `net_enqueue_due_requests`) stay intact.
+  `BlockReason::NetBind` pins/releases the socket ref, participates in
+  `has_network_waiter`, `poll_wakeups` (`net_bind_wake_ready` when socket missing or
+  `bind_request.is_none()`), wake marker `net_bind_completed` clearing after dispatch,
+  and blocked-wait validation/snapshot rejection.
+- **Snapshot/fork/control plane:** `SNAPSHOT_VERSION=15`; snapshot/fork/restore reject
+  every live UDP bind-pending/bound/connected/queued/request/learned/`udp_bind_error`/
+  blocked-`NetBind` state and reject v14 and earlier; unconnected TCP/UDP option sockets
+  with full outbound TCP/UDP + inbound TCP/UDP policy roundtrip/fork byte-identically;
+  crafted dirty v15 blobs rejected by exhaustive validation; guest `fork(2)` shares
+  bound UDP descriptors and learned peers within the deterministic kernel; named-store
+  `exec`/MCP remain network-free/default-deny. Core `validate_machine` validates
+  `BlockReason::NetBind` targets; `validate_network_snapshotable` rejects them.
+- **Host protocol/codec:** additive request op 12 `UdpBind { request_id, socket_id,
+  endpoint }` (endpoint wire encoding family byte 4/6 + bytes + u16 port; endpoint must
+  be canonical concrete remote-valid native-family non-mapped nonzero port; no flags).
+  Completions tag 21 `UdpBindDone` (`u8 0`) and tag 22 `UdpBindError` (error code 1..13 +
+  reserved `u8 0`); unknown tags/codes/trailing/malformed endpoints rejected. Error codes
+  stay 1..13 (`AddrInUse=13`); request batch bound formula unchanged (worst-case IPv6
+  `UdpSend` largest). `Close`/`UdpClose` acknowledge cleanup as existing.
+- **Native/CLI:** native `UdpTransport` gains `UdpBind` handling: policy validate +
+  `allows_udp_inbound(endpoint)`, endpoint concrete canonical native family, create
+  nonblocking `socket2` UDP socket, `set_only_v6(true)` for IPv6, **no**
+  `set_reuse_address`, bind exact `SocketAddr` (port non-zero), verify local equals
+  requested, insert connection with `inbound=true` and empty bounded learned peers;
+  errors map through `map_io_error` (`EADDRINUSE`/`EADDRNOTAVAIL`/`EACCES`/...);
+  `UdpOpen` remains wildcard ephemeral with `inbound=false`; bound `submit_send` uses
+  outbound-policy-or-inbound-learned destination check; `attempt_recv` inbound accepts
+  any valid canonical remote source (no outbound-policy requirement) and records learned
+  peers FIFO-unique cap 128, while client open retains policy source filtering; peer
+  filtering stays kernel-side; `UdpClose` removes map entry; stale socket ids replaced;
+  wrong-protocol requests (including `UdpBind` in `TcpTransport`) fail closed.
+  `HostTransport` routes `UdpBind` to UDP. CLI adds repeatable
+  `--net-allow-udp-inbound IP:PORT` (IPv4 or `[IPv6]:PORT`, exact literal, port
+  1..=65535, combined max 64 across all four lists, default deny), help text, and new
+  `policy_from_allow_literals_with_udp_inbound` helper (existing helpers kept
+  compatible); named-store/MCP unchanged.
+- **WASM ABI 9/TypeScript SDK:** ABI version 9 adds
+  `dinoe_sandbox_add_net_allow_udp_inbound(handle, host_ptr, host_len, port)` with the
+  existing builder-phase/UTF-8/NULL/error-slot/literal/64-combined-rule semantics;
+  reuses pump/completion/deadline exports; 0 imports; expected 73 exports (measured at
+  completion). TS `EXPECTED_ABI=9`, builder `allowUdpInbound(host, port)` and static
+  `networkUdpInboundAllows`, WASM builder invocation; codec adds `udp_bind` request
+  (op 12; flat `family`/`address`/`port` fields after parsing endpoint, canonical
+  validation matching Rust) and `udp_bind_ok`/`udp_bind_error` completions (tags 21/22),
+  with existing error-code bounds; pump dispatch recognizes `udp_bind` as a UDP request;
+  `DatagramTransport` gains optional `bind?(request): Promise<void>` (client-only custom
+  transports stay compatible; missing method yields clear `DinoeError` "UDP network
+  request udp_bind requires datagramTransport.bind"; missing transport reports requires
+  a datagramTransport); built-in `UdpTransport` adds
+  `UdpTransportOptions.allowedInbound` (UDP-specific exact literal local allowlist,
+  default deny, mapped canonicalizes to IPv4 like kernel), `bind()` validates
+  family/address/port/mapped/violation/allowlist/default-deny, creates `node:dgram`
+  socket with `ipv6Only:true` for IPv6 and default `reuseAddr:false` (never exposes
+  reuse sharing), binds exact address/port, verifies reported address/family/port match
+  requested (else EIO and closes), tracks pending bind cancellation on
+  close/dispose/reopen (late bind completion closes socket, rejects ENOTCONN), inserts
+  state with `inbound=true`/empty learned set only on success; `#deliverMessage` for
+  inbound sockets skips outbound source allowlist (still validates canonical remote/
+  family/v6only) and records learned peers FIFO-unique cap 128 when accepting/delivering
+  (queue bounds 64 datagrams/256 KiB preserved), while client auto-open still requires
+  `#allowed` source; `send` allows outbound `#allowed` OR inbound learned destination
+  (rejecting otherwise `EACCES`) with same payload/family/v6only behavior; `close()`/
+  `dispose()` cancel pending bind/open and close tracked sockets. Browser-safe root
+  stays free of `node:*` imports and exposes types/codec/helpers.
+- **Version matrix:** workspace/SDK **0.17.0**; snapshot **v15**; WASM ABI **9** (0
+  imports, expected 73 exports measured); 128 syscalls unchanged; `DINOEFS` v3/manifest
+  format 2 unchanged.
+
+### 24.2 Deviations and explicit non-goals
+
+- **UDP bind slice only:** no UDP `listen`/`accept`/`accept4` (remain `EOPNOTSUPP`;
+  `accept4` invalid flags `EINVAL` first); no DNS/hostnames, raw/ICMP, multicast/
+  broadcast sends or membership, `sendmsg`/`recvmsg`/ancillary data, `IP_PKTINFO`,
+  `SO_REUSEPORT`, proxy/env input, or client local-source bind/connect-after-bind.
+- **Concrete literal binds only:** Dinoe denies wildcard `0.0.0.0`/`::`, IPv4-mapped
+  IPv6, link-local, multicast/broadcast and port-0 UDP binds `EACCES`; Linux accepts
+  wildcard/broadcast/multicast/mapped (v6only=0) and port 0 (ephemeral assignment).
+  Dinoe requires exact concrete canonical local endpoint rules; nonlocal syntactically
+  valid unicast endpoints pass policy and surface host `EADDRNOTAVAIL` synchronously.
+- **Blocking host bind:** `bind` blocks on the host `UdpBind` roundtrip so host
+  `EADDRINUSE`/`EADDRNOTAVAIL` surface as bind errno (kernel guest conflict is
+  synchronous before host request). Other UDP I/O on a socket with bind pending returns
+  `EINVAL`; `EINTR` leaves pending state coherent. Linux bind is a local kernel operation
+  without this host roundtrip split.
+- **No live port sharing:** Dinoe rejects two live guest UDP endpoints with `EADDRINUSE`
+  even when both set `SO_REUSEADDR`; host UDP bind never passes `SO_REUSEADDR` (UDP
+  reuse permits concurrent live binds and cross-sandbox/host datagram sharing; Linux
+  probe shows both reuse-enabled binds succeed with order-dependent delivery).
+  `SO_REUSEPORT` unsupported (`ENOPROTOOPT`). Linux reuse sharing/delivery order is a
+  documented deviation. Failed UDP bind preserves prior `IPV6_V6ONLY` and leaves it
+  settable; successful concrete IPv6 bind forces `IPV6_V6ONLY=1` (matching Linux) and
+  setsockopt after bind/connect returns `EINVAL`.
+- **Source/reply policy:** non-inbound client sockets keep M3h2b exact outbound source
+  policy; inbound-bound sockets accept any valid remote source and may reply only to
+  outbound-policy destinations or bounded learned peers (kernel cap 64, host cap 128),
+  whereas Linux accepts/replies to arbitrary sources freely on unconnected bound UDP.
+  Learned-peer overflow drops oldest source deterministically; connected sockets still
+  filter to peer and `connect` requires outbound policy.
+- **Disconnect/shutdown:** `connect(AF_UNSPEC)` on a bound socket preserves the Dinoe
+  local endpoint/port/host binding (M3h2b deviation); Linux resets bound port to 0 while
+  retaining address and auto-binds ephemeral on next send (wildcard-bound Linux
+  getsockname narrowing on connect is moot since Dinoe rejects wildcard bind).
+  Unconnected failed UDP shutdown remains side-effect-free (Linux mutates poll bits).
+- **Bounds/timing:** kernel UDP queues stay 32 datagrams/64 KiB per direction and payload
+  limits 65507/65527; TS host persistent queue 64/256 KiB; host OS/eBPF/etc may drop
+  packets externally; host bind conflicts with external/Linux reuse-enabled processes
+  surface host errors (Dinoe transport binds exclusively).
+- **Snapshot/fork/control plane:** live UDP bind/bound/learned/bind-error state cannot be
+  snapshotted or host-forked; only unconnected sockets + full 4-protocol/direction policy
+  roundtrip v15; v14/earlier rejected; guest `fork(2)` shares descriptors/learned state;
+  named-store/MCP remain network-free/default-deny. Workspace/SDK 0.17.0, snapshot v15,
+  WASM ABI 9 (0 imports, 73 exports measured), 128 syscalls, `DINOEFS` v3/manifest 2.
+
+### 24.3 Verification (planned; final evidence filled at completion)
+
+- Gates: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets -- -D
+  warnings` and wasm target clippy; `cargo test --workspace`; Bun `bun run typecheck` +
+  `bun test`; release CLI/WASM rebuild and measured ABI 9/0 imports/exports/bytes/hash;
+  Alpine 3.22.4 arm64 root+uid65534 differential; two fresh independent read-only
+  reviewers (kernel/policy/snapshot; native/TS/WASM/CLI/fixtures/docs) with all concrete
+  findings fixed + regression tests; push/CI green.
+- Kernel contract tests: shared bind parser matrix/page fault/family ordering (including
+  TCP parser edge fix); policy allow_udp_inbound/validate/64-combined/no cross-auth;
+  `UdpBind` op/tags codec malformed/roundtrip; bind pending blocking/retry/success/
+  failure/`EINTR`/close cancellation/`ENOBUFS` budget; guest conflict/reuseaddr/TCP-UDP
+  independence; IPv6 v6only force/failed-bind preservation/setsockopt EINVAL; source
+  filtering/learned peer replies/FIFO cap/validation; send/sendto/connect/disconnect/
+  peer filter/options/poll/epoll/timeout/zero-length/queues; snapshot state validation.
+- Core tests: snapshot v15 roundtrip full policy + unconnected sockets, v14/earlier
+  rejection, crafted dirty v15 rejection, live bind-pending/bound/learned/queued/
+  NetBind witness rejection, fork rejection, guest fork sharing; NetworkWait/pump
+  deadline/cleanup.
+- Native/CLI tests: policy literal helper/flag parsing/64 combined/default-deny; real
+  loopback `UdpTransport` bind/reply/source/learned/error mapping/HostTransport
+  wrong-protocol fail-closed; CLI server fixture and deny tests.
+- TS tests: codec parse/encode malformed/roundtrip for op12/tags21-22; builder
+  allowUdpInbound/static 64-rule/default; mock pump `udp_bind`/missing
+  `datagramTransport.bind`/missing transport; real `node:dgram` UdpTransport bind
+  exact/EADDRINUSE/allowlist/default-deny/IPv6/pending cancel/close/dispose/arbitrary
+  source receive/learned reply/fifo bound; real fixtures `udpserver.elf` IPv4,
+  `udpserver6.elf` IPv6, `udpserverdeny.elf` default-deny (empty policy, TCP-only inbound,
+  outbound-only UDP all `EACCES`, listen/accept EOPNOTSUPP), `udpserverwait.elf` mock
+  pump.
+- Fixtures/differential: freestanding AArch64 ELF sources rebuilt reproducibly via
+  `guest/build.sh`; output port-independent `check=1` lines; Linux Alpine 3.22.4 root+
+  uid65534, release CLI 0.17.0, native UdpTransport/HostTransport and WASM/Bun
+  UdpTransport stdout byte-identical; docs/spec/research/README/sdk README version/
+  matrix/test-count/WASM-size/hash/review/CI evidence updated; plan checkboxes complete.
