@@ -38,6 +38,14 @@ pub const NET_MAX_PENDING_REQUESTS: usize = 4096;
 const NET_HOST_SOCKET_RESERVED_REQUESTS: usize = 3;
 /// Maximum single `NetworkRequest` payload (Send/Recv).
 pub const NET_MAX_MESSAGE_BYTES: usize = NET_STREAM_BUFFER_BYTES;
+/// Maximum UDP payload for IPv4 destinations (65535 - 20 IP - 8 UDP).
+pub const NET_UDP_MAX_PAYLOAD_V4: usize = 65_507;
+/// Maximum UDP payload for IPv6 destinations (65535 - 8 UDP; jumbograms absent).
+pub const NET_UDP_MAX_PAYLOAD_V6: usize = 65_527;
+/// Maximum queued UDP datagrams per direction and socket.
+pub const NET_UDP_QUEUE_PACKETS: usize = 32;
+/// Maximum cumulative UDP payload bytes queued per direction and socket.
+pub const NET_UDP_QUEUE_BYTES: usize = NET_STREAM_BUFFER_BYTES;
 /// Size of the lowest-level read/write timeout value (`struct timeval`).
 pub const NET_TIMEOUT_BYTES: usize = dinoe_abi::socket::INET_TIMEOUT_TIMEVAL_LEN;
 
@@ -214,6 +222,39 @@ impl NetworkEndpoint {
         Ok(())
     }
 
+    /// Maximum UDP datagram payload allowed for this canonical destination.
+    #[must_use]
+    pub const fn max_datagram_payload(self) -> usize {
+        match self.canonical().ip {
+            NetIp::V4(_) => NET_UDP_MAX_PAYLOAD_V4,
+            NetIp::V6(_) => NET_UDP_MAX_PAYLOAD_V6,
+        }
+    }
+
+    /// Validate a UDP local endpoint reported by a host transport. Wildcard
+    /// unspecified addresses (`0.0.0.0`/`::`) are valid with a nonzero assigned
+    /// port; multicast/broadcast/IPv6 link-local and port 0 are rejected.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkAddressError`] for invalid local UDP endpoints.
+    pub fn validate_udp_local(self) -> Result<(), NetworkAddressError> {
+        let endpoint = self.canonical();
+        if endpoint.port == 0 {
+            return Err(NetworkAddressError::PortZero);
+        }
+        if endpoint.ip.is_multicast() {
+            return Err(NetworkAddressError::Multicast);
+        }
+        if endpoint.ip.is_broadcast() {
+            return Err(NetworkAddressError::Broadcast);
+        }
+        if endpoint.ip.is_ipv6_link_local() {
+            return Err(NetworkAddressError::Ipv6LinkLocal);
+        }
+        Ok(())
+    }
+
     /// Validate an endpoint reported by a host transport as the connection's
     /// local address. Local addresses must be concrete unicast addresses with
     /// a nonzero port.
@@ -273,6 +314,8 @@ impl std::error::Error for NetworkAddressError {}
 pub enum NetworkProtocol {
     /// TCP (`IPPROTO_TCP`).
     Tcp,
+    /// UDP (`IPPROTO_UDP`).
+    Udp,
 }
 
 /// One explicit egress permission.
@@ -286,7 +329,7 @@ pub struct NetworkRule {
 
 /// Default-deny host network egress policy.
 ///
-/// Rules are exact canonical literal IP + port + TCP entries; no hostnames,
+/// Rules are exact canonical literal IP + port + TCP/UDP entries; no hostnames,
 /// DNS resolution, wildcards, CIDR ranges, proxies or environment settings are
 /// ever consulted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -318,15 +361,31 @@ impl NetworkPolicy {
     ///
     /// Returns [`NetworkPolicyError`] when the destination is invalid or the
     /// policy would exceed [`NET_MAX_POLICY_ENTRIES`].
-    pub fn allow_tcp(mut self, ip: IpAddr, port: u16) -> Result<Self, NetworkPolicyError> {
+    pub fn allow_tcp(self, ip: IpAddr, port: u16) -> Result<Self, NetworkPolicyError> {
+        self.allow_protocol(ip, port, NetworkProtocol::Tcp)
+    }
+
+    /// Add one exact UDP destination rule.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`NetworkPolicyError`] when the destination is invalid or the
+    /// policy would exceed [`NET_MAX_POLICY_ENTRIES`].
+    pub fn allow_udp(self, ip: IpAddr, port: u16) -> Result<Self, NetworkPolicyError> {
+        self.allow_protocol(ip, port, NetworkProtocol::Udp)
+    }
+
+    fn allow_protocol(
+        mut self,
+        ip: IpAddr,
+        port: u16,
+        protocol: NetworkProtocol,
+    ) -> Result<Self, NetworkPolicyError> {
         let endpoint = NetworkEndpoint::from_ip(ip, port);
         endpoint
             .validate_remote()
             .map_err(NetworkPolicyError::InvalidEndpoint)?;
-        let rule = NetworkRule {
-            endpoint,
-            protocol: NetworkProtocol::Tcp,
-        };
+        let rule = NetworkRule { endpoint, protocol };
         if !self.rules.contains(&rule) && self.rules.len() >= NET_MAX_POLICY_ENTRIES {
             return Err(NetworkPolicyError::TooManyEntries);
         }
@@ -412,10 +471,12 @@ pub enum NetError {
     Other,
     /// Write-side peer close/broken pipe (`EPIPE`).
     BrokenPipe,
+    /// Datagram exceeds the protocol address-family maximum (`EMSGSIZE`).
+    MessageTooLarge,
 }
 
 impl NetError {
-    /// Stable wire/codec code (1..=11).
+    /// Stable wire/codec code (1..=12).
     #[must_use]
     pub const fn code(self) -> u8 {
         match self {
@@ -430,6 +491,7 @@ impl NetError {
             Self::NoBuffer => 9,
             Self::Other => 10,
             Self::BrokenPipe => 11,
+            Self::MessageTooLarge => 12,
         }
     }
 
@@ -448,6 +510,7 @@ impl NetError {
             9 => Some(Self::NoBuffer),
             10 => Some(Self::Other),
             11 => Some(Self::BrokenPipe),
+            12 => Some(Self::MessageTooLarge),
             _ => None,
         }
     }
@@ -467,6 +530,7 @@ impl NetError {
             Self::NoBuffer => Errno::NoBufs,
             Self::Other => Errno::Io,
             Self::BrokenPipe => Errno::Pipe,
+            Self::MessageTooLarge => Errno::MsgSize,
         }
     }
 }
@@ -519,6 +583,44 @@ pub enum NetworkRequest {
         /// Socket id being destroyed.
         socket_id: u64,
     },
+    /// Create and bind an ephemeral host UDP socket for a datagram socket.
+    UdpOpen {
+        /// Request id.
+        request_id: u64,
+        /// Owning socket id.
+        socket_id: u64,
+        /// Socket address family.
+        family: NetDomain,
+        /// `IPV6_V6ONLY` for IPv6 sockets (always false for IPv4).
+        v6only: bool,
+    },
+    /// Send one UDP datagram (zero-length datagrams allowed).
+    UdpSend {
+        /// Request id.
+        request_id: u64,
+        /// Owning socket id.
+        socket_id: u64,
+        /// Canonical remote destination endpoint.
+        endpoint: NetworkEndpoint,
+        /// Datagram payload (0..=65527 bytes depending on family).
+        data: Vec<u8>,
+    },
+    /// Receive one UDP datagram (zero-length datagrams allowed).
+    UdpRecv {
+        /// Request id.
+        request_id: u64,
+        /// Owning socket id.
+        socket_id: u64,
+        /// Maximum datagram bytes the kernel queue can accept.
+        max_len: u32,
+    },
+    /// Close a datagram host socket.
+    UdpClose {
+        /// Request id.
+        request_id: u64,
+        /// Socket id being destroyed.
+        socket_id: u64,
+    },
 }
 
 impl NetworkRequest {
@@ -530,7 +632,11 @@ impl NetworkRequest {
             | Self::Send { request_id, .. }
             | Self::Recv { request_id, .. }
             | Self::ShutdownWrite { request_id, .. }
-            | Self::Close { request_id, .. } => *request_id,
+            | Self::Close { request_id, .. }
+            | Self::UdpOpen { request_id, .. }
+            | Self::UdpSend { request_id, .. }
+            | Self::UdpRecv { request_id, .. }
+            | Self::UdpClose { request_id, .. } => *request_id,
         }
     }
 
@@ -542,7 +648,11 @@ impl NetworkRequest {
             | Self::Send { socket_id, .. }
             | Self::Recv { socket_id, .. }
             | Self::ShutdownWrite { socket_id, .. }
-            | Self::Close { socket_id, .. } => *socket_id,
+            | Self::Close { socket_id, .. }
+            | Self::UdpOpen { socket_id, .. }
+            | Self::UdpSend { socket_id, .. }
+            | Self::UdpRecv { socket_id, .. }
+            | Self::UdpClose { socket_id, .. } => *socket_id,
         }
     }
 
@@ -555,8 +665,21 @@ impl NetworkRequest {
             Self::Recv { .. } => 3,
             Self::ShutdownWrite { .. } => 4,
             Self::Close { .. } => 5,
+            Self::UdpOpen { .. } => 6,
+            Self::UdpSend { .. } => 7,
+            Self::UdpRecv { .. } => 8,
+            Self::UdpClose { .. } => 9,
         }
     }
+}
+
+/// One received UDP datagram with its canonical remote source endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UdpDatagram {
+    /// Canonical remote source endpoint.
+    pub source: NetworkEndpoint,
+    /// Datagram payload (may be empty).
+    pub data: Vec<u8>,
 }
 
 /// Result supplied by a host transport for one [`NetworkRequest`].
@@ -595,6 +718,27 @@ pub enum NetworkCompletion {
         /// Request id.
         request_id: u64,
     },
+    /// UDP host socket open completed with the wildcard local endpoint.
+    UdpOpen {
+        /// Request id.
+        request_id: u64,
+        /// Local endpoint (`Ok`) or failure.
+        result: Result<NetworkEndpoint, NetError>,
+    },
+    /// UDP datagram send completed or failed.
+    UdpSend {
+        /// Request id.
+        request_id: u64,
+        /// Success or failure.
+        result: Result<(), NetError>,
+    },
+    /// UDP datagram receive completed with one datagram or failed.
+    UdpRecv {
+        /// Request id.
+        request_id: u64,
+        /// Received datagram/source (`Ok`) or failure.
+        result: Result<UdpDatagram, NetError>,
+    },
 }
 
 impl NetworkCompletion {
@@ -606,7 +750,10 @@ impl NetworkCompletion {
             | Self::Send { request_id, .. }
             | Self::Recv { request_id, .. }
             | Self::ShutdownWrite { request_id, .. }
-            | Self::Close { request_id } => *request_id,
+            | Self::Close { request_id }
+            | Self::UdpOpen { request_id, .. }
+            | Self::UdpSend { request_id, .. }
+            | Self::UdpRecv { request_id, .. } => *request_id,
         }
     }
 }
@@ -676,6 +823,8 @@ pub enum NetState {
         /// Failure category.
         error: NetError,
     },
+    /// Datagram socket state (UDP host lifecycle is tracked in socket fields).
+    Datagram,
 }
 
 /// One kernel AF_INET/AF_INET6 TCP client socket endpoint.
@@ -1343,6 +1492,9 @@ impl Kernel {
                 })?;
             }
             match &socket.state {
+                NetState::Datagram => {
+                    return Err(format!("datagram network socket {id} requires UDP validation"));
+                }
                 NetState::Unconnected => {
                     if socket.local.is_some()
                         || socket.peer.is_some()
@@ -1499,6 +1651,12 @@ impl Kernel {
                 return Err(format!("network request {request_id} has zero socket id"));
             }
             match request {
+                NetworkRequest::UdpOpen { .. }
+                | NetworkRequest::UdpSend { .. }
+                | NetworkRequest::UdpRecv { .. }
+                | NetworkRequest::UdpClose { .. } => {
+                    return Err(format!("UDP network request {request_id} requires UDP validation"));
+                }
                 NetworkRequest::Connect {
                     socket_id,
                     endpoint,
@@ -1804,6 +1962,7 @@ impl Kernel {
             }
         }
         match &socket.state {
+            NetState::Datagram => return Err(Errno::NotConn),
             NetState::Unconnected => {}
             NetState::Connecting { .. } => return Err(Errno::Already),
             NetState::Connected => return Err(Errno::IsConn),
@@ -2117,6 +2276,7 @@ impl Kernel {
         let nonblock = socket.nonblock || flags & MSG_DONTWAIT != 0;
         let no_signal = flags & MSG_NOSIGNAL != 0;
         match &socket.state {
+            NetState::Datagram => return Err(Errno::NotConn),
             NetState::Unconnected => return Err(self.net_epipe(no_signal)),
             NetState::Failed { error } => return Err(error.errno()),
             NetState::Connecting { .. } => {
@@ -2202,6 +2362,7 @@ impl Kernel {
         let waitall = flags & MSG_WAITALL != 0;
         let _ = flags & MSG_TRUNC;
         match &socket.state {
+            NetState::Datagram => return Err(Errno::NotConn),
             NetState::Unconnected => return Err(Errno::NotConn),
             NetState::Failed { error } => return Err(error.errno()),
             NetState::Connecting { .. } => {
@@ -2332,6 +2493,7 @@ impl Kernel {
         }
         let socket = self.net_sockets.get(&id).ok_or(Errno::BadF)?.clone();
         match &socket.state {
+            NetState::Datagram => return Err(Errno::NotConn),
             NetState::Unconnected => return Err(Errno::NotConn),
             NetState::Failed { error } => return Err(error.errno()),
             NetState::Connecting { .. } => {
@@ -2445,6 +2607,7 @@ impl Kernel {
         let want_rdhup = events & POLLRDHUP != 0;
         let mut out = 0i16;
         match socket.state {
+            NetState::Datagram => {}
             NetState::Unconnected => {
                 if want_out {
                     out |= POLLOUT;
@@ -2763,19 +2926,32 @@ mod tests {
         assert_eq!(policy.len(), NET_MAX_POLICY_ENTRIES);
         let err = policy.clone().allow_tcp(v4(10, 0, 1, 1), 443).unwrap_err();
         assert!(matches!(err, NetworkPolicyError::TooManyEntries));
+        let err = policy.clone().allow_udp(v4(10, 0, 1, 1), 443).unwrap_err();
+        assert!(matches!(err, NetworkPolicyError::TooManyEntries));
         let dup = policy.allow_tcp(v4(10, 0, 0, 1), 443).unwrap();
         assert_eq!(dup.len(), NET_MAX_POLICY_ENTRIES);
         let p2 = NetworkPolicy::new()
             .allow_tcp(b, 80)
             .unwrap()
+            .allow_udp(b, 80)
+            .unwrap()
             .allow_tcp(a, 443)
+            .unwrap()
+            .allow_udp(a, 443)
             .unwrap()
             .allow_tcp(b, 80)
             .unwrap();
         let entries: Vec<_> = p2.entries().copied().collect();
-        assert_eq!(entries.len(), 2);
-        assert!(entries[0].endpoint < entries[1].endpoint);
+        assert_eq!(entries.len(), 4);
+        assert_eq!(entries[0].endpoint, NetworkEndpoint::from_ip(a, 443));
+        assert_eq!(entries[1].endpoint, NetworkEndpoint::from_ip(a, 443));
+        assert_eq!(entries[2].endpoint, NetworkEndpoint::from_ip(b, 80));
+        assert_eq!(entries[3].endpoint, NetworkEndpoint::from_ip(b, 80));
+        assert!(entries[0].endpoint < entries[2].endpoint);
+        assert_eq!(entries[0].protocol, NetworkProtocol::Tcp);
+        assert_eq!(entries[1].protocol, NetworkProtocol::Udp);
         assert_eq!(p2.validate(), Ok(()));
+        assert!(!p2.allows(NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 80), NetworkProtocol::Tcp));
     }
 
     #[test]
@@ -2800,10 +2976,15 @@ mod tests {
                 NetworkPolicy::new().allow_tcp(ip, port).unwrap_err(),
                 NetworkPolicyError::InvalidEndpoint(expected)
             );
+            assert_eq!(
+                NetworkPolicy::new().allow_udp(ip, port).unwrap_err(),
+                NetworkPolicyError::InvalidEndpoint(expected)
+            );
         }
         // Explicitly allowed loopback/private/IPv4 link-local destinations.
         for ip in [v4(127, 0, 0, 1), v4(10, 0, 0, 1), v4(169, 254, 169, 254)] {
             NetworkPolicy::new().allow_tcp(ip, 80).unwrap();
+            NetworkPolicy::new().allow_udp(ip, 80).unwrap();
         }
         assert!(
             NetworkEndpoint::new(NetIp::V4([127, 0, 0, 1]), 1)
@@ -2815,6 +2996,33 @@ mod tests {
                 .validate_local()
                 .unwrap_err(),
             NetworkAddressError::Unspecified
+        );
+        // UDP local endpoints may be wildcard unspecified with an assigned port.
+        assert_eq!(
+            NetworkEndpoint::new(NetIp::V4([0, 0, 0, 0]), 40000).validate_udp_local(),
+            Ok(())
+        );
+        assert_eq!(
+            NetworkEndpoint::new(NetIp::V6([0; 16]), 40000).validate_udp_local(),
+            Ok(())
+        );
+        assert_eq!(
+            NetworkEndpoint::new(NetIp::V4([0, 0, 0, 0]), 0)
+                .validate_udp_local()
+                .unwrap_err(),
+            NetworkAddressError::PortZero
+        );
+        assert_eq!(
+            NetworkEndpoint::new(NetIp::V4([224, 0, 0, 1]), 53)
+                .validate_udp_local()
+                .unwrap_err(),
+            NetworkAddressError::Multicast
+        );
+        assert_eq!(
+            NetworkEndpoint::new(NetIp::V6([0xfe, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]), 53)
+                .validate_udp_local()
+                .unwrap_err(),
+            NetworkAddressError::Ipv6LinkLocal
         );
     }
 
@@ -2859,6 +3067,7 @@ mod tests {
             (NetError::NoBuffer, 9, Errno::NoBufs),
             (NetError::Other, 10, Errno::Io),
             (NetError::BrokenPipe, 11, Errno::Pipe),
+            (NetError::MessageTooLarge, 12, Errno::MsgSize),
         ];
         for (err, code, errno) in all {
             assert_eq!(err.code(), code);
@@ -2866,7 +3075,7 @@ mod tests {
             assert_eq!(err.errno(), errno);
         }
         assert_eq!(NetError::from_code(0), None);
-        assert_eq!(NetError::from_code(12), None);
+        assert_eq!(NetError::from_code(13), None);
     }
 
     #[test]

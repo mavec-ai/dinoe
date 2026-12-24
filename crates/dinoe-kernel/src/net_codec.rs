@@ -1,18 +1,23 @@
 //! Deterministic binary protocol between the kernel network state machine and
-//! a host transport (used by WASM ABI 6 and SDK hosts).
+//! a host transport (used by WASM ABI 7 and SDK hosts).
 //!
 //! All integers are little-endian. Requests:
 //!
 //! ```text
 //! u32 count
 //! repeat count:
-//!   u8 op (1=Connect, 2=Send, 3=Recv, 4=ShutdownWrite, 5=Close)
+//!   u8 op (1=Connect, 2=Send, 3=Recv, 4=ShutdownWrite, 5=Close,
+//!          6=UdpOpen, 7=UdpSend, 8=UdpRecv, 9=UdpClose)
 //!   u64 request_id
 //!   u64 socket_id
 //!   Connect: u8 family (4|6), addr bytes (4|16), u16 port, u8 flags (bit0 nodelay, bit1 keepalive)
 //!   Send:    u32 len, len bytes (1..=65536)
 //!   Recv:    u32 max_len (1..=65536)
 //!   ShutdownWrite/Close: no body
+//!   UdpOpen: u8 family (4|6), u8 v6only (0|1)
+//!   UdpSend: endpoint family/bytes/port, u32 len (0..=65527), len bytes
+//!   UdpRecv: u32 max_len (1..=65536)
+//!   UdpClose: no body
 //! ```
 //!
 //! Completions (one per blob):
@@ -21,12 +26,16 @@
 //! u8 tag
 //! u64 request_id
 //! 1 ConnectDone: u8 family (4|6), addr bytes, u16 port
-//! 2 ConnectError / 4 SendError / 7 RecvError / 9 ShutdownError: u8 error_code, u8 0
+//! 2 ConnectError / 4 SendError / 7 RecvError / 9 ShutdownError / 12 UdpOpenError /
+//!   14 UdpSendError / 16 UdpRecvError: u8 error_code, u8 0
 //! 3 SendOk: u32 bytes_written (1..=request length)
 //! 5 RecvData: u32 len (1..=65536), len bytes
 //! 6 RecvEof: u8 0
 //! 8 ShutdownDone: u8 0
 //! 10 CloseDone: u8 0
+//! 11 UdpOpenDone: endpoint family/bytes/port
+//! 13 UdpSendDone: u8 0
+//! 15 UdpRecvData: endpoint source family/bytes/port, u32 len (0..=65527), len bytes
 //! ```
 
 use std::fmt;
@@ -34,21 +43,25 @@ use std::fmt;
 use thiserror::Error;
 
 use crate::net::{
-    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NetError, NetIp, NetworkCompletion,
-    NetworkEndpoint, NetworkRequest,
+    NET_MAX_MESSAGE_BYTES, NET_MAX_PENDING_REQUESTS, NetDomain, NetError, NetIp,
+    NetworkCompletion, NetworkEndpoint, NetworkRequest, UdpDatagram,
 };
 
 /// Maximum encoded request batch size (bounded by request count and payloads).
 pub const MAX_ENCODED_REQUESTS_BYTES: usize =
     4 + NET_MAX_PENDING_REQUESTS * (1 + 8 + 8 + 4 + NET_MAX_MESSAGE_BYTES);
-/// Maximum encoded single completion blob size.
-pub const MAX_ENCODED_COMPLETION_BYTES: usize = 1 + 8 + 4 + NET_MAX_MESSAGE_BYTES;
+/// Maximum encoded single completion blob size (endpoint + length + payload).
+pub const MAX_ENCODED_COMPLETION_BYTES: usize = 1 + 8 + 32 + 4 + NET_MAX_MESSAGE_BYTES;
 
 const OP_CONNECT: u8 = 1;
 const OP_SEND: u8 = 2;
 const OP_RECV: u8 = 3;
 const OP_SHUTDOWN_WRITE: u8 = 4;
 const OP_CLOSE: u8 = 5;
+const OP_UDP_OPEN: u8 = 6;
+const OP_UDP_SEND: u8 = 7;
+const OP_UDP_RECV: u8 = 8;
+const OP_UDP_CLOSE: u8 = 9;
 
 const TAG_CONNECT_DONE: u8 = 1;
 const TAG_CONNECT_ERROR: u8 = 2;
@@ -60,6 +73,12 @@ const TAG_RECV_ERROR: u8 = 7;
 const TAG_SHUTDOWN_DONE: u8 = 8;
 const TAG_SHUTDOWN_ERROR: u8 = 9;
 const TAG_CLOSE_DONE: u8 = 10;
+const TAG_UDP_OPEN_DONE: u8 = 11;
+const TAG_UDP_OPEN_ERROR: u8 = 12;
+const TAG_UDP_SEND_DONE: u8 = 13;
+const TAG_UDP_SEND_ERROR: u8 = 14;
+const TAG_UDP_RECV_DATA: u8 = 15;
+const TAG_UDP_RECV_ERROR: u8 = 16;
 
 /// Codec error for malformed/oversized host protocol data.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -88,6 +107,13 @@ fn put_u32(out: &mut Vec<u8>, value: u32) {
 
 fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_family(out: &mut Vec<u8>, family: NetDomain) {
+    out.push(match family {
+        NetDomain::Ipv4 => 4,
+        NetDomain::Ipv6 => 6,
+    });
 }
 
 fn put_endpoint(out: &mut Vec<u8>, endpoint: NetworkEndpoint) {
@@ -153,6 +179,14 @@ impl<'a> Reader<'a> {
             .try_into()
             .map_err(|_| NetCodecError::Truncated(self.offset))?;
         Ok(u64::from_le_bytes(raw))
+    }
+
+    fn family(&mut self) -> Result<NetDomain, NetCodecError> {
+        match self.u8()? {
+            4 => Ok(NetDomain::Ipv4),
+            6 => Ok(NetDomain::Ipv6),
+            _ => Err(NetCodecError::Invalid("address family")),
+        }
     }
 
     fn endpoint(&mut self) -> Result<NetworkEndpoint, NetCodecError> {
@@ -230,7 +264,40 @@ pub fn encode_requests(requests: &[NetworkRequest]) -> Result<Vec<u8>, NetCodecE
                 }
                 put_u32(&mut out, *max_len);
             }
-            NetworkRequest::ShutdownWrite { .. } | NetworkRequest::Close { .. } => {}
+            NetworkRequest::ShutdownWrite { .. }
+            | NetworkRequest::Close { .. }
+            | NetworkRequest::UdpClose { .. } => {}
+            NetworkRequest::UdpOpen {
+                family, v6only, ..
+            } => {
+                if *v6only && *family == NetDomain::Ipv4 {
+                    return Err(NetCodecError::Invalid("udp v6only"));
+                }
+                put_family(&mut out, *family);
+                out.push(u8::from(*v6only));
+            }
+            NetworkRequest::UdpSend {
+                endpoint, data, ..
+            } => {
+                let endpoint = endpoint.canonical();
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("udp send endpoint"))?;
+                if data.len() > NET_MAX_MESSAGE_BYTES
+                    || data.len() > endpoint.max_datagram_payload()
+                {
+                    return Err(NetCodecError::TooLarge("udp send payload"));
+                }
+                put_endpoint(&mut out, endpoint);
+                put_u32(&mut out, data.len() as u32);
+                out.extend_from_slice(data);
+            }
+            NetworkRequest::UdpRecv { max_len, .. } => {
+                if *max_len == 0 || *max_len as usize > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::TooLarge("udp recv max_len"));
+                }
+                put_u32(&mut out, *max_len);
+            }
         }
     }
     Ok(out)
@@ -311,6 +378,54 @@ pub fn decode_requests(bytes: &[u8]) -> Result<Vec<NetworkRequest>, NetCodecErro
                 socket_id,
             },
             OP_CLOSE => NetworkRequest::Close {
+                request_id,
+                socket_id,
+            },
+            OP_UDP_OPEN => {
+                let family = r.family()?;
+                let v6only = r.u8()?;
+                if v6only > 1 || (v6only == 1 && family == NetDomain::Ipv4) {
+                    return Err(NetCodecError::Invalid("udp v6only"));
+                }
+                NetworkRequest::UdpOpen {
+                    request_id,
+                    socket_id,
+                    family,
+                    v6only: v6only == 1,
+                }
+            }
+            OP_UDP_SEND => {
+                let endpoint = r.endpoint()?;
+                if endpoint.canonical() != endpoint {
+                    return Err(NetCodecError::Invalid("udp send endpoint"));
+                }
+                endpoint
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("udp send endpoint"))?;
+                let len = r.u32()? as usize;
+                if len > NET_MAX_MESSAGE_BYTES || len > endpoint.max_datagram_payload() {
+                    return Err(NetCodecError::TooLarge("udp send payload"));
+                }
+                let data = r.take(len)?.to_vec();
+                NetworkRequest::UdpSend {
+                    request_id,
+                    socket_id,
+                    endpoint,
+                    data,
+                }
+            }
+            OP_UDP_RECV => {
+                let max_len = r.u32()?;
+                if max_len == 0 || max_len as usize > NET_MAX_MESSAGE_BYTES {
+                    return Err(NetCodecError::TooLarge("udp recv max_len"));
+                }
+                NetworkRequest::UdpRecv {
+                    request_id,
+                    socket_id,
+                    max_len,
+                }
+            }
+            OP_UDP_CLOSE => NetworkRequest::UdpClose {
                 request_id,
                 socket_id,
             },
@@ -407,6 +522,57 @@ pub fn encode_completion(completion: &NetworkCompletion) -> Result<Vec<u8>, NetC
             put_u64(&mut out, *request_id);
             out.push(0);
         }
+        NetworkCompletion::UdpOpen { request_id, result } => match result {
+            Ok(local) => {
+                let local = local.canonical();
+                local
+                    .validate_udp_local()
+                    .map_err(|_| NetCodecError::Invalid("udp local endpoint"))?;
+                out.push(TAG_UDP_OPEN_DONE);
+                put_u64(&mut out, *request_id);
+                put_endpoint(&mut out, local);
+            }
+            Err(error) => {
+                out.push(TAG_UDP_OPEN_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::UdpSend { request_id, result } => match result {
+            Ok(()) => {
+                out.push(TAG_UDP_SEND_DONE);
+                put_u64(&mut out, *request_id);
+                out.push(0);
+            }
+            Err(error) => {
+                out.push(TAG_UDP_SEND_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
+        NetworkCompletion::UdpRecv { request_id, result } => match result {
+            Ok(datagram) => {
+                let source = datagram.source.canonical();
+                source
+                    .validate_remote()
+                    .map_err(|_| NetCodecError::Invalid("udp source endpoint"))?;
+                if datagram.data.len() > NET_MAX_MESSAGE_BYTES
+                    || datagram.data.len() > source.max_datagram_payload()
+                {
+                    return Err(NetCodecError::TooLarge("udp recv data"));
+                }
+                out.push(TAG_UDP_RECV_DATA);
+                put_u64(&mut out, *request_id);
+                put_endpoint(&mut out, source);
+                put_u32(&mut out, datagram.data.len() as u32);
+                out.extend_from_slice(&datagram.data);
+            }
+            Err(error) => {
+                out.push(TAG_UDP_RECV_ERROR);
+                put_u64(&mut out, *request_id);
+                push_error_body(&mut out, *error);
+            }
+        },
     }
     Ok(out)
 }
@@ -513,6 +679,58 @@ pub fn decode_completion(bytes: &[u8]) -> Result<NetworkCompletion, NetCodecErro
             }
             NetworkCompletion::Close { request_id }
         }
+        TAG_UDP_OPEN_DONE => {
+            let local = r.endpoint()?;
+            if local.canonical() != local {
+                return Err(NetCodecError::Invalid("udp local endpoint"));
+            }
+            local
+                .validate_udp_local()
+                .map_err(|_| NetCodecError::Invalid("udp local endpoint"))?;
+            NetworkCompletion::UdpOpen {
+                request_id,
+                result: Ok(local),
+            }
+        }
+        TAG_UDP_OPEN_ERROR => NetworkCompletion::UdpOpen {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
+        TAG_UDP_SEND_DONE => {
+            if r.u8()? != 0 {
+                return Err(NetCodecError::Invalid("udp send reserved byte"));
+            }
+            NetworkCompletion::UdpSend {
+                request_id,
+                result: Ok(()),
+            }
+        }
+        TAG_UDP_SEND_ERROR => NetworkCompletion::UdpSend {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
+        TAG_UDP_RECV_DATA => {
+            let source = r.endpoint()?;
+            if source.canonical() != source {
+                return Err(NetCodecError::Invalid("udp source endpoint"));
+            }
+            source
+                .validate_remote()
+                .map_err(|_| NetCodecError::Invalid("udp source endpoint"))?;
+            let len = r.u32()? as usize;
+            if len > NET_MAX_MESSAGE_BYTES || len > source.max_datagram_payload() {
+                return Err(NetCodecError::TooLarge("udp recv data"));
+            }
+            let data = r.take(len)?.to_vec();
+            NetworkCompletion::UdpRecv {
+                request_id,
+                result: Ok(UdpDatagram { source, data }),
+            }
+        }
+        TAG_UDP_RECV_ERROR => NetworkCompletion::UdpRecv {
+            request_id,
+            result: Err(read_error(&mut r)?),
+        },
         _ => return Err(NetCodecError::Invalid("completion tag")),
     };
     r.finish()?;
@@ -574,6 +792,39 @@ mod tests {
                 request_id: 6,
                 socket_id: 2,
             },
+            NetworkRequest::UdpOpen {
+                request_id: 7,
+                socket_id: 3,
+                family: NetDomain::Ipv4,
+                v6only: false,
+            },
+            NetworkRequest::UdpOpen {
+                request_id: 8,
+                socket_id: 4,
+                family: NetDomain::Ipv6,
+                v6only: true,
+            },
+            NetworkRequest::UdpSend {
+                request_id: 9,
+                socket_id: 3,
+                endpoint: v4(127, 0, 0, 1, 53),
+                data: Vec::new(),
+            },
+            NetworkRequest::UdpSend {
+                request_id: 10,
+                socket_id: 4,
+                endpoint: v6_lo(53),
+                data: b"dns".to_vec(),
+            },
+            NetworkRequest::UdpRecv {
+                request_id: 11,
+                socket_id: 3,
+                max_len: 65536,
+            },
+            NetworkRequest::UdpClose {
+                request_id: 12,
+                socket_id: 3,
+            },
         ]
     }
 
@@ -616,6 +867,40 @@ mod tests {
                 result: Err(NetError::Other),
             },
             NetworkCompletion::Close { request_id: 10 },
+            NetworkCompletion::UdpOpen {
+                request_id: 11,
+                result: Ok(v4(0, 0, 0, 0, 40000)),
+            },
+            NetworkCompletion::UdpOpen {
+                request_id: 12,
+                result: Err(NetError::Denied),
+            },
+            NetworkCompletion::UdpSend {
+                request_id: 13,
+                result: Ok(()),
+            },
+            NetworkCompletion::UdpSend {
+                request_id: 14,
+                result: Err(NetError::MessageTooLarge),
+            },
+            NetworkCompletion::UdpRecv {
+                request_id: 15,
+                result: Ok(UdpDatagram {
+                    source: v4(127, 0, 0, 1, 53),
+                    data: Vec::new(),
+                }),
+            },
+            NetworkCompletion::UdpRecv {
+                request_id: 16,
+                result: Ok(UdpDatagram {
+                    source: v6_lo(53),
+                    data: vec![9, 8],
+                }),
+            },
+            NetworkCompletion::UdpRecv {
+                request_id: 17,
+                result: Err(NetError::Reset),
+            },
         ]
     }
 
@@ -647,6 +932,45 @@ mod tests {
         }
         let close = encode_completion(&NetworkCompletion::Close { request_id: 9 }).unwrap();
         assert_eq!(close, vec![10, 9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let udp_open = encode_requests(&[NetworkRequest::UdpOpen {
+            request_id: 1,
+            socket_id: 2,
+            family: NetDomain::Ipv6,
+            v6only: true,
+        }])
+        .unwrap();
+        assert_eq!(
+            udp_open,
+            vec![
+                1, 0, 0, 0, // count
+                6, // UdpOpen
+                1, 0, 0, 0, 0, 0, 0, 0, // request id
+                2, 0, 0, 0, 0, 0, 0, 0, // socket id
+                6, 1, // family IPv6, v6only
+            ]
+        );
+        let udp_send = encode_completion(&NetworkCompletion::UdpSend {
+            request_id: 3,
+            result: Ok(()),
+        })
+        .unwrap();
+        assert_eq!(udp_send, vec![13, 3, 0, 0, 0, 0, 0, 0, 0, 0]);
+        let udp_empty = encode_completion(&NetworkCompletion::UdpRecv {
+            request_id: 4,
+            result: Ok(UdpDatagram {
+                source: v4(127, 0, 0, 1, 53),
+                data: Vec::new(),
+            }),
+        })
+        .unwrap();
+        assert_eq!(
+            udp_empty,
+            vec![
+                15, 4, 0, 0, 0, 0, 0, 0, 0, // tag + id
+                4, 127, 0, 0, 1, 53, 0, // source endpoint (port 53 LE)
+                0, 0, 0, 0, // zero-length data
+            ]
+        );
     }
 
     #[test]
@@ -714,6 +1038,62 @@ mod tests {
             decode_requests(&bad_ep),
             Err(NetCodecError::Invalid("connect endpoint"))
         );
+        // UDP request validation: family/v6only, payload bounds/canonicality.
+        let mut udp_bad_family = vec![1, 0, 0, 0, OP_UDP_OPEN];
+        udp_bad_family.extend_from_slice(&[1u8; 16]);
+        udp_bad_family.extend_from_slice(&[5, 0]);
+        assert_eq!(
+            decode_requests(&udp_bad_family),
+            Err(NetCodecError::Invalid("address family"))
+        );
+        let mut udp_v4_v6only = vec![1, 0, 0, 0, OP_UDP_OPEN];
+        udp_v4_v6only.extend_from_slice(&[1u8; 16]);
+        udp_v4_v6only.extend_from_slice(&[4, 1]);
+        assert_eq!(
+            decode_requests(&udp_v4_v6only),
+            Err(NetCodecError::Invalid("udp v6only"))
+        );
+        let mut udp_v6only_flag = vec![1, 0, 0, 0, OP_UDP_OPEN];
+        udp_v6only_flag.extend_from_slice(&[1u8; 16]);
+        udp_v6only_flag.extend_from_slice(&[6, 2]);
+        assert_eq!(
+            decode_requests(&udp_v6only_flag),
+            Err(NetCodecError::Invalid("udp v6only"))
+        );
+        let mut udp_send_big = vec![1, 0, 0, 0, OP_UDP_SEND];
+        udp_send_big.extend_from_slice(&[1u8; 16]);
+        udp_send_big.push(4);
+        udp_send_big.extend_from_slice(&[127, 0, 0, 1]);
+        udp_send_big.extend_from_slice(&53u16.to_le_bytes());
+        udp_send_big.extend_from_slice(&65508u32.to_le_bytes());
+        assert_eq!(
+            decode_requests(&udp_send_big),
+            Err(NetCodecError::TooLarge("udp send payload"))
+        );
+        let mut udp_send_unspec = vec![1, 0, 0, 0, OP_UDP_SEND];
+        udp_send_unspec.extend_from_slice(&[1u8; 16]);
+        udp_send_unspec.push(4);
+        udp_send_unspec.extend_from_slice(&[0, 0, 0, 0]);
+        udp_send_unspec.extend_from_slice(&53u16.to_le_bytes());
+        udp_send_unspec.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_requests(&udp_send_unspec),
+            Err(NetCodecError::Invalid("udp send endpoint"))
+        );
+        let mut udp_recv0 = vec![1, 0, 0, 0, OP_UDP_RECV];
+        udp_recv0.extend_from_slice(&[1u8; 16]);
+        udp_recv0.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_requests(&udp_recv0),
+            Err(NetCodecError::TooLarge("udp recv max_len"))
+        );
+        let mut udp_recvbig = vec![1, 0, 0, 0, OP_UDP_RECV];
+        udp_recvbig.extend_from_slice(&[1u8; 16]);
+        udp_recvbig.extend_from_slice(&(NET_MAX_MESSAGE_BYTES as u32 + 1).to_le_bytes());
+        assert_eq!(
+            decode_requests(&udp_recvbig),
+            Err(NetCodecError::TooLarge("udp recv max_len"))
+        );
     }
 
     #[test]
@@ -733,7 +1113,7 @@ mod tests {
         );
         let mut bad_err = vec![TAG_SEND_ERROR];
         bad_err.extend_from_slice(&[1u8; 8]);
-        bad_err.extend_from_slice(&[12, 0]);
+        bad_err.extend_from_slice(&[13, 0]);
         assert_eq!(
             decode_completion(&bad_err),
             Err(NetCodecError::Invalid("network error code"))
@@ -774,6 +1154,57 @@ mod tests {
         assert_eq!(
             decode_completion(&bad_local),
             Err(NetCodecError::Invalid("local endpoint"))
+        );
+        // UDP completion tags: reserved byte, invalid source/local, size/family.
+        let mut udp_send_reserved = vec![TAG_UDP_SEND_DONE];
+        udp_send_reserved.extend_from_slice(&[1u8; 8]);
+        udp_send_reserved.push(1);
+        assert_eq!(
+            decode_completion(&udp_send_reserved),
+            Err(NetCodecError::Invalid("udp send reserved byte"))
+        );
+        let mut udp_local_unspec = vec![TAG_UDP_OPEN_DONE];
+        udp_local_unspec.extend_from_slice(&1u64.to_le_bytes());
+        udp_local_unspec.push(4);
+        udp_local_unspec.extend_from_slice(&[0, 0, 0, 0]);
+        udp_local_unspec.extend_from_slice(&40000u16.to_le_bytes());
+        assert_eq!(
+            decode_completion(&udp_local_unspec),
+            Ok(NetworkCompletion::UdpOpen {
+                request_id: 1,
+                result: Ok(v4(0, 0, 0, 0, 40000)),
+            })
+        );
+        let mut udp_local_zero = vec![TAG_UDP_OPEN_DONE];
+        udp_local_zero.extend_from_slice(&1u64.to_le_bytes());
+        udp_local_zero.push(4);
+        udp_local_zero.extend_from_slice(&[127, 0, 0, 1]);
+        udp_local_zero.extend_from_slice(&0u16.to_le_bytes());
+        assert_eq!(
+            decode_completion(&udp_local_zero),
+            Err(NetCodecError::Invalid("udp local endpoint"))
+        );
+        let mut udp_source_mapped = vec![TAG_UDP_RECV_DATA];
+        udp_source_mapped.extend_from_slice(&[1u8; 8]);
+        udp_source_mapped.push(6);
+        udp_source_mapped.extend_from_slice(&[
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1,
+        ]);
+        udp_source_mapped.extend_from_slice(&53u16.to_le_bytes());
+        udp_source_mapped.extend_from_slice(&0u32.to_le_bytes());
+        assert_eq!(
+            decode_completion(&udp_source_mapped),
+            Err(NetCodecError::Invalid("udp source endpoint"))
+        );
+        let mut udp_source_big = vec![TAG_UDP_RECV_DATA];
+        udp_source_big.extend_from_slice(&[1u8; 8]);
+        udp_source_big.push(4);
+        udp_source_big.extend_from_slice(&[127, 0, 0, 1]);
+        udp_source_big.extend_from_slice(&53u16.to_le_bytes());
+        udp_source_big.extend_from_slice(&65508u32.to_le_bytes());
+        assert_eq!(
+            decode_completion(&udp_source_big),
+            Err(NetCodecError::TooLarge("udp recv data"))
         );
     }
 
@@ -841,6 +1272,64 @@ mod tests {
             })
             .unwrap_err(),
             NetCodecError::Invalid("empty recv data")
+        );
+        assert_eq!(
+            encode_requests(&[NetworkRequest::UdpOpen {
+                request_id: 1,
+                socket_id: 1,
+                family: NetDomain::Ipv4,
+                v6only: true,
+            }])
+            .unwrap_err(),
+            NetCodecError::Invalid("udp v6only")
+        );
+        assert_eq!(
+            encode_requests(&[NetworkRequest::UdpSend {
+                request_id: 1,
+                socket_id: 1,
+                endpoint: v4(0, 0, 0, 0, 53),
+                data: Vec::new(),
+            }])
+            .unwrap_err(),
+            NetCodecError::Invalid("udp send endpoint")
+        );
+        assert_eq!(
+            encode_requests(&[NetworkRequest::UdpSend {
+                request_id: 1,
+                socket_id: 1,
+                endpoint: v4(127, 0, 0, 1, 53),
+                data: vec![0; 65508],
+            }])
+            .unwrap_err(),
+            NetCodecError::TooLarge("udp send payload")
+        );
+        assert_eq!(
+            encode_requests(&[NetworkRequest::UdpRecv {
+                request_id: 1,
+                socket_id: 1,
+                max_len: 0,
+            }])
+            .unwrap_err(),
+            NetCodecError::TooLarge("udp recv max_len")
+        );
+        assert_eq!(
+            encode_completion(&NetworkCompletion::UdpOpen {
+                request_id: 1,
+                result: Ok(v4(224, 0, 0, 1, 53)),
+            })
+            .unwrap_err(),
+            NetCodecError::Invalid("udp local endpoint")
+        );
+        assert_eq!(
+            encode_completion(&NetworkCompletion::UdpRecv {
+                request_id: 1,
+                result: Ok(UdpDatagram {
+                    source: v4(127, 0, 0, 1, 53),
+                    data: vec![0; 65508],
+                })
+            })
+            .unwrap_err(),
+            NetCodecError::TooLarge("udp recv data")
         );
     }
 }
