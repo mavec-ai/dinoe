@@ -6,7 +6,7 @@
 //! execute. Results come back as [`NetworkCompletion`] values. See
 //! `docs/superpowers/specs/2026-12-23-dinoe-design.md` §21.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -951,12 +951,37 @@ pub enum NetState {
     },
     /// Datagram socket state (UDP host lifecycle is tracked in socket fields).
     Datagram,
+    /// TCP listener endpoint bound locally; no host listener yet.
+    Bound,
+    /// Waiting for the host transport to create/bind/listen the endpoint.
+    ListenPending {
+        /// Pending TcpListen request id.
+        request_id: u64,
+    },
+    /// Host listener active; accept queue and pending accept live on the socket.
+    Listening,
+    /// Host listen failed; the one-shot error is returned by accept/SO_ERROR/listen.
+    ListenFailed {
+        /// Failure category.
+        error: NetError,
+    },
+    /// Host-accepted child queued for guest accept; not yet exposed as an fd.
+    AcceptedPending,
 }
 
-/// One kernel AF_INET/AF_INET6 TCP client socket endpoint.
+/// One pre-allocated host accept request slot on a listener.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingAccept {
+    /// In-flight TcpAccept request id.
+    pub request_id: u64,
+    /// Child socket id reserved for this accept.
+    pub child_socket_id: u64,
+}
+
+/// One kernel AF_INET/AF_INET6 network socket endpoint.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetSocket {
-    /// Live references (descriptors, epoll clones, blocked waits).
+    /// Live references (descriptors, epoll clones, blocked waits, accept queue).
     pub refs: u32,
     /// Protocol kind (stream TCP or datagram UDP).
     pub kind: NetSocketKind,
@@ -988,6 +1013,14 @@ pub struct NetSocket {
     pub udp_recv_queue: VecDeque<UdpDatagram>,
     /// One-shot asynchronous UDP host error consumed by SO_ERROR or recv/send.
     pub udp_error: Option<NetError>,
+    /// Clamped TCP listener backlog (0..=127).
+    pub listen_backlog: u16,
+    /// Bounded accepted-child queue (each child owns one queue reference).
+    pub accept_queue: VecDeque<u64>,
+    /// Pre-allocated/in-flight standing host Accept request.
+    pub pending_accept: Option<PendingAccept>,
+    /// One-shot listener accept error surfaced via poll/SO_ERROR/accept.
+    pub listener_error: Option<NetError>,
     /// True from host socket open request creation until failure/close.
     pub host_attached: bool,
     /// Local read side shut down.
@@ -1021,7 +1054,7 @@ pub struct NetSocket {
 }
 
 impl NetSocket {
-    fn new(domain: NetDomain, kind: NetSocketKind, nonblock: bool) -> Self {
+    pub(crate) fn new(domain: NetDomain, kind: NetSocketKind, nonblock: bool) -> Self {
         Self {
             refs: 1,
             kind,
@@ -1042,6 +1075,10 @@ impl NetSocket {
             udp_send_queue: VecDeque::new(),
             udp_recv_queue: VecDeque::new(),
             udp_error: None,
+            listen_backlog: 0,
+            accept_queue: VecDeque::new(),
+            pending_accept: None,
+            listener_error: None,
             host_attached: false,
             read_shutdown: false,
             write_shutdown: false,
@@ -1094,6 +1131,10 @@ impl NetSocket {
             && self.udp_send_queue.is_empty()
             && self.udp_recv_queue.is_empty()
             && self.udp_error.is_none()
+            && self.listen_backlog == 0
+            && self.accept_queue.is_empty()
+            && self.pending_accept.is_none()
+            && self.listener_error.is_none()
             && !self.host_attached
             && !self.read_shutdown
             && !self.write_shutdown
@@ -1158,11 +1199,16 @@ impl Kernel {
         self.clock_ns
     }
 
-    fn alloc_net_socket_id(&mut self) -> u64 {
+    pub(crate) fn alloc_net_socket_id(&mut self) -> u64 {
         let mut id = self.next_net_socket_id.max(1);
         loop {
             self.next_net_socket_id = id.wrapping_add(1).max(1);
-            if !self.net_sockets.contains_key(&id) {
+            let reserved_by_accept = self.net_sockets.values().any(|socket| {
+                socket
+                    .pending_accept
+                    .is_some_and(|pending| pending.child_socket_id == id)
+            });
+            if !self.net_sockets.contains_key(&id) && !reserved_by_accept {
                 return id;
             }
             id = self.next_net_socket_id.max(1);
@@ -1170,6 +1216,19 @@ impl Kernel {
                 id = 1;
             }
         }
+    }
+
+    /// Total sockets and reserved pending-accept child slots for limit checks.
+    pub(crate) fn total_net_socket_count(&self) -> usize {
+        self.sockets
+            .len()
+            .saturating_add(self.net_sockets.len())
+            .saturating_add(
+                self.net_sockets
+                    .values()
+                    .filter(|socket| socket.pending_accept.is_some())
+                    .count(),
+            )
     }
 
     pub(crate) fn alloc_net_request_id(&mut self) -> u64 {
@@ -1226,6 +1285,7 @@ impl Kernel {
             };
             match kind {
                 NetSocketKind::Stream => {
+                    self.net_maybe_enqueue_accept(id);
                     self.net_maybe_enqueue_recv(id);
                     self.net_maybe_enqueue_send(id);
                 }
@@ -1247,6 +1307,10 @@ impl Kernel {
     /// Drop one network socket reference, cleaning up and enqueueing a host
     /// Close request when the last reference disappears.
     pub(crate) fn release_net_socket_ref(&mut self, id: u64) {
+        self.release_net_socket_ref_inner(id, true);
+    }
+
+    fn release_net_socket_ref_inner(&mut self, id: u64, rescan: bool) {
         let Some(socket) = self.net_sockets.get_mut(&id) else {
             return;
         };
@@ -1260,6 +1324,10 @@ impl Kernel {
         let Some(socket) = self.net_sockets.remove(&id) else {
             return;
         };
+        let pending_child = socket
+            .pending_accept
+            .map(|pending| pending.child_socket_id);
+        let queued_children: Vec<u64> = socket.accept_queue.iter().copied().collect();
         // Cancel all pending non-close requests for this socket.
         let stale: Vec<u64> = self
             .net_requests
@@ -1289,6 +1357,24 @@ impl Kernel {
                 },
             };
             self.net_requests.insert(request_id, request);
+            if let Some(child_socket_id) = pending_child {
+                // Preemptive cleanup for a host-accepted stream whose Accept
+                // completion may still be queued in the host transport.
+                let request_id = self.alloc_net_request_id();
+                self.net_requests.insert(
+                    request_id,
+                    NetworkRequest::Close {
+                        request_id,
+                        socket_id: child_socket_id,
+                    },
+                );
+            }
+        }
+        for child_id in queued_children {
+            self.release_net_socket_ref_inner(child_id, false);
+        }
+        if rescan {
+            self.net_enqueue_due_requests();
         }
     }
 
@@ -1457,7 +1543,9 @@ impl Kernel {
             match reason {
                 BlockReason::NetConnect { .. }
                 | BlockReason::NetRead { .. }
-                | BlockReason::NetWrite { .. } => return true,
+                | BlockReason::NetWrite { .. }
+                | BlockReason::NetListen { .. }
+                | BlockReason::NetAccept { .. } => return true,
                 BlockReason::Poll { watches, .. } => {
                     let Some(process) = self.processes.get(&thread.tgid) else {
                         continue;
@@ -1520,6 +1608,8 @@ impl Kernel {
                     BlockReason::NetConnect { .. }
                         | BlockReason::NetRead { .. }
                         | BlockReason::NetWrite { .. }
+                        | BlockReason::NetListen { .. }
+                        | BlockReason::NetAccept { .. }
                 )
             )
         }) {
@@ -1541,7 +1631,7 @@ impl Kernel {
     /// Returns a message describing the first invariant violation.
     pub fn validate_network_state(&self) -> Result<(), String> {
         self.network_policy.validate()?;
-        let total = self.sockets.len().saturating_add(self.net_sockets.len());
+        let total = self.total_net_socket_count();
         if total > self.limits.max_sockets {
             return Err(format!(
                 "total socket count {total} exceeds max_sockets {}",
@@ -1567,6 +1657,7 @@ impl Kernel {
             ));
         }
         let mut expected_refs: BTreeMap<u64, u32> = BTreeMap::new();
+        let mut exposed_net: BTreeSet<u64> = BTreeSet::new();
         for (pid, process) in &self.processes {
             for (&fd, entry) in &process.fds {
                 if let FdEntry::NetSocket { id } = entry {
@@ -1576,6 +1667,7 @@ impl Kernel {
                         ));
                     }
                     *expected_refs.entry(*id).or_insert(0) += 1;
+                    exposed_net.insert(*id);
                 }
             }
         }
@@ -1588,6 +1680,7 @@ impl Kernel {
                         ));
                     }
                     *expected_refs.entry(*id).or_insert(0) += 1;
+                    exposed_net.insert(*id);
                 }
             }
         }
@@ -1657,11 +1750,103 @@ impl Kernel {
                     }
                     Some(*sock)
                 }
+                BlockReason::NetListen { sock } => {
+                    let Some(socket) = self.net_sockets.get(sock) else {
+                        return Err(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        ));
+                    };
+                    if socket.kind != NetSocketKind::Stream
+                        || !matches!(socket.state, NetState::ListenPending { .. })
+                    {
+                        return Err(format!(
+                            "thread {tid} network listen wait targets invalid socket {sock}"
+                        ));
+                    }
+                    Some(*sock)
+                }
+                BlockReason::NetAccept { sock, .. } => {
+                    let Some(socket) = self.net_sockets.get(sock) else {
+                        return Err(format!(
+                            "thread {tid} blocks on missing network socket {sock}"
+                        ));
+                    };
+                    if socket.kind != NetSocketKind::Stream
+                        || !matches!(
+                            socket.state,
+                            NetState::Listening | NetState::ListenPending { .. }
+                        )
+                    {
+                        return Err(format!(
+                            "thread {tid} network accept wait targets invalid socket {sock}"
+                        ));
+                    }
+                    Some(*sock)
+                }
                 _ => None,
             };
             if let Some(sock) = sock {
                 *expected_refs.entry(sock).or_insert(0) += 1;
             }
+        }
+        let mut queued_children = BTreeSet::new();
+        let mut pending_children = BTreeMap::new();
+        for (&listener_id, socket) in &self.net_sockets {
+            if socket.kind != NetSocketKind::Stream {
+                if !socket.accept_queue.is_empty()
+                    || socket.pending_accept.is_some()
+                    || socket.listener_error.is_some()
+                    || socket.listen_backlog != 0
+                {
+                    return Err(format!(
+                        "datagram socket {listener_id} has listener state/queue"
+                    ));
+                }
+                continue;
+            }
+            for &child_id in &socket.accept_queue {
+                if child_id == 0 || child_id == listener_id {
+                    return Err(format!(
+                        "listener {listener_id} has invalid queued child id {child_id}"
+                    ));
+                }
+                if !queued_children.insert(child_id) {
+                    return Err(format!(
+                        "network socket {child_id} is queued on more than one listener"
+                    ));
+                }
+                *expected_refs.entry(child_id).or_insert(0) += 1;
+            }
+            if let Some(pending) = socket.pending_accept {
+                if pending.child_socket_id == 0
+                    || pending.child_socket_id == listener_id
+                    || pending.child_socket_id >= self.next_net_socket_id
+                {
+                    return Err(format!(
+                        "listener {listener_id} has invalid pending accept child id"
+                    ));
+                }
+                if self.net_sockets.contains_key(&pending.child_socket_id) {
+                    return Err(format!(
+                        "listener {listener_id} pending accept child is already live"
+                    ));
+                }
+                if pending_children
+                    .insert(pending.child_socket_id, listener_id)
+                    .is_some()
+                {
+                    return Err(format!(
+                        "pending accept child {} is reserved by multiple listeners",
+                        pending.child_socket_id
+                    ));
+                }
+            }
+        }
+        if queued_children
+            .iter()
+            .any(|child_id| pending_children.contains_key(child_id))
+        {
+            return Err("pending accept child id is also queued".to_string());
         }
         for (&id, socket) in &self.net_sockets {
             if id == 0 || id >= self.next_net_socket_id {
@@ -1670,6 +1855,15 @@ impl Kernel {
                 ));
             }
             if socket.kind == NetSocketKind::Datagram {
+                if !socket.accept_queue.is_empty()
+                    || socket.pending_accept.is_some()
+                    || socket.listener_error.is_some()
+                    || socket.listen_backlog != 0
+                {
+                    return Err(format!(
+                        "datagram socket {id} has listener state/queue"
+                    ));
+                }
                 let expected = expected_refs.get(&id).copied().unwrap_or(0);
                 self.net_udp_validate_socket(id, socket, expected)?;
                 continue;
@@ -1681,12 +1875,19 @@ impl Kernel {
                 return Err(format!("network socket {id} has no live references"));
             }
             let expected = expected_refs.get(&id).copied().unwrap_or(0);
+            let is_queued_child = queued_children.contains(&id);
+            if is_queued_child && exposed_net.contains(&id) {
+                return Err(format!(
+                    "queued accepted child {id} is exposed through a descriptor/epoll"
+                ));
+            }
             if expected != socket.refs {
                 return Err(format!(
-                    "network socket {id} reference count {} does not match descriptors/waits {expected}",
+                    "network socket {id} reference count {} does not match descriptors/waits/queues {expected}",
                     socket.refs
                 ));
             }
+            self.net_server_validate_socket(id, socket, expected, is_queued_child)?;
             if socket.send_buf.len() > NET_STREAM_BUFFER_BYTES {
                 return Err(format!("network socket {id} send buffer exceeds limit"));
             }
@@ -1861,6 +2062,11 @@ impl Kernel {
                         ));
                     }
                 }
+                NetState::Bound
+                | NetState::ListenPending { .. }
+                | NetState::Listening
+                | NetState::ListenFailed { .. }
+                | NetState::AcceptedPending => {}
             }
         }
         for (&request_id, request) in &self.net_requests {
@@ -1961,28 +2167,8 @@ impl Kernel {
                         ));
                     }
                 }
-                NetworkRequest::TcpListen {
-                    endpoint, backlog, ..
-                } => {
-                    if endpoint.canonical() != *endpoint
-                        || endpoint.validate_remote().is_err()
-                        || *backlog > NET_LISTEN_MAX_BACKLOG
-                    {
-                        return Err(format!(
-                            "tcp listen request {request_id} has invalid endpoint/backlog"
-                        ));
-                    }
-                }
-                NetworkRequest::TcpAccept {
-                    socket_id,
-                    accepted_socket_id,
-                    ..
-                } => {
-                    if *accepted_socket_id == 0 || accepted_socket_id == socket_id {
-                        return Err(format!(
-                            "tcp accept request {request_id} has invalid accepted socket id"
-                        ));
-                    }
+                NetworkRequest::TcpListen { .. } | NetworkRequest::TcpAccept { .. } => {
+                    self.net_server_validate_request(request_id, request)?;
                 }
             }
         }
@@ -2172,7 +2358,7 @@ impl Kernel {
         if protocol != 0 && protocol != expected_proto {
             return Err(Errno::ProtoNoSupport);
         }
-        let total = self.sockets.len().saturating_add(self.net_sockets.len());
+        let total = self.total_net_socket_count();
         if total >= self.limits.max_sockets {
             return Err(Errno::NFile);
         }
@@ -2226,6 +2412,11 @@ impl Kernel {
                 self.net_clear_failed_to_unconnected(id);
                 return Err(error.errno());
             }
+            NetState::Bound
+            | NetState::ListenPending { .. }
+            | NetState::ListenFailed { .. }
+            | NetState::AcceptedPending => return Err(Errno::Inval),
+            NetState::Listening => return Err(Errno::IsConn),
         }
         let parsed = Self::parse_net_sockaddr(mem, args[1], args[2], socket.domain)?;
         if socket.domain == NetDomain::Ipv6 && socket.v6only && parsed.ip.ipv4_mapped().is_some() {
@@ -2311,6 +2502,9 @@ impl Kernel {
             return self.net_udp_shutdown(id, how);
         }
         let state = self.net_sockets.get(&id).ok_or(Errno::BadF)?.state.clone();
+        if matches!(state, NetState::Listening) && how == SHUT_RD {
+            return Ok(SyscallReply::Value(0));
+        }
         if !matches!(state, NetState::Connected) {
             return Err(Errno::NotConn);
         }
@@ -2414,6 +2608,17 @@ impl Kernel {
                 match option {
                     IPV6_V6ONLY => {
                         let value = Self::read_sockopt_i32(mem, value_ptr, optlen)?;
+                        let state = self.net_sockets.get(&id).ok_or(Errno::BadF)?.state.clone();
+                        if matches!(
+                            state,
+                            NetState::Bound
+                                | NetState::ListenPending { .. }
+                                | NetState::Listening
+                                | NetState::ListenFailed { .. }
+                                | NetState::AcceptedPending
+                        ) {
+                            return Err(Errno::Inval);
+                        }
                         if let Some(socket) = self.net_sockets.get_mut(&id) {
                             socket.v6only = value != 0;
                         }
@@ -2449,7 +2654,9 @@ impl Kernel {
                 SO_TYPE => (SOCK_STREAM as i32).to_le_bytes().to_vec(),
                 SO_DOMAIN => (socket.domain.code() as i32).to_le_bytes().to_vec(),
                 SO_PROTOCOL => (IPPROTO_TCP as i32).to_le_bytes().to_vec(),
-                SO_ACCEPTCONN => 0i32.to_le_bytes().to_vec(),
+                SO_ACCEPTCONN => {
+                    i32::from(matches!(socket.state, NetState::Listening)).to_le_bytes().to_vec()
+                }
                 SO_SNDBUF | SO_RCVBUF => (NET_STREAM_BUFFER_BYTES as i32).to_le_bytes().to_vec(),
                 SO_REUSEADDR => i32::from(socket.reuseaddr).to_le_bytes().to_vec(),
                 SO_KEEPALIVE => i32::from(socket.keepalive).to_le_bytes().to_vec(),
@@ -2457,6 +2664,7 @@ impl Kernel {
                 SO_SNDTIMEO => encode_timeval_ns(socket.send_timeout_ns).to_vec(),
                 SO_ERROR => {
                     let mut value = 0i32;
+                    let mut rescan = false;
                     if let Some(socket) = self.net_sockets.get_mut(&id) {
                         match socket.state {
                             NetState::Failed { error } => {
@@ -2474,8 +2682,22 @@ impl Kernel {
                                     socket.recv_buf.clear();
                                 }
                             }
+                            NetState::ListenFailed { error } => {
+                                value = error.errno() as i32;
+                                socket.state = NetState::Bound;
+                                socket.listen_backlog = 0;
+                            }
+                            NetState::Listening => {
+                                if let Some(error) = socket.listener_error.take() {
+                                    value = error.errno() as i32;
+                                    rescan = true;
+                                }
+                            }
                             _ => {}
                         }
+                    }
+                    if rescan {
+                        self.net_enqueue_due_requests();
                     }
                     value.to_le_bytes().to_vec()
                 }
@@ -2552,13 +2774,19 @@ impl Kernel {
         match &socket.state {
             NetState::Datagram => return Err(Errno::NotConn),
             NetState::Unconnected => return Err(self.net_epipe(no_signal)),
-            NetState::Failed { error } => return Err(error.errno()),
+            NetState::Failed { error } | NetState::ListenFailed { error } => {
+                return Err(error.errno());
+            }
             NetState::Connecting { .. } => {
                 if nonblock {
                     return Err(Errno::Again);
                 }
                 return Ok(IoOutcome::Blocked(BlockReason::NetConnect { sock: id }));
             }
+            NetState::Bound
+            | NetState::ListenPending { .. }
+            | NetState::Listening
+            | NetState::AcceptedPending => return Err(self.net_epipe(no_signal)),
             NetState::Connected => {}
         }
         if dest_ptr != 0 && dest_len != 0 {
@@ -2640,8 +2868,14 @@ impl Kernel {
         let _ = flags & MSG_TRUNC;
         match &socket.state {
             NetState::Datagram => return Err(Errno::NotConn),
-            NetState::Unconnected => return Err(Errno::NotConn),
-            NetState::Failed { error } => return Err(error.errno()),
+            NetState::Unconnected
+            | NetState::Bound
+            | NetState::ListenPending { .. }
+            | NetState::Listening
+            | NetState::AcceptedPending => return Err(Errno::NotConn),
+            NetState::Failed { error } | NetState::ListenFailed { error } => {
+                return Err(error.errno());
+            }
             NetState::Connecting { .. } => {
                 if nonblock {
                     return Err(Errno::Again);
@@ -2774,8 +3008,14 @@ impl Kernel {
         let socket = self.net_sockets.get(&id).ok_or(Errno::BadF)?.clone();
         match &socket.state {
             NetState::Datagram => return Err(Errno::NotConn),
-            NetState::Unconnected => return Err(Errno::NotConn),
-            NetState::Failed { error } => return Err(error.errno()),
+            NetState::Unconnected
+            | NetState::Bound
+            | NetState::ListenPending { .. }
+            | NetState::Listening
+            | NetState::AcceptedPending => return Err(Errno::NotConn),
+            NetState::Failed { error } | NetState::ListenFailed { error } => {
+                return Err(error.errno());
+            }
             NetState::Connecting { .. } => {
                 if socket.nonblock {
                     return Err(Errno::Again);
@@ -2885,12 +3125,27 @@ impl Kernel {
         if socket.kind == NetSocketKind::Datagram {
             return self.net_udp_poll_revents(socket, events);
         }
+        if matches!(
+            socket.state,
+            NetState::Bound
+                | NetState::ListenPending { .. }
+                | NetState::Listening
+                | NetState::ListenFailed { .. }
+                | NetState::AcceptedPending
+        ) {
+            return self.net_listener_poll_revents(socket, events);
+        }
         let want_in = events & POLLIN != 0;
         let want_out = events & POLLOUT != 0;
         let want_rdhup = events & POLLRDHUP != 0;
         let mut out = 0i16;
         match socket.state {
-            NetState::Datagram => {}
+            NetState::Datagram
+            | NetState::Bound
+            | NetState::ListenPending { .. }
+            | NetState::Listening
+            | NetState::ListenFailed { .. }
+            | NetState::AcceptedPending => return self.net_listener_poll_revents(socket, events),
             NetState::Unconnected => {
                 if want_out {
                     out |= POLLOUT;
@@ -2982,6 +3237,12 @@ impl Kernel {
                 | NetworkRequest::UdpClose { .. }
         ) {
             return self.net_udp_complete_request(request_id, &request, completion);
+        }
+        if matches!(
+            request,
+            NetworkRequest::TcpListen { .. } | NetworkRequest::TcpAccept { .. }
+        ) {
+            return self.net_server_complete_request(request_id, &request, completion);
         }
         // Validate completion against request before removing/mutating state.
         match (&request, &completion) {
@@ -3622,6 +3883,11 @@ mod tests {
                 needed: 1,
                 deadline: None,
             },
+            BlockReason::NetListen { sock: 1 },
+            BlockReason::NetAccept {
+                sock: 1,
+                deadline: None,
+            },
         ] {
             k.threads.get_mut(&1).unwrap().blocked = Some(reason);
             assert!(
@@ -3630,5 +3896,175 @@ mod tests {
             );
             assert!(k.validate_network_snapshotable().is_err());
         }
+    }
+
+    #[test]
+    fn validation_rejects_corrupt_listener_queues_and_requests() {
+        use crate::vfs::MemFs;
+        let mut k = Kernel::new(
+            MemFs::with_default_devices(),
+            Vec::new(),
+            0x4_0000,
+            crate::Limits::default(),
+            1,
+        );
+        let policy = NetworkPolicy::new()
+            .allow_tcp_inbound(v4(127, 0, 0, 1), 8080)
+            .unwrap();
+        k.set_network_policy(policy).unwrap();
+        let local = NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 8080);
+        let peer = NetworkEndpoint::from_ip(v4(127, 0, 0, 1), 40000);
+        let mut listener = NetSocket::new(NetDomain::Ipv4, NetSocketKind::Stream, false);
+        listener.refs = 1;
+        listener.local = Some(local);
+        listener.state = NetState::Bound;
+        k.net_sockets.insert(1, listener);
+        k.next_net_socket_id = 2;
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .fds
+            .insert(3, FdEntry::NetSocket { id: 1 });
+        assert_eq!(k.validate_network_state(), Ok(()));
+        // Bound listener with host attachment or missing local is invalid.
+        k.net_sockets.get_mut(&1).unwrap().host_attached = true;
+        assert!(k
+            .validate_network_state()
+            .unwrap_err()
+            .contains("bound listener"));
+        k.net_sockets.get_mut(&1).unwrap().host_attached = false;
+        k.net_sockets.get_mut(&1).unwrap().local = None;
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().local = Some(local);
+
+        // Valid listening socket with one queued AcceptedPending child.
+        {
+            let listener = k.net_sockets.get_mut(&1).unwrap();
+            listener.state = NetState::Listening;
+            listener.host_attached = true;
+            listener.listen_backlog = 4;
+        }
+        assert_eq!(k.validate_network_state(), Ok(()));
+        let mut child = NetSocket::new(NetDomain::Ipv4, NetSocketKind::Stream, false);
+        child.refs = 1;
+        child.local = Some(local);
+        child.peer = Some(peer);
+        child.state = NetState::AcceptedPending;
+        child.host_attached = true;
+        k.net_sockets.insert(2, child);
+        k.next_net_socket_id = 3;
+        k.net_sockets.get_mut(&1).unwrap().accept_queue.push_back(2);
+        assert_eq!(k.validate_network_state(), Ok(()));
+        // Missing queued child.
+        k.net_sockets.get_mut(&1).unwrap().accept_queue.push_back(99);
+        assert!(k
+            .validate_network_state()
+            .unwrap_err()
+            .contains("missing child"));
+        k.net_sockets.get_mut(&1).unwrap().accept_queue.pop_back();
+        // Queued child ref mismatch.
+        k.net_sockets.get_mut(&2).unwrap().refs = 2;
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&2).unwrap().refs = 1;
+        // Exposed queued child.
+        k.processes
+            .get_mut(&1)
+            .unwrap()
+            .fds
+            .insert(4, FdEntry::NetSocket { id: 2 });
+        assert!(k
+            .validate_network_state()
+            .unwrap_err()
+            .contains("exposed"));
+        k.processes.get_mut(&1).unwrap().fds.remove(&4);
+        // Duplicate queue entries.
+        k.net_sockets.get_mut(&1).unwrap().accept_queue.push_back(2);
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.get_mut(&1).unwrap().accept_queue.pop_back();
+        // Pending accept without matching request.
+        k.net_sockets.get_mut(&1).unwrap().pending_accept = Some(PendingAccept {
+            request_id: 1,
+            child_socket_id: 3,
+        });
+        k.next_net_socket_id = 4;
+        assert!(k
+            .validate_network_state()
+            .unwrap_err()
+            .contains("without matching request"));
+        k.net_requests.insert(
+            1,
+            NetworkRequest::TcpAccept {
+                request_id: 1,
+                socket_id: 1,
+                accepted_socket_id: 3,
+            },
+        );
+        k.next_net_request_id = 2;
+        assert_eq!(k.validate_network_state(), Ok(()));
+        // Pending child id must not be live or duplicated.
+        k.net_requests.get_mut(&1).unwrap();
+        let mut bad_socket = k.net_sockets.get(&2).unwrap().clone();
+        bad_socket.refs = 1;
+        k.net_sockets.insert(3, bad_socket);
+        k.next_net_socket_id = 4;
+        assert!(k.validate_network_state().is_err());
+        k.net_sockets.remove(&3);
+        // Invalid TcpAccept request fields.
+        k.net_requests.insert(
+            1,
+            NetworkRequest::TcpAccept {
+                request_id: 1,
+                socket_id: 1,
+                accepted_socket_id: 1,
+            },
+        );
+        assert!(k.validate_network_state().is_err());
+        k.net_requests.insert(
+            1,
+            NetworkRequest::TcpAccept {
+                request_id: 1,
+                socket_id: 1,
+                accepted_socket_id: 3,
+            },
+        );
+
+        // ListenPending requires a matching TcpListen request.
+        k.net_requests.clear();
+        k.net_sockets.get_mut(&1).unwrap().pending_accept = None;
+        k.net_sockets.get_mut(&1).unwrap().accept_queue.clear();
+        k.net_sockets.remove(&2);
+        k.net_sockets.get_mut(&1).unwrap().state = NetState::ListenPending { request_id: 1 };
+        k.net_sockets.get_mut(&1).unwrap().listen_backlog = 7;
+        k.next_net_request_id = 2;
+        assert!(k
+            .validate_network_state()
+            .unwrap_err()
+            .contains("lacks matching tcp listen request"));
+        k.net_requests.insert(
+            1,
+            NetworkRequest::TcpListen {
+                request_id: 1,
+                socket_id: 1,
+                endpoint: local,
+                backlog: 7,
+                nodelay: false,
+                keepalive: false,
+                reuseaddr: false,
+            },
+        );
+        assert_eq!(k.validate_network_state(), Ok(()));
+        k.net_requests.insert(
+            1,
+            NetworkRequest::TcpListen {
+                request_id: 1,
+                socket_id: 1,
+                endpoint: local,
+                backlog: 128,
+                nodelay: false,
+                keepalive: false,
+                reuseaddr: false,
+            },
+        );
+        assert!(k.validate_network_state().is_err());
     }
 }

@@ -474,7 +474,7 @@ impl Kernel {
 
     pub(crate) fn sys_socket_unix(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
         let (kind, nonblock, cloexec) = Self::validate_socket_type(args[1] as u32, args[2] as u32)?;
-        let total = self.sockets.len().saturating_add(self.net_sockets.len());
+        let total = self.total_net_socket_count();
         if total >= self.limits.max_sockets {
             return Err(Errno::NFile);
         }
@@ -500,11 +500,7 @@ impl Kernel {
             return Err(Errno::NotSup);
         }
         let (kind, nonblock, cloexec) = Self::validate_socket_type(args[1] as u32, args[2] as u32)?;
-        let total = self
-            .sockets
-            .len()
-            .saturating_add(self.net_sockets.len())
-            .saturating_add(2);
+        let total = self.total_net_socket_count().saturating_add(2);
         if total > self.limits.max_sockets {
             return Err(Errno::NFile);
         }
@@ -586,11 +582,9 @@ impl Kernel {
         mem: &mut GuestMemory,
     ) -> Result<SyscallReply, Errno> {
         if let Ok(fd) = u32::try_from(args[0]) {
-            if matches!(
-                self.active_process().fds.get(&fd),
-                Some(FdEntry::NetSocket { .. })
-            ) {
-                return Err(Errno::NotSup);
+            if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+                let id = *id;
+                return self.net_sys_bind(id, args, mem);
             }
         }
         let id = self.fd_socket_id(args[0])?;
@@ -668,11 +662,9 @@ impl Kernel {
 
     pub(crate) fn sys_listen(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
         if let Ok(fd) = u32::try_from(args[0]) {
-            if matches!(
-                self.active_process().fds.get(&fd),
-                Some(FdEntry::NetSocket { .. })
-            ) {
-                return Err(Errno::NotSup);
+            if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+                let id = *id;
+                return self.net_sys_listen(id, args);
             }
         }
         let id = self.fd_socket_id(args[0])?;
@@ -880,17 +872,15 @@ impl Kernel {
         mem: &mut GuestMemory,
         with_flags: bool,
     ) -> Result<SyscallReply, Errno> {
+        if let Ok(fd) = u32::try_from(args[0]) {
+            if let Some(FdEntry::NetSocket { id }) = self.active_process().fds.get(&fd) {
+                let id = *id;
+                return self.net_sys_accept(id, args, mem, with_flags);
+            }
+        }
         let flags = if with_flags { args[3] as u32 } else { 0 };
         if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
             return Err(Errno::Inval);
-        }
-        if let Ok(fd) = u32::try_from(args[0]) {
-            if matches!(
-                self.active_process().fds.get(&fd),
-                Some(FdEntry::NetSocket { .. })
-            ) {
-                return Err(Errno::NotSup);
-            }
         }
         let id = self.fd_socket_id(args[0])?;
         let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();

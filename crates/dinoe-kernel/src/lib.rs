@@ -17,6 +17,7 @@ pub mod epoll;
 pub mod eventfd;
 pub mod net;
 mod net_codec;
+mod net_server;
 mod net_udp;
 pub mod pipe;
 pub mod process;
@@ -820,7 +821,9 @@ impl Kernel {
             }
             BlockReason::NetConnect { sock }
             | BlockReason::NetRead { sock, .. }
-            | BlockReason::NetWrite { sock, .. } => {
+            | BlockReason::NetWrite { sock, .. }
+            | BlockReason::NetListen { sock }
+            | BlockReason::NetAccept { sock, .. } => {
                 if let Some(socket) = self.net_sockets.get_mut(sock) {
                     socket.refs = socket.refs.saturating_add(1);
                 }
@@ -865,7 +868,9 @@ impl Kernel {
             }
             BlockReason::NetConnect { sock }
             | BlockReason::NetRead { sock, .. }
-            | BlockReason::NetWrite { sock, .. } => {
+            | BlockReason::NetWrite { sock, .. }
+            | BlockReason::NetListen { sock }
+            | BlockReason::NetAccept { sock, .. } => {
                 self.release_fd_entry(&FdEntry::NetSocket { id: *sock });
             }
             BlockReason::Wait4 { .. }
@@ -1088,6 +1093,17 @@ impl Kernel {
                     deadline,
                 } => {
                     if self.net_write_wake_ready(*sock, *needed) {
+                        true
+                    } else {
+                        if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
+                            timed_out = true;
+                        }
+                        false
+                    }
+                }
+                BlockReason::NetListen { sock } => self.net_listen_wake_ready(*sock),
+                BlockReason::NetAccept { sock, deadline } => {
+                    if self.net_accept_wake_ready(*sock) {
                         true
                     } else {
                         if deadline.is_some_and(|deadline| self.clock_ns >= deadline) {
@@ -1746,7 +1762,8 @@ impl Kernel {
                 | Some(BlockReason::EpollWait { deadline, .. })
                 | Some(BlockReason::FutexWait { deadline, .. }) => *deadline,
                 Some(BlockReason::NetRead { deadline, .. })
-                | Some(BlockReason::NetWrite { deadline, .. }) => *deadline,
+                | Some(BlockReason::NetWrite { deadline, .. })
+                | Some(BlockReason::NetAccept { deadline, .. }) => *deadline,
                 Some(BlockReason::Sleep {
                     clock, deadline, ..
                 }) if clock.is_wall() => Some(*deadline),

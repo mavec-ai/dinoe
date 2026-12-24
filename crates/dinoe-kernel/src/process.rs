@@ -547,6 +547,18 @@ pub enum BlockReason {
         /// Optional virtual-clock deadline for `SO_SNDTIMEO`.
         deadline: Option<u64>,
     },
+    /// TCP `listen` waiting for the host bind/listen completion.
+    NetListen {
+        /// Network listener socket object id (pinned).
+        sock: u64,
+    },
+    /// TCP `accept` waiting for a queued/local accepted connection.
+    NetAccept {
+        /// Network listener socket object id (pinned).
+        sock: u64,
+        /// Optional virtual-clock deadline for listener `SO_RCVTIMEO`.
+        deadline: Option<u64>,
+    },
 }
 
 /// Request returned to core when a guest calls `execve`.

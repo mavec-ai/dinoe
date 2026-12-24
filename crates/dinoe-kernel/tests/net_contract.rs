@@ -324,19 +324,20 @@ fn socket_creation_validation_family_type_protocol_and_limits() {
         h.sys(Sysno::Lseek, [fd as u64, 0, 0, 0, 0, 0]),
         neg(Errno::SPipe)
     );
-    // Bind/listen/accept are deferred to M3h2b.
+    // M3h2c: TCP bind requires an explicit inbound rule (default deny), while
+    // listen on an unbound socket and accept on a fresh socket are invalid.
     let addr = h.scratch(&sockaddr_v4([127, 0, 0, 1], 8080));
     assert_eq!(
         h.sys(Sysno::Bind, [fd as u64, addr, 16, 0, 0, 0]),
-        neg(Errno::NotSup)
+        neg(Errno::Acces)
     );
     assert_eq!(
         h.sys(Sysno::Listen, [fd as u64, 1, 0, 0, 0, 0]),
-        neg(Errno::NotSup)
+        neg(Errno::Inval)
     );
     assert_eq!(
         h.sys(Sysno::Accept4, [fd as u64, 0, 0, 0, 0, 0]),
-        neg(Errno::NotSup)
+        neg(Errno::Inval)
     );
     h.close(fd);
 

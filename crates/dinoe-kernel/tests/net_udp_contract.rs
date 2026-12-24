@@ -1801,9 +1801,10 @@ fn connect_close_loop_requests_stay_bounded_and_completions_validate() {
         h.complete(NetworkCompletion::Close { request_id: cid })
             .unwrap()
     );
-    // Error code 12 is valid; malformed validation checks socket state.
+    // Error code 12/13 are valid; malformed validation checks socket state.
     assert_eq!(NetError::from_code(12), Some(NetError::MessageTooLarge));
-    assert_eq!(NetError::from_code(13), None);
+    assert_eq!(NetError::from_code(13), Some(NetError::AddrInUse));
+    assert_eq!(NetError::from_code(14), None);
     // Clean idle socket close.
     h.close(idle);
     let close = h
