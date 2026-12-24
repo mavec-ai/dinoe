@@ -540,7 +540,7 @@ addendum §23 in `docs/superpowers/specs/2026-12-23-dinoe-design.md`.
   bytes, exports, release CLI version, snapshot/ABI, fixture outputs, review findings/fixes
   and CI run references; mark §23 implemented (0.16.0) and roadmap/status lines current;
   update README/SDK README flags/API/examples/deviations; tick this plan's checkboxes.
-- [ ] **Step 5: Independent read-only reviews.**
+- [x] **Step 5: Independent read-only reviews.**
   Dispatch two fresh read-only subagents: (1) kernel/policy/state machine/refcounts/
   cleanup/snapshot; (2) native/TS/CLI/WASM/ABI/fixtures/docs. For every concrete finding,
   fix with a regression test, rerun all gates, record finding/severity/fix in research §7

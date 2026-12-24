@@ -2017,6 +2017,232 @@ describe("TCP server codec, builder policy and TcpTransport listeners", () => {
     expect(transport.openSockets).toBe(0);
     client.destroy();
   });
+
+  test("TcpTransport accepts queued connections that close before accept", async () => {
+    const port = await freeTcpPort();
+    const transport = new TcpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+    const base = {
+      kind: "listen" as const,
+      family: 4 as const,
+      address: "127.0.0.1",
+      port,
+      backlog: 4,
+      nodelay: false,
+      keepalive: false,
+      reuseaddr: false,
+    };
+    try {
+      await transport.listen({ ...base, requestId: 1, socketId: 100 });
+      for (const mode of ["end", "reset"] as const) {
+        const socketId = mode === "end" ? 101 : 102;
+        const client = await connectClient("127.0.0.1", port, 4);
+        const clientPort = client.localPort;
+        if (clientPort === undefined) throw new Error("client has no local port");
+        expect(clientPort).toBeGreaterThan(0);
+        // Let the server accept the connection into its bounded queue.
+        await sleep(20);
+        if (mode === "end") {
+          client.end();
+        } else {
+          client.destroy();
+        }
+        await sleep(20);
+        const accepted = await transport.accept({
+          kind: "accept",
+          requestId: mode === "end" ? 2 : 3,
+          socketId: 100,
+          acceptedSocketId: socketId,
+        });
+        expect(accepted).toEqual({
+          localAddress: "127.0.0.1",
+          localPort: port,
+          peerAddress: "127.0.0.1",
+          peerPort: clientPort,
+        });
+        const recvOutcome = await transport
+          .recv({ kind: "recv", requestId: mode === "end" ? 4 : 5, socketId, maxLen: 16 })
+          .then(
+            (value) => ({ value }),
+            (error: unknown) => ({ error }),
+          );
+        if ("error" in recvOutcome) {
+          expect(recvOutcome.error).toMatchObject({ code: "ECONNRESET" });
+        } else {
+          expect("eof" in recvOutcome.value && recvOutcome.value.eof).toBe(true);
+        }
+        await transport.close({ kind: "close", requestId: 10, socketId });
+        client.destroy();
+      }
+    } finally {
+      await transport.close({ kind: "close", requestId: 99, socketId: 100 });
+      transport.dispose();
+    }
+  });
+
+  test("TcpTransport bounds the accept queue and drops queued sockets on listener close", async () => {
+    const waitClosed = (socket: Socket): Promise<boolean> =>
+      Promise.race([
+        new Promise<boolean>((resolveClose) => socket.once("close", () => resolveClose(true))),
+        sleep(1000).then(() => false),
+      ]);
+    const port = await freeTcpPort();
+    const transport = new TcpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+    const base = {
+      kind: "listen" as const,
+      family: 4 as const,
+      address: "127.0.0.1",
+      port,
+      backlog: 0,
+      nodelay: false,
+      keepalive: false,
+      reuseaddr: false,
+    };
+    try {
+      await transport.listen({ ...base, requestId: 1, socketId: 200 });
+      const first = await connectClient("127.0.0.1", port, 4);
+      const firstPort = first.localPort;
+      if (firstPort === undefined) throw new Error("client has no local port");
+      await sleep(20);
+      // backlog 0 => capacity 1; additional connections are destroyed.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const excess = new Socket();
+        excess.on("error", () => {});
+        const closed = waitClosed(excess);
+        excess.connect({ host: "127.0.0.1", port, family: 4 });
+        expect(await closed).toBe(true);
+      }
+      const accepted = await transport.accept({
+        kind: "accept",
+        requestId: 2,
+        socketId: 200,
+        acceptedSocketId: 201,
+      });
+      expect(accepted.peerPort).toBe(firstPort);
+      expect(accepted.localAddress).toBe("127.0.0.1");
+      expect(accepted.localPort).toBe(port);
+      await transport.close({ kind: "close", requestId: 3, socketId: 201 });
+      first.destroy();
+      await transport.close({ kind: "close", requestId: 4, socketId: 200 });
+      expect(transport.openListeners).toBe(0);
+    } finally {
+      transport.dispose();
+    }
+
+    const port2 = await freeTcpPort();
+    const transport2 = new TcpTransport({ allowedInbound: [`127.0.0.1:${port2}`] });
+    let queuedClients: Socket[] = [];
+    try {
+      await transport2.listen({
+        ...base,
+        port: port2,
+        backlog: 2,
+        requestId: 10,
+        socketId: 300,
+      });
+      queuedClients = await Promise.all([
+        connectClient("127.0.0.1", port2, 4),
+        connectClient("127.0.0.1", port2, 4),
+        connectClient("127.0.0.1", port2, 4),
+      ]);
+      const closed = queuedClients.map((client) => waitClosed(client));
+      await sleep(30);
+      await transport2.close({ kind: "close", requestId: 11, socketId: 300 });
+      expect(transport2.openListeners).toBe(0);
+      for (const clientClosed of closed) {
+        expect(await clientClosed).toBe(true);
+      }
+      // Listener close releases the port immediately for a fresh bind.
+      await transport2.listen({
+        ...base,
+        port: port2,
+        backlog: 2,
+        requestId: 12,
+        socketId: 301,
+      });
+      expect(transport2.openListeners).toBe(1);
+      await transport2.close({ kind: "close", requestId: 13, socketId: 301 });
+    } finally {
+      for (const client of queuedClients) client.destroy();
+      transport2.dispose();
+    }
+  });
+
+  test("TcpTransport cancels a pending listen on close and dispose", async () => {
+    for (const mode of ["close", "dispose"] as const) {
+      const port = await freeTcpPort();
+      const transport = new TcpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+      try {
+        const request = {
+          kind: "listen" as const,
+          requestId: 1,
+          socketId: 400,
+          family: 4 as const,
+          address: "127.0.0.1",
+          port,
+          backlog: 4,
+          nodelay: false,
+          keepalive: false,
+          reuseaddr: false,
+        };
+        const settled = transport.listen(request).then(
+          () => "resolved" as const,
+          (error: unknown) => error,
+        );
+        if (mode === "close") {
+          await transport.close({ kind: "close", requestId: 2, socketId: 400 });
+        } else {
+          transport.dispose();
+        }
+        const outcome = await settled;
+        expect(outcome).toMatchObject({ code: "ENOTCONN" });
+        expect(transport.openListeners).toBe(0);
+        // Allow any late "listening" callback to close its stale server.
+        await sleep(20);
+        if (mode === "close") {
+          await transport.listen({ ...request, requestId: 3, socketId: 401 });
+          expect(transport.openListeners).toBe(1);
+          await transport.close({ kind: "close", requestId: 4, socketId: 401 });
+        } else {
+          const second = new TcpTransport({ allowedInbound: [`127.0.0.1:${port}`] });
+          try {
+            await second.listen({ ...request, requestId: 5, socketId: 402 });
+            expect(second.openListeners).toBe(1);
+            await second.close({ kind: "close", requestId: 6, socketId: 402 });
+          } finally {
+            second.dispose();
+          }
+        }
+      } finally {
+        transport.dispose();
+      }
+    }
+  });
+
+  test("TcpTransport canonicalizes IPv4-mapped inbound allowlist entries", async () => {
+    const port = await freeTcpPort();
+    const transport = new TcpTransport({
+      allowedInbound: [`[::ffff:127.0.0.1]:${port}`],
+    });
+    try {
+      await transport.listen({
+        kind: "listen",
+        requestId: 1,
+        socketId: 500,
+        family: 4,
+        address: "127.0.0.1",
+        port,
+        backlog: 1,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+      });
+      expect(transport.openListeners).toBe(1);
+      await transport.close({ kind: "close", requestId: 2, socketId: 500 });
+      expect(transport.openListeners).toBe(0);
+    } finally {
+      transport.dispose();
+    }
+  });
 });
 
 

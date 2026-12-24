@@ -455,7 +455,7 @@ bun test
   default deny) and `--net-connect-timeout-ms MS` (1..=300000, default 10000), pumping
   host TCP+UDP through `dinoe-net::HostTransport`; named-store `exec` and MCP expose no
   network policy or transport and remain default-deny/network-free.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.55 MiB (1,545,289 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.55 MiB (1,545,317 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v8, 72 exports); typed `Sandbox.builder()` with
   `program`/`programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/
   `filesystemImage`/`seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups`, optional
@@ -484,14 +484,16 @@ bun test
 - `cargo fmt --all -- --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **482 tests pass** across 65 test binaries/doc-test suites
+- `cargo test --workspace` — **486 tests pass** across 65 test binaries/doc-test suites
   (0 failed, 0 ignored): 5 ABI (including pinned 128-syscall count), 12 memory, 12 ELF, 28
-  CPU interpreter, 202 kernel (45 unit including policy/codec/batch-bound/canonicality/
-  listener validation; 13 TCP client contract; 10 new `net_server_contract` covering
-  bind/listen/accept state machine, sockaddr rules, queue/backlog, standing accept,
-  options/names/poll/epoll, timeout/EINTR, slots/budget, cleanup, malformed completions;
-  9 UDP contract; 11 credential/DAC; 25 kernel contract; 12 proc/device; 18 process; 5
-  shared-mapping; 17 socket; 13 thread/event/epoll; 24 timer), 95 core (31 unit including
+  CPU interpreter, 206 kernel (45 unit including policy/codec/batch-bound/canonicality/
+  listener validation; 11 credential/DAC; 25 kernel contract; 13 TCP client contract; 14
+  `net_server_contract` covering bind/listen/accept state machine, sockaddr rules,
+  queue/backlog, standing accept, options/names/poll/epoll, timeout/EINTR, slots/budget,
+  cleanup, malformed completions and 4 review regressions for shared socket cap, pending
+  accept request reservations, standing-accept re-arming and post-connect `IPV6_V6ONLY`;
+  9 UDP contract; 12 proc/device; 18 process; 5 shared-mapping; 17 socket; 13
+  thread/event/epoll; 24 timer), 95 core (31 unit including
   snapshot v14 policy/unconnected roundtrip, live listener/queued/accepted/blocked-waiter
   rejection, crafted dirty blob/v13 rejection and NetworkWait/deadline/fork/cleanup; 18
   M0/M1; 7 credential/exec/snapshot; 8 filesystem-image; 6 proc/device; 6 process; 2
@@ -503,16 +505,18 @@ bun test
   fixture contract; 5 pump/mock/timeout/deadlock; 11 TCP transport including listener
   lifecycle; 2 real UDP fixture contract; 5 UDP transport/composite including
   max-payload/host-OS-limit mapping), and 4 WASM ABI 8 unit tests.
-- `bun run typecheck` clean; `bun test` — **77 tests pass** across 4 files against the
-  real WASM ABI 8 module: 35 network/transport tests (TCP listener request/completion
+- `bun run typecheck` clean; `bun test` — **81 tests pass** across 4 files against the
+  real WASM ABI 8 module: 39 network/transport tests (TCP listener request/completion
   codec/bounds/roundtrip, builder inbound policy/64-rule validation, mock listener pump
   with listen+standing accept+close order, missing optional listener method errors,
   `TcpTransport` listener lifecycle/queue/policy/IPv6/dispose, real loopback
   `netserver`/`netserver6`/`netservertimeout`/`netserverfork`/`netserverdeny` fixtures,
-  plus the existing TCP/UDP tests), 24 SDK engine tests, 11 control-plane and 7 registry
-  tests.
+  plus 4 review regressions for queued connections closing before accept, bounded queue
+  and listener-close teardown/rebind, pending-listen cancellation and mapped-inbound
+  canonicalization, plus the existing TCP/UDP tests), 24 SDK engine tests, 11
+  control-plane and 7 registry tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,545,289` bytes (sha256 `44e2a94ff052ea5c08005f42fd7d09b81d612c891d30896ef863ee1fba03cb4e`),
+  `1,545,317` bytes (sha256 `ec475f59ffc74a1cc9488bdba24aad06a6d2dfa3578c4be74c9150687b642fae`),
   **72 exports** (69 functions + memory + `__data_end`/`__heap_base`), ABI version **8**
   (`dinoe_sandbox_add_net_allow_tcp_inbound` plus the existing explicit policy/pump
   exports; no socket/network imports). `dinoe_sandbox_run`/`run_steps` status code 4 is
@@ -531,6 +535,15 @@ bun test
   `netserverdeny.elf` prints `deny=1`/`done=1` with no policy, outbound-only policy and
   WASM default deny, issuing zero host requests. Existing `net.elf` and `netudp.elf`
   differentials remain green.
+- Two independent fresh read-only reviews (kernel/policy/snapshot and
+  host/TS/WASM/ABI/fixtures/docs at commit `0185e99`) found 10 issues: kernel 3 medium
+  (AF_UNIX connect socket-cap bypass, pending-accept request-budget reservation, missing
+  standing-accept re-arming) + 2 low (post-connect `IPV6_V6ONLY`, stream UDP-only
+  validation), and host/TS/docs 1 high (queued TS connection endpoints lost after peer
+  close) + 4 low (listener coverage, ABI/docs nits). All concrete findings were fixed
+  with regression tests, all gates and the Alpine differential were rerun green, and the
+  complete record is in `docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md` §7
+  and spec §23.3.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the
@@ -850,7 +863,7 @@ dinoe-abi: Linux asm-generic constants pinned by tests
 | `crates/dinoe-control` | Daemonless named-sandbox store, bounded rootfs collection, control operations |
 | `crates/dinoe-mcp` | Dual-era MCP stdio server over the control plane |
 | `crates/dinoe-cli` | `dinoe` binary (`run` + control verbs + `mcp`) |
-| `crates/dinoe-wasm` | Versioned C ABI (v7) compiled to `wasm32-unknown-unknown` |
+| `crates/dinoe-wasm` | Versioned C ABI (v8) compiled to `wasm32-unknown-unknown` |
 | `sdk/typescript` | `@mavec/dinoe` engine SDK + `/network` TCP+UDP adapter + `/control` store adapter |
 | `guest/` | Our Apache-2.0 AArch64 C test programs + committed ELF fixtures + `build.sh` |
 

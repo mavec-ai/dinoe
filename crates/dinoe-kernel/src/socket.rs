@@ -803,7 +803,7 @@ impl Kernel {
                     self.set_blocked_reason(BlockReason::SocketConnect { listener: target });
                     return Ok(SyscallReply::Blocked);
                 }
-                if self.sockets.len() >= self.limits.max_sockets {
+                if self.total_net_socket_count() >= self.limits.max_sockets {
                     return Err(Errno::NFile);
                 }
                 let child_id = self.alloc_socket_id();
@@ -1232,6 +1232,8 @@ impl Kernel {
                 self.release_socket_ref(child_id);
             }
         }
+        // An AF_UNIX close may free a slot reserved for a standing TCP accept.
+        self.net_enqueue_due_requests();
     }
 }
 

@@ -547,11 +547,11 @@ after review fixes; final counts mirrored in spec §23.3):
 - `cargo fmt --all -- --check`: clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and
   `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`: clean.
-- `cargo test --workspace`: **482 tests pass** across 65 test binaries/doc-test suites
-  (0 failed, 0 ignored): ABI 5; memory 12; ELF 12; CPU 28; kernel 202 (unit 45, credential
-  11, kernel contract 25, TCP client contract 13, new `net_server_contract` 10, UDP
-  contract 9, proc/device 12, process 18, shared-mapping 5, socket 17, thread/event 13,
-  timer 24); core 95 (unit 31 including snapshot v14 policy/unconnected roundtrip, live
+- `cargo test --workspace`: **486 tests pass** across 65 test binaries/doc-test suites
+  (0 failed, 0 ignored): ABI 5; memory 12; ELF 12; CPU 28; kernel 206 (unit 45, credential
+  11, kernel contract 25, TCP client contract 13, `net_server_contract` 14 including 4
+  review regression tests, UDP contract 9, proc/device 12, process 18, shared-mapping 5,
+  socket 17, thread/event 13, timer 24); core 95 (unit 31 including snapshot v14 policy/unconnected roundtrip, live
   listener/queued/accepted/blocked-waiter rejection, crafted blob/v13 rejection and
   NetworkWait/deadline/fork/cleanup; plus 18 M0/M1, 7 credential/exec, 8 filesystem image,
   6 proc/device, 6 process, 2 shared, 2 socket fixture, 2 structural image, 6 thread/event,
@@ -559,12 +559,15 @@ after review fixes; final counts mirrored in spec §23.3):
   TCP/UDP and new server fixtures, OCI 2, registry 2); control 11; MCP 11; OCI 28;
   `dinoe-net` 33 (unit 3, net fixture 3, new `tcp_fixture_contract` 4, pump/mock 5, TCP
   transport 11, UDP fixture 2, UDP transport/composite 5); WASM ABI 8 unit 4.
-- Bun: `bun run typecheck` clean; `bun test`: **77 tests pass** across 4 files
-  (`network.test.ts` 35 including new listener codec/mock pump/missing-method/real
-  `node:net` listener/fixture tests, `sdk.test.ts` 24, `control.test.ts` 11,
+- Bun: `bun run typecheck` clean; `bun test`: **81 tests pass** across 4 files
+  (`network.test.ts` 39 including listener codec/mock pump/missing-method/real
+  `node:net` listener/fixture tests and 4 review regressions for queued-peer close before
+  accept, bounded queue/listener-close/rebind, pending-listen cancellation and mapped
+  allowlist canonicalization, `sdk.test.ts` 24, `control.test.ts` 11,
   `oci_registry.test.ts` 7).
-- Release WASM ABI 8 rebuilt/embedded via `bun run scripts/build.ts`: **1,545,289 bytes**,
-  sha256 `44e2a94ff052ea5c08005f42fd7d09b81d612c891d30896ef863ee1fba03cb4e`, **0 imports**,
+- Release WASM ABI 8 rebuilt/embedded via `bun run scripts/build.ts` after review fixes:
+  **1,545,317 bytes**, sha256
+  `ec475f59ffc74a1cc9488bdba24aad06a6d2dfa3578c4be74c9150687b642fae`, **0 imports**,
   **72 exports** (69 functions + memory + `__data_end`/`__heap_base`),
   `dinoe_abi_version() == 8`.
 - Release CLI: `dinoe 0.16.0` (`--version`); snapshot v14; 128 syscalls; `DINOEFS` v3;
@@ -584,5 +587,38 @@ after review fixes; final counts mirrored in spec §23.3):
 
 ## 7. Independent review and fixes
 
-Pending implementation. This section will record each finding, severity, fix and
-regression test after the two review passes.
+Two fresh read-only reviewers examined commit `0185e99f7ea9474a981473744a2ac5d8d5ba23a0`.
+Every concrete finding was fixed with regression coverage and all gates above were rerun
+green after the fixes (counts and WASM hash above are post-fix).
+
+### Kernel/policy/state machine/snapshot reviewer
+
+| # | Severity | Finding | Fix / regression |
+|---|----------|---------|------------------|
+| K1 | Medium | AF_UNIX `connect` checked `sockets.len()` instead of `total_net_socket_count()`, so a guest could exceed `max_sockets` when network sockets/pending accepts existed and make state invalid. | Use `total_net_socket_count()` in `socket.rs`; `shared_socket_limit_covers_af_unix_connect_with_pending_accept` fills AF_UNIX 2 + TCP listener + pending accept child + extra socket at `max_sockets=5`, asserts `ENFILE` and valid state. |
+| K2 | Medium | Pending-accept children were excluded from `net_host_attached_count()`/request budget, so after completions capacity reached 4097 and a child could not arm standing Recv. | Count `pending_accept` children as reserved host attachments from arming time; `pending_accept_reservations_prevent_request_cap_overcommit` saturates with 2 standing accepts + close tombstones (connect loop hits `ENOBUFS`, third `listen` hits `ENOBUFS`), completes both accepts with `validate_network_state == Ok`/<=4096, guest-accepts children and completes one Close to verify both standing Recv arms. |
+| K3 | Medium | Standing `TcpAccept` was not re-armed when capacity was freed by an AF_UNIX close, raised by repeated `listen`, or checked on empty-queue `accept` (deadlock/EAGAIN with free slot). | `release_socket_ref` ends with `net_enqueue_due_requests()`; listening `listen` and `accept` call `net_maybe_enqueue_accept`; `closing_af_unix_socket_and_backlog_growth_rearm_standing_accept` covers slot-cap rearm after AF_UNIX close + blocking accept completion and backlog-growth rearm after a full backlog-0 queue. |
+| K4 | Low | `IPV6_V6ONLY` remained settable in TCP `Connecting`/`Connected`/`Failed`, unlike Linux probes (`EINVAL` after connect and failed connect). | Reject those states in `net_setsockopt`; `ipv6_v6only_rejected_after_connect_attempts` verifies `EINVAL` and unchanged value across all three states. |
+| K5 | Low | `validate_network_state` did not reject UDP-only state fields on stream sockets (and option snapshot consistency was overstated). | `no_io_state` includes `open_request`/UDP queues/`udp_error`; stream validation unconditionally rejects UDP-only state (assertions in `validation_rejects_corrupt_listener_queues_and_requests`). Comparing `AcceptedPending` child or pending `TcpListen` option snapshots to *current* listener options was intentionally not added: `setsockopt` on a listener can legally change options after accept arming/child creation, so that check would reject reachable valid states; spec wording refined instead. |
+
+### Host/TS/WASM/ABI/fixtures/docs reviewer
+
+| # | Severity | Finding | Fix / regression |
+|---|----------|---------|------------------|
+| H1 | High | TS `TcpTransport` queued raw sockets and read `localAddress`/`remoteAddress` at `accept()`; Bun clears those properties when the peer closes before accept, producing `EIO` instead of an accepted child with EOF/ECONNRESET. | Snapshot/validate/canonicalize endpoints at connection time into `QueuedTcpConnection` (`#captureConnection`) and resolve from the snapshot; `TcpTransport accepts queued connections that close before accept` covers graceful `end()` and `destroy()` with exact local/peer endpoints and EOF/ECONNRESET recv outcome. |
+| H2 | Low | Missing required TS tests for bounded accept queue/excess destruction, listener close dropping queued sockets + rebind, and pending-listen cancellation on close/dispose. | Added `TcpTransport bounds the accept queue and drops queued sockets on listener close` (backlog 0 capacity 1 destroys excess; backlog 2 queues 3 then close destroys all and port immediately rebinds) and `TcpTransport cancels a pending listen on close and dispose` (both modes reject `ENOTCONN`, `openListeners=0`, rebind works). |
+| H3 | Low | README crate table still said WASM ABI v7. | Updated to v8. |
+| H4 | Low | `dinoe_abi_version` doc comment said “currently 7”. | Updated to 8. |
+| H5 | Low | `TcpTransportOptions.allowedInbound` JSDoc claimed mapped entries are rejected, while they canonicalize to IPv4 like the kernel. | Clarified JSDoc and added `TcpTransport canonicalizes IPv4-mapped inbound allowlist entries` (mapped allowlist authorizes the canonical IPv4 listener). |
+
+### Reviewer verification notes
+
+- Reviewer 1 independently verified policy/direction, bind/listen/accept state machine,
+  queue/refcount/cleanup ordering, completion/codec validation, snapshot v14/crafted-v13
+  rejection, fork sharing, forbidden host calls and bounded allocations; ran kernel unit
+  (45) + `net_server_contract` (10) + `net_contract` (13) + `net_udp_contract` (9) before
+  fixes.
+- Reviewer 2 independently verified native/CLI listener paths, WASM ABI 8 (0 imports, 72
+  exports, ABI 8), Rust/TS codec parity, fixture ELF reproducibility (all six
+  `netserver*.elf` rebuilt byte-identically via zig 0.17.1), docs/counts; reproduced the
+  queued-peer-close TS bug directly.

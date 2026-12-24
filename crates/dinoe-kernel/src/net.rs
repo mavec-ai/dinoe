@@ -1244,12 +1244,21 @@ impl Kernel {
         }
     }
 
-    /// Count live sockets whose host connection may still need a Close request.
+    /// Count live host attachments plus in-flight standing-accept children.
+    /// Each pending accept pre-allocates a child that becomes host-attached on
+    /// completion, so its three request slots are reserved from arming time.
     fn net_host_attached_count(&self) -> usize {
-        self.net_sockets
+        let attached = self
+            .net_sockets
             .values()
             .filter(|socket| socket.host_attached)
-            .count()
+            .count();
+        let pending_children = self
+            .net_sockets
+            .values()
+            .filter(|socket| socket.pending_accept.is_some())
+            .count();
+        attached.saturating_add(pending_children)
     }
 
     /// Budget used by pending requests plus per-host-attached-socket close and
@@ -1867,6 +1876,13 @@ impl Kernel {
             }
             if matches!(socket.state, NetState::Datagram) {
                 return Err(format!("stream network socket {id} has Datagram state"));
+            }
+            if socket.open_request.is_some()
+                || !socket.udp_send_queue.is_empty()
+                || !socket.udp_recv_queue.is_empty()
+                || socket.udp_error.is_some()
+            {
+                return Err(format!("stream network socket {id} has UDP-only state"));
             }
             if socket.refs == 0 {
                 return Err(format!("network socket {id} has no live references"));
@@ -2613,6 +2629,9 @@ impl Kernel {
                                 | NetState::Listening
                                 | NetState::ListenFailed { .. }
                                 | NetState::AcceptedPending
+                                | NetState::Connecting { .. }
+                                | NetState::Connected
+                                | NetState::Failed { .. }
                         ) {
                             return Err(Errno::Inval);
                         }
@@ -3924,6 +3943,50 @@ mod tests {
             .unwrap()
             .fds
             .insert(3, FdEntry::NetSocket { id: 1 });
+        assert_eq!(k.validate_network_state(), Ok(()));
+        // Stream sockets may not retain UDP-only queues/errors/open requests.
+        k.net_sockets.get_mut(&1).unwrap().open_request = Some(9);
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("UDP-only state")
+        );
+        k.net_sockets.get_mut(&1).unwrap().open_request = None;
+        k.net_sockets.get_mut(&1).unwrap().udp_error = Some(NetError::Aborted);
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("UDP-only state")
+        );
+        k.net_sockets.get_mut(&1).unwrap().udp_error = None;
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .udp_send_queue
+            .push_back(UdpOutbound {
+                endpoint: peer,
+                data: vec![1],
+            });
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("UDP-only state")
+        );
+        k.net_sockets.get_mut(&1).unwrap().udp_send_queue.clear();
+        k.net_sockets
+            .get_mut(&1)
+            .unwrap()
+            .udp_recv_queue
+            .push_back(UdpDatagram {
+                source: peer,
+                data: vec![1],
+            });
+        assert!(
+            k.validate_network_state()
+                .unwrap_err()
+                .contains("UDP-only state")
+        );
+        k.net_sockets.get_mut(&1).unwrap().udp_recv_queue.clear();
         assert_eq!(k.validate_network_state(), Ok(()));
         // Bound listener with host attachment or missing local is invalid.
         k.net_sockets.get_mut(&1).unwrap().host_attached = true;

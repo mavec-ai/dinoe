@@ -1227,3 +1227,374 @@ fn listen_failure_consumed_by_so_error_and_listener_close_cleanup() {
     )));
     assert!(h.k.validate_network_state().is_ok());
 }
+
+fn sockaddr_un_abstract(name: &[u8]) -> Vec<u8> {
+    let mut out = (AF_UNIX as u16).to_le_bytes().to_vec();
+    out.push(0);
+    out.extend_from_slice(name);
+    out
+}
+
+#[test]
+fn shared_socket_limit_covers_af_unix_connect_with_pending_accept() {
+    let mut h = setup_with_limits(
+        policy(8080),
+        Limits {
+            max_sockets: 5,
+            ..Limits::default()
+        },
+    );
+    let srv_unix = h.socket(AF_UNIX, SOCK_STREAM, 0);
+    let cli_unix = h.socket(AF_UNIX, SOCK_STREAM, 0);
+    assert!(srv_unix >= 0 && cli_unix >= 0);
+    let un_addr = sockaddr_un_abstract(b"m3h2c-socket-cap");
+    let bind_ptr = h.scratch(&un_addr);
+    assert_eq!(
+        h.sys(
+            Sysno::Bind,
+            [srv_unix as u64, bind_ptr, un_addr.len() as u64, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(h.sys(Sysno::Listen, [srv_unix as u64, 1, 0, 0, 0, 0]), 0);
+    let srv = h.tcp();
+    h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
+    let (rid, _sid, _, _) = h.start_listen(srv, 4);
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(h.listen_call(srv, 4).1, 0);
+    // Listener + reserved pending accept child + 2 AF_UNIX sockets = 4 slots.
+    assert!(h.tcp_accept_req().is_some());
+    let extra = h.tcp();
+    assert!(extra >= 0);
+    assert_eq!(h.k.sockets().len(), 2);
+    assert!(h.k.validate_network_state().is_ok());
+    // Total count is now maxed: AF_UNIX connect must not create a child.
+    let connect_ptr = h.scratch(&un_addr);
+    let out = h.call(
+        Sysno::Connect,
+        [cli_unix as u64, connect_ptr, un_addr.len() as u64, 0, 0, 0],
+    );
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(h.cpu.reg(0) as i64, neg(Errno::NFile));
+    assert_eq!(h.k.sockets().len(), 2, "AF_UNIX connect created no child");
+    assert!(h.k.validate_network_state().is_ok());
+}
+
+#[test]
+fn pending_accept_reservations_prevent_request_cap_overcommit() {
+    use dinoe_kernel::net::NET_MAX_PENDING_REQUESTS;
+
+    let policy = NetworkPolicy::new()
+        .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8080)
+        .unwrap()
+        .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8081)
+        .unwrap()
+        .allow_tcp_inbound("127.0.0.1".parse().unwrap(), 8082)
+        .unwrap()
+        .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
+        .unwrap();
+    let mut h = setup(policy);
+    let mut listeners = Vec::new();
+    for port in [8080u16, 8081] {
+        let srv = h.tcp();
+        h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], port));
+        let (rid, _, _, _) = h.start_listen(srv, 4);
+        assert!(
+            h.complete(NetworkCompletion::TcpListen {
+                request_id: rid,
+                result: Ok(())
+            })
+            .unwrap()
+        );
+        h.k.poll_wakeups();
+        assert_eq!(h.listen_call(srv, 4).1, 0);
+        listeners.push(srv);
+    }
+    let accepts: Vec<(u64, u64, u64)> = h
+        .pending()
+        .into_iter()
+        .filter_map(|request| match request {
+            NetworkRequest::TcpAccept {
+                request_id,
+                socket_id,
+                accepted_socket_id,
+            } => Some((request_id, socket_id, accepted_socket_id)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(accepts.len(), 2);
+    assert!(h.k.validate_network_state().is_ok());
+
+    // Fill the request budget with pending Close tombstones while two
+    // standing accepts hold reservations for their pre-allocated children.
+    let target = sockaddr_v4([127, 0, 0, 1], 8080);
+    let mut tombstones = 0usize;
+    let mut hit_cap = false;
+    for _ in 0..5000 {
+        let fd = h.socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+        assert!(fd >= 0);
+        let (out, r) = h.call_raw_addr(Sysno::Connect, fd, &target, 16);
+        assert_eq!(out, SyscallOutcome::Completed);
+        if r == neg(Errno::NoBufs) {
+            hit_cap = true;
+            h.close(fd);
+            break;
+        }
+        assert_eq!(r, neg(Errno::InProgress));
+        h.close(fd);
+        tombstones += 1;
+        if tombstones.is_multiple_of(128) {
+            assert!(h.k.pending_network_requests().len() <= NET_MAX_PENDING_REQUESTS);
+        }
+    }
+    assert!(hit_cap, "connect loop must hit the reserved request cap");
+    assert!(tombstones > 4000, "expected reserved close tombstones");
+    let pending = h.k.pending_network_requests();
+    assert!(pending.len() <= NET_MAX_PENDING_REQUESTS);
+    assert!(h.k.validate_network_state().is_ok());
+
+    // A new host attachment (listen) must also be gated at the cap.
+    let third = h.tcp();
+    h.bind_ok(third, &sockaddr_v4([127, 0, 0, 1], 8082));
+    let (out, r) = h.listen_call(third, 1);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(r, neg(Errno::NoBufs));
+    h.close(third);
+
+    // Completing both accepts must keep validation and request counts valid.
+    for (index, (rid, sid, _child_id)) in accepts.into_iter().enumerate() {
+        let local = h.k.net_sockets()[&sid].local.expect("listener local");
+        let peer = match local.ip {
+            NetIp::V6(_) => v6_loopback(40010 + index as u16),
+            NetIp::V4(_) => v4([127, 0, 0, 1], 40010 + index as u16),
+        };
+        assert!(
+            h.complete(NetworkCompletion::TcpAccept {
+                request_id: rid,
+                result: Ok(AcceptedConnection { local, peer }),
+            })
+            .unwrap()
+        );
+        assert!(h.k.validate_network_state().is_ok());
+        assert!(h.k.pending_network_requests().len() <= NET_MAX_PENDING_REQUESTS);
+    }
+    // Guest-accept both queued children.
+    for srv in &listeners {
+        assert!(h.accept_sys(*srv, SOCK_NONBLOCK) >= 0);
+    }
+    let mut child_ids: Vec<u64> =
+        h.k.net_sockets()
+            .iter()
+            .filter_map(|(&id, socket)| matches!(socket.state, NetState::Connected).then_some(id))
+            .collect();
+    child_ids.sort_unstable();
+    assert_eq!(child_ids.len(), 2);
+    // One child gets the remaining slack now; completing one Close tombstone
+    // frees capacity so the other child also arms its standing Recv.
+    let close_id = h
+        .pending()
+        .into_iter()
+        .find_map(|request| match request {
+            NetworkRequest::Close { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("close tombstone");
+    assert!(
+        h.complete(NetworkCompletion::Close {
+            request_id: close_id
+        })
+        .unwrap()
+    );
+    let armed: Vec<u64> = h
+        .pending()
+        .into_iter()
+        .filter_map(|request| match request {
+            NetworkRequest::Recv { socket_id, .. } => Some(socket_id),
+            _ => None,
+        })
+        .collect();
+    for child in child_ids {
+        assert!(
+            armed.contains(&child),
+            "missing standing Recv for child {child}"
+        );
+    }
+    assert!(h.k.pending_network_requests().len() <= NET_MAX_PENDING_REQUESTS);
+    assert!(h.k.validate_network_state().is_ok());
+}
+
+#[test]
+fn closing_af_unix_socket_and_backlog_growth_rearm_standing_accept() {
+    // Closing an AF_UNIX socket frees a slot for a previously skipped accept.
+    let mut h = setup_with_limits(
+        policy(8080),
+        Limits {
+            max_sockets: 3,
+            ..Limits::default()
+        },
+    );
+    let u1 = h.socket(AF_UNIX, SOCK_STREAM, 0);
+    let u2 = h.socket(AF_UNIX, SOCK_STREAM, 0);
+    assert!(u1 >= 0 && u2 >= 0);
+    let srv = h.tcp();
+    assert!(srv >= 0);
+    h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
+    let (rid, listener_id, _, _) = h.start_listen(srv, 1);
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(h.listen_call(srv, 1).1, 0);
+    assert!(
+        h.tcp_accept_req().is_none(),
+        "slot cap skips standing accept"
+    );
+    assert!(h.k.validate_network_state().is_ok());
+    h.close(u1);
+    let (areq, sid, child_id) = h
+        .tcp_accept_req()
+        .expect("closing AF_UNIX socket re-arms standing accept");
+    assert_eq!(sid, listener_id);
+    let local = h.k.net_sockets()[&sid].local.expect("listener local");
+    assert!(
+        h.complete(NetworkCompletion::TcpAccept {
+            request_id: areq,
+            result: Ok(AcceptedConnection {
+                local,
+                peer: v4([127, 0, 0, 1], 40001),
+            }),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    let (out, fd) = h.accept_call(srv, false, 0, 0, 0);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert!(fd >= 0);
+    assert_eq!(h.k.net_sockets()[&child_id].state, NetState::Connected);
+    assert!(h.k.validate_network_state().is_ok());
+    h.close(fd);
+    h.close(srv);
+    h.close(u2);
+
+    // Repeated listen that raises capacity re-arms a full-queue listener.
+    let mut h = setup(policy(8080));
+    let srv = h.tcp();
+    h.bind_ok(srv, &sockaddr_v4([127, 0, 0, 1], 8080));
+    let (rid, _, _, _) = h.start_listen(srv, 0);
+    assert!(
+        h.complete(NetworkCompletion::TcpListen {
+            request_id: rid,
+            result: Ok(())
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(h.listen_call(srv, 0).1, 0);
+    h.queued_accept_req();
+    h.k.poll_wakeups();
+    assert!(
+        h.tcp_accept_req().is_none(),
+        "full queue must not arm accept"
+    );
+    let (out, r) = h.listen_call(srv, 10);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(r, 0);
+    let (_, sid, _) = h
+        .tcp_accept_req()
+        .expect("backlog growth re-arms standing accept");
+    assert_eq!(h.k.net_sockets()[&sid].listen_backlog, 10);
+    assert!(h.k.validate_network_state().is_ok());
+}
+
+#[test]
+fn ipv6_v6only_rejected_after_connect_attempts() {
+    let mut h = setup(policy_v6(8443));
+    let mut loop6 = [0u8; 16];
+    loop6[15] = 1;
+    let target = sockaddr_v6(loop6, 8443);
+
+    // Connecting: rejected immediately after the connect request is issued.
+    let connecting = h.socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    assert!(connecting >= 0);
+    assert_eq!(
+        h.setsockopt(connecting, IPPROTO_IPV6, IPV6_V6ONLY, &0i32.to_le_bytes()),
+        0
+    );
+    let (out, r) = h.call_raw_addr(Sysno::Connect, connecting, &target, 28);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(r, neg(Errno::InProgress));
+    assert_eq!(
+        h.setsockopt(connecting, IPPROTO_IPV6, IPV6_V6ONLY, &1i32.to_le_bytes()),
+        neg(Errno::Inval)
+    );
+    assert_eq!(h.i32opt(connecting, IPPROTO_IPV6, IPV6_V6ONLY), 0);
+    h.close(connecting);
+
+    // Connected: rejected and value unchanged.
+    let connected = h.socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    let (out, r) = h.call_raw_addr(Sysno::Connect, connected, &target, 28);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(r, neg(Errno::InProgress));
+    let connect_req = h
+        .pending()
+        .into_iter()
+        .find_map(|request| match request {
+            NetworkRequest::Connect { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("connect request");
+    assert!(
+        h.complete(NetworkCompletion::Connect {
+            request_id: connect_req,
+            result: Ok(v6_loopback(40010)),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(
+        h.setsockopt(connected, IPPROTO_IPV6, IPV6_V6ONLY, &1i32.to_le_bytes()),
+        neg(Errno::Inval)
+    );
+    assert_eq!(h.i32opt(connected, IPPROTO_IPV6, IPV6_V6ONLY), 0);
+    h.close(connected);
+
+    // Failed connect: also rejected while the one-shot failure is pending.
+    let failed = h.socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    let (out, r) = h.call_raw_addr(Sysno::Connect, failed, &target, 28);
+    assert_eq!(out, SyscallOutcome::Completed);
+    assert_eq!(r, neg(Errno::InProgress));
+    let connect_req = h
+        .pending()
+        .into_iter()
+        .find_map(|request| match request {
+            NetworkRequest::Connect { request_id, .. } => Some(request_id),
+            _ => None,
+        })
+        .expect("connect request");
+    assert!(
+        h.complete(NetworkCompletion::Connect {
+            request_id: connect_req,
+            result: Err(NetError::Refused),
+        })
+        .unwrap()
+    );
+    h.k.poll_wakeups();
+    assert_eq!(
+        h.setsockopt(failed, IPPROTO_IPV6, IPV6_V6ONLY, &1i32.to_le_bytes()),
+        neg(Errno::Inval)
+    );
+    assert_eq!(h.i32opt(failed, IPPROTO_IPV6, IPV6_V6ONLY), 0);
+    h.close(failed);
+    assert!(h.k.validate_network_state().is_ok());
+}

@@ -2714,11 +2714,17 @@ without adding any host network/socket/path/process/DNS call to the kernel or WA
   `Close(listener)` then a preemptive `Close(pending child id)` if any, then releases each
   queued child (queue ref -> removal/Close(child)); active connected children remain
   independent. `total_socket_count` includes pending accepts for every socket-allocation
-  limit; request budget uses existing 3-per-host-attached-socket reservation and
-  `net_can_attach_host_socket()` gates first listen and each Accept. `validate_network_state`
-  exhaustively checks states/requests/refcounts/queue bounds/queued-child exposure/pending
-  accept ids/options/listener errors, and `validate_network_snapshotable` rejects every
-  live listener/queued/accepted/host-attached/request/blocked-NetListen/NetAccept state.
+  limit (including AF_UNIX `connect` child creation); request budget uses the existing
+  3-per-host-attached-socket reservation with in-flight pending-accept children counted as
+  reserved host attachments from arming time, and `net_can_attach_host_socket()` gates
+  first listen and each Accept. Unrelated closes (including AF_UNIX socket teardown),
+  repeated `listen` backlog growth and empty-queue `accept` paths re-arm a standing Accept
+  when slot/capacity becomes available. `validate_network_state` exhaustively checks
+  states/requests/refcounts/queue bounds/queued-child exposure/pending accept ids/endpoint
+  and v6only options/no UDP-only state on stream sockets/listener errors (accepted-child
+  and pending-listen option snapshots may legitimately differ from later listener socket
+  options), and `validate_network_snapshotable` rejects every live listener/queued/
+  accepted/host-attached/request/blocked-NetListen/NetAccept state.
 - **Host protocol/codec:** additive requests on the existing batch (little-endian,
   length-bounded, strict): op 10 `TcpListen { request_id, socket_id, endpoint, backlog:
   u16, nodelay, keepalive, reuseaddr }` (endpoint = family 4/6 + bytes + u16 port; u16
@@ -2813,33 +2819,34 @@ without adding any host network/socket/path/process/DNS call to the kernel or WA
 
 ### 23.3 Verification (implemented 0.16.0)
 
-Final gates (all clean before review; rerun after review fixes):
+Final gates (all clean, including after review fixes):
 
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`
   and `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`: clean.
-- `cargo test --workspace`: **482 tests pass** across 65 test binaries/doc-test suites
-  (0 failed, 0 ignored): ABI 5; memory 12; ELF 12; CPU 28; kernel 202 (45 unit including
-  policy/codec/batch/state validation, 13 TCP client contract, 10 new
-  `net_server_contract`, 9 UDP contract, 11 credential/DAC, 25 kernel contract, 12
-  proc/device, 18 process, 5 shared-mapping, 17 socket, 13 thread/event/epoll, 24 timer);
-  core 95 (31 unit including snapshot v14 policy/unconnected roundtrip, live listener/
-  queued/accepted/blocked-waiter rejection, crafted dirty blob/v13 rejection and
-  NetworkWait/deadline/fork/cleanup; 18 M0/M1; 7 credential/exec/snapshot; 8 filesystem
-  image; 6 proc/device; 6 process; 2 shared; 2 socket fixture; 2 structural image; 6
-  thread/event; 7 timer); CLI 41 (1 unit; 15 run/rootfs/fixture; 7 control; 14 network
-  including loopback TCP/UDP and new server fixtures; 2 OCI layout; 2 registry); control
-  11; MCP 11; `dinoe-oci` 28; `dinoe-net` 33 (3 unit; 3 net fixture; 4 new TCP server
-  fixture contract; 5 pump/mock/timeout; 11 TCP transport including listener lifecycle;
-  2 UDP fixture; 5 UDP transport/composite); WASM ABI 8 unit 4.
-- Bun: `bun run typecheck` clean; `bun test` **77 tests pass** across 4 files (network 35
-  including listener codec/bounds/roundtrip, mock listener pump with listen+standing
-  accept+close order, missing optional listener method errors, real `node:net` loopback
-  listener lifecycle/queue/policy/IPv6/dispose, and `netserver`/`netserver6`/
-  `netservertimeout`/`netserverfork`/`netserverdeny` fixtures; engine 24; control 11;
-  registry 7).
-- Release WASM ABI 8 rebuilt and embedded (`bun run scripts/build.ts`): **1,545,289
-  bytes**, sha256 `44e2a94ff052ea5c08005f42fd7d09b81d612c891d30896ef863ee1fba03cb4e`,
-  **0 imports**, **72 exports** (69 functions + memory + `__data_end`/`__heap_base`),
+- `cargo test --workspace`: **486 tests pass** across 65 test binaries/doc-test suites
+  (0 failed, 0 ignored): ABI 5; memory 12; ELF 12; CPU 28; kernel 206 (45 unit including
+  policy/codec/batch/state validation, 11 credential/DAC, 25 kernel contract, 13 TCP
+  client contract, 14 `net_server_contract` including 4 review regression tests, 9 UDP
+  contract, 12 proc/device, 18 process, 5 shared-mapping, 17 socket, 13 thread/event/
+  epoll, 24 timer); core 95 (31 unit including snapshot v14 policy/unconnected roundtrip,
+  live listener/queued/accepted/blocked-waiter rejection, crafted dirty blob/v13
+  rejection and NetworkWait/deadline/fork/cleanup; 18 M0/M1; 7 credential/exec/snapshot;
+  8 filesystem image; 6 proc/device; 6 process; 2 shared; 2 socket fixture; 2 structural
+  image; 6 thread/event; 7 timer); CLI 41 (1 unit; 15 run/rootfs/fixture; 7 control; 14
+  network including loopback TCP/UDP and server fixtures; 2 OCI layout; 2 registry);
+  control 11; MCP 11; `dinoe-oci` 28; `dinoe-net` 33 (3 unit; 3 net fixture; 4 TCP
+  server fixture contract; 5 pump/mock/timeout; 11 TCP transport including listener
+  lifecycle; 2 UDP fixture; 5 UDP transport/composite); WASM ABI 8 unit 4.
+- Bun: `bun run typecheck` clean; `bun test` **81 tests pass** across 4 files (network 39
+  including listener codec/bounds/roundtrip, mock listener pump, missing optional
+  listener errors, real `node:net` loopback lifecycle/queue/policy/IPv6/dispose, server
+  fixtures, and 4 review regression tests for queued-connection close before accept,
+  bounded queue/excess destruction, listener close/rebind, pending-listen cancellation
+  and mapped allowlist canonicalization; engine 24; control 11; registry 7).
+- Release WASM ABI 8 rebuilt and embedded (`bun run scripts/build.ts`) after review
+  fixes: **1,545,317 bytes**, sha256
+  `ec475f59ffc74a1cc9488bdba24aad06a6d2dfa3578c4be74c9150687b642fae`, **0 imports**,
+  **72 exports** (69 functions + memory + `__data_end`/`__heap_base`),
   `dinoe_abi_version() == 8`.
 - Release CLI `dinoe 0.16.0` (`--version`); snapshot v14; 128 syscalls; `DINOEFS` v3/
   manifest format 2; `DINO_WASM_ABI_VERSION=8`.
@@ -2851,5 +2858,33 @@ Final gates (all clean before review; rerun after review fixes):
   `netserverfork` 14 bytes (`c7cc7688eaee3b2031a520fb66516d00809ec5ffd59f1b0aae72347242fc16ee`).
   `netserverdeny.elf` prints `deny=1\ndone=1\n` with no policy, outbound-only policy and
   WASM default deny, issuing zero host requests.
-- Independent read-only reviews: pending final record (findings/fixes mirrored in
-  `docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md` §7).
+- Independent read-only reviews (two fresh reviewers at commit `0185e99`), all concrete
+  findings fixed with regression tests and all gates rerun:
+  - **Kernel/snapshot reviewer (3 medium, 2 low):** (1) AF_UNIX `connect` counted only
+    the AF_UNIX table instead of `total_net_socket_count()`, allowing `max_sockets`
+    overrun with network listeners/pending accepts — fixed + regression test; (2)
+    pending-accept children were not counted in `net_host_attached_count()`/request
+    budget, allowing accept completions to reach 4097 pending requests and skip child
+    Recv — fixed by reserving pending children from arming time + saturation regression
+    test (connect/close tombstones stop at ENOBUFS, third listen ENOBUFS, both accepts
+    complete validly and children get standing Recv); (3) standing Accept was not
+    re-armed after AF_UNIX close freed a slot, repeated `listen` growth or empty-queue
+    `accept` — fixed in `release_socket_ref`/`listen`/`accept` + regression tests; (4)
+    `IPV6_V6ONLY` stayed settable in Connecting/Connected/Failed — fixed to `EINVAL`
+    (verified against Linux probe) + regression test; (5) stream validation now also
+    rejects UDP-only fields (`open_request`, UDP queues/errors) + assertions. Comparing
+    historical child/pending-listen option snapshots to current listener options was
+    deliberately not added because listener `setsockopt` may legally change after accept
+    arming; wording refined.
+  - **Host/TS/WASM/docs reviewer (1 high, 4 low):** (1) TS `TcpTransport` read queued
+    socket endpoints at `accept()` time; Bun clears them when the peer closes before
+    accept, causing `EIO` instead of an accepted child with EOF/ECONNRESET — fixed by
+    capturing/validating endpoints at connection time (`QueuedTcpConnection`) +
+    regression tests for graceful close and reset; (2) added missing TS coverage for
+    bounded accept queue/excess destruction, listener close dropping queued sockets with
+    immediate rebind, pending-listen cancellation on close/dispose, and mapped
+    `allowedInbound` canonicalization; (3) README table ABI v7 → v8; (4) WASM
+    `dinoe_abi_version` doc comment → 8; (5) clarified `allowedInbound` JSDoc (mapped
+    IPv6 canonicalizes to IPv4 like the kernel).
+  Full finding/fix record with test names is mirrored in
+  `docs/research/2026-12-25-m3h2c-host-mediated-tcp-server.md` §7.

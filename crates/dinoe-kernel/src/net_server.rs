@@ -152,6 +152,9 @@ impl Kernel {
                 if let Some(socket) = self.net_sockets.get_mut(&id) {
                     socket.listen_backlog = backlog;
                 }
+                // Raising the backlog may allow an accept armed by an earlier
+                // skip at the queue capacity or socket-slot cap.
+                self.net_maybe_enqueue_accept(id);
                 Ok(SyscallReply::Value(0))
             }
             NetState::ListenFailed { error } => {
@@ -277,6 +280,9 @@ impl Kernel {
                     self.net_enqueue_due_requests();
                     return Err(error.errno());
                 }
+                // Re-arm a standing accept skipped earlier at the socket-slot
+                // cap before deciding nonblocking EAGAIN or blocking.
+                self.net_maybe_enqueue_accept(id);
                 if socket.accept_queue.is_empty() {
                     if socket.nonblock || timed_out {
                         return Err(Errno::Again);
@@ -546,6 +552,10 @@ impl Kernel {
             && socket.send_request.is_none()
             && socket.recv_request.is_none()
             && socket.shutdown_request.is_none()
+            && socket.open_request.is_none()
+            && socket.udp_send_queue.is_empty()
+            && socket.udp_recv_queue.is_empty()
+            && socket.udp_error.is_none()
             && !socket.read_shutdown
             && !socket.write_shutdown
             && !socket.write_shutdown_sent

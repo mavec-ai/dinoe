@@ -55,7 +55,8 @@ export interface TcpTransportOptions {
   allowed?: readonly (NetworkAllowEntry | string)[];
   /**
    * Exact literal concrete local endpoints allowed for TCP inbound listeners.
-   * Default deny; wildcard/mapped/port-0 entries are rejected.
+   * Default deny; wildcard/port-0 entries are rejected, and IPv4-mapped IPv6
+   * entries canonicalize to IPv4 (matching the kernel policy).
    */
   allowedInbound?: readonly (NetworkAllowEntry | string)[];
   /** Nonblocking connect timeout in milliseconds (1..=300000, default 10000). */
@@ -171,6 +172,14 @@ interface PendingTcpListen {
   cancel: (error: unknown) => void;
 }
 
+interface QueuedTcpConnection {
+  socket: Socket;
+  localAddress: string;
+  localPort: number;
+  peerAddress: string;
+  peerPort: number;
+}
+
 interface TcpListenerState {
   server: Server;
   family: 4 | 6;
@@ -180,7 +189,7 @@ interface TcpListenerState {
   nodelay: boolean;
   keepalive: boolean;
   capacity: number;
-  queue: Socket[];
+  queue: QueuedTcpConnection[];
   pendingAccept: PendingTcpAccept | null;
   pendingListen: PendingTcpListen | null;
   closed: boolean;
@@ -536,32 +545,36 @@ export class TcpTransport implements NetworkTransport {
     }
     if (state.nodelay) socket.setNoDelay(true);
     if (state.keepalive) socket.setKeepAlive(true);
+    // Snapshot endpoints while the accepted socket is alive: Bun clears
+    // localAddress/remoteAddress after the peer closes, and that must not turn
+    // a queued (already-connected) guest accept into an EIO.
+    const captured = this.#captureConnection(state, socket);
+    if (captured instanceof Error) {
+      socket.destroy();
+      if (state.pendingAccept !== null) {
+        const pending = state.pendingAccept;
+        state.pendingAccept = null;
+        pending.reject(captured);
+      }
+      return;
+    }
     if (state.pendingAccept !== null) {
       const pending = state.pendingAccept;
       state.pendingAccept = null;
-      this.#resolveAccept(state, pending, socket);
+      this.#resolveAccept(state, pending, captured);
       return;
     }
     if (state.queue.length < state.capacity) {
-      state.queue.push(socket);
+      state.queue.push(captured);
     } else {
       socket.destroy();
     }
   }
 
-  #resolveAccept(
+  #captureConnection(
     state: TcpListenerState,
-    pending: PendingTcpAccept,
     socket: Socket,
-  ): void {
-    const fail = (error: unknown): void => {
-      socket.destroy();
-      pending.reject(error);
-    };
-    if (state.closed) {
-      fail(transportError("ENOTCONN", "listener closed"));
-      return;
-    }
+  ): QueuedTcpConnection | Error {
     const localAddress = socket.localAddress;
     const localPort = socket.localPort;
     const peerAddress = socket.remoteAddress;
@@ -574,8 +587,7 @@ export class TcpTransport implements NetworkTransport {
       localPort === undefined ||
       peerPort === undefined
     ) {
-      fail(transportError("EIO", "accepted socket missing endpoints"));
-      return;
+      return transportError("EIO", "accepted socket missing endpoints");
     }
     try {
       const localParsed = parseIpLiteral(localAddress);
@@ -611,20 +623,41 @@ export class TcpTransport implements NetworkTransport {
       ) {
         throw transportError("EIO", "accepted socket local endpoint mismatch");
       }
-      const existing = this.#sockets.get(pending.request.acceptedSocketId);
-      if (existing !== undefined) {
-        existing.destroy();
-      }
-      this.#sockets.set(pending.request.acceptedSocketId, socket);
-      pending.resolve({
+      return {
+        socket,
         localAddress: formatIpAddress(localParsed.family, localParsed.bytes),
         localPort,
         peerAddress: formatIpAddress(peerParsed.family, peerParsed.bytes),
         peerPort,
-      });
+      };
     } catch (error) {
-      fail(error);
+      return error instanceof Error
+        ? error
+        : transportError("EIO", "accepted socket has invalid endpoint");
     }
+  }
+
+  #resolveAccept(
+    state: TcpListenerState,
+    pending: PendingTcpAccept,
+    queued: QueuedTcpConnection,
+  ): void {
+    if (state.closed) {
+      queued.socket.destroy();
+      pending.reject(transportError("ENOTCONN", "listener closed"));
+      return;
+    }
+    const existing = this.#sockets.get(pending.request.acceptedSocketId);
+    if (existing !== undefined) {
+      existing.destroy();
+    }
+    this.#sockets.set(pending.request.acceptedSocketId, queued.socket);
+    pending.resolve({
+      localAddress: queued.localAddress,
+      localPort: queued.localPort,
+      peerAddress: queued.peerAddress,
+      peerPort: queued.peerPort,
+    });
   }
 
   #closeListenerState(state: TcpListenerState, error: unknown): void {
@@ -649,8 +682,8 @@ export class TcpTransport implements NetworkTransport {
       state.pendingAccept = null;
       pending.reject(error);
     }
-    for (const socket of state.queue) {
-      socket.destroy();
+    for (const queued of state.queue) {
+      queued.socket.destroy();
     }
     state.queue.length = 0;
     try {
