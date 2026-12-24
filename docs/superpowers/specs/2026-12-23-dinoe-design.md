@@ -3271,4 +3271,10 @@ after the final kernel fixes and version bump; Linux differential in Docker arm6
     legitimate relearn clears retention
     (`udp_bound_disconnect_before_queued_send_completion_prunes_retained_peer`, plus
     corrupt-state validation coverage).
-- CI: pending initial push of the 0.17.0 commit.
+- CI: GitHub Actions run `51689210624` for push of review-fix commit
+  `196fe79d08faf68ea17a052c84d8693c035d10d0` completed success at
+  `2026-12-24T23:54:15Z` (2026-12-25 06:54:15 +07:00):
+  https://github.com/mavec-ai/dinoe/actions/runs/51689210624 (`rust-and-sdk`: fmt,
+  native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
+  and SDK tests all green). This docs-only follow-up commit records the run and is pushed
+  to `main`; its CI run is verified green before final delivery.

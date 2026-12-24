@@ -223,7 +223,7 @@ probe scripts/outputs under git-ignored `target/m3h2d-probe/`.
 - [x] Dispatch two fresh read-only reviewers (kernel/policy/snapshot; native/TS/WASM/CLI/
   fixtures/docs); fix every concrete finding with regression tests; rerun all gates;
   record findings/fixes in research §7/spec §24.3/plan.
-- [ ] Commit, push `main`, watch GitHub Actions CI green, record run id/time in docs/plan,
+- [x] Commit, push `main`, watch GitHub Actions CI green, record run id/time in docs/plan,
   push docs update and verify its CI green; final Indonesian report with evidence and no
   unaddressed findings.
 
@@ -235,4 +235,9 @@ workspace 518 passed / 66 suites, bun typecheck + 92 tests, Alpine 3.22.4 root+u
 differential byte-identical (`udpserver.elf` 121 bytes `8a518c47…`, `udpserver6.elf` 72
 bytes `ee62790b…`). Two fresh read-only reviews found 1 high, 2 medium and 11 low concrete
 issues (K1-K6, H1-H8 in research §7.3/spec §24.3), all fixed with regression tests and
-confirmed in read-only follow-ups. CI/push evidence is recorded after the push.
+confirmed in read-only follow-ups. Review-fix commit `196fe79d08faf68ea17a052c84d8693c035d10d0`
+was pushed to `main`; GitHub Actions CI run `51689210624` completed success at
+`2026-12-24T23:54:15Z` (2026-12-25 06:54:15 +07:00):
+https://github.com/mavec-ai/dinoe/actions/runs/51689210624. This docs-only follow-up
+records the run and is pushed to `main`; its CI run is verified green before final
+delivery.

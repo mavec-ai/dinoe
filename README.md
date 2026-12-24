@@ -577,6 +577,12 @@ bun test
   concrete findings were fixed with regression tests (follow-up reviewer confirmations),
   all gates and the Alpine differential were rerun green, and the complete record is in
   `docs/research/2026-12-25-m3h2d-host-mediated-udp-server.md` §7 and spec §24.3.
+- GitHub Actions CI run `51689210624` for review-fix commit `196fe79d` completed success
+  at 2026-12-24T23:54:15Z (2026-12-25 06:54:15 +07:00):
+  https://github.com/mavec-ai/dinoe/actions/runs/51689210624 (`rust-and-sdk`: fmt,
+  native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
+  and SDK tests all green); this docs follow-up records the run and its CI is verified
+  green before final delivery.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the

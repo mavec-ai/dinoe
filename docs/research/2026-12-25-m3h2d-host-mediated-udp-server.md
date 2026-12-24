@@ -642,4 +642,11 @@ fixed with regression tests; no unresolved findings remain.
 
 ### 7.4 CI
 
-Pending initial push of the 0.17.0 commit.
+GitHub Actions run `51689210624` for push of review-fix commit
+`196fe79d08faf68ea17a052c84d8693c035d10d0` completed success at
+`2026-12-24T23:54:15Z` (2026-12-25 06:54:15 +07:00):
+https://github.com/mavec-ai/dinoe/actions/runs/51689210624 (`rust-and-sdk`: checkout,
+pinned Rust toolchain, fmt, native+wasm clippy, workspace tests, release WASM/CLI builds,
+CLI smoke, Bun setup/install, WASM embed, typecheck, and SDK tests all green; job
+`rust-and-sdk` started `2026-12-24T23:50:43Z`). This docs-only follow-up commit records
+that run and is pushed to `main`; its CI run is verified green before final delivery.
