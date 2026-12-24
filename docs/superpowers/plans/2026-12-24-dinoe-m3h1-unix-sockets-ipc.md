@@ -191,7 +191,7 @@
 - [x] **Step 1: Dispatch two fresh independent reviewers** (Rust kernel/security/snapshot; integration/docs/ABI/parity/fixture) with time-box; collect findings severity/file/line/fix.
 - [x] **Step 2: Fix every finding with regression tests**, rerun targeted + full gates, reverify high/medium with reviewer.
 - [x] **Step 3: Final clean git status/diff check**, fmt/clippy native+wasm, full tests, Bun, WASM embed, release CLI, real Alpine/WASM smoke; record final counts; commit reviewed tree.
-- [ ] **Step 4: Push `main`, watch GitHub Actions CI green**, update plan final delivery checkbox if needed (tiny docs commit + watch CI), report concise Indonesian summary with evidence.
+- [x] **Step 4: Push `main`, watch GitHub Actions CI green**, update plan final delivery checkbox if needed (tiny docs commit + watch CI), report concise Indonesian summary with evidence.
 
 
 ## Independent review fixes
