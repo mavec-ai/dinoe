@@ -2502,6 +2502,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     }
                 }
                 FdEntry::TimerFd { .. }
+                | FdEntry::Socket { .. }
                 | FdEntry::Stdin
                 | FdEntry::Stdout
                 | FdEntry::Stderr
@@ -2654,6 +2655,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 | FdEntry::Dir(_)
                 | FdEntry::CharDevice(_)
                 | FdEntry::ProcFile(_)
+                | FdEntry::Socket { .. }
                 | FdEntry::Epoll { .. } => {
                     return Err(Error::Snapshot(format!(
                         "epoll {epoll_id} interest {fd} has unsupported target"

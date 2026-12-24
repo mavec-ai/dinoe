@@ -758,7 +758,10 @@ fn apply_parsed_layer(
                     continue;
                 }
                 match image.entry_kind(path) {
-                    None | Some(FileKind::File) | Some(FileKind::CharDevice) | Some(FileKind::Socket) => {}
+                    None
+                    | Some(FileKind::File)
+                    | Some(FileKind::CharDevice)
+                    | Some(FileKind::Socket) => {}
                     Some(FileKind::Symlink) => {
                         return Err(OciError::Layer(format!(
                             "opaque whiteout {path}: path is a symlink (not a directory)"

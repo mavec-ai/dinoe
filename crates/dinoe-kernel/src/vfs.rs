@@ -2376,14 +2376,19 @@ mod tests {
     fn socket_nodes_carry_owner_metadata_and_follow_links() {
         let mut fs = MemFs::with_default_devices();
         let meta = NodeMeta::new(0o750, 123, 456, Timestamp::INITIAL);
-        let id = fs.create_socket_at("/run.sock", meta, Timestamp::INITIAL, Some(7)).unwrap();
+        let id = fs
+            .create_socket_at("/run.sock", meta, Timestamp::INITIAL, Some(7))
+            .unwrap();
         assert_eq!(fs.node_info("/run.sock").unwrap().kind, FileKind::Socket);
         assert_eq!(fs.node_info("/run.sock").unwrap().mode, 0o750);
         assert_eq!(fs.node_info("/run.sock").unwrap().size, 0);
         assert_eq!(fs.socket_owner("/run.sock"), Some(Some(7)));
         assert_eq!(fs.socket_owner_by_inode(id), Some(Some(7)));
         assert_eq!(fs.kind("/run.sock"), Some(FileKind::Socket));
-        assert!(fs.create_socket_at("/run.sock", meta, Timestamp::INITIAL, Some(8)).is_err());
+        assert!(
+            fs.create_socket_at("/run.sock", meta, Timestamp::INITIAL, Some(8))
+                .is_err()
+        );
         fs.add_hard_link("/run.sock", "/run-link.sock").unwrap();
         fs.rename("/run-link.sock", "/renamed.sock", false).unwrap();
         assert_eq!(fs.socket_owner("/renamed.sock"), Some(Some(7)));

@@ -1,0 +1,1164 @@
+//! Deterministic `AF_UNIX` sockets for Dinoe's user-space kernel.
+//!
+//! All socket state lives in the kernel's bounded socket table and `MemFs`
+//! socket nodes; the kernel never performs a host socket syscall. Stream,
+//! datagram and seqpacket endpoints share the fd/epoll/blocking machinery with
+//! pipes and eventfds. See `docs/research/2026-12-24-m3h1-unix-sockets-ipc.md`.
+
+use std::collections::VecDeque;
+
+use dinoe_abi::AT_FDCWD;
+use dinoe_abi::errno::Errno;
+use dinoe_abi::socket::{
+    AF_UNIX, SHUT_RD, SHUT_RDWR, SHUT_WR, SO_ACCEPTCONN, SO_DOMAIN, SO_ERROR, SO_PASSCRED,
+    SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_REUSEADDR, SO_SNDBUF, SO_TYPE, SOCK_CLOEXEC,
+    SOCK_DGRAM, SOCK_NONBLOCK, SOCK_SEQPACKET, SOCK_STREAM, SOCKET_MAX_BACKLOG,
+    SOCKET_STREAM_BUFFER_BYTES, SOL_SOCKET, SUN_PATH_MAX, UCRED_SIZE, UNIX_ABSTRACT_MAX,
+    UNIX_SOCKADDR_MAX,
+};
+use dinoe_abi::time::REALTIME_EPOCH_NS;
+use dinoe_mem::GuestMemory;
+use serde::{Deserialize, Serialize};
+
+use crate::credentials::MAY_WRITE;
+use crate::procfs::is_proc_path;
+use crate::vfs::{FileKind, Timestamp};
+use crate::{FdEntry, Kernel, MAX_OPEN_FDS, SyscallReply};
+
+/// `AF_UNIX` socket type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocketKind {
+    /// `SOCK_STREAM` byte stream.
+    Stream,
+    /// `SOCK_DGRAM` datagrams.
+    Dgram,
+    /// `SOCK_SEQPACKET` sequenced packets.
+    Seqpacket,
+}
+
+impl SocketKind {
+    /// Linux `SOCK_*` type value.
+    #[must_use]
+    pub const fn code(self) -> u32 {
+        match self {
+            Self::Stream => SOCK_STREAM,
+            Self::Dgram => SOCK_DGRAM,
+            Self::Seqpacket => SOCK_SEQPACKET,
+        }
+    }
+}
+
+/// Raw AF_UNIX address stored on a socket. `Unnamed` represents the empty
+/// peer address of an unnamed connected socket (sockaddr length 2) and is
+/// never a bound local address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum UnixAddress {
+    /// Pathname bytes exactly as supplied by the guest (not normalized).
+    Path(String),
+    /// Abstract name bytes after the leading NUL.
+    Abstract(Vec<u8>),
+    /// Empty AF_UNIX sockaddr (family only, output length 2).
+    Unnamed,
+}
+
+impl UnixAddress {
+    /// Validate stored address invariants.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        match self {
+            Self::Path(name) => {
+                !name.is_empty()
+                    && name.len() < SUN_PATH_MAX
+                    && !name.contains('\0')
+                    && !name.is_empty()
+            }
+            Self::Abstract(name) => name.len() <= UNIX_ABSTRACT_MAX,
+            Self::Unnamed => true,
+        }
+    }
+}
+
+/// Peer credentials stored for `SO_PEERCRED` (`struct ucred` values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeerCred {
+    /// Process id (thread-group id) of the peer at capture time.
+    pub pid: u32,
+    /// Effective user id of the peer at capture time.
+    pub uid: u32,
+    /// Effective group id of the peer at capture time.
+    pub gid: u32,
+}
+
+impl PeerCred {
+    const UNSET: Self = Self {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+
+    /// Encode `struct ucred` (little-endian arm64 layout, 12 bytes).
+    #[must_use]
+    pub fn encode(self) -> [u8; UCRED_SIZE] {
+        let mut out = [0u8; UCRED_SIZE];
+        out[0..4].copy_from_slice(&(self.pid as i32).to_le_bytes());
+        out[4..8].copy_from_slice(&self.uid.to_le_bytes());
+        out[8..12].copy_from_slice(&self.gid.to_le_bytes());
+        out
+    }
+}
+
+/// One sequenced packet for `SOCK_SEQPACKET` queues.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Packet {
+    /// Payload bytes.
+    pub data: Vec<u8>,
+}
+
+/// One datagram and the sender's bound source address (if any).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Datagram {
+    /// Payload bytes.
+    pub data: Vec<u8>,
+    /// Sender's local bound address; `None` for an unbound sender.
+    pub src: Option<UnixAddress>,
+}
+
+/// Connected destination of a datagram socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DgramPeer {
+    /// Unconnected (`sendto` destinations still work).
+    Unconnected,
+    /// Connected to a live socket id.
+    Connected(u64),
+    /// Connected target closed; the next default send reports ECONNREFUSED
+    /// and clears the connection.
+    Closed,
+}
+
+/// Protocol state of one AF_UNIX socket endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SocketState {
+    /// A connection-oriented socket that is not connected and not listening.
+    Unconnected,
+    /// Listening stream/seqpacket socket with pending accepted children.
+    Listening {
+        /// Clamped configured backlog.
+        backlog: u32,
+        /// Queue of accepted child socket ids (each holds one table ref).
+        queue: VecDeque<u64>,
+    },
+    /// Connected byte stream.
+    Stream {
+        /// Peer socket id while attached (`None` after peer close).
+        peer: Option<u64>,
+        /// Bytes received from peer and not yet read by this endpoint.
+        recv: VecDeque<u8>,
+        /// Peer is closed for writing (EOF to this reader).
+        peer_closed: bool,
+        /// Peer fully closed/reset from a write EOF perspective (POLLHUP).
+        peer_full_close: bool,
+        /// Peer was reset by listener teardown (ECONNRESET/POLLERR).
+        peer_reset: bool,
+    },
+    /// Connected sequenced packet stream.
+    Seqpacket {
+        /// Peer socket id while attached (`None` after peer close).
+        peer: Option<u64>,
+        /// Packets received from peer and not yet read.
+        recv: VecDeque<Packet>,
+        /// Peer is closed for writing (EOF to this reader).
+        peer_closed: bool,
+        /// Peer fully closed (POLLHUP).
+        peer_full_close: bool,
+        /// Peer was reset by listener teardown.
+        peer_reset: bool,
+    },
+    /// Datagram endpoint.
+    Dgram {
+        /// Queued received datagrams.
+        recv: VecDeque<Datagram>,
+        /// Current default destination.
+        peer: DgramPeer,
+    },
+}
+
+/// One kernel AF_UNIX socket endpoint.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Socket {
+    /// Reference count: fds + epoll clones + accept queue + blocked waits.
+    pub refs: u32,
+    /// Stream/dgram/seqpacket type.
+    pub kind: SocketKind,
+    /// Shared file status `O_NONBLOCK` flag (fds duplicated from one socket
+    /// share this socket object).
+    pub nonblock: bool,
+    /// Credentials captured when the socket was created.
+    pub self_cred: PeerCred,
+    /// `SO_PEERCRED` value, if captured.
+    pub peer_cred: Option<PeerCred>,
+    /// Bound local address.
+    pub local: Option<UnixAddress>,
+    /// Connected peer address (`None` unconnected, `Unnamed` empty address).
+    pub peer_addr: Option<UnixAddress>,
+    /// Pathname socket inode owned by this socket while bound (may become
+    /// unlinked before close, in which case the inode is simply absent).
+    pub bind_inode: Option<u64>,
+    /// Local read side shut down with `shutdown(SHUT_RD)`.
+    pub read_shutdown: bool,
+    /// Local write side shut down with `shutdown(SHUT_WR)`.
+    pub write_shutdown: bool,
+    /// `SO_REUSEADDR` boolean (accepted; no duplicate-bind semantics).
+    pub reuseaddr: bool,
+    /// `SO_PASSCRED` boolean (stored; ancillary delivery not implemented).
+    pub passcred: bool,
+    /// Current protocol state.
+    pub state: SocketState,
+}
+
+enum ParsedAddress {
+    AutoBind,
+    Abstract(Vec<u8>),
+    Path(String),
+}
+
+impl ParsedAddress {
+    fn to_address(&self) -> Result<UnixAddress, Errno> {
+        match self {
+            Self::AutoBind => Err(Errno::Inval),
+            Self::Abstract(name) => Ok(UnixAddress::Abstract(name.clone())),
+            Self::Path(name) => Ok(UnixAddress::Path(name.clone())),
+        }
+    }
+}
+
+fn socket_parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(idx) => &path[..idx],
+    }
+}
+
+fn encode_address(addr: &UnixAddress) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(AF_UNIX as u16).to_le_bytes());
+    match addr {
+        UnixAddress::Path(name) => {
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+        }
+        UnixAddress::Abstract(name) => {
+            out.push(0);
+            out.extend_from_slice(name);
+        }
+        UnixAddress::Unnamed => {}
+    }
+    out
+}
+
+fn read_u32(mem: &GuestMemory, addr: u64) -> Result<u32, Errno> {
+    let raw = mem.read(addr, 4).map_err(|_| Errno::Fault)?;
+    Ok(u32::from_le_bytes(raw.try_into().unwrap_or([0; 4])))
+}
+
+fn write_u32(mem: &mut GuestMemory, addr: u64, value: u32) -> Result<(), Errno> {
+    mem.write(addr, &value.to_le_bytes())
+        .map_err(|_| Errno::Fault)
+}
+
+impl Kernel {
+    fn socket_self_cred(&self) -> PeerCred {
+        let creds = self.active_credentials();
+        PeerCred {
+            pid: self.active_tgid() as u32,
+            uid: creds.euid,
+            gid: creds.egid,
+        }
+    }
+
+    fn fd_socket_id(&self, fd_arg: u64) -> Result<u64, Errno> {
+        let fd = u32::try_from(fd_arg).map_err(|_| Errno::BadF)?;
+        match self.active_process().fds.get(&fd) {
+            Some(FdEntry::Socket { id }) => Ok(*id),
+            Some(_) => Err(Errno::NotSock),
+            None => Err(Errno::BadF),
+        }
+    }
+
+    fn alloc_socket_id(&mut self) -> u64 {
+        let mut id = self.next_socket_id.max(1);
+        loop {
+            self.next_socket_id = id.wrapping_add(1).max(1);
+            if !self.sockets.contains_key(&id) {
+                return id;
+            }
+            id = self.next_socket_id.max(1);
+        }
+    }
+
+    fn next_socket_id_after(&self, mut id: u64, skip: Option<u64>) -> (u64, u64) {
+        if id == 0 {
+            id = 1;
+        }
+        loop {
+            let candidate = id;
+            id = id.wrapping_add(1).max(1);
+            if skip != Some(candidate) && !self.sockets.contains_key(&candidate) {
+                return (candidate, id);
+            }
+        }
+    }
+
+    fn alloc_two_fds(&self) -> Result<(u32, u32), Errno> {
+        let fds = &self.active_process().fds;
+        if fds.len().saturating_add(2) > MAX_OPEN_FDS {
+            return Err(Errno::MFile);
+        }
+        let mut first = None;
+        let mut second = None;
+        for candidate in 0..MAX_OPEN_FDS as u32 {
+            if fds.contains_key(&candidate) {
+                continue;
+            }
+            if first.is_none() {
+                first = Some(candidate);
+            } else {
+                second = Some(candidate);
+                break;
+            }
+        }
+        match (first, second) {
+            (Some(a), Some(b)) => Ok((a, b)),
+            _ => Err(Errno::MFile),
+        }
+    }
+
+    fn abstract_exists(&self, name: &[u8], skip: Option<u64>) -> bool {
+        self.sockets.iter().any(|(id, socket)| {
+            Some(*id) != skip
+                && socket.local.as_ref().is_some_and(
+                    |addr| matches!(addr, UnixAddress::Abstract(existing) if existing == name),
+                )
+        })
+    }
+
+    fn next_autobind_name(&mut self) -> Result<Vec<u8>, Errno> {
+        for _ in 0..=0x10_0000usize {
+            let n = self.next_autobind_id;
+            let next = if n >= 0xf_ffff { 1 } else { n + 1 };
+            self.next_autobind_id = next;
+            let candidate = format!("{:05x}", n & 0xf_ffff).into_bytes();
+            if !self.abstract_exists(&candidate, None) {
+                return Ok(candidate);
+            }
+        }
+        Err(Errno::AddrInUse)
+    }
+
+    fn parse_sockaddr(mem: &GuestMemory, addr: u64, addrlen: u64) -> Result<ParsedAddress, Errno> {
+        let len = usize::try_from(addrlen).map_err(|_| Errno::Inval)?;
+        if !(2..=UNIX_SOCKADDR_MAX).contains(&len) {
+            return Err(Errno::Inval);
+        }
+        if addr == 0 {
+            return Err(Errno::Fault);
+        }
+        let raw = mem.read(addr, len).map_err(|_| Errno::Fault)?;
+        let family = u16::from_le_bytes([raw[0], raw[1]]);
+        if family != AF_UNIX as u16 {
+            return Err(Errno::Inval);
+        }
+        let path = &raw[2..];
+        if path.is_empty() {
+            return Ok(ParsedAddress::AutoBind);
+        }
+        if path[0] == 0 {
+            return Ok(ParsedAddress::Abstract(path[1..].to_vec()));
+        }
+        let (bytes, terminated) = match path.iter().position(|byte| *byte == 0) {
+            Some(index) => (&path[..index], true),
+            None => (path, false),
+        };
+        if bytes.len() > SUN_PATH_MAX - 1 || (!terminated && bytes.len() >= SUN_PATH_MAX) {
+            return Err(Errno::NameTooLong);
+        }
+        if bytes.is_empty() {
+            return Err(Errno::Inval);
+        }
+        let name = std::str::from_utf8(bytes).map_err(|_| Errno::Inval)?;
+        Ok(ParsedAddress::Path(name.to_string()))
+    }
+
+    fn write_sockaddr_user(
+        mem: &mut GuestMemory,
+        addr_ptr: u64,
+        addrlen_ptr: u64,
+        address: Option<&UnixAddress>,
+    ) -> Result<(), Errno> {
+        if addrlen_ptr == 0 {
+            return Err(Errno::Fault);
+        }
+        let cap = read_u32(mem, addrlen_ptr)? as usize;
+        let Some(address) = address else {
+            return write_u32(mem, addrlen_ptr, 0);
+        };
+        let encoded = encode_address(address);
+        let take = cap.min(encoded.len());
+        if take > 0 {
+            if addr_ptr == 0 {
+                return Err(Errno::Fault);
+            }
+            mem.write(addr_ptr, &encoded[..take])
+                .map_err(|_| Errno::Fault)?;
+        }
+        write_u32(mem, addrlen_ptr, encoded.len() as u32)
+    }
+
+    fn create_socket_object(&self, kind: SocketKind, nonblock: bool) -> Socket {
+        let cred = self.socket_self_cred();
+        let state = match kind {
+            SocketKind::Dgram => SocketState::Dgram {
+                recv: VecDeque::new(),
+                peer: DgramPeer::Unconnected,
+            },
+            SocketKind::Stream | SocketKind::Seqpacket => SocketState::Unconnected,
+        };
+        Socket {
+            refs: 1,
+            kind,
+            nonblock,
+            self_cred: cred,
+            peer_cred: None,
+            local: None,
+            peer_addr: None,
+            bind_inode: None,
+            read_shutdown: false,
+            write_shutdown: false,
+            reuseaddr: false,
+            passcred: false,
+            state,
+        }
+    }
+
+    fn validate_socket_type(typ: u32, protocol: u32) -> Result<(SocketKind, bool, bool), Errno> {
+        let allowed_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
+        if typ & !(0xf | allowed_flags) != 0 {
+            return Err(Errno::Inval);
+        }
+        let kind = match typ & 0xf {
+            SOCK_STREAM => SocketKind::Stream,
+            SOCK_DGRAM => SocketKind::Dgram,
+            SOCK_SEQPACKET => SocketKind::Seqpacket,
+            _ => return Err(Errno::SockTypeNoSupport),
+        };
+        if protocol != 0 && protocol != AF_UNIX {
+            return Err(Errno::ProtoNoSupport);
+        }
+        Ok((kind, typ & SOCK_NONBLOCK != 0, typ & SOCK_CLOEXEC != 0))
+    }
+
+    pub(crate) fn sys_socket(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
+        let domain = args[0] as u32;
+        if domain != AF_UNIX {
+            return Err(Errno::AddrFamilySupport);
+        }
+        let (kind, nonblock, cloexec) = Self::validate_socket_type(args[1] as u32, args[2] as u32)?;
+        if self.sockets.len() >= self.limits.max_sockets {
+            return Err(Errno::NFile);
+        }
+        let fd = self.alloc_fd_from(0)?;
+        let id = self.alloc_socket_id();
+        let socket = self.create_socket_object(kind, nonblock);
+        self.sockets.insert(id, socket);
+        let process = self.active_process_mut();
+        process.fds.insert(fd, FdEntry::Socket { id });
+        if cloexec {
+            process.cloexec.insert(fd);
+        }
+        Ok(SyscallReply::Value(u64::from(fd)))
+    }
+
+    pub(crate) fn sys_socketpair(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let domain = args[0] as u32;
+        if domain != AF_UNIX {
+            return Err(Errno::NotSup);
+        }
+        let (kind, nonblock, cloexec) = Self::validate_socket_type(args[1] as u32, args[2] as u32)?;
+        if self.sockets.len().saturating_add(2) > self.limits.max_sockets {
+            return Err(Errno::NFile);
+        }
+        let (fd_a, fd_b) = self.alloc_two_fds()?;
+        let cred = self.socket_self_cred();
+        let start = self.next_socket_id.max(1);
+        let (id_a, next) = self.next_socket_id_after(start, None);
+        let (id_b, next) = self.next_socket_id_after(next, Some(id_a));
+        // Build peer addresses before moving values into the state helper.
+        let unnamed = UnixAddress::Unnamed;
+        let mut a = self.create_socket_object(kind, nonblock);
+        let mut b = self.create_socket_object(kind, nonblock);
+        a.self_cred = cred;
+        b.self_cred = cred;
+        a.peer_cred = Some(cred);
+        b.peer_cred = Some(cred);
+        a.peer_addr = Some(unnamed.clone());
+        b.peer_addr = Some(unnamed.clone());
+        a.state = match kind {
+            SocketKind::Stream => SocketState::Stream {
+                peer: Some(id_b),
+                recv: VecDeque::new(),
+                peer_closed: false,
+                peer_full_close: false,
+                peer_reset: false,
+            },
+            SocketKind::Seqpacket => SocketState::Seqpacket {
+                peer: Some(id_b),
+                recv: VecDeque::new(),
+                peer_closed: false,
+                peer_full_close: false,
+                peer_reset: false,
+            },
+            SocketKind::Dgram => SocketState::Dgram {
+                recv: VecDeque::new(),
+                peer: DgramPeer::Connected(id_b),
+            },
+        };
+        b.state = match kind {
+            SocketKind::Stream => SocketState::Stream {
+                peer: Some(id_a),
+                recv: VecDeque::new(),
+                peer_closed: false,
+                peer_full_close: false,
+                peer_reset: false,
+            },
+            SocketKind::Seqpacket => SocketState::Seqpacket {
+                peer: Some(id_a),
+                recv: VecDeque::new(),
+                peer_closed: false,
+                peer_full_close: false,
+                peer_reset: false,
+            },
+            SocketKind::Dgram => SocketState::Dgram {
+                recv: VecDeque::new(),
+                peer: DgramPeer::Connected(id_a),
+            },
+        };
+        let mut pair = [0u8; 8];
+        pair[0..4].copy_from_slice(&fd_a.to_le_bytes());
+        pair[4..8].copy_from_slice(&fd_b.to_le_bytes());
+        mem.write(args[3], &pair).map_err(|_| Errno::Fault)?;
+        self.sockets.insert(id_a, a);
+        self.sockets.insert(id_b, b);
+        self.next_socket_id = next;
+        let process = self.active_process_mut();
+        process.fds.insert(fd_a, FdEntry::Socket { id: id_a });
+        process.fds.insert(fd_b, FdEntry::Socket { id: id_b });
+        if cloexec {
+            process.cloexec.insert(fd_a);
+            process.cloexec.insert(fd_b);
+        }
+        Ok(SyscallReply::Value(0))
+    }
+
+    pub(crate) fn sys_bind(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let parsed = Self::parse_sockaddr(mem, args[1], args[2])?;
+        {
+            let socket = self.sockets.get(&id).ok_or(Errno::BadF)?;
+            if socket.local.is_some()
+                || !matches!(
+                    socket.state,
+                    SocketState::Unconnected
+                        | SocketState::Dgram {
+                            peer: DgramPeer::Unconnected,
+                            ..
+                        }
+                )
+            {
+                return Err(Errno::Inval);
+            }
+        }
+        match parsed {
+            ParsedAddress::AutoBind => {
+                let name = self.next_autobind_name()?;
+                let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+                socket.local = Some(UnixAddress::Abstract(name));
+                Ok(SyscallReply::Value(0))
+            }
+            ParsedAddress::Abstract(name) => {
+                if self.abstract_exists(&name, Some(id)) {
+                    return Err(Errno::AddrInUse);
+                }
+                let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+                socket.local = Some(UnixAddress::Abstract(name));
+                Ok(SyscallReply::Value(0))
+            }
+            ParsedAddress::Path(name) => {
+                let resolved = self.resolve_at(AT_FDCWD as i32, &name, false)?;
+                if is_proc_path(&resolved) {
+                    return Err(Errno::Acces);
+                }
+                if self.fs.node_info(&resolved).is_some() {
+                    return Err(Errno::AddrInUse);
+                }
+                if resolved.ends_with('/') {
+                    return Err(Errno::NoEnt);
+                }
+                let parent = self.require_dir_modify(socket_parent(&resolved))?;
+                if self.fs.entry_count() >= self.limits.max_files {
+                    return Err(Errno::NoSpc);
+                }
+                let now = self.now_timestamp()?;
+                let umask = self.active_process().umask & 0o777;
+                let mode = 0o777 & !umask;
+                let meta = self.new_child_meta(&parent, mode, false, now);
+                let inode = self
+                    .fs
+                    .create_socket_at(&resolved, meta, now, Some(id))
+                    .map_err(crate::sys::fs_errno)?;
+                self.bump_fs_generation();
+                let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+                socket.local = Some(UnixAddress::Path(name));
+                socket.bind_inode = Some(inode);
+                Ok(SyscallReply::Value(0))
+            }
+        }
+    }
+
+    pub(crate) fn sys_listen(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let raw_backlog = args[1] as u32 as i32;
+        let backlog = raw_backlog.clamp(0, SOCKET_MAX_BACKLOG as i32) as u32;
+        let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+        match socket.kind {
+            SocketKind::Dgram => Err(Errno::NotSup),
+            SocketKind::Stream | SocketKind::Seqpacket => match &mut socket.state {
+                SocketState::Listening {
+                    backlog: current, ..
+                } => {
+                    *current = backlog;
+                    Ok(SyscallReply::Value(0))
+                }
+                SocketState::Unconnected => {
+                    if socket.local.is_none() {
+                        return Err(Errno::Inval);
+                    }
+                    socket.state = SocketState::Listening {
+                        backlog,
+                        queue: VecDeque::new(),
+                    };
+                    if socket.peer_cred.is_none() {
+                        socket.peer_cred = Some(socket.self_cred);
+                    }
+                    Ok(SyscallReply::Value(0))
+                }
+                _ => Err(Errno::Inval),
+            },
+        }
+    }
+
+    fn resolve_socket_target(&self, parsed: &ParsedAddress) -> Result<(u64, SocketKind), Errno> {
+        match parsed {
+            ParsedAddress::AutoBind => Err(Errno::Inval),
+            ParsedAddress::Path(name) => {
+                let resolved = self.resolve_at(AT_FDCWD as i32, name, true)?;
+                if is_proc_path(&resolved) {
+                    return Err(Errno::ConnRefused);
+                }
+                let info = self.fs.node_info(&resolved).ok_or(Errno::NoEnt)?;
+                if info.kind != FileKind::Socket {
+                    return Err(Errno::ConnRefused);
+                }
+                self.require_access_info(&info, MAY_WRITE)?;
+                let Some(Some(owner)) = self.fs.socket_owner(&resolved) else {
+                    return Err(Errno::ConnRefused);
+                };
+                let Some(socket) = self.sockets.get(&owner) else {
+                    return Err(Errno::ConnRefused);
+                };
+                Ok((owner, socket.kind))
+            }
+            ParsedAddress::Abstract(name) => {
+                for (id, socket) in &self.sockets {
+                    if matches!(
+                        &socket.local,
+                        Some(UnixAddress::Abstract(existing)) if existing == name
+                    ) {
+                        return Ok((*id, socket.kind));
+                    }
+                }
+                Err(Errno::ConnRefused)
+            }
+        }
+    }
+
+    pub(crate) fn sys_connect(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let parsed = Self::parse_sockaddr(mem, args[1], args[2])?;
+        if matches!(parsed, ParsedAddress::AutoBind) {
+            return Err(Errno::Inval);
+        }
+        let (kind, nonblock) = {
+            let socket = self.sockets.get(&id).ok_or(Errno::BadF)?;
+            (socket.kind, socket.nonblock)
+        };
+        match kind {
+            SocketKind::Dgram => {
+                let (target, target_kind) = self.resolve_socket_target(&parsed)?;
+                if target_kind != SocketKind::Dgram {
+                    return Err(Errno::ProtoType);
+                }
+                let peer_addr = parsed.to_address()?;
+                let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+                let recv = match &mut socket.state {
+                    SocketState::Dgram { recv, .. } => std::mem::take(recv),
+                    _ => return Err(Errno::Inval),
+                };
+                socket.state = SocketState::Dgram {
+                    recv,
+                    peer: DgramPeer::Connected(target),
+                };
+                socket.peer_addr = Some(peer_addr);
+                Ok(SyscallReply::Value(0))
+            }
+            SocketKind::Stream | SocketKind::Seqpacket => {
+                match &self.sockets.get(&id).ok_or(Errno::BadF)?.state {
+                    SocketState::Unconnected => {}
+                    SocketState::Listening { .. } => return Err(Errno::Inval),
+                    SocketState::Stream { .. } | SocketState::Seqpacket { .. } => {
+                        return Err(Errno::IsConn);
+                    }
+                    SocketState::Dgram { .. } => return Err(Errno::Inval),
+                }
+                let (target, target_kind) = self.resolve_socket_target(&parsed)?;
+                if target_kind != kind {
+                    return Err(Errno::ProtoType);
+                }
+                let (backlog, queue_len) =
+                    match &self.sockets.get(&target).ok_or(Errno::BadF)?.state {
+                        SocketState::Listening { backlog, queue } => (*backlog, queue.len()),
+                        _ => return Err(Errno::ConnRefused),
+                    };
+                if queue_len > backlog as usize {
+                    if nonblock {
+                        return Err(Errno::Again);
+                    }
+                    // Blocking full-backlog connects are added in the data
+                    // plane task; until then report EAGAIN deterministically.
+                    return Err(Errno::Again);
+                }
+                if self.sockets.len() >= self.limits.max_sockets {
+                    return Err(Errno::NFile);
+                }
+                let child_id = self.alloc_socket_id();
+                let listener = self.sockets.get(&target).ok_or(Errno::BadF)?.clone();
+                let client = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+                let listener_local = listener.local.ok_or(Errno::Inval)?;
+                let client_local = client.local.clone();
+                let mut child = self.create_socket_object(kind, false);
+                child.self_cred = listener.self_cred;
+                child.peer_cred = Some(client.self_cred);
+                child.local = Some(listener_local.clone());
+                child.peer_addr = Some(client_local.clone().unwrap_or(UnixAddress::Unnamed));
+                child.state = match kind {
+                    SocketKind::Stream => SocketState::Stream {
+                        peer: Some(id),
+                        recv: VecDeque::new(),
+                        peer_closed: false,
+                        peer_full_close: false,
+                        peer_reset: false,
+                    },
+                    SocketKind::Seqpacket => SocketState::Seqpacket {
+                        peer: Some(id),
+                        recv: VecDeque::new(),
+                        peer_closed: false,
+                        peer_full_close: false,
+                        peer_reset: false,
+                    },
+                    SocketKind::Dgram => return Err(Errno::Inval),
+                };
+                self.sockets.insert(child_id, child);
+                {
+                    let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+                    socket.peer_addr = Some(listener_local);
+                    socket.peer_cred = Some(listener.peer_cred.unwrap_or(listener.self_cred));
+                    socket.state = match kind {
+                        SocketKind::Stream => SocketState::Stream {
+                            peer: Some(child_id),
+                            recv: VecDeque::new(),
+                            peer_closed: false,
+                            peer_full_close: false,
+                            peer_reset: false,
+                        },
+                        SocketKind::Seqpacket => SocketState::Seqpacket {
+                            peer: Some(child_id),
+                            recv: VecDeque::new(),
+                            peer_closed: false,
+                            peer_full_close: false,
+                            peer_reset: false,
+                        },
+                        SocketKind::Dgram => return Err(Errno::Inval),
+                    };
+                }
+                if let SocketState::Listening { queue, .. } =
+                    &mut self.sockets.get_mut(&target).ok_or(Errno::BadF)?.state
+                {
+                    queue.push_back(child_id);
+                }
+                Ok(SyscallReply::Value(0))
+            }
+        }
+    }
+
+    pub(crate) fn sys_accept(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+        with_flags: bool,
+    ) -> Result<SyscallReply, Errno> {
+        let flags = if with_flags { args[3] as u32 } else { 0 };
+        if flags & !(SOCK_NONBLOCK | SOCK_CLOEXEC) != 0 {
+            return Err(Errno::Inval);
+        }
+        let id = self.fd_socket_id(args[0])?;
+        let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+        if socket.kind == SocketKind::Dgram {
+            return Err(Errno::NotSup);
+        }
+        let SocketState::Listening { queue, .. } = &socket.state else {
+            return Err(Errno::Inval);
+        };
+        if queue.is_empty() {
+            if socket.nonblock {
+                return Err(Errno::Again);
+            }
+            // Blocking accept is added in the data-plane task.
+            return Err(Errno::Again);
+        }
+        let newfd = self.alloc_fd_from(0)?;
+        let child_id = queue.front().copied().ok_or(Errno::Inval)?;
+        let child = self.sockets.get(&child_id).ok_or(Errno::BadF)?.clone();
+        if args[1] != 0 {
+            let peer = child.peer_addr.clone().unwrap_or(UnixAddress::Unnamed);
+            Self::write_sockaddr_user(mem, args[1], args[2], Some(&peer))?;
+        }
+        if let SocketState::Listening { queue, .. } =
+            &mut self.sockets.get_mut(&id).ok_or(Errno::BadF)?.state
+        {
+            queue.pop_front();
+        }
+        if let Some(child_socket) = self.sockets.get_mut(&child_id) {
+            child_socket.nonblock = flags & SOCK_NONBLOCK != 0;
+        }
+        let process = self.active_process_mut();
+        process.fds.insert(newfd, FdEntry::Socket { id: child_id });
+        if flags & SOCK_CLOEXEC != 0 {
+            process.cloexec.insert(newfd);
+        }
+        Ok(SyscallReply::Value(u64::from(newfd)))
+    }
+
+    pub(crate) fn sys_getsockname(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+        peer: bool,
+    ) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+        let address = if peer {
+            let connected = match &socket.state {
+                SocketState::Stream { .. } | SocketState::Seqpacket { .. } => true,
+                SocketState::Dgram { peer, .. } => !matches!(peer, DgramPeer::Unconnected),
+                SocketState::Unconnected | SocketState::Listening { .. } => false,
+            };
+            if !connected {
+                return Err(Errno::NotConn);
+            }
+            socket.peer_addr.clone().unwrap_or(UnixAddress::Unnamed)
+        } else {
+            socket.local.clone().unwrap_or(UnixAddress::Unnamed)
+        };
+        if args[1] == 0 || args[2] == 0 {
+            return Err(Errno::Fault);
+        }
+        Self::write_sockaddr_user(mem, args[1], args[2], Some(&address))?;
+        Ok(SyscallReply::Value(0))
+    }
+
+    pub(crate) fn sys_shutdown(&mut self, args: [u64; 6]) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let how = args[1] as u32;
+        if !matches!(how, SHUT_RD | SHUT_WR | SHUT_RDWR) {
+            return Err(Errno::Inval);
+        }
+        let (kind, peer) = {
+            let socket = self.sockets.get(&id).ok_or(Errno::BadF)?;
+            let peer = match &socket.state {
+                SocketState::Stream { peer, .. } | SocketState::Seqpacket { peer, .. } => *peer,
+                _ => None,
+            };
+            (socket.kind, peer)
+        };
+        let socket = self.sockets.get_mut(&id).ok_or(Errno::BadF)?;
+        if how == SHUT_RD || how == SHUT_RDWR {
+            socket.read_shutdown = true;
+        }
+        if how == SHUT_WR || how == SHUT_RDWR {
+            socket.write_shutdown = true;
+        }
+        if matches!(kind, SocketKind::Stream | SocketKind::Seqpacket) {
+            if let Some(peer_id) = peer {
+                if let Some(peer_socket) = self.sockets.get_mut(&peer_id) {
+                    if how == SHUT_WR || how == SHUT_RDWR {
+                        match &mut peer_socket.state {
+                            SocketState::Stream { peer_closed, .. }
+                            | SocketState::Seqpacket { peer_closed, .. } => {
+                                *peer_closed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if how == SHUT_RDWR {
+                        match &mut peer_socket.state {
+                            SocketState::Stream {
+                                peer_full_close, ..
+                            }
+                            | SocketState::Seqpacket {
+                                peer_full_close, ..
+                            } => {
+                                *peer_full_close = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        Ok(SyscallReply::Value(0))
+    }
+
+    fn socket_option_present(value: bool) -> [u8; 4] {
+        i32::from(value).to_le_bytes()
+    }
+
+    pub(crate) fn sys_getsockopt(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let level = args[1] as u32;
+        let option = args[2] as u32;
+        let value_ptr = args[3];
+        let len_ptr = args[4];
+        if len_ptr == 0 {
+            return Err(Errno::Fault);
+        }
+        let user_len = read_u32(mem, len_ptr)? as usize;
+        if level != SOL_SOCKET {
+            return Err(Errno::NotSup);
+        }
+        let socket = self.sockets.get(&id).ok_or(Errno::BadF)?.clone();
+        let value: Vec<u8> = match option {
+            SO_TYPE => (socket.kind.code() as i32).to_le_bytes().to_vec(),
+            SO_DOMAIN => (AF_UNIX as i32).to_le_bytes().to_vec(),
+            SO_PROTOCOL => 0i32.to_le_bytes().to_vec(),
+            SO_ACCEPTCONN => {
+                Self::socket_option_present(matches!(socket.state, SocketState::Listening { .. }))
+                    .to_vec()
+            }
+            SO_ERROR => 0i32.to_le_bytes().to_vec(),
+            SO_SNDBUF | SO_RCVBUF => (SOCKET_STREAM_BUFFER_BYTES as i32).to_le_bytes().to_vec(),
+            SO_REUSEADDR => Self::socket_option_present(socket.reuseaddr).to_vec(),
+            SO_PASSCRED => Self::socket_option_present(socket.passcred).to_vec(),
+            SO_PEERCRED => socket
+                .peer_cred
+                .unwrap_or(PeerCred::UNSET)
+                .encode()
+                .to_vec(),
+            _ => return Err(Errno::NoProtoOpt),
+        };
+        let take = user_len.min(value.len());
+        if take > 0 {
+            if value_ptr == 0 {
+                return Err(Errno::Fault);
+            }
+            mem.write(value_ptr, &value[..take])
+                .map_err(|_| Errno::Fault)?;
+        }
+        write_u32(mem, len_ptr, take as u32)?;
+        Ok(SyscallReply::Value(0))
+    }
+
+    pub(crate) fn sys_setsockopt(
+        &mut self,
+        args: [u64; 6],
+        mem: &mut GuestMemory,
+    ) -> Result<SyscallReply, Errno> {
+        let id = self.fd_socket_id(args[0])?;
+        let level = args[1] as u32;
+        let option = args[2] as u32;
+        let value_ptr = args[3];
+        let optlen = usize::try_from(args[4]).map_err(|_| Errno::Inval)?;
+        if optlen < 4 {
+            return Err(Errno::Inval);
+        }
+        if value_ptr == 0 {
+            return Err(Errno::Fault);
+        }
+        if level != SOL_SOCKET {
+            return Err(Errno::NotSup);
+        }
+        let value = read_u32(mem, value_ptr)? as i32;
+        match option {
+            SO_REUSEADDR => {
+                if let Some(socket) = self.sockets.get_mut(&id) {
+                    socket.reuseaddr = value != 0;
+                }
+                Ok(SyscallReply::Value(0))
+            }
+            SO_PASSCRED => {
+                if let Some(socket) = self.sockets.get_mut(&id) {
+                    socket.passcred = value != 0;
+                }
+                Ok(SyscallReply::Value(0))
+            }
+            SO_SNDBUF | SO_RCVBUF => Ok(SyscallReply::Value(0)),
+            _ => Err(Errno::NoProtoOpt),
+        }
+    }
+
+    /// Increment a live socket reference (fd dup/fork/epoll clone).
+    pub(crate) fn clone_socket_ref(&mut self, id: u64) {
+        if let Some(socket) = self.sockets.get_mut(&id) {
+            socket.refs = socket.refs.saturating_add(1);
+        }
+    }
+
+    /// Drop one socket reference and perform final teardown at zero.
+    pub(crate) fn release_socket_ref(&mut self, id: u64) {
+        let Some(socket) = self.sockets.get_mut(&id) else {
+            return;
+        };
+        if socket.refs == 0 {
+            return;
+        }
+        socket.refs -= 1;
+        if socket.refs > 0 {
+            return;
+        }
+        let Some(socket) = self.sockets.remove(&id) else {
+            return;
+        };
+        let now = Timestamp::from_unix_ns(REALTIME_EPOCH_NS.saturating_add(self.clock_ns));
+        if let Some(inode) = socket.bind_inode {
+            let _ = self.fs.set_socket_owner_by_inode(inode, None, now);
+        }
+        // Close detaches a stream/seqpacket peer (normal EOF/HUP, not reset).
+        if let Some(peer_id) = match &socket.state {
+            SocketState::Stream { peer, .. } | SocketState::Seqpacket { peer, .. } => *peer,
+            _ => None,
+        } {
+            if let Some(peer) = self.sockets.get_mut(&peer_id) {
+                match &mut peer.state {
+                    SocketState::Stream {
+                        peer: peer_link,
+                        peer_closed,
+                        peer_full_close,
+                        ..
+                    }
+                    | SocketState::Seqpacket {
+                        peer: peer_link,
+                        peer_closed,
+                        peer_full_close,
+                        ..
+                    } if *peer_link == Some(id) => {
+                        *peer_link = None;
+                        *peer_closed = true;
+                        *peer_full_close = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // Datagram connections targeting this socket become Closed and report
+        // ECONNREFUSED once on their next default send.
+        let mut dgram_watchers = Vec::new();
+        for (other_id, other) in &self.sockets {
+            if let SocketState::Dgram {
+                peer: DgramPeer::Connected(target),
+                ..
+            } = &other.state
+            {
+                if *target == id {
+                    dgram_watchers.push(*other_id);
+                }
+            }
+        }
+        for other_id in dgram_watchers {
+            if let Some(other) = self.sockets.get_mut(&other_id) {
+                if let SocketState::Dgram { peer, .. } = &mut other.state {
+                    if *peer == DgramPeer::Connected(id) {
+                        *peer = DgramPeer::Closed;
+                    }
+                }
+            }
+        }
+        // A listening socket resets every queued unaccepted client and drops
+        // the queue references.
+        if let SocketState::Listening { queue, .. } = &socket.state {
+            let children: Vec<u64> = queue.iter().copied().collect();
+            for child_id in &children {
+                let client_id = match self.sockets.get(child_id).map(|child| &child.state) {
+                    Some(SocketState::Stream {
+                        peer: Some(client), ..
+                    })
+                    | Some(SocketState::Seqpacket {
+                        peer: Some(client), ..
+                    }) => Some(*client),
+                    _ => None,
+                };
+                if let Some(client_id) = client_id {
+                    if let Some(client) = self.sockets.get_mut(&client_id) {
+                        match &mut client.state {
+                            SocketState::Stream {
+                                peer,
+                                peer_closed,
+                                peer_full_close,
+                                peer_reset,
+                                ..
+                            }
+                            | SocketState::Seqpacket {
+                                peer,
+                                peer_closed,
+                                peer_full_close,
+                                peer_reset,
+                                ..
+                            } if *peer == Some(*child_id) => {
+                                *peer = None;
+                                *peer_closed = true;
+                                *peer_full_close = true;
+                                *peer_reset = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            for child_id in children {
+                self.release_socket_ref(child_id);
+            }
+        }
+    }
+}

@@ -247,6 +247,7 @@ impl Kernel {
             FdEntry::CharDevice(_) => events & (POLLIN | POLLOUT),
             FdEntry::ProcFile(_) => events & (POLLIN | POLLOUT),
             FdEntry::Epoll { .. } => 0,
+            FdEntry::Socket { .. } => 0,
         }
     }
 

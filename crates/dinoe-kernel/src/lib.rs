@@ -18,6 +18,7 @@ pub mod eventfd;
 pub mod pipe;
 pub mod process;
 pub mod procfs;
+mod socket;
 pub mod sys;
 mod sys_event;
 mod sys_futex;
@@ -49,6 +50,9 @@ pub use process::{
     BlockReason, CloneOutcome, DEFAULT_MEMFD_EXE, ExecMetadata, ExecRequest, ExitStatus,
     ProcessInit, ProcessStatus, SignalAction, SignalDelivery, SignalState, SyscallOutcome,
     VmRegion,
+};
+pub use socket::{
+    Datagram, DgramPeer, Packet, PeerCred, Socket, SocketKind, SocketState, UnixAddress,
 };
 
 /// Base of the deterministic anonymous-mmap arena.
@@ -244,6 +248,11 @@ pub enum FdEntry {
     CharDevice(OpenDevice),
     /// Read-only synthetic proc file descriptor.
     ProcFile(OpenProcFile),
+    /// AF_UNIX socket descriptor.
+    Socket {
+        /// Socket object id in the kernel socket table.
+        id: u64,
+    },
 }
 
 /// Internal syscall reply used by the dispatch layer.
@@ -281,6 +290,9 @@ pub struct Kernel {
     pub(crate) next_epoll_id: u64,
     pub(crate) timerfds: BTreeMap<u64, TimerFd>,
     pub(crate) next_timerfd_id: u64,
+    pub(crate) sockets: BTreeMap<u64, Socket>,
+    pub(crate) next_socket_id: u64,
+    pub(crate) next_autobind_id: u64,
     pub(crate) stdin: Vec<u8>,
     pub(crate) stdin_offset: u64,
     pub(crate) stdout: Vec<u8>,
@@ -367,6 +379,9 @@ impl Kernel {
             next_epoll_id: 1,
             timerfds: BTreeMap::new(),
             next_timerfd_id: 1,
+            sockets: BTreeMap::new(),
+            next_socket_id: 1,
+            next_autobind_id: 1,
             stdin,
             stdin_offset: 0,
             stdout: Vec::new(),
@@ -462,6 +477,24 @@ impl Kernel {
     #[must_use]
     pub fn eventfds(&self) -> &BTreeMap<u64, EventFd> {
         &self.eventfds
+    }
+
+    /// Read-only view of the live AF_UNIX socket table.
+    #[must_use]
+    pub fn sockets(&self) -> &BTreeMap<u64, Socket> {
+        &self.sockets
+    }
+
+    /// Next deterministic socket object id.
+    #[must_use]
+    pub fn next_socket_id(&self) -> u64 {
+        self.next_socket_id
+    }
+
+    /// Next deterministic abstract-autobind counter.
+    #[must_use]
+    pub fn next_autobind_id(&self) -> u64 {
+        self.next_autobind_id
     }
 
     /// Read-only view of the live epoll table (used by snapshot validation).
@@ -710,6 +743,7 @@ impl Kernel {
                     self.timerfds.remove(id);
                 }
             }
+            FdEntry::Socket { id } => self.release_socket_ref(*id),
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -850,6 +884,10 @@ impl Kernel {
                     timer.refs = timer.refs.saturating_add(1);
                 }
                 FdEntry::TimerFd { id: *id }
+            }
+            FdEntry::Socket { id } => {
+                self.clone_socket_ref(*id);
+                FdEntry::Socket { id: *id }
             }
             other => other.clone(),
         }

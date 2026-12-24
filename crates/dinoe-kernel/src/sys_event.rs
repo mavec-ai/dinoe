@@ -230,7 +230,8 @@ impl Kernel {
                 | FdEntry::PipeRead { .. }
                 | FdEntry::PipeWrite { .. }
                 | FdEntry::EventFd { .. }
-                | FdEntry::TimerFd { .. } => {}
+                | FdEntry::TimerFd { .. }
+                | FdEntry::Socket { .. } => {}
             }
             let Some(epoll) = self.epolls.get(&epoll_id) else {
                 return Err(Errno::BadF);
