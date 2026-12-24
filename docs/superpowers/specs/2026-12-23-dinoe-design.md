@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g and M3h1 implemented and verified (0.13.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum and §20 the authoritative M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1 and M3h2a implemented and verified (0.14.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls) and §21 the authoritative M3h2a addendum (host-mediated TCP client, network policy/transport pump, snapshot v12, WASM ABI 6, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -407,9 +407,17 @@ Ordered after M0, each as its own design + plan:
      poll/epoll readiness, blocking/signal wakeups, shutdown/SIGPIPE/ECONNRESET, peercred
      options, descriptor/fork integration, snapshot v11 validation, guest fixture and real
      Linux/Alpine differential verification. No host network or host socket/file access.
-   - **M3 — remaining capabilities (next):** host-mediated networking (`AF_INET`/`AF_INET6`
-     TCP/UDP transports and policy, M3h2; no raw host passthrough); each remaining slice gets
-     its own design/plan.
+   - **M3h2a — Host-mediated TCP client, network policy and transport pump (done; see §21):**
+     `AF_INET`/`AF_INET6` `SOCK_STREAM` TCP client-only state machine, explicit default-deny
+     exact literal IP+port policy (kernel + transport double-check), bounded 64 KiB buffers
+     and request/completion codec, `NetworkTransport`/native `TcpTransport`/`NetworkPump`,
+     CLI `--net-allow`/connect timeout, WASM ABI 6 explicit pump exports with zero imports,
+     TypeScript `allowTcp`/`TcpTransport`/async pumped run, virtual socket timeouts,
+     snapshot v12 rejecting live network state, TCP/deny fixtures and real Linux/Alpine
+     differential verification. No raw host passthrough; UDP/server/DNS deferred.
+   - **M3h2b+ — Remaining networking and capabilities (next):** UDP/datagram and TCP server
+     sockets, DNS/hostname policy if ever added, raw/ICMP or further transports (no raw host
+     passthrough); each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -2183,3 +2191,185 @@ Linux 6.8 arm64 probes, comparisons and detailed deviations are in
   pipe compatibility, global queued-child uniqueness/binding checks, trailing-slash bind,
   dgram SHUT_RD poll/recv contract, 1-byte poll threshold, `write_inode_existing_at`, SDK
   `DEFAULT_LIMITS`, fork/CLOEXEC/proc-fd/blocked-snapshot coverage and doc parity).
+
+## 21. M3h2a addendum — host-mediated TCP client, network policy and transport pump (authoritative)
+
+### 21.1 Scope and architecture
+
+M3h2a delivers the first host-mediated network slice without putting any host
+network call in the guest kernel or in the WASM engine:
+
+- **Guest-visible surface:** `AF_INET` (2) and `AF_INET6` (10), `SOCK_STREAM` TCP
+  client only: `socket`, `connect`, `getsockname`, `getpeername`, `sendto`/`recvfrom`,
+  `read`/`write`/`readv`/`writev`, `shutdown`, `setsockopt`/`getsockopt`, `fcntl`
+  `O_NONBLOCK`, `dup`/`dup3`, `CLOEXEC`, `fork(2)`, `fstat`, `/proc/<pid>/fd` and
+  `ppoll`/`epoll` readiness/blocking with `EINTR` and `SIGPIPE`. `bind`, `listen`,
+  `accept`/`accept4` return `EOPNOTSUPP`; `SOCK_DGRAM`/`SOCK_SEQPACKET`/`SOCK_RAW`
+  are rejected (`ESOCKTNOSUPPORT`); `socketpair` on `AF_INET*` returns `EOPNOTSUPP`
+  (probed Linux behavior).
+- **Deterministic kernel state:** a separate `NetSocket` table in
+  `dinoe-kernel::net` with bounded 64 KiB send/receive buffers, at most one
+  outstanding Connect/Send/Recv/ShutdownWrite request per socket, deterministic
+  request ids, and a serializable `NetworkPolicy` (default deny, exact canonical
+  IPv4/IPv6 literal + port + TCP rules, maximum 64 entries; no hostnames, DNS,
+  wildcards, CIDR, proxies or environment inputs). Loopback/private/link-local/
+  metadata destinations are allowed only by an explicit rule.
+- **Availability of host access:** the kernel only emits transferable
+  `NetworkRequest` values and consumes `NetworkCompletion` values; it never opens a
+  socket, reads a host path, resolves a name or performs a host syscall. Host code
+  owns real sockets through a `NetworkTransport` abstraction and pumps requests/
+  completions between guest runs. This keeps the engine usable without a transport
+  (default deny) and keeps WASM free of imports (host JS pumps through ABI 6 exports).
+- **Policy double enforcement:** the kernel validates policy before enqueueing any
+  host request (`EACCES` on denial); native `TcpTransport` and the SDK transport
+  re-check the same explicit allowlist before touching an OS socket. Requests carry
+  only canonical literal endpoints.
+- **Address model:** `sockaddr_in` (16 bytes minimum) and `sockaddr_in6` (24 bytes
+  minimum read, 28 bytes output; flowinfo accepted/ignored, scope ignored for
+  non-link-local, outputs zero). IPv4-mapped IPv6 destinations canonicalize to IPv4
+  for policy/transport and format back as mapped `AF_INET6` addresses; `IPV6_V6ONLY`
+  set rejects mapped destinations `ENETUNREACH`. Unspecified (`0.0.0.0`, `::`),
+  multicast, broadcast, IPv6 link-local and port 0 destinations are rejected;
+  `EACCES` is the explicit policy denial errno.
+- **Timeouts:** blocking connect has an explicit host transport timeout (CLI
+  `--net-connect-timeout-ms`, default 10000 ms; bounded 1..=300000) mapped from
+  transport `TimedOut` to `ETIMEDOUT`. Guest `SO_RCVTIMEO`/`SO_SNDTIMEO` are stored
+  as validated 16-byte timevals and enforced as deterministic virtual deadlines for
+  blocking recv/send (`EAGAIN`/partial `MSG_WAITALL` on expiry). Host networking is
+  external input: the engine's determinism guarantee holds for a given sequence of
+  host completions; real CLI/SDK drivers wait real time toward virtual deadlines.
+- **Run loop and limits:** when all guest tasks are blocked on network waits (or on
+  poll/epoll watches that include network sockets) and pending host requests can
+  make progress, `run_steps` returns `RunStatus::NetworkWait` without advancing the
+  virtual clock or persisting a terminal status. Host drivers pump transport, apply
+  completions, and wait toward `next_wait_deadline_ns()` before calling
+  `expire_next_deadline()`. Native drivers slice guest execution and pump nonblocking
+  between slices so busy-polling guests still make host progress.
+- **Snapshot/fork:** snapshot v12 serializes the network table, policy, options,
+  counters and request map. **Taking a snapshot or host `Sandbox::fork()` rejects
+  live network state** (any non-unconnected network socket, pending request or host
+  attachment) with a clear error; restoring a crafted/dirty snapshot also rejects it.
+  Unconnected network sockets with options and policy snapshot/fork roundtrip
+  byte-identically. Guest `fork(2)` continues to share socket file descriptions.
+  `Sandbox::fork()` now returns `Result<Sandbox, Error>`; `Sandbox` is no longer
+  `Clone` so the guard cannot be bypassed.
+- **ABI/transport protocol:** WASM ABI 6 adds explicit policy-configuration, pending
+  request export, completion import, `run_steps`, wait-deadline and deadline-expiry
+  exports plus status code 4 (`network_wait`); no imports are added. The request/
+  completion binary protocol is versioned/documented, little-endian, length-bounded
+  and length-validated. TypeScript SDK adds builder `allowTcp`, low-level pump APIs,
+  a promise-based `NetworkTransport` interface, built-in Node/Bun `TcpTransport`
+  (`@mavec/dinoe/network`), and an async pumped `Sandbox.run({ networkTransport })`.
+  Default-deny remains when no policy/transport is configured. MCP and named-store
+  control-plane operations remain network-free/default-deny in M3h2a.
+- **Version matrix:** workspace/SDK 0.14.0; snapshot v12; WASM ABI 6 (0 imports);
+  128 syscalls unchanged; `DINOEFS` v3 and manifest format 2 unchanged.
+
+### 21.2 Deviations and explicit non-goals
+
+- TCP client only: no bind/listen/accept, no UDP, no raw/ICMP, no ancillary data or
+  `sendmsg`/`recvmsg`, no hostname/DNS resolution, no proxy/environment network
+  configuration, no TCP server or keepalive probing (`SO_KEEPALIVE` stored only). Non-stream
+  `AF_INET*` types (including `SOCK_DGRAM`/`SOCK_SEQPACKET`/`SOCK_RAW`) are rejected
+  `ESOCKTNOSUPPORT`; Linux `SOCK_RAW` protocol-0 probe returned `EPROTONOSUPPORT`, a
+  documented errno deviation. No `ZERO_WINDOW`/`TCP_INFO`/`TCP_MAXSEG` options (unsupported
+  -> `ENOPROTOOPT`), no `SO_LINGER`, no `SO_REUSEPORT` semantics. Options supported
+  client-side:
+  `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ERROR` (read clears), `SO_ACCEPTCONN=0`,
+  `SO_SNDBUF`/`SO_RCVBUF` fixed 65536, `SO_REUSEADDR`, `SO_KEEPALIVE`,
+  `SO_RCVTIMEO`/`SO_SNDTIMEO`, `TCP_NODELAY`, `IPV6_V6ONLY` (`ENOPROTOOPT` for
+  `SO_REUSEPORT`/others). Unsupported option/level errors follow probes.
+- Nonblocking connect returns `EINPROGRESS` when a policy-approved request is
+  enqueued; while `Connecting` a second connect returns `EALREADY` (deterministic;
+  Linux loopback may race to success), after success `EISCONN`; failure is delivered
+  via `Failed` state, poll `POLLERR|POLLHUP|POLLRDHUP` (+ requested IN/OUT) and
+  `SO_ERROR` once-read-clear; recv/send on unconnected return `ENOTCONN`/`EPIPE`.
+  Local address is available once the host completion arrives; before that
+  `getsockname` reports the family unspecified address port 0.
+- Unconnected fresh TCP socket poll is `POLLOUT|POLLHUP` (0x14) as probed; local read
+  shutdown yields EOF/POLLIN/POLLRDHUP; local write shutdown leaves POLLOUT set until
+  peer close; full local shutdown or peer close after write shutdown raises POLLHUP;
+  RST maps to ERR/HUP/RDHUP with one-shot `ECONNRESET` then EOF.
+- `MSG_TRUNC` on TCP stream follows Dinoe's stream copy semantics (accepted, data
+  copied, returns copied count) rather than Linux's unusual no-copy stream quirk;
+  `MSG_WAITALL` blocks up to the 64 KiB kernel receive buffer and may return partial
+  on timeout/EOF. Address-family mismatch returns `EAFNOSUPPORT` after minimum
+  length validation. Port 0/unspecified/non-unicast destinations fail early instead
+  of Linux's implementation-dependent route behavior.
+- **Linux 6.8 TCP `recvfrom` probe:** a non-NULL source address and length pointer writes
+  source length 0 without modifying the address storage; a non-NULL source address with
+  NULL length pointer returns `EFAULT`; NULL source address succeeds and leaves the length
+  untouched. Dinoe implements this exact behavior. Unconnected/failed-connect `shutdown`
+  on Linux can mutate internal shutdown bits affecting later poll/recv; Dinoe keeps failed
+  `shutdown` side-effect-free and the differential fixture checks unconnected recv/send
+  before shutdown. Wrong-family `sockaddr` padded to 28 bytes returns `EAFNOSUPPORT`
+  (`sockaddr_in6` at 16 bytes returns `EINVAL` first). Nonblocking read-after-write needs
+  poll readiness before read, as exercised by the fixture.
+- **Host runtime caveat (not kernel semantics):** only Bun 1.3.14 was available in the
+  verification environment (no Node binary). Bun's `node:net` does not preserve TCP
+  half-open reading after local `end()` the way a full Node runtime does (`allowHalfOpen`
+  is not honored on the client after `end()`, and the peer's accepted socket reported
+  `allowHalfOpen=false`). `TcpTransport.shutdownWrite` therefore uses `socket.end()`, and
+  the differential fixture reads the peer's `"bye"` response before guest
+  `shutdown(SHUT_WR)`, then verifies `EPIPE` on send and EOF on recv. Guest kernel
+  `shutdown(SHUT_WR)` semantics remain verified natively and on real Linux; custom SDK
+  transports can provide full half-close behavior.
+- **Request budget/write errors/timeouts:** pending host requests are capped at 4096 with
+  per-host-attached-socket reservations for standing Recv, Send/ShutdownWrite and eventual
+  Close; a guest `socket`/`connect`/`close` loop cannot exceed the codec bound and the next
+  connect fails with `ENOBUFS` until Close requests drain. Read-side `reset` and write-side
+  `write_error` are separate: failed Send/ShutdownWrite completions surface through later
+  sends/shutdown without discarding buffered receive data or poisoning recv. `NetError`
+  wire codes are 1..=11 (`BrokenPipe=11` for host EPIPE/ENOTCONN). Virtual
+  `SO_RCVTIMEO`/`SO_SNDTIMEO` timeouts are tracked across host completions in native/TS
+  drivers (progress must not restart a blocked timeout); `MSG_WAITALL` waits for its byte
+  target and returns partial data on timeout/EOF without spinning. Codec decode rejects
+  noncanonical mapped endpoints, and snapshot validation rejects blocked network waiters
+  whose socket state does not match the wait reason.
+- No snapshots or host-branch forks with live network state (explicit rejection);
+  no live migration of TCP connections. No persistence of network policy in named
+  store manifests or MCP. No DNS, no automatic allow rules, no ambient host network.
+
+### 21.3 Verification
+
+- Gates: `cargo fmt --all --check`; `cargo clippy --workspace --all-targets -- -D warnings`;
+  `cargo clippy -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`; all clean.
+- `cargo test --workspace`: **422 tests pass** (ABI 5, memory 12, ELF 12, CPU 28, kernel
+  179, core 86, CLI 31, control-plane 11, MCP 11, OCI 28, `dinoe-net` 17, WASM 2).
+  Kernel coverage includes policy/address/codec/canonicality/blocked-waiter unit validation,
+  13 `net_contract` tests, and 17 `socket_contract` regression tests. Core unit tests cover
+  snapshot v12 unconnected roundtrip/live-state rejection/crafted live-state blob
+  rejection/v11 rejection, `NetworkWait`, manual completion, and `netwaitall.elf` MSG_WAITALL
+  no-spin/partial EOF. `dinoe-net` covers policy/endpoint double-check (no OS connect on
+  denial), refused mapping, loopback send/recv/shutdown/close, IPv6 loopback when
+  available, cancellation of a pending recv, huge-timeout fail-closed behavior, pump
+  idempotence/stale completions/Close drain, mock connect/recv/close, short deadline expiry,
+  timeout progress tracking, deadlock Close draining, and real fixture tests (`net.elf` full
+  flow, `netdeny.elf`, `netfork.elf` guest-fork shared connection). CLI tests cover allow
+  flags/validation/help/default-deny/real loopback fixture.
+- Bun: `bun run typecheck` clean; **55 tests pass** across 4 files (13 network tests:
+  codec/IP/canonicality parsing, default-deny `netdeny.elf`, low-level `network_wait`/
+  completion/fork guard, mock successful/refused/EPIPE pump, builder validation, large
+  timeout chunking, progress-timeout tracking, deadlock Close draining, static-run option
+  forwarding, real loopback `net.elf` over `TcpTransport`, `TcpTransport` allowlist/string
+  validation and dispose cleanup; existing engine/control/registry tests remain green).
+- Release WASM: **1,473,086 bytes**, **0 imports**, **70 exports**, ABI **6**; release CLI
+  `dinoe 0.14.0`, 128 syscalls; snapshot v12, `DINOEFS` v3, manifest format 2 unchanged.
+- Differential fixture: `net.elf <echo_port> <refused_port>` prints the exact nine check
+  lines and exits 0 under native core + `TcpTransport`, CLI with explicit `--net-allow` for
+  both ports, WASM SDK + Bun `TcpTransport`, and real Linux 6.8 arm64
+  (`python:3.11-alpine3.22`, Alpine 3.22.4) as root and uid 65534; `netdeny.elf` prints
+  `deny=1`/`done=1` under core/CLI/WASM default deny with zero requests; `netwaitall.elf`/
+  `netfork.elf`/`netrcvtimeout.elf`/`netchunks.elf`/`netdeadlock.elf`/`netlongtimeout.elf`
+  exercise MSG_WAITALL partial wakeups, shared connection after guest fork, deadline expiry/
+  progress tracking, deadlock Close draining and long-timeout chunking; `netfork.elf` and
+  `netwaitall.elf` also match on real Alpine 3.22.4 arm64 Linux.
+- Docs parity: README, SDK README, research note and this §21 record the same scope,
+  deviations, version matrix and counts.
+- Independent review: two fresh read-only reviewers checked kernel/security/transport/
+  snapshot and integration/ABI/TS/fixtures/docs; all findings were fixed with regression
+  tests and reverified (MSG_WAITALL wake spin, Close tombstone request bound, deadline
+  restart across host progress, write-error state poisoning, blocked-waiter snapshot
+  validation, TS/Rust allowlist/codec validation parity, codec canonicality, retry-marker
+  clearing, connect-deadline overflow, TS dispose/drain cleanup, WASM error/phase precedence,
+  static-run option forwarding and docs/plan parity).
