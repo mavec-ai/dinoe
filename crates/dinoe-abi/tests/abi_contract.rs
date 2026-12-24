@@ -53,6 +53,7 @@ fn syscall_numbers_match_linux_asm_generic() {
         (Sysno::Munmap, 215),
         (Sysno::Mmap, 222),
         (Sysno::Mprotect, 226),
+        (Sysno::Msync, 227),
         (Sysno::Getrandom, 278),
         (Sysno::Linkat, 37),
         (Sysno::Fchmodat2, 452),
@@ -152,8 +153,17 @@ fn fcntl_and_mman_constants_match_linux_aarch64() {
     assert_eq!(mman::PROT_EXEC, 4);
     assert_eq!(mman::MAP_SHARED, 1);
     assert_eq!(mman::MAP_PRIVATE, 2);
+    assert_eq!(mman::MAP_SHARED_VALIDATE, 0x03);
     assert_eq!(mman::MAP_FIXED, 0x10);
     assert_eq!(mman::MAP_ANONYMOUS, 0x20);
+    assert_eq!(mman::MS_ASYNC, 1);
+    assert_eq!(mman::MS_INVALIDATE, 2);
+    assert_eq!(mman::MS_SYNC, 4);
+    assert_eq!(Sysno::Msync.name(), "msync");
+    let syscall_count = (0..=1000u64)
+        .filter(|nr| Sysno::from_u64(*nr).is_some())
+        .count();
+    assert_eq!(syscall_count, 114);
 }
 
 #[test]

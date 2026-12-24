@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d and M3e implemented and verified (0.10.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical) and §17 the authoritative M3e addendum, which supersedes earlier proc/devices/DAC/sleep/timer limits and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e and M3f implemented and verified (0.11.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details) and §18 the authoritative M3f addendum, which supersedes earlier mapping/snapshot/devices limits and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -387,9 +387,15 @@ Ordered after M0, each as its own design + plan:
      first-class char device nodes (`/dev/{null,zero,full,random,urandom,tty}` + safe defaults),
      `mknodat`, per-process exec/cmdline/environ/comm metadata, AArch64 `fcntl` flag fixes,
      `DINOEFS` v3, snapshot v9, host/OCI/CLI/SDK device parity and WASM ABI 5.
+   - **M3f — Shared and write-back mappings (done; see §18):** `MAP_SHARED` regular-file
+     mappings backed by stable inode ids, anonymous shared and `/dev/zero` objects,
+     deterministic per-instruction/syscall reconciliation across mappings/fork, `msync`
+     flags/alignment/VMA-gap validation (114 syscalls), shared `/proc/maps` `s` markers,
+     detached-last-link preservation, snapshot v10 shared-page/backend validation, and
+     fixture/SDK/Alpine shared-mapping verification.
    - **M3 — remaining capabilities (next):** registry/network pull and policy + sockets
-     (WASM host-mediated; no raw host passthrough), shared/write-back mappings; each remaining
-     slice gets its own design/plan.
+     (WASM host-mediated; no raw host passthrough); each remaining slice gets its own
+     design/plan.
 6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
@@ -1766,3 +1772,104 @@ Research, verified Linux probes, option comparison and deviations are in
   snapshot VM-region/address-space mismatch and zombie cleanup, proc path traversal/hidden
   `/proc` shadowing/DAC/cross-uid/lifecycle, bad device pointers/flags/mmap/mknod privileges,
   CLI/SDK device bounds and atomic failure behavior.
+
+## 18. M3f addendum — shared and write-back mappings (implemented, 0.11.0)
+
+M3f implements the roadmap's shared/write-back mapping slice on top of M3e without changing
+the manifest format 2, store layout, `DINOEFS` v3 filesystem image format or WASM ABI 5.
+Workspace/SDK version becomes **0.11.0**; snapshot bumps **v9 -> v10** and rejects v9 and
+earlier; the syscall surface grows to **114** (`msync = 227`).
+
+### 18.1 Delivered
+
+- **Guest memory (`dinoe-mem`) —** plain serializable `SharedBacking::{File { inode, detached },
+  Anonymous { id }}` and `SharedPage { backing, offset, dirty }` per page, with maintained
+  shared/dirty counters, `map_shared`/`shared_page_at`/`shared_page_copy`/`shared_entries`/
+  `dirty_shared_entries`/`refresh_shared_page`/`clear_shared_dirty`, shared-aware `regions()`
+  and strict `validate()` (alignment, valid backing ids, counts). `write` marks shared pages
+  dirty; `refresh_shared_page` updates data host-side while preserving per-mapping `prot`.
+- **Filesystem/kernel (`dinoe-kernel`) —** `MemFs::{inode_info, read_inode_at,
+  write_inode_existing_at, set_inode_mode, next_inode}` provide stable inode-id I/O that
+  clamps writes to current file length, updates timestamps and exposes the allocator bound.
+  `Kernel` tracks `next_anon_shared_id` and `fs_generation`; `shared_file_page_read`/
+  `shared_file_page_write` implement zero-padded page reads and clamped write-back
+  (privilege bits cleared with writer credentials when bytes are written). `sys_mmap`
+  supports `MAP_SHARED` regular files, `MAP_SHARED|MAP_ANONYMOUS` and shared `/dev/zero`;
+  permissions require readable fds (writable for shared `PROT_WRITE`), global page-aligned
+  offset, page/region budgets; `MAP_SHARED_VALIDATE` is accepted as shared for
+  files/`/dev/zero` and rejected for anonymous mappings; unknown flags/type remain `EINVAL`.
+  File mappings prevalidate `offset + length` (`EOVERFLOW` like probed Linux), inode kind
+  and initial bytes before replacing memory, so a failed `MAP_FIXED` preserves the old
+  mapping. `VmRegion` carries `shared` and the backing `file_inode` (None for
+  anonymous/zero/heap/stack/loader regions); merge requires matching shared flag and file
+  inode, so recreated paths never merge with an older detached VMA, and `/proc/maps` prints
+  `s` for shared and `p` for private mappings. `sys_msync` validates flags/alignment/zero
+  length and walks VM regions using the verified Linux gap rules, flushing dirty file pages.
+  `sys_munmap`/`MAP_FIXED` flush dirty file pages before dropping memory. File content/size
+  and namespace mutations (`write`/`writev`, `sendfile`, `ftruncate`, `open(O_TRUNC)`,
+  `unlink`, `rename`) bump `fs_generation`; `msync`/write-back paths flush dirty aliases.
+- **Core (`dinoe-core`) —** `Sandbox` keeps `shared_synced_generation` and reconciles shared
+  pages at every CPU instruction, syscall outcome/retry, signal/fault delivery and before
+  returning from `run_steps`/`run`: dirty pages are written back by inode (or propagated for
+  anonymous/detached backings) to every alias keyed `(backing, offset)` across all address
+  spaces; when the kernel `fs_generation` changed since the last sync, clean attached file
+  pages refresh from the current inode (zero-filling past EOF, detaching missing inodes).
+  This gives immediate mapping/file/alias/fork coherence while preserving plain deterministic
+  state. Snapshot v10 validation checks shared flags/protection coverage, VM-region file
+  inode bounds, each shared file page backing matching its region inode, attached inode
+  regular-file status, detached-inode absence with `0 < inode < MemFs::next_inode`,
+  anonymous id `< next_anon_shared_id`, and a constant `offset - page_addr` layout relation
+  per anonymous id across mprotect splits, partial unmaps and forks (covering duplicate
+  offsets/nonlinear reuse) plus contiguous per-region offsets; `validate_machine` also
+  rejects `next_anon_shared_id == 0` and invalid shared metadata. Restore initializes the
+  synced generation from kernel state.
+- **Fixture/verification —** new `guest/programs/shared.c` + `shared.elf` (default checks for
+  permissions/flags/msync/alias/file visibility/fork shared vs private/anon/zero/
+  `clear_child_tid` shared write/maps/truncate/EOF/unlink/rename/O_TRUNC/munmap and a
+  `staged` mode with a recreated-path adjacent-inode `MAP_FIXED` VMA plus forked
+  file/anon/detached shared mappings across snapshot split); kernel `shared_mapping_contract`
+  (5 tests, including `MAP_FIXED` overflow preservation and maps `s`/`p`), core
+  `shared_mapping_contract` (2 tests), mem contract shared tests, core M3f validation unit
+  test (region inode mismatch, future detached inode, anonymous layout corruption), CLI
+  `shared.elf` default/staged test, ABI 114-syscall count assertion, SDK/WASM `shared.elf`
+  test and 33 Bun tests total.
+
+### 18.2 Deviations and limits
+
+- **Coherence/performance model:** no page-cache eviction/swap or fault-driven page-in;
+  shared pages are per-address-space copies with deterministic reconciliation at
+  instruction/syscall/signal/fault boundaries rather than a kernel CC/page cache. Single
+  host thread execution makes those boundaries exact; guest threads/processes do not race.
+- **EOF/SIGBUS:** mapping pages beyond EOF stay accessible zero-filled instead of raising
+  `SIGBUS` (existing M1/M2b2 deviation); write-back never extends a file and clamps to the
+  current EOF, so partial-tail bytes beyond EOF are discarded/cleared by truncate/extension
+  refresh. `msync` validates flags/alignment/VMA gaps as probed; ranges whose `addr+len`
+  overflows return `ENOMEM` instead of Linux's wrap edge; `MS_ASYNC`/flags 0 are accepted but
+  write-back is immediate; `MS_INVALIDATE` is a validated no-op beyond normal refresh;
+  `madvise` remains a no-op (no `DONTNEED` eviction).
+- **Mapping types/backing:** no `memfd_create`, POSIX `shm_open` or SysV SHM; anonymous
+  shared mappings exist only via `MAP_SHARED|MAP_ANONYMOUS` and `/dev/zero`, shared across
+  `fork` only. Other char devices remain `ENODEV`. `MAP_SHARED_VALIDATE` accepts only the
+  normal allowed flag set; no `MAP_SYNC`/validate-only flags. Shared file backing is stable
+  by inode id (rename/hard links work); after the last link is removed mappings become
+  `detached` and retain alias data/snapshot validity without a path, while the existing
+  path-based descriptor deviations remain. VMAs record the backing file inode so only same-
+  inode contiguous mappings merge; recreated paths never merge with an older detached VMA.
+  Shared write-back clears setuid/setgid with the writer task's credentials and updates
+  mtime/ctime; private mappings retain eager copy semantics. File offset+length overflow
+  returns `EOVERFLOW` (probed Linux) and `MAP_FIXED` failures leave old mappings untouched.
+  File-backed shares are bounded by the existing page/file/page-budget limits and the
+  16,384-region VM cap.
+
+### 18.3 Verification
+
+- Full gates: `cargo fmt --all --check`; native and wasm32 `cargo clippy ... -D warnings`;
+  `cargo test --workspace` (325 tests, counts in README); release WASM build zero imports
+  ABI 5 (`1,272,900` bytes at M3f); SDK embed/typecheck/Bun tests (33 pass); release CLI
+  `0.11.0`, 114 syscalls; `shared.elf` default/staged/snapshot-split smoke; real Alpine 3.22
+  AArch64 probes (including mmap offset overflow `EOVERFLOW` + `MAP_FIXED` preservation) and
+  smoke for shared file/anon/zero writeback/fork/msync/truncate/EOF/maps.
+- Malformed-input coverage: shared metadata/count/backing/offset/region mismatch validation,
+  detach/inode/anon-id corruption, region-inode mismatch, future detached inode ids,
+  anonymous offset-address layout corruption across splits/forks, DINOEFS/OCI unchanged
+  cases, CLI/SDK/TS shared fixture.

@@ -660,9 +660,9 @@ fn mmap_mprotect_munmap_and_wx_enforcement() {
         h.sys(Sysno::Mmap, [0, 4096, rw, 0x02, 3, 0])
     ); // file-backed mapping with a closed fd
     assert_eq!(
-        neg(Errno::Inval),
+        neg(Errno::BadF),
         h.sys(Sysno::Mmap, [0, 4096, rw, 0x01, 3, 0])
-    ); // MAP_SHARED is unsupported
+    ); // MAP_SHARED with a closed fd is still EBADF
     assert_eq!(
         neg(Errno::Inval),
         h.sys(Sysno::Mmap, [0, 4096, 8, 0x22, u64::MAX, 0])
@@ -1219,11 +1219,16 @@ fn file_backed_mmap_sendfile_limits_and_groups() {
         neg(Errno::BadF),
         h.sys(Sysno::Mmap, [0, 4096, 1, MAP_PRIVATE, 99, 0])
     );
+    let shared_addr = h.sys(Sysno::Mmap, [0, 4096, 1, MAP_SHARED, fd as u64, 0]);
+    assert_eq!(shared_addr, (MMAP_BASE + 0x2000) as i64);
+    assert_eq!(h.mem.read(shared_addr as u64, 6).unwrap(), b"abcdef");
+    assert_eq!(h.mem.shared_page_count(), 1);
     assert_eq!(
-        neg(Errno::Inval),
-        h.sys(Sysno::Mmap, [0, 4096, 1, MAP_SHARED, fd as u64, 0])
+        h.sys(Sysno::Munmap, [shared_addr as u64, 4096, 0, 0, 0, 0]),
+        0
     );
-    // Anonymous mappings ignore fd/offset, so a non-(-1) fd still succeeds.
+    // Anonymous mappings ignore fd, so a non-(-1) fd still succeeds (offset
+    // must still be page-aligned).
     assert_eq!(
         h.sys(
             Sysno::Mmap,

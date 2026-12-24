@@ -1329,7 +1329,7 @@ impl Kernel {
                 } else {
                     '-'
                 },
-                'p'
+                if region.shared { 's' } else { 'p' }
             );
             let mut line = format!(
                 "{:08x}-{:08x} {perms} {:08x} 00:00 0",

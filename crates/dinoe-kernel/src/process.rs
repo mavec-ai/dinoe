@@ -585,6 +585,11 @@ pub struct VmRegion {
     pub offset: u64,
     /// Optional label (`[heap]`, `[stack]`, or a guest file path).
     pub name: String,
+    /// True for a `MAP_SHARED` mapping (file, anonymous or `/dev/zero`).
+    pub shared: bool,
+    /// Stable `MemFs` inode id for guest file-backed mappings (`None` for
+    /// anonymous, `/dev/zero`, heap/stack and loader-created regions).
+    pub file_inode: Option<u64>,
 }
 
 impl VmRegion {
@@ -620,6 +625,12 @@ impl VmRegion {
         } else {
             self.name.is_empty() || self.name == "[heap]" || self.name == "[stack]"
         };
+        let shared_ok = !self.shared || self.name.is_empty() || self.is_file_backed();
+        let shared_label_ok = !self.shared || (self.name != "[heap]" && self.name != "[stack]");
+        let file_inode_ok = match self.file_inode {
+            Some(inode) => inode != 0 && self.is_file_backed(),
+            None => true,
+        };
         self.start != 0
             && self.start < self.end
             && self.start.is_multiple_of(dinoe_abi::PAGE_SIZE_U64)
@@ -628,6 +639,9 @@ impl VmRegion {
             && self.prot.is_valid()
             && offset_ok
             && name_ok
+            && shared_ok
+            && shared_label_ok
+            && file_inode_ok
             && !self
                 .name
                 .bytes()
@@ -768,7 +782,15 @@ fn merge_regions(regions: &mut Vec<VmRegion>) {
             let contiguous = last.end == region.start;
             let offset_ok = !region.is_file_backed()
                 || last.offset.saturating_add(region.start - last.start) == region.offset;
-            if contiguous && last.prot == region.prot && last.name == region.name && offset_ok {
+            let mergeable_shared = !region.shared || region.is_file_backed();
+            if contiguous
+                && last.prot == region.prot
+                && last.name == region.name
+                && last.shared == region.shared
+                && last.file_inode == region.file_inode
+                && offset_ok
+                && mergeable_shared
+            {
                 last.end = region.end;
                 continue;
             }
@@ -1176,6 +1198,8 @@ mod tests {
             prot: Prot::READ_WRITE,
             offset: 0,
             name: "[stack]".to_string(),
+            shared: false,
+            file_inode: None,
         };
         p.vm_regions = vec![valid.clone()];
         assert!(p.validate_proc_metadata().is_ok());
@@ -1208,6 +1232,8 @@ mod tests {
                 prot: Prot::READ,
                 offset: 0,
                 name: "[stack]".to_string(),
+                shared: false,
+                file_inode: None,
             },
         ));
         assert_eq!(regions.len(), 1);
@@ -1237,6 +1263,8 @@ mod tests {
                 prot: Prot::READ,
                 offset: 0,
                 name: "new".to_string(),
+                shared: false,
+                file_inode: None,
             },
         ));
         assert_eq!(regions.len(), 2);
@@ -1255,6 +1283,8 @@ mod tests {
                     prot: Prot::READ,
                     offset: 0,
                     name: "[heap]".to_string(),
+                    shared: false,
+                    file_inode: None,
                 }
             })
             .collect();
@@ -1267,6 +1297,8 @@ mod tests {
                 prot: Prot::READ,
                 offset: 0,
                 name: "[heap]".to_string(),
+                shared: false,
+                file_inode: None,
             },
         ));
         assert_eq!(full, snapshot);
@@ -1276,6 +1308,8 @@ mod tests {
             prot: Prot::READ,
             offset: 0,
             name: "[stack]".to_string(),
+            shared: false,
+            file_inode: None,
         }];
         assert!(vm_protect_range(
             &mut split,
@@ -1294,6 +1328,8 @@ mod tests {
             prot: Prot::READ,
             offset: 0x1000,
             name: "/tmp/file".to_string(),
+            shared: false,
+            file_inode: None,
         }];
         assert!(vm_remove_range(&mut file_region, 0x1000, 0x2000));
         assert_eq!(file_region[0].offset, 0x2000);
@@ -1306,6 +1342,84 @@ mod tests {
         let mut bad_path = file_region[0].clone();
         bad_path.name = "/tmp/../etc".to_string();
         assert!(!bad_path.is_valid());
+        let mut shared_file = file_region[0].clone();
+        shared_file.shared = true;
+        shared_file.file_inode = Some(7);
+        assert!(shared_file.is_valid());
+        let mut shared_stack = shared_file.clone();
+        shared_stack.name = "[stack]".to_string();
+        assert!(!shared_stack.is_valid());
+        let mut bad_inode = file_region[0].clone();
+        bad_inode.file_inode = Some(0);
+        assert!(!bad_inode.is_valid());
+        let mut shared_anon = VmRegion {
+            start: 0x1000,
+            end: 0x3000,
+            prot: Prot::READ_WRITE,
+            offset: 0,
+            name: String::new(),
+            shared: true,
+            file_inode: None,
+        };
+        assert!(shared_anon.is_valid());
+        let mut anon_inode = shared_anon.clone();
+        anon_inode.file_inode = Some(7);
+        assert!(!anon_inode.is_valid());
+        // Distinct anonymous shared mappings are never merged together, and
+        // shared/private adjacent regions stay separate even with the same
+        // name/protection.
+        let mut shared_regions = Vec::new();
+        assert!(vm_insert_region(&mut shared_regions, shared_anon.clone()));
+        let mut second_shared = shared_anon.clone();
+        second_shared.start = 0x3000;
+        second_shared.end = 0x4000;
+        assert!(vm_insert_region(&mut shared_regions, second_shared));
+        assert_eq!(shared_regions.len(), 2);
+        let mut private_copy = shared_anon.clone();
+        private_copy.start = 0x5000;
+        private_copy.end = 0x6000;
+        private_copy.shared = false;
+        assert!(vm_insert_region(&mut shared_regions, private_copy));
+        let mut shared_file = shared_anon.clone();
+        shared_file.start = 0x7000;
+        shared_file.end = 0x8000;
+        shared_file.name = "/tmp/file".to_string();
+        shared_file.file_inode = Some(7);
+        assert!(vm_insert_region(&mut shared_regions, shared_file));
+        let mut shared_file2 = shared_anon.clone();
+        shared_file2.start = 0x8000;
+        shared_file2.end = 0x9000;
+        shared_file2.name = "/tmp/file".to_string();
+        shared_file2.offset = 0x1000;
+        shared_file2.file_inode = Some(7);
+        assert!(vm_insert_region(&mut shared_regions, shared_file2));
+        // File-backed shared regions with the same inode and contiguous page
+        // offsets merge; a recreated path with a different inode stays split.
+        assert!(
+            shared_regions
+                .iter()
+                .any(|r| r.start == 0x7000 && r.end == 0x9000 && r.shared)
+        );
+        let mut shared_file3 = shared_anon.clone();
+        shared_file3.start = 0x9000;
+        shared_file3.end = 0xa000;
+        shared_file3.name = "/tmp/file".to_string();
+        shared_file3.offset = 0x3000;
+        shared_file3.file_inode = Some(8);
+        assert!(vm_insert_region(&mut shared_regions, shared_file3));
+        assert_eq!(shared_regions.len(), 5);
+        assert!(
+            shared_regions
+                .iter()
+                .any(|r| r.start == 0x9000 && r.end == 0xa000 && r.file_inode == Some(8))
+        );
+        assert!(
+            shared_regions
+                .iter()
+                .any(|r| r.start == 0x7000 && r.end == 0x9000 && r.file_inode == Some(7))
+        );
+        shared_anon.name = "bad".to_string();
+        assert!(!shared_anon.is_valid());
 
         // A protection split that would exceed the cap is rejected atomically.
         let mut capped: Vec<VmRegion> = (0..MAX_VM_REGIONS)
@@ -1321,6 +1435,8 @@ mod tests {
                     prot: Prot::READ,
                     offset: 0,
                     name: "[stack]".to_string(),
+                    shared: false,
+                    file_inode: None,
                 }
             })
             .collect();

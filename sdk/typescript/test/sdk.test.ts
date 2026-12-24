@@ -811,6 +811,49 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     }
   });
 
+  test("M3f shared and write-back mappings stay coherent across forks", async () => {
+    const shared = await guest("shared");
+    const sandbox = await Sandbox.builder()
+      .program(shared)
+      .programName("/bin/shared")
+      .create();
+    try {
+      const result = await sandbox.run();
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr.length).toBe(0);
+      expect(result.unsupportedSyscalls).toEqual([]);
+      const out = decoder.decode(result.stdout);
+      for (const expected of [
+        "setup=1\n",
+        "mmap_permissions=1\n",
+        "file_map_init=1\n",
+        "map_write_visible=1\n",
+        "msync_rules=1\n",
+        "map_alias=1\n",
+        "file_write_visible=1\n",
+        "ro_map_file_visible=1\n",
+        "fork_shared_file=1\n",
+        "fork_private_isolated=1\n",
+        "fork_shared_anon=1\n",
+        "fork_shared_zero=1\n",
+        "proc_maps_shared=1\n",
+        "truncate_refresh=1\n",
+        "eof_writeback=1\n",
+        "unlink_mapping=1\n",
+        "rename_mapping=1\n",
+        "open_trunc_refresh=1\n",
+        "munmap_persist=1\n",
+        "done=1\n",
+      ]) {
+        expect(out).toContain(expected);
+      }
+      expect(out).not.toContain("=0\n");
+    } finally {
+      sandbox.close();
+    }
+  });
+
   test("closed sandboxes reject further use", async () => {
     const hello = await guest("hello");
     const sandbox = await Sandbox.builder().program(hello).create();

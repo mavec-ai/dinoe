@@ -13,7 +13,10 @@ use dinoe_abi::fcntl::{
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_LARGEFILE,
     O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY,
 };
-use dinoe_abi::mman::{MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE};
+use dinoe_abi::mman::{
+    MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE,
+    MS_ASYNC, MS_INVALIDATE, MS_SYNC,
+};
 use dinoe_abi::sysno::Sysno;
 use dinoe_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
@@ -24,7 +27,7 @@ use dinoe_abi::{
     UTIME_NOW, UTIME_OMIT, UTSNAME_LEN,
 };
 use dinoe_cpu::CpuState;
-use dinoe_mem::{GuestMemory, MemError, Prot};
+use dinoe_mem::{GuestMemory, MemError, Prot, SharedBacking};
 
 use crate::VmRegion;
 use crate::credentials::{
@@ -194,6 +197,7 @@ impl Kernel {
             Sysno::Munmap => self.sys_munmap(args, mem),
             Sysno::Mmap => self.sys_mmap(args, mem, total_pages),
             Sysno::Mprotect => self.sys_mprotect(args, mem),
+            Sysno::Msync => self.sys_msync(args, mem),
             Sysno::Mlock | Sysno::Mlockall | Sysno::Madvise | Sysno::Membarrier => Ok(0),
             Sysno::Prlimit64 => self.sys_prlimit64(args, mem),
             Sysno::Getrandom => self.sys_getrandom(args, mem),
@@ -942,6 +946,7 @@ impl Kernel {
                 self.require_access_info(&info, mask)?;
                 if flags & O_TRUNC != 0 {
                     self.fs.truncate_at(&path, now).map_err(fs_errno)?;
+                    self.bump_fs_generation();
                     self.clear_privileged_bits_after_write(&path, now)?;
                 }
                 let fd = self.open_file(path, access, flags & O_APPEND != 0)?;
@@ -1224,6 +1229,7 @@ impl Kernel {
         } else {
             self.fs.unlink_file_at(&path, now).map_err(fs_errno)?;
         }
+        self.bump_fs_generation();
         Ok(0)
     }
 
@@ -1261,6 +1267,7 @@ impl Kernel {
                 now,
             )
             .map_err(fs_errno)?;
+        self.bump_fs_generation();
         self.clear_privileged_bits_after_write(&path, now)?;
         Ok(0)
     }
@@ -1832,6 +1839,7 @@ impl Kernel {
                     file.offset = write_offset + written as u64;
                 }
                 if written > 0 {
+                    self.bump_fs_generation();
                     self.clear_privileged_bits_after_write(&path, now)?;
                 }
                 Ok(IoOutcome::Done(written as u64))
@@ -2335,6 +2343,7 @@ impl Kernel {
                     file.offset = write_offset + n as u64;
                 }
                 if n > 0 {
+                    self.bump_fs_generation();
                     self.clear_privileged_bits_after_write(&path, now)?;
                 }
                 n
@@ -2535,6 +2544,7 @@ impl Kernel {
         self.fs
             .rename_at(&old, &new, noreplace, now)
             .map_err(fs_errno)?;
+        self.bump_fs_generation();
         Ok(0)
     }
 
@@ -2939,6 +2949,8 @@ impl Kernel {
                         prot: Prot::READ_WRITE,
                         offset: 0,
                         name: "[heap]".to_string(),
+                        shared: false,
+                        file_inode: None,
                     },
                 ) {
                     return Ok(old);
@@ -2988,8 +3000,22 @@ impl Kernel {
         if length == 0 {
             return Err(Errno::Inval);
         }
-        let allowed = MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE;
-        if flags & !allowed != 0 || flags & MAP_PRIVATE == 0 {
+        let allowed = MAP_SHARED | MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED | MAP_NORESERVE;
+        if flags & !allowed != 0 {
+            return Err(Errno::Inval);
+        }
+        let shared = match flags & (MAP_SHARED | MAP_PRIVATE) {
+            MAP_PRIVATE => false,
+            MAP_SHARED => true,
+            MAP_SHARED_VALIDATE => {
+                if flags & MAP_ANONYMOUS != 0 {
+                    return Err(Errno::Inval);
+                }
+                true
+            }
+            _ => return Err(Errno::Inval),
+        };
+        if !offset.is_multiple_of(PAGE_SIZE_U64) {
             return Err(Errno::Inval);
         }
         let prot = Prot::from_mmap_bits(prot_bits).ok_or(Errno::Inval)?;
@@ -2999,7 +3025,11 @@ impl Kernel {
         enum Mapping {
             Anonymous,
             ZeroDevice,
-            File { path: String, offset: u64 },
+            File {
+                path: String,
+                offset: u64,
+                inode: u64,
+            },
         }
         let anonymous = flags & MAP_ANONYMOUS != 0;
         let mapping = if anonymous {
@@ -3009,21 +3039,29 @@ impl Kernel {
                 return Err(Errno::BadF);
             }
             let fd = fd_arg as u32;
-            if !offset.is_multiple_of(PAGE_SIZE_U64) {
-                return Err(Errno::Inval);
-            }
             match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
                 FdEntry::File(file) => {
                     if !file.access.can_read() {
                         return Err(Errno::Acces);
                     }
+                    if shared && prot.contains(Prot::WRITE) && !file.access.can_write() {
+                        return Err(Errno::Acces);
+                    }
+                    let info = self.fs.node_info(&file.path).ok_or(Errno::NoEnt)?;
+                    if info.kind != FileKind::File {
+                        return Err(Errno::NoEnt);
+                    }
                     Mapping::File {
                         path: file.path.clone(),
                         offset,
+                        inode: info.ino,
                     }
                 }
                 FdEntry::CharDevice(device) => {
                     if !device.access.can_read() {
+                        return Err(Errno::Acces);
+                    }
+                    if shared && prot.contains(Prot::WRITE) && !device.access.can_write() {
                         return Err(Errno::Acces);
                     }
                     let info = self.fs.node_info(&device.path).ok_or(Errno::NoEnt)?;
@@ -3061,7 +3099,11 @@ impl Kernel {
         let bytes_u64 = pages_u64.checked_mul(PAGE_SIZE_U64).ok_or(Errno::NoMem)?;
         let bytes = usize::try_from(bytes_u64).map_err(|_| Errno::NoMem)?;
         let file_backed = matches!(mapping, Mapping::File { .. });
-        let map_prot = if file_backed { Prot::READ_WRITE } else { prot };
+        let map_prot = if file_backed && !shared {
+            Prot::READ_WRITE
+        } else {
+            prot
+        };
         let fixed = flags & MAP_FIXED != 0;
         let addr = if fixed {
             if hint == 0 || !hint.is_multiple_of(PAGE_SIZE_U64) {
@@ -3080,8 +3122,12 @@ impl Kernel {
             return Err(Errno::NoMem);
         };
         let (name, region_offset) = match &mapping {
-            Mapping::File { path, offset } => (sanitize_vm_name(path), *offset),
+            Mapping::File { path, offset, .. } => (sanitize_vm_name(path), *offset),
             Mapping::Anonymous | Mapping::ZeroDevice => (String::new(), 0),
+        };
+        let file_inode = match &mapping {
+            Mapping::File { inode, .. } => Some(*inode),
+            Mapping::Anonymous | Mapping::ZeroDevice => None,
         };
         let mut new_regions = self.active_process().vm_regions.clone();
         if !vm_insert_region(
@@ -3092,33 +3138,96 @@ impl Kernel {
                 prot,
                 offset: region_offset,
                 name,
+                shared,
+                file_inode,
             },
         ) {
             return Err(Errno::NoMem);
         }
-        if fixed {
-            mem.unmap(addr, bytes).map_err(|_| Errno::Inval)?;
-            if let Err(err) = mem.map(addr, bytes, map_prot) {
-                return Err(mem_map_errno(err));
+        // Validate fallible file prerequisites before touching memory so a
+        // failed MAP_FIXED replacement leaves the old mapping intact.
+        if let Mapping::File {
+            inode,
+            offset: file_offset,
+            ..
+        } = &mapping
+        {
+            if file_offset.checked_add(bytes_u64).is_none() {
+                return Err(Errno::Overflow);
             }
-        } else if let Err(err) = mem.map(addr, bytes, map_prot) {
-            return Err(mem_map_errno(err));
+            match self.fs.inode_info(*inode) {
+                Some(info) if info.kind == FileKind::File => {}
+                _ => return Err(Errno::NoEnt),
+            }
         }
-        if let Mapping::File { path, offset } = &mapping {
-            let data = match self.fs.read_at(path, *offset, bytes) {
-                Some(data) => data.to_vec(),
-                None => {
-                    let _ = mem.unmap(addr, bytes);
-                    return Err(Errno::NoEnt);
+        let backing = if shared {
+            Some(match &mapping {
+                Mapping::File { inode, .. } => SharedBacking::File {
+                    inode: *inode,
+                    detached: false,
+                },
+                Mapping::Anonymous | Mapping::ZeroDevice => SharedBacking::Anonymous {
+                    id: self.allocate_anon_shared_id()?,
+                },
+            })
+        } else {
+            None
+        };
+        if fixed {
+            let writer = self.writer_tid();
+            self.flush_shared_dirty_range(mem, addr, region_end, writer);
+        }
+        // Read initial file bytes after any fixed-range flush (which can write
+        // back dirty pages of the same file) and before replacing memory.
+        let file_data = match &mapping {
+            Mapping::File {
+                path,
+                offset: file_offset,
+                inode,
+            } => {
+                let data = if shared {
+                    self.fs.read_inode_at(*inode, *file_offset, bytes)
+                } else {
+                    self.fs.read_at(path, *file_offset, bytes)
+                };
+                match data {
+                    Some(data) => Some(data.to_vec()),
+                    None => return Err(Errno::NoEnt),
                 }
-            };
-            if let Err(err) = mem.write(addr, &data) {
-                let _ = mem.unmap(addr, bytes);
-                return Err(mem_map_errno(err));
             }
-            if let Err(err) = mem.protect(addr, bytes, prot) {
-                let _ = mem.unmap(addr, bytes);
-                return Err(mem_map_errno(err));
+            Mapping::Anonymous | Mapping::ZeroDevice => None,
+        };
+        if let Some(backing) = backing {
+            if fixed {
+                mem.unmap(addr, bytes).map_err(|_| Errno::Inval)?;
+            }
+            mem.map_shared(addr, bytes, prot, backing, region_offset)
+                .map_err(mem_map_errno)?;
+            if let Some(data) = &file_data {
+                // Shared mappings expose final permissions immediately; initial
+                // bytes are filled host-side without marking pages dirty.
+                let mut page = addr;
+                let mut data_pos = 0usize;
+                while page < region_end {
+                    let mut frame = [0u8; PAGE_SIZE_U64 as usize];
+                    if data_pos < data.len() {
+                        let take = (data.len() - data_pos).min(frame.len());
+                        frame[..take].copy_from_slice(&data[data_pos..data_pos + take]);
+                        data_pos += take;
+                    }
+                    mem.refresh_shared_page(page, &frame, backing)
+                        .map_err(|_| Errno::Inval)?;
+                    page = page.saturating_add(PAGE_SIZE_U64);
+                }
+            }
+        } else {
+            if fixed {
+                mem.unmap(addr, bytes).map_err(|_| Errno::Inval)?;
+            }
+            mem.map(addr, bytes, map_prot).map_err(mem_map_errno)?;
+            if let Some(data) = &file_data {
+                mem.write(addr, data).map_err(mem_map_errno)?;
+                mem.protect(addr, bytes, prot).map_err(mem_map_errno)?;
             }
         }
         self.active_process_mut().vm_regions = new_regions;
@@ -3140,6 +3249,8 @@ impl Kernel {
         if !vm_remove_range(&mut new_regions, addr, end) {
             return Err(Errno::NoMem);
         }
+        let writer = self.writer_tid();
+        self.flush_shared_dirty_range(mem, addr, end, writer);
         mem.unmap(addr, len).map_err(|_| Errno::Inval)?;
         self.active_process_mut().vm_regions = new_regions;
         Ok(0)
@@ -3172,6 +3283,200 @@ impl Kernel {
             _ => Errno::Inval,
         })?;
         self.active_process_mut().vm_regions = new_regions;
+        Ok(0)
+    }
+
+    fn writer_tid(&self) -> Option<u64> {
+        self.threads
+            .contains_key(&self.active_tid)
+            .then_some(self.active_tid)
+    }
+
+    /// Read one zero-padded 4 KiB page of a live regular-file inode for shared
+    /// mapping initialization/refresh. Returns `None` if the inode vanished or
+    /// is not a regular file (detached backing).
+    #[must_use]
+    pub fn shared_file_page_read(&self, inode: u64, offset: u64) -> Option<Vec<u8>> {
+        if !offset.is_multiple_of(PAGE_SIZE_U64) {
+            return None;
+        }
+        if self.fs.inode_info(inode)?.kind != FileKind::File {
+            return None;
+        }
+        let available = self
+            .fs
+            .read_inode_at(inode, offset, PAGE_SIZE_U64 as usize)?;
+        let mut page = vec![0u8; PAGE_SIZE_U64 as usize];
+        let take = available.len().min(page.len());
+        page[..take].copy_from_slice(&available[..take]);
+        Some(page)
+    }
+
+    /// Write a dirty shared-file page back to its inode, clamped to the
+    /// file's current length (mapping writes never extend the file). Updates
+    /// mtime/ctime, clears setuid/setgid privilege bits using the writer
+    /// task's credentials, and returns `false` when the inode is detached.
+    pub fn shared_file_page_write(
+        &mut self,
+        inode: u64,
+        offset: u64,
+        data: &[u8],
+        writer_tid: Option<u64>,
+    ) -> bool {
+        if !offset.is_multiple_of(PAGE_SIZE_U64) {
+            return false;
+        }
+        let Some(info) = self.fs.inode_info(inode) else {
+            return false;
+        };
+        if info.kind != FileKind::File {
+            return false;
+        }
+        let Some(available) = info.size.checked_sub(offset) else {
+            return true;
+        };
+        if available == 0 || data.is_empty() {
+            return true;
+        }
+        let take = usize::try_from(available)
+            .unwrap_or(usize::MAX)
+            .min(data.len())
+            .min(PAGE_SIZE_U64 as usize);
+        if take == 0 {
+            return true;
+        }
+        let now = Timestamp::from_unix_ns(REALTIME_EPOCH_NS.saturating_add(self.clock_ns));
+        if self
+            .fs
+            .write_inode_existing_at(inode, offset, &data[..take], now)
+            .is_err()
+        {
+            return false;
+        }
+        if let Some(credentials) = writer_tid.and_then(|tid| {
+            self.threads
+                .get(&tid)
+                .map(|thread| thread.credentials.clone())
+        }) {
+            if let Some(info) = self.fs.inode_info(inode) {
+                let mode = credentials.strip_write_privilege_bits(info.mode, info.gid);
+                if mode != info.mode {
+                    let _ = self.fs.set_inode_mode(inode, mode, now);
+                }
+            }
+        }
+        self.bump_fs_generation();
+        true
+    }
+
+    /// Flush dirty shared pages in `[start, end)` of one address space and
+    /// propagate the data to aliases present in the same address space.
+    /// File-backed pages are written back through [`Self::shared_file_page_write`];
+    /// anonymous pages propagate in memory; detached backings stay detached.
+    fn flush_shared_dirty_range(
+        &mut self,
+        mem: &mut GuestMemory,
+        start: u64,
+        end: u64,
+        writer_tid: Option<u64>,
+    ) {
+        let mut page = start;
+        while page < end {
+            let Some(meta) = mem.shared_page_at(page) else {
+                let Some(next) = page.checked_add(PAGE_SIZE_U64) else {
+                    break;
+                };
+                page = next;
+                continue;
+            };
+            if !meta.dirty {
+                let Some(next) = page.checked_add(PAGE_SIZE_U64) else {
+                    break;
+                };
+                page = next;
+                continue;
+            }
+            let Some(data) = mem.shared_page_copy(page) else {
+                let Some(next) = page.checked_add(PAGE_SIZE_U64) else {
+                    break;
+                };
+                page = next;
+                continue;
+            };
+            let old_backing = meta.backing;
+            let offset = meta.offset;
+            let new_backing = match old_backing {
+                SharedBacking::File {
+                    inode,
+                    detached: false,
+                } => {
+                    if self.shared_file_page_write(inode, offset, &data, writer_tid) {
+                        old_backing
+                    } else {
+                        SharedBacking::File {
+                            inode,
+                            detached: true,
+                        }
+                    }
+                }
+                other => other,
+            };
+            let aliases: Vec<u64> = mem
+                .shared_entries()
+                .into_iter()
+                .filter(|(_, alias)| alias.backing == old_backing && alias.offset == offset)
+                .map(|(addr, _)| addr)
+                .collect();
+            for addr in aliases {
+                let _ = mem.refresh_shared_page(addr, &data, new_backing);
+            }
+            let Some(next) = page.checked_add(PAGE_SIZE_U64) else {
+                break;
+            };
+            page = next;
+        }
+    }
+
+    fn sys_msync(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let addr = args[0];
+        let length = args[1];
+        let flags = args[2] as u32;
+        if flags & !(MS_ASYNC | MS_INVALIDATE | MS_SYNC) != 0
+            || (flags & MS_SYNC != 0 && flags & MS_ASYNC != 0)
+        {
+            return Err(Errno::Inval);
+        }
+        if !addr.is_multiple_of(PAGE_SIZE_U64) {
+            return Err(Errno::Inval);
+        }
+        if length == 0 {
+            return Ok(0);
+        }
+        let end = addr
+            .checked_add(length)
+            .and_then(align_up_page)
+            .ok_or(Errno::NoMem)?;
+        let regions = self.active_process().vm_regions.clone();
+        let mut cur = addr;
+        let mut matched = false;
+        let mut idx = 0usize;
+        while cur < end {
+            while idx < regions.len() && regions[idx].end <= cur {
+                idx += 1;
+            }
+            let Some(region) = regions.get(idx) else {
+                return if matched { Ok(0) } else { Err(Errno::NoMem) };
+            };
+            if region.start > cur {
+                return Err(Errno::NoMem);
+            }
+            matched = true;
+            let stop = region.end.min(end);
+            let writer = self.writer_tid();
+            self.flush_shared_dirty_range(mem, cur, stop, writer);
+            cur = stop;
+            idx += 1;
+        }
         Ok(0)
     }
 

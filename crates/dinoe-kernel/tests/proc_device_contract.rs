@@ -408,6 +408,8 @@ fn procfs_synthesis_magic_links_and_read_only_contract() {
             prot: Prot::READ_EXEC,
             offset: 0,
             name: "/bin/tool".to_string(),
+            shared: false,
+            file_inode: None,
         },
         VmRegion {
             start: 0x10000,
@@ -415,6 +417,8 @@ fn procfs_synthesis_magic_links_and_read_only_contract() {
             prot: Prot::READ_WRITE,
             offset: 0,
             name: "[stack]".to_string(),
+            shared: false,
+            file_inode: None,
         },
     ];
     h.k = Kernel::new_with_initial(
@@ -702,6 +706,8 @@ fn procfs_after_fork_and_exec_metadata_commit() {
             prot: Prot::READ_EXEC,
             offset: 0,
             name: "/bin/tool".to_string(),
+            shared: false,
+            file_inode: None,
         }],
     };
     assert_eq!(

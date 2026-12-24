@@ -115,20 +115,66 @@ pub enum MemError {
     CorruptPage(u64),
 }
 
+/// Identity of the persistent object backing a shared mapping page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum SharedBacking {
+    /// A regular file identified by its stable MemFs inode id. `detached`
+    /// records that the last path link was removed while mappings remained.
+    File {
+        /// Stable regular-file inode id (`>= 1`).
+        inode: u64,
+        /// True once the inode is no longer present in the filesystem.
+        detached: bool,
+    },
+    /// An anonymous shared object (from `MAP_SHARED|MAP_ANONYMOUS` or shared
+    /// `/dev/zero`); shared across `fork` only.
+    Anonymous {
+        /// Deterministic per-kernel anonymous object id (`>= 1`).
+        id: u64,
+    },
+}
+
+impl SharedBacking {
+    /// True when the backing identifier is non-zero and well formed.
+    #[must_use]
+    pub const fn is_valid(self) -> bool {
+        match self {
+            Self::File { inode, .. } => inode != 0,
+            Self::Anonymous { id } => id != 0,
+        }
+    }
+}
+
+/// Per-page metadata for a `MAP_SHARED` mapping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedPage {
+    /// Backing object identity.
+    pub backing: SharedBacking,
+    /// Page-aligned byte offset within the backing object.
+    pub offset: u64,
+    /// True when guest writes have not yet been propagated/written back.
+    pub dirty: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Page {
     prot: Prot,
     data: Vec<u8>,
+    shared: Option<SharedPage>,
 }
 
 /// A sparse, page-granular guest address space.
 ///
 /// Cloning produces a fully independent address space, which is how Dinoe's
-/// `fork()` gives each branch private memory. `BTreeMap` iteration order is
+/// `fork()` gives each branch private memory. Shared mappings carry plain
+/// serializable metadata and are reconciled across address spaces by core at
+/// instruction/syscall boundaries. `BTreeMap` iteration order is
 /// deterministic, so snapshots serialize identically on every host.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuestMemory {
     pages: BTreeMap<u64, Page>,
+    shared_count: usize,
+    dirty_shared_count: usize,
 }
 
 impl GuestMemory {
@@ -144,11 +190,38 @@ impl GuestMemory {
         self.pages.len()
     }
 
+    /// Number of pages carrying shared-mapping metadata.
+    #[must_use]
+    pub fn shared_page_count(&self) -> usize {
+        self.shared_count
+    }
+
+    /// Number of dirty shared-mapping pages.
+    #[must_use]
+    pub fn dirty_shared_page_count(&self) -> usize {
+        self.dirty_shared_count
+    }
+
+    /// True when at least one mapped page has shared metadata.
+    #[must_use]
+    pub fn has_shared_pages(&self) -> bool {
+        self.shared_count != 0
+    }
+
+    /// True when at least one shared page has unpropagated writes.
+    #[must_use]
+    pub fn has_dirty_shared_pages(&self) -> bool {
+        self.dirty_shared_count != 0
+    }
+
     /// Verify internal invariants after deserializing an address space from a
-    /// snapshot: every key is a non-zero, page-aligned virtual address and every
-    /// page stores exactly one 4 KiB frame. Restoring a malformed snapshot must
-    /// fail here rather than panic on a later guest access.
+    /// snapshot: every key is a non-zero, page-aligned virtual address, every
+    /// page stores exactly one 4 KiB frame, shared metadata is canonical and
+    /// cached shared/dirty counters match the pages. Restoring a malformed
+    /// snapshot must fail here rather than panic on a later guest access.
     pub fn validate(&self) -> Result<(), MemError> {
+        let mut shared = 0usize;
+        let mut dirty = 0usize;
         for (&addr, page) in &self.pages {
             if addr == 0 || !addr.is_multiple_of(PAGE_SIZE_U64) {
                 return Err(MemError::CorruptPage(addr));
@@ -156,6 +229,18 @@ impl GuestMemory {
             if !page.prot.is_valid() || page.data.len() != PAGE_SIZE_U64 as usize {
                 return Err(MemError::CorruptPage(addr));
             }
+            if let Some(meta) = page.shared {
+                if !meta.backing.is_valid() || !meta.offset.is_multiple_of(PAGE_SIZE_U64) {
+                    return Err(MemError::CorruptPage(addr));
+                }
+                shared += 1;
+                if meta.dirty {
+                    dirty += 1;
+                }
+            }
+        }
+        if shared != self.shared_count || dirty != self.dirty_shared_count {
+            return Err(MemError::CorruptPage(0));
         }
         Ok(())
     }
@@ -166,21 +251,23 @@ impl GuestMemory {
         self.pages.is_empty()
     }
 
-    /// Coalesced page intervals with one protection value each, in ascending
-    /// address order. Adjacent pages with different protections are split so
-    /// callers can render `/proc/<pid>/maps` or validate VMA metadata.
+    /// Coalesced page intervals with one protection and shared-mapping flag
+    /// each, in ascending address order. Adjacent pages with different
+    /// protections or shared/private status are split so callers can render
+    /// `/proc/<pid>/maps` or validate VMA metadata.
     #[must_use]
-    pub fn regions(&self) -> Vec<(u64, u64, Prot)> {
-        let mut out: Vec<(u64, u64, Prot)> = Vec::new();
+    pub fn regions(&self) -> Vec<(u64, u64, Prot, bool)> {
+        let mut out: Vec<(u64, u64, Prot, bool)> = Vec::new();
         for (&addr, page) in &self.pages {
             let end = addr.saturating_add(PAGE_SIZE_U64);
+            let shared = page.shared.is_some();
             if let Some(last) = out.last_mut() {
-                if last.1 == addr && last.2 == page.prot {
+                if last.1 == addr && last.2 == page.prot && last.3 == shared {
                     last.1 = end;
                     continue;
                 }
             }
-            out.push((addr, end, page.prot));
+            out.push((addr, end, page.prot, shared));
         }
         out
     }
@@ -203,11 +290,148 @@ impl GuestMemory {
                 Page {
                     prot,
                     data: vec![0; PAGE_SIZE_U64 as usize],
+                    shared: None,
                 },
             );
             page += PAGE_SIZE_U64;
         }
         Ok(())
+    }
+
+    /// Map `len` bytes (rounded up to whole pages) as a shared mapping backed
+    /// by `backing` starting at page-aligned `offset`. Pages start zeroed and
+    /// clean; callers load initial file data with [`GuestMemory::refresh_shared_page`].
+    pub fn map_shared(
+        &mut self,
+        addr: u64,
+        len: usize,
+        prot: Prot,
+        backing: SharedBacking,
+        offset: u64,
+    ) -> Result<(), MemError> {
+        if !backing.is_valid() || !offset.is_multiple_of(PAGE_SIZE_U64) {
+            return Err(MemError::InvalidRange);
+        }
+        let (addr, bytes) = check_region(addr, len, true)?;
+        let end = addr.checked_add(bytes).ok_or(MemError::InvalidRange)?;
+        let end_offset = offset.checked_add(bytes).ok_or(MemError::InvalidRange)?;
+        if end_offset < offset {
+            return Err(MemError::InvalidRange);
+        }
+        if self.pages.range(addr..end).next().is_some() {
+            return Err(MemError::AlreadyMapped(addr));
+        }
+        let mut page = addr;
+        let mut page_offset = offset;
+        while page < end {
+            self.pages.insert(
+                page,
+                Page {
+                    prot,
+                    data: vec![0; PAGE_SIZE_U64 as usize],
+                    shared: Some(SharedPage {
+                        backing,
+                        offset: page_offset,
+                        dirty: false,
+                    }),
+                },
+            );
+            self.shared_count = self.shared_count.saturating_add(1);
+            page += PAGE_SIZE_U64;
+            page_offset = page_offset.saturating_add(PAGE_SIZE_U64);
+        }
+        Ok(())
+    }
+
+    /// Metadata for the shared mapping page containing `addr`, if any.
+    #[must_use]
+    pub fn shared_page_at(&self, addr: u64) -> Option<SharedPage> {
+        self.pages
+            .get(&page_base(addr))
+            .and_then(|page| page.shared)
+    }
+
+    /// Copy the full 4 KiB data frame of a shared mapping page containing
+    /// `addr`, bypassing page permissions (host-side reconciliation only).
+    #[must_use]
+    pub fn shared_page_copy(&self, addr: u64) -> Option<Vec<u8>> {
+        let page = self.pages.get(&page_base(addr))?;
+        page.shared?;
+        Some(page.data.clone())
+    }
+
+    /// All shared mapping pages as `(page_address, metadata)` in ascending
+    /// deterministic address order.
+    #[must_use]
+    pub fn shared_entries(&self) -> Vec<(u64, SharedPage)> {
+        self.pages
+            .iter()
+            .filter_map(|(&addr, page)| page.shared.map(|meta| (addr, meta)))
+            .collect()
+    }
+
+    /// All dirty shared mapping pages as `(page_address, metadata)`.
+    #[must_use]
+    pub fn dirty_shared_entries(&self) -> Vec<(u64, SharedPage)> {
+        self.pages
+            .iter()
+            .filter_map(|(&addr, page)| {
+                page.shared
+                    .filter(|meta| meta.dirty)
+                    .map(|meta| (addr, meta))
+            })
+            .collect()
+    }
+
+    /// Host-side refresh of one shared page: replace its data, keep its
+    /// mapping permissions and offset, update the backing metadata and clear
+    /// the dirty flag. Fails if the page is not mapped/shared or the frame or
+    /// backing is malformed.
+    pub fn refresh_shared_page(
+        &mut self,
+        addr: u64,
+        data: &[u8],
+        backing: SharedBacking,
+    ) -> Result<(), MemError> {
+        if !addr.is_multiple_of(PAGE_SIZE_U64)
+            || data.len() != PAGE_SIZE_U64 as usize
+            || !backing.is_valid()
+        {
+            return Err(MemError::InvalidRange);
+        }
+        let (offset, was_dirty) = {
+            let page = self.pages.get(&addr).ok_or(MemError::Unmapped(addr))?;
+            let meta = page.shared.ok_or(MemError::InvalidRange)?;
+            (meta.offset, meta.dirty)
+        };
+        let page = self.pages.get_mut(&addr).ok_or(MemError::Unmapped(addr))?;
+        page.data.copy_from_slice(data);
+        page.shared = Some(SharedPage {
+            backing,
+            offset,
+            dirty: false,
+        });
+        if was_dirty {
+            self.dirty_shared_count = self.dirty_shared_count.saturating_sub(1);
+        }
+        Ok(())
+    }
+
+    /// Clear the dirty flag of one shared page after successful file
+    /// write-back.
+    pub fn clear_shared_dirty(&mut self, addr: u64) {
+        let mut cleared = false;
+        if let Some(page) = self.pages.get_mut(&page_base(addr)) {
+            if let Some(meta) = page.shared.as_mut() {
+                if meta.dirty {
+                    meta.dirty = false;
+                    cleared = true;
+                }
+            }
+        }
+        if cleared {
+            self.dirty_shared_count = self.dirty_shared_count.saturating_sub(1);
+        }
     }
 
     /// Unmap every page in `[addr, addr + len)`. Pages that are not mapped are
@@ -217,7 +441,14 @@ impl GuestMemory {
         let end = addr.checked_add(bytes).ok_or(MemError::InvalidRange)?;
         let keys: Vec<u64> = self.pages.range(addr..end).map(|(k, _)| *k).collect();
         for key in keys {
-            self.pages.remove(&key);
+            if let Some(page) = self.pages.remove(&key) {
+                if let Some(meta) = page.shared {
+                    self.shared_count = self.shared_count.saturating_sub(1);
+                    if meta.dirty {
+                        self.dirty_shared_count = self.dirty_shared_count.saturating_sub(1);
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -328,6 +559,7 @@ impl GuestMemory {
         self.check_range(addr, end, Prot::WRITE)?;
         let mut done = 0usize;
         let mut cursor = addr;
+        let mut newly_dirty = 0usize;
         while done < data.len() {
             let page_base = page_base(cursor);
             let offset = (cursor - page_base) as usize;
@@ -337,9 +569,16 @@ impl GuestMemory {
                 .get_mut(&page_base)
                 .ok_or(MemError::Unmapped(page_base))?;
             page.data[offset..offset + take].copy_from_slice(&data[done..done + take]);
+            if let Some(meta) = page.shared.as_mut() {
+                if !meta.dirty {
+                    meta.dirty = true;
+                    newly_dirty += 1;
+                }
+            }
             done += take;
             cursor += take as u64;
         }
+        self.dirty_shared_count = self.dirty_shared_count.saturating_add(newly_dirty);
         Ok(())
     }
 

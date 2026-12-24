@@ -56,6 +56,22 @@ fn guest_exit_status_and_streams_are_forwarded() {
 }
 
 #[test]
+fn shared_fixture_runs_default_and_staged() {
+    let shared = fixture("shared.elf");
+    let out = dinoe(&["run", shared.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("msync_rules=1\n"), "{text}");
+    assert!(text.contains("done=1\n"), "{text}");
+    let out = dinoe(&["run", shared.to_str().unwrap(), "--", "staged"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("stage=start\n"), "{text}");
+    assert!(text.contains("staged_shared=1\n"), "{text}");
+    assert!(text.contains("stage=end\n"), "{text}");
+}
+
+#[test]
 fn stdin_flags_and_file_preloading_reach_the_guest() {
     let echo = fixture("echo.elf");
     let out = dinoe(&["run", echo.to_str().unwrap(), "--stdin", "ping\n"]);
@@ -242,7 +258,7 @@ fn invalid_inputs_fail_cleanly_with_exit_one() {
 fn version_and_help_are_available() {
     let out = dinoe(&["--version"]);
     assert!(out.status.success());
-    assert!(stdout(&out).starts_with("dinoe "));
+    assert_eq!(stdout(&out), "dinoe 0.11.0\n");
     let out = dinoe(&["run", "--help"]);
     assert!(out.status.success());
     let help = stdout(&out);

@@ -1,5 +1,5 @@
 use dinoe_abi::PAGE_SIZE;
-use dinoe_mem::{GuestMemory, MemError, Prot};
+use dinoe_mem::{GuestMemory, MemError, Prot, SharedBacking};
 
 const BASE: u64 = 0x10_0000;
 
@@ -218,4 +218,183 @@ fn validate_accepts_well_formed_pages_and_rejects_corrupt_snapshots() {
     pages.insert((BASE + 1).to_string(), page);
     let corrupt: GuestMemory = serde_json::from_value(value).unwrap();
     assert_eq!(corrupt.validate(), Err(MemError::CorruptPage(BASE + 1)));
+}
+
+#[test]
+fn shared_pages_track_dirty_alias_refresh_and_unmap() {
+    let backing = SharedBacking::File {
+        inode: 7,
+        detached: false,
+    };
+    let mut mem = GuestMemory::new();
+    mem.map_shared(BASE, 2 * PAGE_SIZE, Prot::READ_WRITE, backing, 0x1000)
+        .unwrap();
+    assert_eq!(mem.shared_page_count(), 2);
+    assert!(!mem.has_dirty_shared_pages());
+    assert_eq!(
+        mem.regions(),
+        vec![(BASE, BASE + 2 * PAGE_SIZE as u64, Prot::READ_WRITE, true)]
+    );
+    assert_eq!(
+        mem.shared_page_at(BASE + 10),
+        Some(dinoe_mem::SharedPage {
+            backing,
+            offset: 0x1000,
+            dirty: false,
+        })
+    );
+    assert_eq!(
+        mem.shared_page_at(BASE + PAGE_SIZE as u64).unwrap().offset,
+        0x2000
+    );
+    assert!(mem.shared_page_at(BASE - PAGE_SIZE as u64).is_none());
+    assert!(mem.shared_page_copy(BASE).is_some());
+
+    mem.write(BASE + 3, b"abc").unwrap();
+    assert_eq!(mem.dirty_shared_page_count(), 1);
+    assert!(mem.has_dirty_shared_pages());
+    assert_eq!(mem.dirty_shared_entries().len(), 1);
+    assert_eq!(mem.shared_entries().len(), 2);
+
+    let frame = vec![0x5au8; PAGE_SIZE];
+    mem.refresh_shared_page(BASE + PAGE_SIZE as u64, &frame, backing)
+        .unwrap();
+    assert_eq!(mem.read(BASE + PAGE_SIZE as u64, PAGE_SIZE).unwrap(), frame);
+    assert_eq!(mem.dirty_shared_page_count(), 1);
+    mem.clear_shared_dirty(BASE);
+    assert_eq!(mem.dirty_shared_page_count(), 0);
+
+    // Refreshing a read-only mapping bypasses PTE permissions while keeping
+    // the page's own protection bits.
+    let mut ro = GuestMemory::new();
+    let anon = SharedBacking::Anonymous { id: 3 };
+    ro.map_shared(BASE, PAGE_SIZE, Prot::READ, anon, 0).unwrap();
+    assert!(ro.write(BASE, b"x").is_err());
+    ro.refresh_shared_page(BASE, &frame, anon).unwrap();
+    assert_eq!(ro.read(BASE, 4).unwrap(), [0x5a; 4]);
+    assert!(ro.write(BASE, b"x").is_err());
+
+    mem.unmap(BASE, PAGE_SIZE).unwrap();
+    assert_eq!(mem.shared_page_count(), 1);
+    assert_eq!(mem.page_count(), 1);
+    mem.unmap(BASE + PAGE_SIZE as u64, PAGE_SIZE).unwrap();
+    assert_eq!(mem.shared_page_count(), 0);
+    assert_eq!(mem.dirty_shared_page_count(), 0);
+    assert!(mem.shared_page_copy(BASE).is_none());
+}
+
+#[test]
+fn shared_pages_split_regions_and_validate_metadata() {
+    let mut mem = GuestMemory::new();
+    let file = SharedBacking::File {
+        inode: 9,
+        detached: false,
+    };
+    mem.map_shared(BASE, PAGE_SIZE, Prot::READ_WRITE, file, 0)
+        .unwrap();
+    mem.map(BASE + PAGE_SIZE as u64, PAGE_SIZE, Prot::READ)
+        .unwrap();
+    assert_eq!(
+        mem.regions(),
+        vec![
+            (BASE, BASE + PAGE_SIZE as u64, Prot::READ_WRITE, true),
+            (
+                BASE + PAGE_SIZE as u64,
+                BASE + 2 * PAGE_SIZE as u64,
+                Prot::READ,
+                false
+            ),
+        ]
+    );
+    assert_eq!(mem.validate(), Ok(()));
+
+    // Invalid map_shared arguments.
+    let mut fresh = GuestMemory::new();
+    assert_eq!(
+        fresh.map_shared(BASE, PAGE_SIZE, Prot::READ, file, 1),
+        Err(MemError::InvalidRange)
+    );
+    assert_eq!(
+        fresh.map_shared(
+            BASE,
+            PAGE_SIZE,
+            Prot::READ,
+            SharedBacking::Anonymous { id: 0 },
+            0
+        ),
+        Err(MemError::InvalidRange)
+    );
+    assert_eq!(
+        fresh.map_shared(
+            BASE,
+            PAGE_SIZE,
+            Prot::READ,
+            SharedBacking::File {
+                inode: 0,
+                detached: false
+            },
+            0
+        ),
+        Err(MemError::InvalidRange)
+    );
+    assert_eq!(
+        fresh.map_shared(BASE, PAGE_SIZE, Prot::READ, file, u64::MAX - 1),
+        Err(MemError::InvalidRange)
+    );
+    fresh
+        .map_shared(BASE, PAGE_SIZE, Prot::READ_WRITE, file, 0)
+        .unwrap();
+    assert_eq!(
+        fresh.map_shared(BASE, PAGE_SIZE, Prot::READ, file, 0),
+        Err(MemError::AlreadyMapped(BASE))
+    );
+    assert_eq!(
+        fresh.refresh_shared_page(BASE, &[0u8; 4], file),
+        Err(MemError::InvalidRange)
+    );
+    assert_eq!(
+        fresh.refresh_shared_page(
+            BASE,
+            &vec![0u8; PAGE_SIZE],
+            SharedBacking::Anonymous { id: 0 }
+        ),
+        Err(MemError::InvalidRange)
+    );
+    assert_eq!(
+        fresh.refresh_shared_page(BASE + 1, &vec![0u8; PAGE_SIZE], file),
+        Err(MemError::InvalidRange)
+    );
+    assert_eq!(
+        fresh.refresh_shared_page(BASE + 2 * PAGE_SIZE as u64, &vec![0u8; PAGE_SIZE], file),
+        Err(MemError::Unmapped(BASE + 2 * PAGE_SIZE as u64))
+    );
+
+    // Clone copies shared metadata and dirty counts independently.
+    let mut clone = fresh.clone();
+    clone.write(BASE, b"c").unwrap();
+    assert_eq!(fresh.dirty_shared_page_count(), 0);
+    assert_eq!(clone.dirty_shared_page_count(), 1);
+    assert_eq!(clone.validate(), Ok(()));
+
+    // Corrupt shared metadata and counter mismatches are rejected.
+    let key = BASE.to_string();
+    let mut value = serde_json::to_value(&fresh).unwrap();
+    value["pages"][&key]["shared"]["offset"] = serde_json::json!(PAGE_SIZE + 1);
+    let bad: GuestMemory = serde_json::from_value(value).unwrap();
+    assert_eq!(bad.validate(), Err(MemError::CorruptPage(BASE)));
+
+    let mut value = serde_json::to_value(&fresh).unwrap();
+    value["pages"][&key]["shared"]["backing"]["File"]["inode"] = serde_json::json!(0);
+    let bad: GuestMemory = serde_json::from_value(value).unwrap();
+    assert_eq!(bad.validate(), Err(MemError::CorruptPage(BASE)));
+
+    let mut value = serde_json::to_value(&fresh).unwrap();
+    value["shared_count"] = serde_json::json!(0);
+    let bad: GuestMemory = serde_json::from_value(value).unwrap();
+    assert_eq!(bad.validate(), Err(MemError::CorruptPage(0)));
+
+    let mut value = serde_json::to_value(&clone).unwrap();
+    value["dirty_shared_count"] = serde_json::json!(0);
+    let bad: GuestMemory = serde_json::from_value(value).unwrap();
+    assert_eq!(bad.validate(), Err(MemError::CorruptPage(0)));
 }

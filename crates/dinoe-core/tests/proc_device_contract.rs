@@ -243,7 +243,7 @@ fn staged_procdev_snapshot_split_restores_live_metadata_and_fds() {
     assert!(!text(&first.stdout).contains("stage=end\n"));
     let blob = split.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 9u16.to_le_bytes());
+    assert_eq!(blob[8..10], 10u16.to_le_bytes());
     let mut restored = Sandbox::restore(&blob).unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
     let second = restored.run();
@@ -256,9 +256,9 @@ fn staged_procdev_snapshot_split_restores_live_metadata_and_fds() {
         base.steps,
         "split run should retire the same instructions"
     );
-    // v8 snapshots are rejected.
+    // v9 snapshots are rejected.
     let mut old = blob.clone();
-    old[8] = 8;
+    old[8] = 9;
     old[9] = 0;
     assert!(matches!(Sandbox::restore(&old), Err(Error::Snapshot(_))));
 }

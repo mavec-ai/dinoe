@@ -4,16 +4,21 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 5). The e
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3e scope (SDK/engine 0.10.0, WASM ABI v5): synthetic read-only `/proc` and safe
-> character device nodes (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
+> M3f scope (SDK/engine 0.11.0, WASM ABI v5): deterministic `MAP_SHARED` file
+> mappings with inode-backed write-back, shared anonymous and `/dev/zero` mappings,
+> cross-mapping/`fork` coherence, `msync` with validated flags/alignment/VMA gaps,
+> snapshot v10 and **114 syscalls**. It builds on M3e's synthetic read-only `/proc` and
+> safe character device nodes (`/dev/null`, `/dev/zero`, `/dev/full`, `/dev/random`,
 > `/dev/urandom`, `/dev/tty`) with `mknodat`, host/OCI device import
-> (`applyOciLayer` accepts OCI char entries), `DINOEFS` v3 (v1/v2 decode), snapshot v9,
-> 113 syscalls, corrected AArch64 `fcntl` flag values, and additive WASM ABI 5 exports plus
+> (`applyOciLayer` accepts OCI char entries), `DINOEFS` v3 (v1/v2 decode), corrected
+> AArch64 `fcntl` flag values, and additive WASM ABI 5 exports plus
 > `SandboxBuilder.charDevice`/`SandboxRunOptions.devices`/`FilesystemImage.addCharDevice`/
 > `LocalSandboxStore.create({ devices })`. New images/sandboxes include standard `/dev`
 > nodes; `/proc` is generated from live deterministic kernel state (process metadata, VM
-> regions, fds, timers, limits) and is never persisted. It builds on M3d deterministic
-> timers, M3c DAC/credentials/setuid, M3b local OCI layout import and M3a inode metadata:
+> regions, fds, timers, limits) and is never persisted. Shared pages are reconciled at
+> every CPU/syscall/signal boundary from plain serializable metadata (no host access,
+> no new WASM exports). It builds on M3d deterministic timers, M3c DAC/credentials/setuid,
+> M3b local OCI layout import and M3a inode metadata:
 > AArch64 Linux ELF64 guests (static `ET_EXEC`, PIE/`ET_DYN`, dynamic musl binaries with a
 > preloaded `PT_INTERP`, `#!` scripts), guest processes/threads via
 > `clone`/`fork`/`execve`/`wait4`/`exit`/`exit_group`, blocking pipes, `futex`,
@@ -22,13 +27,14 @@ time; the same code path is tested in Bun against real AArch64 Linux ELF fixture
 > scheduling with `Deadlock` detection, FP/NEON/LSE execution, preloaded files/dirs/
 > devices/symlinks with optional modes, configurable initial credentials
 > (`.uid()`/`.gid()`/`.groups()`/`Sandbox.run` options), enforced DAC with per-thread
-> Linux credentials, setuid/setgid guest exec, private file-backed `mmap`, and a host-side
-> `LocalSandboxStore` (`@mavec/dinoe/control`) sharing the CLI store manifest format 2 and
-> v3 filesystem images, with local OCI layout import, persisted identity, per-call overrides
-> and host rootfs mode/device preservation. Registry/network OCI pull, OCI runtime config
-> application, networking/sockets, block/FIFO/socket nodes, the full Linux `/proc` schema,
-> capability sets/user namespaces and guest host-filesystem access are not implemented (see
-> repository README and design doc §17; root capabilities use the simplified model).
+> Linux credentials, setuid/setgid guest exec, private and shared file-backed `mmap`, and a
+> host-side `LocalSandboxStore` (`@mavec/dinoe/control`) sharing the CLI store manifest
+> format 2 and v3 filesystem images, with local OCI layout import, persisted identity,
+> per-call overrides and host rootfs mode/device preservation. Registry/network OCI pull,
+> OCI runtime config application, networking/sockets, block/FIFO/socket nodes, the full
+> Linux `/proc` schema, capability sets/user namespaces and guest host-filesystem access
+> are not implemented (see repository README and design doc §17–§18; root capabilities use
+> the simplified model).
 
 ## Build and test
 
@@ -235,8 +241,11 @@ symbols preserved and zero imports. Builder/import paths create an empty image, 
 rootfs/OCI/extras first, then call `addDefaultDevices()` so explicit entries (including
 rootfs `/dev/fd`-style symlinks or a preloaded `/dev/null`) win over defaults;
 `FilesystemImage.create()` includes defaults, while `FilesystemImage.createEmpty()` omits
-them. M3e snapshot v9 serializes process exec/argv/
-comm/VM-region metadata, char-device/proc descriptors and VFS device inodes; `DINOEFS` v3
+them. M3e snapshot v9 (superseded by M3f snapshot v10) serialized process exec/argv/
+comm/VM-region metadata, char-device/proc descriptors and VFS device inodes; M3f snapshot
+v10 adds shared page metadata/backings, `VmRegion.shared`/backing file inode,
+`Kernel.next_anon_shared_id` and `Kernel.fs_generation` with strict shared/detached/
+inode-layout validation; `DINOEFS` v3
 carries character-device groups (v1/v2 decode); `DEFAULT_LIMITS` is unchanged (including
 `maxTimerfds: 64` and `maxPosixTimers: 64`). Virtual wall time advances only when all guest
 tasks block (or an already-due timer/sleep is armed); CPU clocks advance 1 ns per retired
@@ -244,17 +253,24 @@ guest instruction; wall timers do not fire during guest busy-loops. `/proc` is s
 read-only (no persisted mutable files; hidden preloaded content is shadowed and never
 executable through `execve`/shebang paths); device nodes
 are virtual with verified null/zero/full/random/urandom/tty behavior, ENXIO for unknown/tty
-opens, private `/dev/zero` mmap and `ENOTTY` ioctl. Proc/device descriptors are path-based
+opens, private-only and shared `/dev/zero` mmap and `ENOTTY` ioctl. Shared file/anonymous
+mappings are deterministic plain data reconciled at instruction/syscall boundaries;
+write-back clamps to current EOF (never extends files) and pages past EOF remain zero-filled
+instead of `SIGBUS`; origins on unlink-last-link detach and remain snapshot-valid. VMAs merge
+only within the same backing inode (a recreated path stays separate), and file offset+length
+overflow returns `EOVERFLOW` before `MAP_FIXED` can replace an existing mapping. Proc/device
+descriptors are path-based
 (device-path unlink/replacement affects later fd I/O/fstat; open proc fds can fail after
 target reaping); cross-uid `fd`/`fdinfo` directories/entries deny access; `fdinfo` reports
 full status flags and pipe/stdio fd-link stat reports `S_IFIFO`. Per-process VM-region
-tracking is capped at 16,384 regions and overflowing splits fail atomically. See design §17 and
-`docs/research/2026-12-24-m3e-proc-devices.md` for complete M3e semantics and deviations.
+tracking is capped at 16,384 regions and overflowing splits fail atomically. See design
+§17–§18 and `docs/research/2026-12-24-m3f-shared-writeback-mappings.md` for complete M3f
+semantics and deviations.
 
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17. Defaults: 64 MiB guest pages
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§18. Defaults: 64 MiB guest pages
 across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
 4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
 buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), 64 timerfd

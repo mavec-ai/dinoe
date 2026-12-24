@@ -7,27 +7,25 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M3e (0.10.0) — synthetic procfs and device nodes.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3e adds a
-> deterministic read-only synthetic `/proc` (`self`/`thread-self`, global `version`/`uptime`/
-> `stat`/`meminfo`/`cpuinfo`/`mounts`/`sys/kernel`, per-process `cmdline`/`comm`/`status`/
-> `stat`/`statm`/`maps`/`environ`/`limits`/magic `exe`/`cwd`/`root`/`fd`/`fdinfo`/`task`
-> entries) and safe first-class character device nodes (`/dev/null`, `/dev/zero`,
-> `/dev/full`, `/dev/random`, `/dev/urandom`, `/dev/tty` plus `fd`/`std{in,out,err}`
-> symlinks) with `mknodat` (113 syscalls), DAC/stat/getdents/readlink/poll parity, tracked
-> per-process VM regions for `/proc/<pid>/maps`, snapshot v9, `DINOEFS` v3 with char-device
-> groups, host/OCI device import, CLI/SDK `--device`/`charDevice` APIs and WASM ABI 5. It
-> builds on M3d deterministic timers, M3c DAC/credentials/setuid, M3b local OCI image layout
-> import, and M3a's inode-table filesystem. State snapshots are version 9; WASM ABI 5;
-> workspace/SDK version 0.10.0.
+> **Status: M3f (0.11.0) — shared and write-back memory mappings.**
+> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3f adds
+> deterministic `MAP_SHARED` mappings of regular files (stable inode-backed write-back),
+> anonymous shared memory and shared `/dev/zero`, immediate cross-mapping/`fork` coherence
+> through per-instruction/syscall reconciliation, `msync(2)` with verified flag/alignment/
+> VMA-gap rules (114 syscalls), shared `/proc/<pid>/maps` markers (`s`), and snapshot v10
+> validation for shared/detached backing. It builds on M3e's synthetic read-only `/proc`
+> and first-class character devices (`mknodat`, `/dev/{null,zero,full,random,urandom,tty}`,
+> `DINOEFS` v3, WASM ABI 5), M3d deterministic timers, M3c DAC/credentials/setuid, M3b local
+> OCI image layout import and M3a's inode-table filesystem. State snapshots are version 10;
+> WASM ABI 5; `DINOEFS` v3; manifest format 2; workspace/SDK version 0.11.0.
 >
 > **Not yet implemented (M3+/M4):** registry/network OCI pull and sockets/networking, live
-> machine snapshots as CLI artifacts, shared/write-back mappings, capability sets/user
-> namespaces/ACLs/xattrs, block/FIFO/socket nodes, the full Linux `/proc` schema, x86-64,
-> KVM/HVF, and hosted/remote backends. Dinoe uses a deliberately simplified root-capabilities
-> model and per-thread raw credentials; see the deviations section below. Dinoe is not yet a
-> drop-in replacement for gVisor, nixvm, microsandbox, or unkernel; it is a clean-room
-> Apache-2.0 engine built to get there.
+> machine snapshots as CLI artifacts, capability sets/user namespaces/ACLs/xattrs,
+> block/FIFO/socket nodes, the full Linux `/proc` schema, x86-64, KVM/HVF, and hosted/remote
+> backends. Dinoe uses a deliberately simplified root-capabilities model and per-thread raw
+> credentials; see the deviations section below. Dinoe is not yet a drop-in replacement for
+> gVisor, nixvm, microsandbox, or unkernel; it is a clean-room Apache-2.0 engine built to get
+> there.
 ## Quick start
 
 Requirements: Rust (pinned toolchain in `rust-toolchain.toml`; MSRV 1.87), optionally
@@ -109,7 +107,7 @@ bun test
   `.gid()` and `.groups()` (at most 64 supplementary groups; modes `<= 07777`). A machine owns a
   task table and per-task address spaces, with a deterministic round-robin scheduler
   (`SCHED_QUANTUM=1024`) and explicit `RunStatus::Deadlock` detection.
-- **Linux ABI (113 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
+- **Linux ABI (114 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
   `chdir`, `fchdir`, `mkdirat`, `mknodat` (character/regular nodes), `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
   `symlinkat`, `readlinkat`, `linkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`,
   `stat`-layout metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl`
@@ -127,7 +125,7 @@ bun test
   `eventfd2`, `epoll_create1`, `epoll_ctl`, `epoll_pwait`, `epoll_pwait2`, `timerfd_create`,
   `timerfd_settime`, `timerfd_gettime`, `getitimer`, `setitimer`, `timer_create`,
   `timer_gettime`, `timer_getoverrun`, `timer_settime`, `timer_delete`, `brk`, `mmap`,
-  `munmap`, `mprotect`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`.
+  `munmap`, `mprotect`, `msync`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`.
   Unknown syscalls and known calls returning `-ENOSYS` (for example thread-clone flags) are
   recorded in the unsupported-syscall set. M3e also corrected the AArch64 `fcntl` flag values
   (`O_DIRECTORY=0o40000`, `O_NOFOLLOW=0o100000`, `O_DIRECT=0o200000`,
@@ -264,15 +262,32 @@ bun test
   `/dev` defaults; explicit preloads override them. `DINOEFS` v3 carries char-device groups
   (v1/v2 decode preserved); host rootfs and OCI char entries import safely (block/FIFO/
   socket still rejected); CLI/SDK expose `--device`/`charDevice`/`addCharDevice`.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 9),
+- **Shared and write-back mappings (M3f)** — `MAP_SHARED` regular-file mappings are backed
+  by stable MemFs inode ids and write dirty pages back after each CPU/syscall/signal
+  boundary; mapping writes are visible to `read(2)` and other mappings without `msync`, and
+  file writes/`ftruncate`/`open(O_TRUNC)`/rename/unlink propagate to all aliases
+  deterministically. `MAP_SHARED|MAP_ANONYMOUS` and shared `/dev/zero` create fork-shared
+  zero objects; private mappings remain isolated copies. `msync` validates flags, alignment
+  and VMA gaps like Linux; shared VMAs render `s` in `/proc/<pid>/maps`. Write-back uses
+  stable inodes across rename/hard links, clears setuid/setgid with the writer task's
+  credentials, never extends files beyond current EOF, and marks last-link-unlinked mappings
+  detached while keeping alias data coherent and snapshot-valid. VM regions carry the stable
+  backing file inode, so contiguous mappings merge only when their inode matches and a
+  recreated path never merges with an older detached VMA. File mappings whose page-aligned
+  offset+length overflows return `EOVERFLOW` before touching memory (`MAP_FIXED` failures
+  preserve the old mapping). Mapping writes/config require readable fds (writable for shared
+  `PROT_WRITE`); `/dev/zero` is the only shared device mapping and other devices return
+  `ENODEV`.
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 10),
   checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
   address spaces, process/thread tables, per-process exec/cmdline/environ/comm metadata and
-  tracked VM regions (validated to cover the address space's page protections exactly),
-  per-thread credentials (validated group bound), signals and pending timer `siginfo`
+  tracked VM regions (protected exactly against the address space including shared flags),
+  shared-mapping page metadata/backings, per-thread credentials (validated group bound),
+  signals and pending timer `siginfo`
   metadata, futex waiters, pipes, eventfds, epoll interests/cursors, timerfd objects/
   refcounts, POSIX/interval timers, CPU time counters and blocked sleep/timerfd states,
   inode/metadata/link-count/device-node filesystem state, char-device/proc-file descriptors
-  and all fd/object refcounts; resumable step budgets (`StepLimit`). Snapshot v9 rejects v8
+  and all fd/object refcounts; resumable step budgets (`StepLimit`). Snapshot v10 rejects v9
   and earlier.
 - **Resource limits** — total guest pages across all address spaces, processes (64 default,
   zombies included until reaped), threads (256 default), live pipes (64 default, 64 KiB
@@ -317,7 +332,7 @@ bun test
   `create` (and `--device` extras); `exec` accepts optional per-call `--uid`/`--gid`/`--group` overrides. `exec`
   forwards streams and guest exit codes like `run`; mutations are silent in human mode and
   structured with `--json`.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.18 MiB (1,240,909 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.21 MiB (1,272,900 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v5); typed `Sandbox.builder()` with `program`/
   `programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/`filesystemImage`/
   `seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups` and optional file/dir/
@@ -336,30 +351,37 @@ bun test
 - `cargo fmt --all --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **313 tests pass**: 4 ABI, 10 memory, 12 ELF, 28 CPU
-  interpreter, 123 kernel (12 proc/device contract including setgid `mknodat`, hidden
-  `/proc` exec, fdinfo/flags/pipe-stat, trailing-slash and numeric-sort regressions + 25
-  syscall/VFS/inode-metadata + 24 timer/deterministic-clock + 18 process/signal/pipe + 13
-  thread/futex/event/epoll + 11 credential/DAC contract + 20 unit), 75 core (6 proc/device
-  contract including staged snapshot split and hidden-shebang/preload regressions + 7 timer
-  + 7 credential/exec/snapshot + 8 filesystem-image + 2 structural-image + 6 process + 6
-  thread/event + 18 M0/M1 + 15 unit), 23 CLI (13 run/rootfs + 7
+- `cargo test --workspace` — **325 tests pass**: 4 ABI (including pinned 114-syscall
+  count), 12 memory, 12 ELF, 28 CPU interpreter, 129 kernel (12 proc/device contract
+  including setgid `mknodat`, hidden `/proc` exec, fdinfo/flags/pipe-stat, trailing-slash
+  and numeric-sort regressions + 25 syscall/VFS/inode-metadata + 24
+  timer/deterministic-clock + 18 process/signal/pipe + 5 shared-mapping contract + 13
+  thread/futex/event/epoll + 11 credential/DAC contract + 21 unit), 78 core (6
+  proc/device contract including staged snapshot split and hidden-shebang/preload
+  regressions + 7 timer + 7 credential/exec/snapshot + 8 filesystem-image + 2
+  structural-image + 6 process + 2 shared-mapping/staged snapshot contract + 6
+  thread/event + 18 M0/M1 + 16 unit), 24 CLI (14 run/rootfs/shared-fixture + 7
   control/MCP/identity/device + 2 OCI + 1 unit), 11 control-plane (10 store/hostfs +
   1 unit), 11 MCP (8 contract + 3 unit), 15 `dinoe-oci` (11 layer + 4 layout), and 1 WASM
   ABI v5 unit test.
-- `bun run typecheck` clean; `bun test` — **32 tests pass** against the real WASM module:
-  22 engine SDK tests (including `procdev.elf` device/proc checks, builder/FilesystemImage/
-  OCI char devices, `timer.elf`, credentials, ABI v5 image/OciLayer, and metadata/hardlink
-  persistence across v3 export) and 10 `LocalSandboxStore` control-plane tests (manifest v2,
+- `bun run typecheck` clean; `bun test` — **33 tests pass** against the real WASM module:
+  22 engine SDK tests (including `procdev.elf` device/proc checks, `shared.elf`
+  shared/write-back/fork/msync checks, builder/FilesystemImage/OCI char devices,
+  `timer.elf`, credentials, ABI v5 image/OciLayer, and metadata/hardlink persistence across
+  v3 export) and 11 `LocalSandboxStore` control-plane tests (manifest v2,
   devices/store/CLI byte parity, host rootfs modes including `/dev` symlink imports, OCI
   parity and shared-store interop).
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,240,909` bytes, ABI version 5.
-- Release CLI `0.10.0` (`dinoe --version`), 113 syscalls; `guest/fixtures/procdev.elf`
+  `1,272,900` bytes, ABI version 5.
+- Release CLI `0.11.0` (`dinoe --version`), 114 syscalls; `guest/fixtures/procdev.elf`
   runs its deterministic proc/device/root/mknod/staged/exec-script suite with zero
-  unsupported syscalls; real Alpine 3.22 OCI layout smoke verified `/dev` nodes/stat,
-  `/proc/{version,uptime,mounts,self/{status,stat,maps,fd}}`, BusyBox `ps`/`mount`, device
-  redirections/ENOSPC/zero reads and denied proc mutations.
+  unsupported syscalls; `guest/fixtures/shared.elf` passes its default
+  file/anon/zero/fork/clear_child_tid/msync/truncate/EOF/unlink/rename/O_TRUNC suite and
+  staged shared snapshot split (including a recreated-path adjacent inode VMA) with zero
+  unsupported syscalls; real Alpine 3.22 smoke verified `/dev`
+  nodes/stat, `/proc/{version,uptime,mounts,self/{status,stat,maps,fd}}`, BusyBox `ps`/
+  `mount`, device redirections/ENOSPC/zero reads, shared-mmap file/anon/fork/msync/truncate
+  coherence and denied proc mutations.
 - **Control-plane verification:** CLI and `LocalSandboxStore` share the exact same store
   layout/manifest bytes; a committed Bun test runs cross-language CLI↔SDK create/exec/snap/
   fork/exec in both directions against one store using the release/debug CLI (or `$DINOE_BIN`),
@@ -656,10 +678,13 @@ control store, and TS control module; the engine itself never performs a host sy
   all tasks/address spaces, process table, signals, timerfd/POSIX/interval timers, CPU
   counters and blocked sleeps, pipe buffers/refcounts, outputs, clock, RNG and limits. A
   machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version 9 (`u16` LE) · FNV-1a 64 checksum LE ·
+- Snapshot format: `DINOESNP` magic · version 10 (`u16` LE) · FNV-1a 64 checksum LE ·
   postcard payload `{ step_limit, state }` where state includes tasks, shared address
-  spaces, scheduler state, kernel processes/threads/signals/pending timer `siginfo`/per-thread
-  credentials/CPU time, per-process exec/cmdline/environ/comm/start-time and VM regions,
+  spaces with per-page shared backing/offset/dirty metadata, scheduler state, kernel
+  processes/threads/signals/pending timer `siginfo`/per-thread
+  credentials/CPU time, per-process exec/cmdline/environ/comm/start-time and VM regions
+  (including shared flags and backing file inode), kernel `next_anon_shared_id`/
+  `fs_generation`,
   timerfd objects and POSIX/interval timers, pipes, eventfds, epoll instances/interests/
   cursors, inode table/metadata/link counts/char devices, proc/char-device descriptors and
   stop status.
@@ -688,7 +713,10 @@ control store, and TS control module; the engine itself never performs a host sy
   overlap, overflow, malformed `PT_INTERP`, and entry-not-executable. `execve` maps a fresh
   bounded address space and commits only on success; `#!` parsing and argument arrays are
   bounded. Page zero is never mapped. `mmap`/`mprotect` reject writable+executable mappings
-  (`EACCES`); `MAP_SHARED` is rejected.
+  (`EACCES`). `MAP_SHARED` mappings are allowed only for readable regular files (writable
+  fds for writable shared prot), anonymous objects and `/dev/zero`; writes write back through
+  stable inode ids without host access. Mapping pages past EOF remain zero-filled instead of
+  raising Linux `SIGBUS` (write-back clamps to current EOF); `madvise` remains a no-op.
 - Work is bounded: instruction budget per `run` (default 10M steps; `StepLimit` is resumable),
   16,384 guest pages (64 MiB across all address spaces including ELF, interpreters, stacks,
   heaps and mmaps), 64 processes (zombies count until reaped), 256 live threads, 64 live
@@ -726,10 +754,10 @@ control store, and TS control module; the engine itself never performs a host sy
 ## Known gaps and deviations
 
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
-artifacts (M4), sockets/networking, shared or write-back file mappings, capability sets/
-user namespaces, `statx`, block/FIFO/socket nodes, the full Linux `/proc` schema, xattrs/ACLs,
-`O_PATH`/`O_TMPFILE`, registry/network OCI pull, x86-64, KVM/HVF,
-wall-clock cancellation, a browser demo page, daemon/remote backends, and hosted services.
+artifacts (M4), sockets/networking, capability sets/user namespaces, `statx`, block/FIFO/
+socket nodes, the full Linux `/proc` schema, xattrs/ACLs, `O_PATH`/`O_TMPFILE`,
+registry/network OCI pull, x86-64, KVM/HVF, wall-clock cancellation, a browser demo page,
+daemon/remote backends, and hosted services.
 M3b OCI import is **local-layout filesystem import only**: no registry/network pull and no
 OCI runtime config application (layer modes/owners are enforced by guest syscalls; numeric
 identity flags configure execution).
@@ -835,9 +863,10 @@ Intentional M3c deviations and limits (supersedes M3a metadata-only limits):
   unapplied; layer file modes/owners are enforced by guest syscalls and execution identity
   is configured with numeric `--uid`/`--gid`/`--group`, manifest identity, SDK/MCP options
   or builder credentials.
-- **Storage/version (at M3c; superseded by M3e):** snapshot version was 7; M3e ships
-  snapshot v9, `DINOEFS` v3 (v1/v2 decode), manifest format 2 (format 1 readable), WASM ABI
-  5, 113 syscalls and workspace/SDK version `0.10.0`.
+- **Storage/version (at M3c; superseded by M3e and M3f):** snapshot version was 7; M3e
+  shipped snapshot v9, `DINOEFS` v3 (v1/v2 decode), manifest format 2 (format 1 readable),
+  WASM ABI 5, 113 syscalls and workspace/SDK version `0.10.0`; M3f ships snapshot v10,
+  `DINOEFS` v3, manifest format 2, WASM ABI 5, 114 syscalls and version `0.11.0`.
 
 Intentional M3d timer/clock deviations and limits (supersedes earlier sleep/timer statements):
 
@@ -902,9 +931,10 @@ Intentional M3d timer/clock deviations and limits (supersedes earlier sleep/time
   retries look up the descriptor by number, so closing/reusing it from another thread
   returns `EBADF` or acts on the replacement descriptor rather than completing on the
   original open file description.
-- **Persistence/version (at M3d; superseded by M3e):** M3d shipped snapshot v8, WASM ABI 4
-  and `DINOEFS` v2; M3e ships snapshot v9, WASM ABI 5 and `DINOEFS` v3 (v1/v2 decode),
-  manifest format 2 unchanged. `alarm(2)` is a libc
+- **Persistence/version (at M3d; superseded by M3e and M3f):** M3d shipped snapshot v8, WASM
+  ABI 4 and `DINOEFS` v2; M3e shipped snapshot v9, WASM ABI 5 and `DINOEFS` v3 (v1/v2
+  decode), manifest format 2; M3f ships snapshot v10, WASM ABI 5, `DINOEFS` v3, 114 syscalls
+  and version `0.11.0`. `alarm(2)` is a libc
   wrapper over `setitimer(ITIMER_REAL)` (no asm-generic syscall); `signalfd`, `pselect6` and
   `select` remain absent.
 
@@ -931,7 +961,8 @@ Intentional M3e procfs/device deviations and limits:
 - **Devices:** only `null/zero/full/random/urandom/tty` have behavior; other valid char ids
   open `ENXIO`; no block/FIFO/socket nodes; `mknodat` supports char and regular nodes only.
   `ioctl` is `ENOTTY` for all devices; random/urandom share deterministic SplitMix64 with
-  `getrandom` and ignore writes; `/dev/zero` mmap is private-only; no splice/sendfile device
+  `getrandom` and ignore writes; at M3e `/dev/zero` mmap was private-only (M3f adds shared
+  `/dev/zero` and anonymous shared mappings); no splice/sendfile device
   fast paths. New images/builder sandboxes seed `/dev` defaults; `MemFs::new()` and old v2
   images keep their tree until explicit nodes are added; explicit preloads (including
   host/OCI rootfs symlinks such as `/dev/fd` and preloaded files) win over the built-in
@@ -939,7 +970,8 @@ Intentional M3e procfs/device deviations and limits:
   are path-based (see Procfs above); a preloaded regular `/dev/null` overrides the built-in
   device.
 - **Images/import/version:** `DINOEFS` v3 adds canonical char-device groups (v1/v2 decode);
-  snapshot v9 adds process exec/cmdline/environ/comm/VM-region and char/proc fd state and
+  snapshot v9 (at M3e; superseded by M3f snapshot v10) adds process
+  exec/cmdline/environ/comm/VM-region and char/proc fd state and
   rejects v8 and earlier; snapshot validation requires canonical device/proc fd paths
   (device paths may not name `/proc`), bounded/sorted valid VM regions with canonical
   labels/offsets, and exact page-protection coverage. Host rootfs char-device decoding
@@ -953,8 +985,47 @@ Intentional M3e procfs/device deviations and limits:
   `ENOMEM` (`mprotect`/`mmap`/`munmap`; `brk` returns the previous break) without partial
   state. WASM ABI 5 adds char-device builder/image exports plus
   `dinoe_fsimage_new_empty`/`dinoe_fsimage_add_default_devices`; manifest format 2 and store
-  layout unchanged; workspace/SDK `0.10.0`, 113 syscalls. See spec §17 and
+  layout unchanged; workspace/SDK `0.10.0`, 113 syscalls at M3e (superseded by M3f:
+  snapshot v10, 0.11.0, 114 syscalls). See spec §17 and
   `docs/research/2026-12-24-m3e-proc-devices.md`.
+
+Intentional M3f shared-mapping deviations and limits:
+
+- **Coherence model:** no page-cache eviction/swap or fault-driven page-in; shared mappings
+  keep plain serializable per-page metadata (`SharedBacking::File`/`Anonymous`, page offset,
+  dirty) and core reconciles dirty pages after each CPU step/syscall/signal/fault boundary,
+  refreshing clean file pages when the kernel filesystem generation changes. Single-threaded
+  deterministic execution makes boundaries exact; lock-free user-space concurrency is an
+  ordinary guest responsibility.
+- **EOF/SIGBUS:** pages past EOF stay accessible zero-filled instead of raising `SIGBUS`
+  (existing deviation). Shared write-back never extends a file and clamps to current EOF;
+  bytes in a partial tail page beyond EOF are discarded on truncate/extension refresh.
+  `msync` validates flags/alignment/VMA gaps like probed Linux; overflowing ranges return
+  `ENOMEM` instead of Linux's wrap-edge result. `MS_ASYNC`/`msync(0)` are accepted but
+  write-back is immediate; `madvise` remains a no-op. File mappings whose aligned
+  offset+length overflows return `EOVERFLOW` like probed Linux, and `MAP_FIXED` validates
+  file offset/data before replacing memory so error paths leave the old mapping intact.
+- **Mapping types:** no `memfd_create`/`shm_open`/SysV SHM; anonymous shared objects come
+  only from `MAP_SHARED|MAP_ANONYMOUS` or shared `/dev/zero` and are shared across `fork`.
+  `MAP_SHARED` file mappings require a readable fd (writable for shared `PROT_WRITE`), while
+  `MAP_PRIVATE` file writable on O_RDONLY remains supported. `MAP_SHARED_VALIDATE` is
+  accepted as shared for regular files/`/dev/zero` with anonymous mappings rejected `EINVAL`;
+  unknown flags remain `EINVAL`. Other char devices return `ENODEV`.
+- **Backing lifetime:** file backing uses stable MemFs inode ids, so rename/hard links stay
+  coherent. Unlinking the last link marks existing mappings detached: alias data remains
+  coherent and snapshot-valid while no path exists to reopen; path-based descriptor
+  deviations from M3c/M3e remain. VMAs record their backing file inode, so contiguous
+  mappings of an unlinked path and its recreated replacement stay separate rather than
+  merging across inodes. Shared write-back clears setuid/setgid using the writer task's
+  credentials and updates mtime/ctime; private file mappings remain eager copies.
+- **Snapshot v10:** serializes shared page metadata, `VmRegion.shared`,
+  `VmRegion.file_inode`, `Kernel.next_anon_shared_id` and `Kernel.fs_generation`;
+  validation enforces shared flags/coverage, region inode bounds, each shared page backing
+  matching its region inode, attached regular-file kind, detached-inode absence with
+  `0 < inode < MemFs::next_inode`, anonymous id bounds, and a constant `offset - page_addr`
+  relation per anonymous id across splits and forks (plus contiguous offsets). Snapshot v10
+  rejects v9 and earlier; `DINOEFS` stays v3; manifest format 2; workspace/SDK **0.11.0**;
+  WASM ABI stays **5**; **114 syscalls** (`msync=227`).
 
 Intentional M2b1 / M2a deviations and limits:
 
@@ -971,8 +1042,8 @@ Intentional M2b1 / M2a deviations and limits:
   `sched_getaffinity` also accept a live non-leader TID and resolve it to its thread group (a
   simplification compared with Linux's process-ID lookup).
 - **Synchronization/events:** `futex` supports WAIT/WAKE, WAIT_BITSET/WAKE_BITSET, REQUEUE
-  and CMP_REQUEUE with per-address-space keys (private/shared flag accepted; shared futexes
-  across processes are moot because `MAP_SHARED` is absent); `FUTEX_CLOCK_REALTIME` is
+  and CMP_REQUEUE with per-address-space keys (private/shared flag accepted; futexes are
+  still keyed per TGID even in `MAP_SHARED` memory); `FUTEX_CLOCK_REALTIME` is
   accepted only with WAIT_BITSET, and plain WAIT with it returns `-ENOSYS`/is recorded. PI
   futexes, WAKE_OP, FUTEX_FD and robust-list owner-death cleanup are absent (`ENOSYS` for
   futex ops; `set_robust_list` only checks `len == 24` and ignores the head pointer).
@@ -1013,15 +1084,17 @@ Intentional M2b1 / M2a deviations and limits:
   `SI_KERNEL` fields (sender pid/uid/fault `si_addr` remain absent);
   `SA_NOCLDSTOP`/`SA_NOCLDWAIT` and `SS_AUTODISARM` are no-ops; handler return relies on
   `sa_restorer`; open-file offsets are copied rather than shared across fork/dup; shebang is
-  single-level; before M3e device nodes and `/proc` were absent, while shared/write-back
-  mmap, networking, registry OCI pull and sockets remain absent (local OCI layout import is
-  M3b); M3e adds synthetic `/proc`, char device nodes, `mknodat`, snapshot v9 and `DINOEFS`
-  v3. Old snapshot versions are intentionally incompatible.
+  single-level; shared/write-back mappings were absent before M3f (then added in §18), while
+  networking, registry OCI pull and sockets remain absent (local OCI layout import is M3b);
+  M3e added synthetic `/proc`, char device nodes, `mknodat`, snapshot v9 and `DINOEFS` v3;
+  M3f adds shared mappings, `msync`, snapshot v10 and version 0.11.0. Old snapshot versions
+  are intentionally incompatible.
 
-- W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private and
-  read-only/private file mappings by eagerly copying initial bytes; `MAP_SHARED` is rejected,
-  mapping past EOF zero-fills instead of raising `SIGBUS`, and hints are ignored unless
-  `MAP_FIXED` (deterministic arena).
+- W^X is enforced (Linux permits `PROT_WRITE|PROT_EXEC`). `mmap` supports anonymous-private,
+  private file, shared file, shared anonymous and shared `/dev/zero` mappings. Private and
+  shared file mappings are eagerly populated; shared pages are kept coherent by deterministic
+  reconciliation and written back to inodes, while mapping past EOF zero-fills instead of
+  raising `SIGBUS`, and hints are ignored unless `MAP_FIXED` (deterministic arena).
 - Root of the sandbox is pid 1 with ppid 0; default guest uid/gid is 1000 (configurable in
   M3c); TIDs/PIDs are allocated deterministically in ascending order (capped at `i32::MAX`
   for `pid_t` ABI writes).
@@ -1073,8 +1146,8 @@ Intentional M2b1 / M2a deviations and limits:
   bits as observed by a Linux parent.
 - The ELF loader loads the main image and its `PT_INTERP` interpreter only; the guest dynamic
   linker resolves and maps `DT_NEEDED` libraries itself (through the normal `openat`/`mmap`
-  syscalls and the private rootfs). Snapshot version 9 is intentionally incompatible with
-  v8 and earlier snapshots (restore rejects old versions).
+  syscalls and the private rootfs). Snapshot version 10 is intentionally incompatible with
+  v9 and earlier snapshots (restore rejects old versions).
 
 Intentional M3b OCI-import deviations and limits:
 
@@ -1117,14 +1190,14 @@ Intentional M3b OCI-import deviations and limits:
 - **Baseline/version:** import starts from Dinoe's standard empty image (root plus `/tmp`);
   a layer root/opaque or `.wh.tmp` whiteout can remove `/tmp`, otherwise `/tmp` remains by
   default, and root metadata uses Dinoe defaults unless a root directory entry sets it.
-  Workspace/SDK version `0.10.0` (M3e); WASM ABI 5; snapshot v9, `DINOEFS` v3 (v1/v2 decode)
+  Workspace/SDK version `0.11.0` (M3f); WASM ABI 5; snapshot v10, `DINOEFS` v3 (v1/v2 decode)
   and manifest format 2 (v1 still readable); store layout stays unchanged.
 
 ## M3 and later (not implemented)
 
-Remaining M3 slices: registry/network OCI pull and policy + sockets, shared/write-back
-mappings. M4: x86-64, KVM/HVF, CLI live-snapshot artifacts
-`.dinoesnap`, daemon/remote backends, browser demo, and differential/fuzz hardening.
+Remaining M3 slices: registry/network OCI pull and policy + sockets. M4: x86-64, KVM/HVF,
+CLI live-snapshot artifacts `.dinoesnap`, daemon/remote backends, browser demo, and
+differential/fuzz hardening.
 
 ## Development
 
@@ -1164,7 +1237,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 - [`docs/superpowers/specs/2026-12-23-dinoe-design.md`](docs/superpowers/specs/2026-12-23-dinoe-design.md)
   — full design: intent, non-goals, approaches, architecture, ABI contract, security model,
   testing, roadmap, addenda for M1, §10 M2a, §11 M2b1, §12 M2b2, §13 M3a, §14 M3b,
-  §15 M3c, §16 M3d (history) and §17 M3e (authoritative current behavior).
+  §15 M3c, §16 M3d (history), §17 M3e (history) and §18 M3f (authoritative current behavior).
 - [`docs/superpowers/plans/2026-12-23-dinoe-m0.md`](docs/superpowers/plans/2026-12-23-dinoe-m0.md)
   — the task-by-task M0 implementation plan and verification record.
 - [`docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md`](docs/superpowers/plans/2026-12-23-dinoe-m2a-processes.md)
@@ -1197,6 +1270,10 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — M3e synthetic procfs/device-node research, approach comparison and verified Linux probe facts.
 - [`docs/superpowers/plans/2026-12-24-dinoe-m3e-proc-devices.md`](docs/superpowers/plans/2026-12-24-dinoe-m3e-proc-devices.md)
   — the M3e procfs/device implementation plan and verification record.
+- [`docs/research/2026-12-24-m3f-shared-writeback-mappings.md`](docs/research/2026-12-24-m3f-shared-writeback-mappings.md)
+  — M3f shared/write-back mapping research, approach comparison and verified Linux probe facts.
+- [`docs/superpowers/plans/2026-12-24-dinoe-m3f-shared-writeback-mappings.md`](docs/superpowers/plans/2026-12-24-dinoe-m3f-shared-writeback-mappings.md)
+  — the M3f shared/write-back mapping implementation plan and verification record.
 
 ## License
 

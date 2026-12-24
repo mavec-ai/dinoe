@@ -1035,6 +1035,13 @@ impl MemFs {
         self.node_info_by_id(id)
     }
 
+    /// Metadata and kind for an inode id, if it is still live. Shared mappings
+    /// use stable inode ids so rename and hard links stay coherent.
+    #[must_use]
+    pub fn inode_info(&self, id: InodeId) -> Option<NodeInfo> {
+        self.node_info_by_id(id)
+    }
+
     fn node_info_by_id(&self, id: InodeId) -> Option<NodeInfo> {
         let inode = self.inodes.get(&id)?;
         let (size, device) = match &inode.node {
@@ -1081,11 +1088,20 @@ impl MemFs {
         }
     }
 
-    /// Read up to `max` bytes at `offset` from a regular file.
+    /// Read up to `max` bytes at `offset` from a regular file. Returns `Some(&[])`
+    /// at or past EOF and `None` if missing or not a regular file.
     #[must_use]
     pub fn read_at(&self, path: &str, offset: u64, max: usize) -> Option<&[u8]> {
         let id = self.resolve_ino_direct(path)?;
-        let Node::File(data) = self.inodes.get(&id).map(|inode| &inode.node)? else {
+        self.read_inode_at(id, offset, max)
+    }
+
+    /// Read up to `max` bytes at `offset` from a live regular-file inode.
+    /// Returns `Some(&[])` at or past EOF and `None` if the inode is missing
+    /// or not a regular file.
+    #[must_use]
+    pub fn read_inode_at(&self, id: InodeId, offset: u64, max: usize) -> Option<&[u8]> {
+        let Node::File(data) = &self.inodes.get(&id)?.node else {
             return None;
         };
         let len = data.len() as u64;
@@ -1431,6 +1447,16 @@ impl MemFs {
     /// Change mode bits (`mode & 07777`) and update ctime.
     pub fn set_mode(&mut self, path: &str, mode: u32, now: Timestamp) -> Result<(), FsError> {
         let id = self.resolve_ino_direct(path).ok_or(FsError::NotFound)?;
+        self.set_inode_mode(id, mode, now)
+    }
+
+    /// Change mode bits (`mode & 07777`) of a live inode id and update ctime.
+    pub fn set_inode_mode(
+        &mut self,
+        id: InodeId,
+        mode: u32,
+        now: Timestamp,
+    ) -> Result<(), FsError> {
         let Some(inode) = self.inodes.get_mut(&id) else {
             return Err(FsError::NotFound);
         };
@@ -1517,6 +1543,12 @@ impl MemFs {
             }
         }
         total
+    }
+
+    /// One past the highest inode id allocated in this filesystem.
+    #[must_use]
+    pub fn next_inode(&self) -> InodeId {
+        self.next_inode
     }
 
     /// Total bytes stored in reachable regular files (each inode counted once).
@@ -1685,6 +1717,39 @@ impl MemFs {
             inode.meta.ctime = now;
         }
         Ok(data.len())
+    }
+
+    /// Copy `data` into an existing regular-file inode at `offset`, clamped to
+    /// the file's current length. This is the shared-mapping write-back helper:
+    /// it never extends or allocates, updates mtime/ctime when bytes change,
+    /// and returns `NotFound` for a removed/detached inode or `NotFile` for
+    /// non-regular inodes.
+    pub fn write_inode_existing_at(
+        &mut self,
+        id: InodeId,
+        offset: u64,
+        data: &[u8],
+        now: Timestamp,
+    ) -> Result<(), FsError> {
+        let Some(inode) = self.inodes.get_mut(&id) else {
+            return Err(FsError::NotFound);
+        };
+        let Node::File(file) = &mut inode.node else {
+            return Err(match &inode.node {
+                Node::Dir(_) => FsError::IsDir,
+                Node::CharDevice(_) => FsError::NotFile,
+                _ => FsError::NotSymlink,
+            });
+        };
+        if data.is_empty() || offset >= file.len() as u64 {
+            return Ok(());
+        }
+        let start = usize::try_from(offset).map_err(|_| FsError::TooBig)?;
+        let take = (file.len() - start).min(data.len());
+        file[start..start + take].copy_from_slice(&data[..take]);
+        inode.meta.mtime = now;
+        inode.meta.ctime = now;
+        Ok(())
     }
 
     /// Validate the inode graph and metadata: root exists as a directory,
@@ -2234,6 +2299,58 @@ mod tests {
         assert!(fs.validate().unwrap_err().contains("root inode"));
         fs.root = ROOT_INODE;
         assert_eq!(fs.validate(), Ok(()));
+    }
+
+    #[test]
+    fn inode_helpers_follow_rename_hardlinks_and_clamp_write_back() {
+        let mut fs = MemFs::new();
+        assert_eq!(fs.next_inode(), 3);
+        fs.add_file("/a", b"abcdef").unwrap();
+        assert_eq!(fs.next_inode(), 4);
+        let info = fs.node_info("/a").unwrap();
+        let id = info.ino;
+        fs.add_hard_link("/a", "/b").unwrap();
+        fs.rename("/a", "/c", false).unwrap();
+        assert_eq!(fs.inode_info(id).unwrap().kind, FileKind::File);
+        assert_eq!(fs.read_inode_at(id, 0, 10).unwrap(), b"abcdef");
+        assert_eq!(fs.read_inode_at(id, 2, 2).unwrap(), b"cd");
+        assert_eq!(fs.read_inode_at(id, 6, 4).unwrap(), b"");
+        assert_eq!(fs.read_inode_at(id, u64::MAX, 4).unwrap(), b"");
+        assert_eq!(fs.read_inode_at(999, 0, 4), None);
+
+        // Write-back copies only within current file length and never grows.
+        let earlier = Timestamp { sec: 10, nsec: 0 };
+        let now = Timestamp { sec: 20, nsec: 0 };
+        fs.set_meta(
+            "/b",
+            NodeMeta {
+                mtime: earlier,
+                ctime: earlier,
+                ..NodeMeta::file_default()
+            },
+        )
+        .unwrap();
+        fs.write_inode_existing_at(id, 4, b"WXYZ", now).unwrap();
+        assert_eq!(fs.read_at("/c", 0, 100).unwrap(), b"abcdWX");
+        assert_eq!(fs.metadata("/c").unwrap().mtime, now);
+        assert_eq!(fs.metadata("/c").unwrap().ctime, now);
+        fs.write_inode_existing_at(id, 6, b"ignored", now).unwrap();
+        assert_eq!(fs.read_at("/c", 0, 100).unwrap(), b"abcdWX");
+        fs.write_inode_existing_at(id, 0, b"", now).unwrap();
+        fs.add_dir("/dir").unwrap();
+        let dir_id = fs.node_info("/dir").unwrap().ino;
+        assert_eq!(
+            fs.write_inode_existing_at(dir_id, 0, b"x", now),
+            Err(FsError::IsDir)
+        );
+        fs.unlink_file_at("/b", now).unwrap();
+        fs.unlink_file_at("/c", now).unwrap();
+        assert_eq!(fs.inode_info(id), None);
+        assert_eq!(
+            fs.write_inode_existing_at(id, 0, b"x", now),
+            Err(FsError::NotFound)
+        );
+        assert_eq!(fs.read_inode_at(id, 0, 4), None);
     }
 }
 

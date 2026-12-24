@@ -166,6 +166,8 @@ pub enum Sysno {
     Mmap = 222,
     /// `mprotect(2)`
     Mprotect = 226,
+    /// `msync(2)` (shared mapping write-back and validation)
+    Msync = 227,
     /// `mlock(2)` (no-op)
     Mlock = 228,
     /// `mlockall(2)` (no-op)
@@ -322,6 +324,7 @@ impl Sysno {
             215 => Some(Self::Munmap),
             222 => Some(Self::Mmap),
             226 => Some(Self::Mprotect),
+            227 => Some(Self::Msync),
             228 => Some(Self::Mlock),
             230 => Some(Self::Mlockall),
             233 => Some(Self::Madvise),
@@ -449,6 +452,7 @@ impl Sysno {
             Self::Munmap => "munmap",
             Self::Mmap => "mmap",
             Self::Mprotect => "mprotect",
+            Self::Msync => "msync",
             Self::Mlock => "mlock",
             Self::Mlockall => "mlockall",
             Self::Madvise => "madvise",

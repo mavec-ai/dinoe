@@ -36,7 +36,7 @@ use dinoe_kernel::epoll::{
 use dinoe_kernel::eventfd::EVENTFD_MAX_COUNTER;
 use dinoe_kernel::pipe::PIPE_BUFFER_BYTES;
 use dinoe_kernel::process::{
-    NSIG, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, UNBLOCKABLE_MASK,
+    NSIG, Process, SIGBUS, SIGILL, SIGKILL, SIGSEGV, SIGSTOP, SIGTRAP, UNBLOCKABLE_MASK,
 };
 use dinoe_kernel::procfs::is_proc_path;
 pub use dinoe_kernel::vfs::{DeviceId, FileKind, NodeMeta, Timestamp};
@@ -46,7 +46,7 @@ use dinoe_kernel::{
     Kernel, MAX_OPEN_FDS, MAX_POLL_FDS, ProcessInit, ProcessStatus, SCHED_QUANTUM, SignalDelivery,
     SyscallOutcome, VmRegion,
 };
-use dinoe_mem::{GuestMemory, MemError};
+use dinoe_mem::{GuestMemory, MemError, SharedBacking};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -70,7 +70,7 @@ pub const GUEST_UID: u64 = 1000;
 pub const GUEST_GID: u64 = 1000;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 9;
+const SNAPSHOT_VERSION: u16 = 10;
 const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
@@ -671,6 +671,7 @@ impl SandboxBuilder {
                 stop: None,
             },
             step_limit: self.step_limit,
+            shared_synced_generation: 0,
         })
     }
 }
@@ -996,8 +997,8 @@ fn prepare_exec_program(
 fn vm_regions_from_memory(memory: &GuestMemory) -> Vec<VmRegion> {
     let stack_base = STACK_TOP - STACK_SIZE as u64;
     let mut out = Vec::new();
-    for (start, end, prot) in memory.regions() {
-        let name = if start >= stack_base && end <= STACK_TOP {
+    for (start, end, prot, shared) in memory.regions() {
+        let name = if !shared && start >= stack_base && end <= STACK_TOP {
             "[stack]".to_string()
         } else {
             String::new()
@@ -1008,6 +1009,8 @@ fn vm_regions_from_memory(memory: &GuestMemory) -> Vec<VmRegion> {
             prot,
             offset: 0,
             name,
+            shared,
+            file_inode: None,
         });
     }
     out
@@ -1035,6 +1038,10 @@ fn is_runnable(kernel: &Kernel, tasks: &BTreeMap<u64, Task>, tid: u64) -> bool {
 pub struct Sandbox {
     state: MachineState,
     step_limit: u64,
+    /// Last `Kernel::fs_generation` whose file contents are reflected in all
+    /// shared mapping pages (not serialized; restore initializes it from the
+    /// restored kernel generation).
+    shared_synced_generation: u64,
 }
 
 impl Sandbox {
@@ -1042,6 +1049,138 @@ impl Sandbox {
     #[must_use]
     pub fn builder() -> SandboxBuilder {
         SandboxBuilder::new()
+    }
+
+    /// Flush dirty shared pages across all address spaces and, when requested
+    /// and the kernel filesystem generation changed, refresh clean file-backed
+    /// shared pages. Deterministic plain-data reconciliation.
+    fn reconcile_shared(&mut self, writer_tid: Option<u64>, refresh_if_fs_changed: bool) {
+        let previous_generation = self.shared_synced_generation;
+        let MachineState {
+            address_spaces,
+            kernel,
+            ..
+        } = &mut self.state;
+        let refresh_requested =
+            refresh_if_fs_changed && kernel.fs_generation() != previous_generation;
+        if !refresh_requested
+            && !address_spaces
+                .values()
+                .any(GuestMemory::has_dirty_shared_pages)
+        {
+            return;
+        }
+        if !address_spaces.values().any(GuestMemory::has_shared_pages) {
+            self.shared_synced_generation = kernel.fs_generation();
+            return;
+        }
+        let mut by_key: BTreeMap<(SharedBacking, u64), Vec<(u64, u64)>> = BTreeMap::new();
+        let mut dirty_keys: BTreeSet<(SharedBacking, u64)> = BTreeSet::new();
+        for (&asid, mem) in address_spaces.iter() {
+            for (addr, meta) in mem.shared_entries() {
+                by_key
+                    .entry((meta.backing, meta.offset))
+                    .or_default()
+                    .push((asid, addr));
+                if meta.dirty {
+                    dirty_keys.insert((meta.backing, meta.offset));
+                }
+            }
+        }
+        for key in dirty_keys {
+            let Some(places) = by_key.get(&key) else {
+                continue;
+            };
+            let mut data: Option<Vec<u8>> = None;
+            for &(asid, addr) in places {
+                let Some(mem) = address_spaces.get(&asid) else {
+                    continue;
+                };
+                if mem.shared_page_at(addr).is_some_and(|meta| meta.dirty) {
+                    data = mem.shared_page_copy(addr);
+                    if data.is_some() {
+                        break;
+                    }
+                }
+            }
+            let Some(data) = data else {
+                continue;
+            };
+            let new_backing = match key.0 {
+                SharedBacking::File {
+                    inode,
+                    detached: false,
+                } => {
+                    if kernel.shared_file_page_write(inode, key.1, &data, writer_tid) {
+                        key.0
+                    } else {
+                        SharedBacking::File {
+                            inode,
+                            detached: true,
+                        }
+                    }
+                }
+                other => other,
+            };
+            for &(asid, addr) in places {
+                if let Some(mem) = address_spaces.get_mut(&asid) {
+                    let _ = mem.refresh_shared_page(addr, &data, new_backing);
+                }
+            }
+        }
+        if refresh_requested {
+            let mut refresh: BTreeMap<(u64, u64), Vec<(u64, u64)>> = BTreeMap::new();
+            for (&asid, mem) in address_spaces.iter() {
+                for (addr, meta) in mem.shared_entries() {
+                    if let SharedBacking::File {
+                        inode,
+                        detached: false,
+                    } = meta.backing
+                    {
+                        refresh
+                            .entry((inode, meta.offset))
+                            .or_default()
+                            .push((asid, addr));
+                    }
+                }
+            }
+            for ((inode, offset), places) in refresh {
+                if let Some(data) = kernel.shared_file_page_read(inode, offset) {
+                    let backing = SharedBacking::File {
+                        inode,
+                        detached: false,
+                    };
+                    for &(asid, addr) in &places {
+                        if let Some(mem) = address_spaces.get_mut(&asid) {
+                            let _ = mem.refresh_shared_page(addr, &data, backing);
+                        }
+                    }
+                } else {
+                    let mut data: Option<Vec<u8>> = None;
+                    for &(asid, addr) in &places {
+                        if let Some(mem) = address_spaces.get(&asid) {
+                            if let Some(copy) = mem.shared_page_copy(addr) {
+                                data = Some(copy);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(data) = data {
+                        let backing = SharedBacking::File {
+                            inode,
+                            detached: true,
+                        };
+                        for &(asid, addr) in &places {
+                            if let Some(mem) = address_spaces.get_mut(&asid) {
+                                let _ = mem.refresh_shared_page(addr, &data, backing);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let generation = kernel.fs_generation();
+        self.shared_synced_generation = generation;
     }
 
     /// Run with the builder's step budget.
@@ -1090,7 +1229,9 @@ impl Sandbox {
                     };
                     kernel.service_syscall(tid, &mut task.cpu, mem, total_pages)
                 };
+                self.reconcile_shared(Some(tid), true);
                 self.handle_syscall_outcome(tid, outcome);
+                self.reconcile_shared(Some(tid), true);
                 if self.state.stop.is_some() {
                     break;
                 }
@@ -1118,6 +1259,7 @@ impl Sandbox {
                 if delivery == SignalDelivery::Terminated {
                     self.retire_missing_tasks();
                 }
+                self.reconcile_shared(Some(tid), false);
                 if let Some(code) = self.state.kernel.exit_code() {
                     self.state.stop = Some(RunStatus::Exited(code));
                     break;
@@ -1147,6 +1289,7 @@ impl Sandbox {
                     self.state.scheduler.quantum_used =
                         self.state.scheduler.quantum_used.saturating_add(1);
                     self.state.kernel.account_guest_instruction(tid);
+                    self.reconcile_shared(Some(tid), true);
                     if matches!(step, Step::Syscall) {
                         let outcome = {
                             let MachineState {
@@ -1163,7 +1306,9 @@ impl Sandbox {
                             };
                             kernel.service_syscall(tid, &mut task.cpu, mem, total_pages)
                         };
+                        self.reconcile_shared(Some(tid), true);
                         self.handle_syscall_outcome(tid, outcome);
+                        self.reconcile_shared(Some(tid), true);
                     }
                     if let Some(code) = self.state.kernel.exit_code() {
                         self.state.stop = Some(RunStatus::Exited(code));
@@ -1172,6 +1317,7 @@ impl Sandbox {
                 }
                 Err(err) => {
                     self.handle_cpu_fault(tid, pc_before, err);
+                    self.reconcile_shared(Some(tid), true);
                     if self.state.stop.is_some() {
                         break;
                     }
@@ -1632,9 +1778,11 @@ impl Sandbox {
                 envelope.state.stop = Some(RunStatus::Exited(code));
             }
         }
+        let shared_synced_generation = envelope.state.kernel.fs_generation();
         Ok(Sandbox {
             state: envelope.state,
             step_limit: envelope.step_limit,
+            shared_synced_generation,
         })
     }
 }
@@ -1647,22 +1795,215 @@ fn is_canonical_guest_path(path: &str) -> bool {
 }
 
 fn vm_regions_match_memory(regions: &[VmRegion], memory: &GuestMemory) -> bool {
-    let mut coalesced: Vec<(u64, u64, dinoe_mem::Prot)> = Vec::new();
+    let mut coalesced: Vec<(u64, u64, dinoe_mem::Prot, bool)> = Vec::new();
     for region in regions {
         if let Some(last) = coalesced.last_mut() {
-            if last.1 == region.start && last.2 == region.prot {
+            if last.1 == region.start && last.2 == region.prot && last.3 == region.shared {
                 last.1 = region.end;
                 continue;
             }
         }
-        coalesced.push((region.start, region.end, region.prot));
+        coalesced.push((region.start, region.end, region.prot, region.shared));
     }
     coalesced == memory.regions()
+}
+
+fn validate_shared_alias_consistency(
+    address_spaces: &BTreeMap<u64, GuestMemory>,
+) -> Result<(), Error> {
+    let mut seen: BTreeMap<(SharedBacking, u64), Vec<u8>> = BTreeMap::new();
+    let mut anon_layout: BTreeMap<u64, i128> = BTreeMap::new();
+    for memory in address_spaces.values() {
+        for (addr, meta) in memory.shared_entries() {
+            let Some(data) = memory.shared_page_copy(addr) else {
+                return Err(Error::Snapshot(format!(
+                    "shared page at 0x{addr:x} is missing data"
+                )));
+            };
+            if let SharedBacking::Anonymous { id } = meta.backing {
+                let relation = i128::from(meta.offset) - i128::from(addr);
+                match anon_layout.get(&id) {
+                    Some(&expected) if expected != relation => {
+                        return Err(Error::Snapshot(format!(
+                            "anonymous shared backing {id} has inconsistent address/offset layout"
+                        )));
+                    }
+                    Some(_) => {}
+                    None => {
+                        anon_layout.insert(id, relation);
+                    }
+                }
+            }
+            let key = (meta.backing, meta.offset);
+            if let Some(existing) = seen.get(&key) {
+                if existing != &data {
+                    return Err(Error::Snapshot(format!(
+                        "shared mappings for backing offset 0x{:x} disagree",
+                        meta.offset
+                    )));
+                }
+            } else {
+                seen.insert(key, data);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_shared_pages(
+    proc: &Process,
+    memory: &GuestMemory,
+    kernel: &Kernel,
+) -> Result<(), Error> {
+    let fs = kernel.fs();
+    let next_anon = kernel.next_anon_shared_id();
+    if next_anon == 0 {
+        return Err(Error::Snapshot(
+            "kernel next anonymous shared id is zero".to_string(),
+        ));
+    }
+    let next_inode = fs.next_inode();
+    for region in &proc.vm_regions {
+        if let Some(inode) = region.file_inode {
+            if inode == 0 || inode >= next_inode {
+                return Err(Error::Snapshot(format!(
+                    "process {} VM region at 0x{:x} has invalid file inode {inode}",
+                    proc.pid, region.start
+                )));
+            }
+        }
+        let file_backed = region.is_file_backed();
+        let mut expected_file_offset = region.offset;
+        let mut anon_backing: Option<u64> = None;
+        let mut expected_anon_offset: Option<u64> = None;
+        let mut page = region.start;
+        while page < region.end {
+            let meta = memory.shared_page_at(page);
+            if !region.shared {
+                if meta.is_some() {
+                    return Err(Error::Snapshot(format!(
+                        "process {} private VM region at 0x{page:x} has shared page metadata",
+                        proc.pid
+                    )));
+                }
+            } else {
+                let Some(meta) = meta else {
+                    return Err(Error::Snapshot(format!(
+                        "process {} shared VM region at 0x{page:x} lacks shared page metadata",
+                        proc.pid
+                    )));
+                };
+                if !meta.offset.is_multiple_of(dinoe_abi::PAGE_SIZE_U64) {
+                    return Err(Error::Snapshot(format!(
+                        "process {} shared page at 0x{page:x} has unaligned offset",
+                        proc.pid
+                    )));
+                }
+                match meta.backing {
+                    SharedBacking::File { inode, detached } => {
+                        if !file_backed {
+                            return Err(Error::Snapshot(format!(
+                                "process {} anonymous VM region at 0x{page:x} has file backing",
+                                proc.pid
+                            )));
+                        }
+                        if meta.offset != expected_file_offset {
+                            return Err(Error::Snapshot(format!(
+                                "process {} shared file page at 0x{page:x} has offset {}, expected {}",
+                                proc.pid, meta.offset, expected_file_offset
+                            )));
+                        }
+                        let info = fs.inode_info(inode);
+                        match (detached, info) {
+                            (true, None) => {
+                                if inode == 0 || inode >= next_inode {
+                                    return Err(Error::Snapshot(format!(
+                                        "process {} invalid detached shared mapping inode {inode}",
+                                        proc.pid
+                                    )));
+                                }
+                            }
+                            (true, Some(_)) => {
+                                return Err(Error::Snapshot(format!(
+                                    "process {} detached shared mapping inode {inode} still exists",
+                                    proc.pid
+                                )));
+                            }
+                            (false, Some(info)) if info.kind == FileKind::File => {}
+                            (false, _) => {
+                                return Err(Error::Snapshot(format!(
+                                    "process {} shared mapping references missing or non-file inode {inode}",
+                                    proc.pid
+                                )));
+                            }
+                        }
+                        if region.file_inode != Some(inode) {
+                            return Err(Error::Snapshot(format!(
+                                "process {} shared file page at 0x{page:x} backing inode {inode} does not match VM region inode",
+                                proc.pid
+                            )));
+                        }
+                    }
+                    SharedBacking::Anonymous { id } => {
+                        if file_backed {
+                            return Err(Error::Snapshot(format!(
+                                "process {} file-backed VM region at 0x{page:x} has anonymous backing",
+                                proc.pid
+                            )));
+                        }
+                        if id == 0 || id >= next_anon {
+                            return Err(Error::Snapshot(format!(
+                                "process {} shared page at 0x{page:x} has invalid anonymous backing {id}",
+                                proc.pid
+                            )));
+                        }
+                        if let Some(existing) = anon_backing {
+                            if existing != id {
+                                return Err(Error::Snapshot(format!(
+                                    "process {} shared anonymous VM region at 0x{page:x} mixes backings",
+                                    proc.pid
+                                )));
+                            }
+                        } else {
+                            anon_backing = Some(id);
+                        }
+                        if let Some(expected) = expected_anon_offset {
+                            if meta.offset != expected {
+                                return Err(Error::Snapshot(format!(
+                                    "process {} shared anonymous page at 0x{page:x} has non-contiguous offset",
+                                    proc.pid
+                                )));
+                            }
+                        }
+                        expected_anon_offset = Some(
+                            meta.offset
+                                .checked_add(dinoe_abi::PAGE_SIZE_U64)
+                                .ok_or_else(|| {
+                                    Error::Snapshot("shared anonymous offset overflow".to_string())
+                                })?,
+                        );
+                    }
+                }
+            }
+            expected_file_offset = expected_file_offset
+                .checked_add(dinoe_abi::PAGE_SIZE_U64)
+                .ok_or_else(|| Error::Snapshot("VM region offset overflow".to_string()))?;
+            page = page
+                .checked_add(dinoe_abi::PAGE_SIZE_U64)
+                .ok_or_else(|| Error::Snapshot("VM region page overflow".to_string()))?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_machine(state: &MachineState) -> Result<(), Error> {
     let limits = state.kernel.limits();
     let fs = state.kernel.fs();
+    if state.kernel.next_anon_shared_id() == 0 {
+        return Err(Error::Snapshot(
+            "kernel next anonymous shared id is zero".to_string(),
+        ));
+    }
     fs.validate()
         .map_err(|message| Error::Snapshot(format!("corrupt filesystem: {message}")))?;
     if fs.total_bytes() > limits.max_fs_bytes {
@@ -1704,6 +2045,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             limits.max_guest_pages
         )));
     }
+    validate_shared_alias_consistency(&state.address_spaces)?;
     let mut max_asid = 0u64;
     for (&asid, memory) in &state.address_spaces {
         if asid == 0 {
@@ -2226,6 +2568,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         "process {pid} VM regions do not match its address space"
                     )));
                 }
+                validate_shared_pages(proc, memory, &state.kernel)?;
             }
             ProcessStatus::Zombie { status } => {
                 if thread_refs_by_tgid.get(&pid).copied().unwrap_or(0) != 0 {
@@ -3076,7 +3419,7 @@ mod m3e_validation_tests {
             .unwrap();
         assert!(validate_machine(&sb.state).is_ok());
         let blob = sb.snapshot().unwrap();
-        assert_eq!(blob[8..10], 9u16.to_le_bytes());
+        assert_eq!(blob[8..10], 10u16.to_le_bytes());
         assert!(Sandbox::restore(&blob).is_ok());
         let proc = sb.state.kernel.process(1).unwrap();
         assert!(proc.exe_path.is_some());
@@ -3143,12 +3486,300 @@ mod m3e_validation_tests {
         assert!(zombie.vm_regions.is_empty());
         assert!(!zombie.comm.is_empty());
         let blob = finished.snapshot().unwrap();
-        assert_eq!(blob[8..10], 9u16.to_le_bytes());
+        assert_eq!(blob[8..10], 10u16.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let restored_zombie = restored.state.kernel.process(1).unwrap();
         assert!(restored_zombie.is_zombie());
         assert!(restored_zombie.exe_path.is_none());
         assert!(restored_zombie.vm_regions.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod m3f_validation_tests {
+    use super::*;
+    use dinoe_mem::SharedBacking;
+
+    const SHARED: &[u8] = include_bytes!("../../../guest/fixtures/shared.elf");
+
+    fn staged_state() -> MachineState {
+        let mut sb = Sandbox::builder()
+            .program(SHARED)
+            .program_name("/bin/shared")
+            .file_with_mode("/bin/shared", SHARED.to_vec(), 0o755)
+            .arg("staged")
+            .build()
+            .unwrap();
+        let result = sb.run_steps(3000);
+        assert_eq!(result.status, RunStatus::StepLimit);
+        sb.state
+    }
+
+    fn first_shared_page(
+        state: &MachineState,
+        wanted: impl Fn(SharedBacking) -> bool,
+    ) -> (u64, u64, SharedBacking) {
+        for (&asid, memory) in &state.address_spaces {
+            for (addr, meta) in memory.shared_entries() {
+                if wanted(meta.backing) {
+                    return (asid, addr, meta.backing);
+                }
+            }
+        }
+        panic!("no matching shared page in state");
+    }
+
+    #[test]
+    fn shared_snapshot_validation_accepts_detached_and_rejects_malformed_backings() {
+        let state = staged_state();
+        assert!(validate_machine(&state).is_ok());
+
+        let mut saw_attached = false;
+        let mut saw_detached = false;
+        let mut saw_anonymous = false;
+        for memory in state.address_spaces.values() {
+            for (_, meta) in memory.shared_entries() {
+                match meta.backing {
+                    SharedBacking::File {
+                        inode,
+                        detached: false,
+                    } => {
+                        assert_eq!(
+                            state.kernel.fs().inode_info(inode).unwrap().kind,
+                            FileKind::File
+                        );
+                        saw_attached = true;
+                    }
+                    SharedBacking::File {
+                        inode,
+                        detached: true,
+                    } => {
+                        assert!(state.kernel.fs().inode_info(inode).is_none());
+                        saw_detached = true;
+                    }
+                    SharedBacking::Anonymous { id } => {
+                        assert!(id > 0 && id < state.kernel.next_anon_shared_id());
+                        saw_anonymous = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_attached && saw_detached && saw_anonymous);
+
+        // Marking an existing inode detached is rejected.
+        let (asid, addr, backing) = first_shared_page(&state, |b| {
+            matches!(
+                b,
+                SharedBacking::File {
+                    detached: false,
+                    ..
+                }
+            )
+        });
+        let SharedBacking::File { inode, .. } = backing else {
+            unreachable!()
+        };
+        let mut bad = state.clone();
+        let data = bad.address_spaces[&asid].shared_page_copy(addr).unwrap();
+        bad.address_spaces
+            .get_mut(&asid)
+            .unwrap()
+            .refresh_shared_page(
+                addr,
+                &data,
+                SharedBacking::File {
+                    inode,
+                    detached: true,
+                },
+            )
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("detached shared mapping")),
+            "{err:?}"
+        );
+
+        // Attached file backing referencing a missing inode is rejected.
+        let mut bad = state.clone();
+        let data = bad.address_spaces[&asid].shared_page_copy(addr).unwrap();
+        bad.address_spaces
+            .get_mut(&asid)
+            .unwrap()
+            .refresh_shared_page(
+                addr,
+                &data,
+                SharedBacking::File {
+                    inode: 9_999_999,
+                    detached: false,
+                },
+            )
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("missing or non-file inode")),
+            "{err:?}"
+        );
+
+        // Anonymous id at/next beyond the kernel counter is rejected.
+        let (asid_a, addr_a, backing_a) =
+            first_shared_page(&state, |b| matches!(b, SharedBacking::Anonymous { .. }));
+        let SharedBacking::Anonymous { id } = backing_a else {
+            unreachable!()
+        };
+        let mut bad = state.clone();
+        let data = bad.address_spaces[&asid_a]
+            .shared_page_copy(addr_a)
+            .unwrap();
+        bad.address_spaces
+            .get_mut(&asid_a)
+            .unwrap()
+            .refresh_shared_page(
+                addr_a,
+                &data,
+                SharedBacking::Anonymous {
+                    id: bad.kernel.next_anon_shared_id(),
+                },
+            )
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("invalid anonymous backing")),
+            "{err:?}"
+        );
+
+        // Shared aliases with differing bytes are rejected.
+        let mut bad = state.clone();
+        let mut alias = None;
+        'search: for (&other_asid, memory) in &state.address_spaces {
+            for (other_addr, meta) in memory.shared_entries() {
+                if meta.backing == backing
+                    && meta.offset == 0
+                    && (other_asid, other_addr) != (asid, addr)
+                {
+                    alias = Some((other_asid, other_addr));
+                    break 'search;
+                }
+            }
+        }
+        let (other_asid, other_addr) =
+            alias.expect("staged shared file mapping should have an alias");
+        let mut changed = state.address_spaces[&asid].shared_page_copy(addr).unwrap();
+        changed[0] ^= 0xff;
+        let changed = changed;
+        bad.address_spaces
+            .get_mut(&other_asid)
+            .unwrap()
+            .refresh_shared_page(other_addr, &changed, backing)
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("disagree")),
+            "{err:?}"
+        );
+
+        // A shared file page backing inode must match its VM region inode.
+        let other_inode = state.kernel.fs().node_info("/bin/shared").unwrap().ino;
+        assert_ne!(other_inode, inode);
+        let mut bad = state.clone();
+        bad.address_spaces
+            .get_mut(&asid)
+            .unwrap()
+            .refresh_shared_page(
+                addr,
+                &data,
+                SharedBacking::File {
+                    inode: other_inode,
+                    detached: false,
+                },
+            )
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("does not match VM region inode")),
+            "{err:?}"
+        );
+
+        // Detached file backings must use a historical inode id below
+        // MemFs::next_inode so a future allocation cannot revive them.
+        let future_inode = state.kernel.fs().next_inode();
+        let mut bad = state.clone();
+        bad.address_spaces
+            .get_mut(&asid)
+            .unwrap()
+            .refresh_shared_page(
+                addr,
+                &data,
+                SharedBacking::File {
+                    inode: future_inode,
+                    detached: true,
+                },
+            )
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("invalid detached shared mapping inode")),
+            "{err:?}"
+        );
+
+        // Anonymous shared layout must keep offset - page_addr constant for an
+        // id across mprotect splits, partial unmaps and address spaces.
+        let (anon_asid, anon_addr, anon_backing) =
+            first_shared_page(&state, |b| matches!(b, SharedBacking::Anonymous { .. }));
+        let SharedBacking::Anonymous { id: anon_id } = anon_backing else {
+            unreachable!()
+        };
+        let anon_prot = state.address_spaces[&anon_asid]
+            .regions()
+            .into_iter()
+            .find(|&(start, end, _, shared)| shared && start <= anon_addr && anon_addr < end)
+            .map(|(_, _, prot, _)| prot)
+            .unwrap();
+        let anon_data = state.address_spaces[&anon_asid]
+            .shared_page_copy(anon_addr)
+            .unwrap();
+        let anon_offset = state.address_spaces[&anon_asid]
+            .shared_page_at(anon_addr)
+            .unwrap()
+            .offset;
+        let mut bad = state.clone();
+        let memory = bad.address_spaces.get_mut(&anon_asid).unwrap();
+        memory.unmap(anon_addr, dinoe_abi::PAGE_SIZE).unwrap();
+        memory
+            .map_shared(
+                anon_addr,
+                dinoe_abi::PAGE_SIZE,
+                anon_prot,
+                SharedBacking::Anonymous { id: anon_id },
+                anon_offset + PAGE_SIZE_U64,
+            )
+            .unwrap();
+        memory
+            .refresh_shared_page(
+                anon_addr,
+                &anon_data,
+                SharedBacking::Anonymous { id: anon_id },
+            )
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("inconsistent address/offset layout")),
+            "{err:?}"
+        );
+
+        // Removing a shared page breaks VMA/address-space agreement.
+        let mut bad = state.clone();
+        bad.address_spaces
+            .get_mut(&asid)
+            .unwrap()
+            .unmap(addr, dinoe_abi::PAGE_SIZE)
+            .unwrap();
+        let err = validate_machine(&bad).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(msg) if msg.contains("VM regions")),
+            "{err:?}"
+        );
+        // Keep the original anonymous id observed for diagnostics/coverage.
+        assert!(id > 0);
     }
 }

@@ -287,6 +287,11 @@ pub struct Kernel {
     pub(crate) exit_code: Option<i32>,
     pub(crate) unsupported: BTreeSet<u64>,
     pub(crate) limits: Limits,
+    /// Next deterministic id for anonymous shared mappings (starts at 1).
+    pub(crate) next_anon_shared_id: u64,
+    /// Monotonic generation bumped by file content/size/namespace mutations
+    /// that shared mappings must observe.
+    pub(crate) fs_generation: u64,
 }
 
 impl Kernel {
@@ -368,6 +373,8 @@ impl Kernel {
             exit_code: None,
             unsupported: BTreeSet::new(),
             limits,
+            next_anon_shared_id: 1,
+            fs_generation: 0,
         }
     }
 
@@ -413,6 +420,33 @@ impl Kernel {
     #[must_use]
     pub fn fs(&self) -> &MemFs {
         &self.fs
+    }
+
+    /// Next deterministic anonymous shared-mapping backing id.
+    #[must_use]
+    pub fn next_anon_shared_id(&self) -> u64 {
+        self.next_anon_shared_id
+    }
+
+    /// Current filesystem content/size/namespace generation used to decide
+    /// whether shared file mappings need refreshing after a syscall.
+    #[must_use]
+    pub fn fs_generation(&self) -> u64 {
+        self.fs_generation
+    }
+
+    /// Allocate a fresh deterministic anonymous shared-mapping backing id.
+    pub(crate) fn allocate_anon_shared_id(&mut self) -> Result<u64, Errno> {
+        let id = self.next_anon_shared_id;
+        let next = id.checked_add(1).ok_or(Errno::NoMem)?;
+        self.next_anon_shared_id = next;
+        Ok(id)
+    }
+
+    /// Record a filesystem mutation that shared file mappings may need to
+    /// observe (content, size or inode reachability).
+    pub(crate) fn bump_fs_generation(&mut self) {
+        self.fs_generation = self.fs_generation.wrapping_add(1);
     }
 
     /// Read-only view of the live pipe table (used by snapshot validation).
