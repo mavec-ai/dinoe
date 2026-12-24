@@ -85,6 +85,10 @@ fn kind_name(request: &NetworkRequest) -> &'static str {
         NetworkRequest::Recv { .. } => "recv",
         NetworkRequest::ShutdownWrite { .. } => "shutdown_write",
         NetworkRequest::Close { .. } => "close",
+        NetworkRequest::UdpOpen { .. } => "udp_open",
+        NetworkRequest::UdpSend { .. } => "udp_send",
+        NetworkRequest::UdpRecv { .. } => "udp_recv",
+        NetworkRequest::UdpClose { .. } => "udp_close",
     }
 }
 

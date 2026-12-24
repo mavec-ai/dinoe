@@ -337,7 +337,7 @@ impl TcpTransport {
         }
     }
 
-    fn has_pending_work(&self) -> bool {
+    pub(crate) fn has_pending_work(&self) -> bool {
         self.connections.values().any(|conn| {
             matches!(conn.state, ConnectionState::Connecting { .. })
                 || conn.pending_send.is_some()
@@ -516,6 +516,27 @@ impl NetworkTransport for TcpTransport {
                 self.connections.remove(&socket_id);
                 self.complete(NetworkCompletion::Close { request_id });
             }
+            NetworkRequest::UdpOpen { request_id, .. } => {
+                self.complete(NetworkCompletion::UdpOpen {
+                    request_id,
+                    result: Err(NetError::Other),
+                });
+            }
+            NetworkRequest::UdpSend { request_id, .. } => {
+                self.complete(NetworkCompletion::UdpSend {
+                    request_id,
+                    result: Err(NetError::Other),
+                });
+            }
+            NetworkRequest::UdpRecv { request_id, .. } => {
+                self.complete(NetworkCompletion::UdpRecv {
+                    request_id,
+                    result: Err(NetError::Other),
+                });
+            }
+            NetworkRequest::UdpClose { request_id, .. } => {
+                self.complete(NetworkCompletion::Close { request_id });
+            }
         }
     }
 
@@ -549,7 +570,7 @@ impl NetworkTransport for TcpTransport {
     }
 }
 
-fn is_would_block(err: &io::Error) -> bool {
+pub(crate) fn is_would_block(err: &io::Error) -> bool {
     err.kind() == ErrorKind::WouldBlock
         || err
             .raw_os_error()
@@ -560,7 +581,7 @@ fn is_in_progress(err: &io::Error) -> bool {
     is_would_block(err) || err.raw_os_error() == Some(libc::EINPROGRESS)
 }
 
-fn is_interrupted(err: &io::Error) -> bool {
+pub(crate) fn is_interrupted(err: &io::Error) -> bool {
     err.kind() == ErrorKind::Interrupted || err.raw_os_error() == Some(libc::EINTR)
 }
 
@@ -584,7 +605,7 @@ fn read_some(stream: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
     }
 }
 
-fn map_io_error(err: &io::Error) -> NetError {
+pub(crate) fn map_io_error(err: &io::Error) -> NetError {
     if let Some(code) = err.raw_os_error() {
         if code == libc::ECONNREFUSED {
             return NetError::Refused;
@@ -609,6 +630,9 @@ fn map_io_error(err: &io::Error) -> NetError {
         }
         if code == libc::ENOBUFS || code == libc::ENOMEM {
             return NetError::NoBuffer;
+        }
+        if code == libc::EMSGSIZE {
+            return NetError::MessageTooLarge;
         }
         if code == libc::EACCES || code == libc::EPERM {
             return NetError::Denied;
@@ -646,6 +670,10 @@ mod tests {
         assert_eq!(
             map_io_error(&io::Error::from_raw_os_error(libc::ECONNRESET)),
             NetError::Reset
+        );
+        assert_eq!(
+            map_io_error(&io::Error::from_raw_os_error(libc::EMSGSIZE)),
+            NetError::MessageTooLarge
         );
     }
 }

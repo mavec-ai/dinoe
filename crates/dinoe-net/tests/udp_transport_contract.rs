@@ -1,0 +1,819 @@
+use std::collections::VecDeque;
+use std::io::{Read, Write};
+use std::net::{TcpListener, UdpSocket};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use dinoe_core::{
+    NetDomain, NetError, NetIp, NetworkCompletion, NetworkEndpoint, NetworkPolicy, NetworkProtocol,
+    NetworkRequest, UdpDatagram,
+};
+use dinoe_net::{HostTransport, NetworkTransport, TcpTransport, UdpTransport};
+
+fn localhost(port: u16) -> NetworkEndpoint {
+    NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), port)
+}
+
+fn v6_loopback(port: u16) -> NetworkEndpoint {
+    NetworkEndpoint::from_ip("::1".parse().unwrap(), port)
+}
+
+fn policy_v4(port: u16) -> NetworkPolicy {
+    NetworkPolicy::new()
+        .allow_udp("127.0.0.1".parse().unwrap(), port)
+        .unwrap()
+}
+
+struct Collect {
+    completions: VecDeque<NetworkCompletion>,
+}
+
+impl Collect {
+    fn new() -> Self {
+        Self {
+            completions: VecDeque::new(),
+        }
+    }
+
+    fn wait(
+        &mut self,
+        transport: &mut impl NetworkTransport,
+        count: usize,
+        timeout: Duration,
+    ) -> Vec<NetworkCompletion> {
+        let deadline = Instant::now() + timeout;
+        while self.completions.len() < count {
+            self.completions.extend(transport.poll(Duration::from_millis(5)));
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {count} completion(s), have {:?}",
+                self.completions
+            );
+        }
+        self.completions.drain(..).collect()
+    }
+
+    fn wait_one(
+        &mut self,
+        transport: &mut impl NetworkTransport,
+        predicate: impl Fn(&NetworkCompletion) -> bool,
+        timeout: Duration,
+    ) -> NetworkCompletion {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(index) = self.completions.iter().position(&predicate) {
+                return self.completions.remove(index).unwrap();
+            }
+            self.completions.extend(transport.poll(Duration::from_millis(5)));
+            if let Some(index) = self.completions.iter().position(&predicate) {
+                return self.completions.remove(index).unwrap();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for completion; buffered {:?}",
+                self.completions
+            );
+        }
+    }
+}
+
+#[test]
+fn udp_transport_open_send_recv_source_filter_zero_length_and_close() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let port = server.local_addr().unwrap().port();
+    let server_thread = thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        let (n, peer) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"ping");
+        // Send one datagram from a disallowed source port before the allowed
+        // reply; the host transport must filter it and deliver only "ok".
+        let bad = UdpSocket::bind("127.0.0.1:0").unwrap();
+        bad.send_to(b"bad", peer).unwrap();
+        server.send_to(b"ok", peer).unwrap();
+        // Zero-length datagram round trip.
+        let (n, _) = server.recv_from(&mut buf).unwrap();
+        assert_eq!(n, 0);
+        server.send_to(&[], peer).unwrap();
+    });
+    let mut transport = UdpTransport::new(policy_v4(port));
+    assert_eq!(transport.policy().len(), 1);
+    let mut collect = Collect::new();
+
+    transport.submit(NetworkRequest::UdpOpen {
+        request_id: 1,
+        socket_id: 10,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    let open = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpOpen { request_id: 1, .. }),
+        Duration::from_secs(2),
+    );
+    match open {
+        NetworkCompletion::UdpOpen {
+            request_id: 1,
+            result: Ok(local),
+        } => {
+            assert_eq!(local.ip, NetIp::V4([0, 0, 0, 0]));
+            assert_ne!(local.port, 0);
+        }
+        other => panic!("unexpected open completion: {other:?}"),
+    }
+
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 2,
+        socket_id: 10,
+        endpoint: localhost(port),
+        data: b"ping".to_vec(),
+    });
+    let send = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpSend { request_id: 2, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        send,
+        NetworkCompletion::UdpSend {
+            request_id: 2,
+            result: Ok(())
+        }
+    );
+
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 3,
+        socket_id: 10,
+        max_len: 16,
+    });
+    let recv = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpRecv { request_id: 3, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        recv,
+        NetworkCompletion::UdpRecv {
+            request_id: 3,
+            result: Ok(UdpDatagram {
+                source: localhost(port),
+                data: b"ok".to_vec(),
+            })
+        }
+    );
+
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 4,
+        socket_id: 10,
+        endpoint: localhost(port),
+        data: Vec::new(),
+    });
+    let send_zero = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpSend { request_id: 4, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        send_zero,
+        NetworkCompletion::UdpSend {
+            request_id: 4,
+            result: Ok(())
+        }
+    );
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 5,
+        socket_id: 10,
+        max_len: 16,
+    });
+    let recv_zero = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpRecv { request_id: 5, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        recv_zero,
+        NetworkCompletion::UdpRecv {
+            request_id: 5,
+            result: Ok(UdpDatagram {
+                source: localhost(port),
+                data: Vec::new(),
+            })
+        }
+    );
+
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 6,
+        socket_id: 10,
+    });
+    let close = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::Close { request_id: 6 }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(close, NetworkCompletion::Close { request_id: 6 });
+    server_thread.join().unwrap();
+}
+
+#[test]
+fn udp_transport_denied_oversized_malformed_close_and_wrong_protocol() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = server.local_addr().unwrap().port();
+
+    // Empty policy still allows host socket open, but all sends/sources fail
+    // closed; malformed family/v6only fails closed too.
+    let mut empty = UdpTransport::new(NetworkPolicy::new());
+    empty.submit(NetworkRequest::UdpOpen {
+        request_id: 1,
+        socket_id: 1,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    assert!(matches!(
+        empty.poll(Duration::ZERO).as_slice(),
+        [NetworkCompletion::UdpOpen {
+            request_id: 1,
+            result: Ok(local),
+        }] if *local == NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), local.port)
+    ));
+    empty.submit(NetworkRequest::UdpSend {
+        request_id: 2,
+        socket_id: 1,
+        endpoint: localhost(port),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        empty.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpSend {
+            request_id: 2,
+            result: Err(NetError::Denied),
+        }]
+    );
+    empty.submit(NetworkRequest::UdpOpen {
+        request_id: 3,
+        socket_id: 2,
+        family: NetDomain::Ipv4,
+        v6only: true,
+    });
+    assert_eq!(
+        empty.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpOpen {
+            request_id: 3,
+            result: Err(NetError::Denied),
+        }]
+    );
+
+    let mut transport = UdpTransport::new(policy_v4(port));
+    // Send/recv for unknown socket fail closed with protocol errors.
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 10,
+        socket_id: 99,
+        endpoint: localhost(port),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpSend {
+            request_id: 10,
+            result: Err(NetError::Other),
+        }]
+    );
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 11,
+        socket_id: 99,
+        max_len: 8,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpRecv {
+            request_id: 11,
+            result: Err(NetError::Other),
+        }]
+    );
+    transport.submit(NetworkRequest::UdpOpen {
+        request_id: 12,
+        socket_id: 3,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    assert!(matches!(
+        transport.poll(Duration::ZERO).as_slice(),
+        [NetworkCompletion::UdpOpen {
+            request_id: 12,
+            result: Ok(_),
+        }]
+    ));
+    // Denied literal policy, invalid wildcard destination, oversized payload.
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 13,
+        socket_id: 3,
+        endpoint: NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), port.wrapping_add(1)),
+        data: b"x".to_vec(),
+    });
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 14,
+        socket_id: 3,
+        endpoint: NetworkEndpoint::from_ip("0.0.0.0".parse().unwrap(), port),
+        data: b"x".to_vec(),
+    });
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 15,
+        socket_id: 3,
+        endpoint: localhost(port),
+        data: vec![0u8; dinoe_core::NET_UDP_MAX_PAYLOAD_V4 + 1],
+    });
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 16,
+        socket_id: 3,
+        max_len: 0,
+    });
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 17,
+        socket_id: 3,
+        max_len: 65_537,
+    });
+    let completions = transport.poll(Duration::ZERO);
+    assert_eq!(completions.len(), 5, "{completions:?}");
+    assert!(completions.contains(&NetworkCompletion::UdpSend {
+        request_id: 13,
+        result: Err(NetError::Denied),
+    }));
+    assert!(completions.contains(&NetworkCompletion::UdpSend {
+        request_id: 14,
+        result: Err(NetError::Denied),
+    }));
+    assert!(completions.contains(&NetworkCompletion::UdpSend {
+        request_id: 15,
+        result: Err(NetError::MessageTooLarge),
+    }));
+    assert!(completions.contains(&NetworkCompletion::UdpRecv {
+        request_id: 16,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::UdpRecv {
+        request_id: 17,
+        result: Err(NetError::Other),
+    }));
+    // A small allowed payload is accepted by the host transport. Protocol
+    // boundary payloads are kernel-validated; hosts map any lower OS UDP
+    // datagram limit (for example macOS maxdgram) to MessageTooLarge.
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 18,
+        socket_id: 3,
+        endpoint: localhost(port),
+        data: vec![7u8; 512],
+    });
+    assert_eq!(
+        transport.poll(Duration::from_secs(1)),
+        vec![NetworkCompletion::UdpSend {
+            request_id: 18,
+            result: Ok(()),
+        }]
+    );
+
+    // Pending receive + duplicate receive; close cancels and poll is bounded.
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 19,
+        socket_id: 3,
+        max_len: 8,
+    });
+    assert!(transport.poll(Duration::ZERO).is_empty());
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 20,
+        socket_id: 3,
+        max_len: 8,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpRecv {
+            request_id: 20,
+            result: Err(NetError::Other),
+        }]
+    );
+    let start = Instant::now();
+    assert!(transport.poll(Duration::from_millis(20)).is_empty());
+    assert!(start.elapsed() >= Duration::from_millis(10));
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 21,
+        socket_id: 3,
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 21 }]
+    );
+    let after_close = Instant::now();
+    assert!(transport.poll(Duration::from_millis(20)).is_empty());
+    assert!(after_close.elapsed() < Duration::from_millis(15));
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 22,
+        socket_id: 3,
+        endpoint: localhost(port),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        transport.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpSend {
+            request_id: 22,
+            result: Err(NetError::Other),
+        }]
+    );
+
+    // Wrong-protocol requests fail closed on both concrete transports.
+    let mut udp = UdpTransport::new(policy_v4(port));
+    udp.submit(NetworkRequest::Connect {
+        request_id: 30,
+        socket_id: 30,
+        endpoint: localhost(port),
+        nodelay: false,
+        keepalive: false,
+    });
+    udp.submit(NetworkRequest::Send {
+        request_id: 31,
+        socket_id: 30,
+        data: b"x".to_vec(),
+    });
+    udp.submit(NetworkRequest::Recv {
+        request_id: 32,
+        socket_id: 30,
+        max_len: 8,
+    });
+    udp.submit(NetworkRequest::ShutdownWrite {
+        request_id: 33,
+        socket_id: 30,
+    });
+    udp.submit(NetworkRequest::Close {
+        request_id: 34,
+        socket_id: 30,
+    });
+    let completions = udp.poll(Duration::ZERO);
+    assert!(completions.contains(&NetworkCompletion::Connect {
+        request_id: 30,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::Send {
+        request_id: 31,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::Recv {
+        request_id: 32,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::ShutdownWrite {
+        request_id: 33,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::Close { request_id: 34 }));
+
+    let mut tcp = TcpTransport::new(policy_v4(port), Duration::from_millis(50));
+    tcp.submit(NetworkRequest::UdpOpen {
+        request_id: 40,
+        socket_id: 40,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    tcp.submit(NetworkRequest::UdpSend {
+        request_id: 41,
+        socket_id: 40,
+        endpoint: localhost(port),
+        data: b"x".to_vec(),
+    });
+    tcp.submit(NetworkRequest::UdpRecv {
+        request_id: 42,
+        socket_id: 40,
+        max_len: 8,
+    });
+    tcp.submit(NetworkRequest::UdpClose {
+        request_id: 43,
+        socket_id: 40,
+    });
+    let completions = tcp.poll(Duration::ZERO);
+    assert!(completions.contains(&NetworkCompletion::UdpOpen {
+        request_id: 40,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::UdpSend {
+        request_id: 41,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::UdpRecv {
+        request_id: 42,
+        result: Err(NetError::Other),
+    }));
+    assert!(completions.contains(&NetworkCompletion::Close { request_id: 43 }));
+}
+
+#[test]
+fn udp_transport_ipv6_dual_stack_mapped_v4_and_v6only() {
+    let server6 = match UdpSocket::bind("[::1]:0") {
+        Ok(socket) => socket,
+        Err(_) => return,
+    };
+    server6
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let port6 = server6.local_addr().unwrap().port();
+    let server4 = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server4
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let port4 = server4.local_addr().unwrap().port();
+
+    let thread6 = thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        let (n, peer) = server6.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"v6");
+        assert!(matches!(peer, std::net::SocketAddr::V6(_)));
+        server6.send_to(b"r6", peer).unwrap();
+    });
+    let thread4 = thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        let (n, peer) = server4.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"v4");
+        server4.send_to(b"r4", peer).unwrap();
+    });
+
+    let policy = NetworkPolicy::new()
+        .allow_udp("::1".parse().unwrap(), port6)
+        .unwrap()
+        .allow_udp("127.0.0.1".parse().unwrap(), port4)
+        .unwrap();
+    assert!(policy.allows(v6_loopback(port6), NetworkProtocol::Udp));
+    assert!(policy.allows(localhost(port4), NetworkProtocol::Udp));
+    let mut transport = UdpTransport::new(policy);
+    let mut collect = Collect::new();
+    transport.submit(NetworkRequest::UdpOpen {
+        request_id: 1,
+        socket_id: 20,
+        family: NetDomain::Ipv6,
+        v6only: false,
+    });
+    let open = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpOpen { request_id: 1, .. }),
+        Duration::from_secs(2),
+    );
+    match open {
+        NetworkCompletion::UdpOpen {
+            result: Ok(local), ..
+        } => {
+            assert_eq!(local.ip, NetIp::V6([0; 16]));
+            assert_ne!(local.port, 0);
+        }
+        other => panic!("unexpected v6 open: {other:?}"),
+    }
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 2,
+        socket_id: 20,
+        endpoint: v6_loopback(port6),
+        data: b"v6".to_vec(),
+    });
+    let send = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpSend { request_id: 2, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        send,
+        NetworkCompletion::UdpSend {
+            request_id: 2,
+            result: Ok(())
+        }
+    );
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 3,
+        socket_id: 20,
+        max_len: 16,
+    });
+    let recv = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpRecv { request_id: 3, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        recv,
+        NetworkCompletion::UdpRecv {
+            request_id: 3,
+            result: Ok(UdpDatagram {
+                source: v6_loopback(port6),
+                data: b"r6".to_vec(),
+            })
+        }
+    );
+
+    // Dual-stack socket accepts a canonical IPv4 destination by mapping it to
+    // ::ffff:a.b.c.d on the wire, and canonicalizes the mapped reply source.
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 4,
+        socket_id: 20,
+        endpoint: localhost(port4),
+        data: b"v4".to_vec(),
+    });
+    let send4 = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpSend { request_id: 4, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        send4,
+        NetworkCompletion::UdpSend {
+            request_id: 4,
+            result: Ok(())
+        }
+    );
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 5,
+        socket_id: 20,
+        max_len: 16,
+    });
+    let recv4 = collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::UdpRecv { request_id: 5, .. }),
+        Duration::from_secs(2),
+    );
+    assert_eq!(
+        recv4,
+        NetworkCompletion::UdpRecv {
+            request_id: 5,
+            result: Ok(UdpDatagram {
+                source: localhost(port4),
+                data: b"r4".to_vec(),
+            })
+        }
+    );
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 6,
+        socket_id: 20,
+    });
+    collect.wait_one(
+        &mut transport,
+        |c| matches!(c, NetworkCompletion::Close { request_id: 6 }),
+        Duration::from_secs(2),
+    );
+    thread6.join().unwrap();
+    thread4.join().unwrap();
+
+    // IPV6_V6ONLY=1 fails closed for canonical IPv4 destinations.
+    let policy = NetworkPolicy::new()
+        .allow_udp("127.0.0.1".parse().unwrap(), port4)
+        .unwrap()
+        .allow_udp("::1".parse().unwrap(), port6)
+        .unwrap();
+    let mut only = UdpTransport::new(policy);
+    only.submit(NetworkRequest::UdpOpen {
+        request_id: 10,
+        socket_id: 30,
+        family: NetDomain::Ipv6,
+        v6only: true,
+    });
+    assert!(matches!(
+        only.poll(Duration::ZERO).as_slice(),
+        [NetworkCompletion::UdpOpen {
+            request_id: 10,
+            result: Ok(local),
+        }] if matches!(local.ip, NetIp::V6(_))
+    ));
+    only.submit(NetworkRequest::UdpSend {
+        request_id: 11,
+        socket_id: 30,
+        endpoint: localhost(port4),
+        data: b"x".to_vec(),
+    });
+    assert_eq!(
+        only.poll(Duration::ZERO),
+        vec![NetworkCompletion::UdpSend {
+            request_id: 11,
+            result: Err(NetError::Unreachable),
+        }]
+    );
+}
+
+#[test]
+fn host_transport_routes_tcp_and_udp_and_combines_polls() {
+    let tcp_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_port = tcp_listener.local_addr().unwrap().port();
+    let udp_server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp_server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let udp_port = udp_server.local_addr().unwrap().port();
+
+    let tcp_thread = thread::spawn(move || {
+        let (mut stream, _) = tcp_listener.accept().unwrap();
+        let mut buf = [0u8; 3];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"tcp");
+        stream.write_all(b"ack").unwrap();
+    });
+    let udp_thread = thread::spawn(move || {
+        let mut buf = [0u8; 16];
+        let (n, peer) = udp_server.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"udp");
+        udp_server.send_to(b"uac", peer).unwrap();
+    });
+
+    let policy = NetworkPolicy::new()
+        .allow_tcp("127.0.0.1".parse().unwrap(), tcp_port)
+        .unwrap()
+        .allow_udp("127.0.0.1".parse().unwrap(), udp_port)
+        .unwrap();
+    let mut transport = HostTransport::new(policy.clone(), Duration::from_secs(2));
+    assert_eq!(transport.policy(), &policy);
+    let mut collect = Collect::new();
+
+    transport.submit(NetworkRequest::Connect {
+        request_id: 1,
+        socket_id: 10,
+        endpoint: localhost(tcp_port),
+        nodelay: true,
+        keepalive: false,
+    });
+    transport.submit(NetworkRequest::UdpOpen {
+        request_id: 2,
+        socket_id: 20,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    let both = collect.wait(&mut transport, 2, Duration::from_secs(2));
+    assert!(both.iter().any(|c| matches!(
+        c,
+        NetworkCompletion::Connect {
+            request_id: 1,
+            result: Ok(_)
+        }
+    )));
+    assert!(both.iter().any(|c| matches!(
+        c,
+        NetworkCompletion::UdpOpen {
+            request_id: 2,
+            result: Ok(_)
+        }
+    )));
+
+    transport.submit(NetworkRequest::Send {
+        request_id: 3,
+        socket_id: 10,
+        data: b"tcp".to_vec(),
+    });
+    transport.submit(NetworkRequest::UdpSend {
+        request_id: 4,
+        socket_id: 20,
+        endpoint: localhost(udp_port),
+        data: b"udp".to_vec(),
+    });
+    let both = collect.wait(&mut transport, 2, Duration::from_secs(2));
+    assert!(both.iter().any(|c| matches!(
+        c,
+        NetworkCompletion::Send {
+            request_id: 3,
+            result: Ok(3)
+        }
+    )));
+    assert!(both.iter().any(|c| matches!(
+        c,
+        NetworkCompletion::UdpSend {
+            request_id: 4,
+            result: Ok(())
+        }
+    )));
+
+    transport.submit(NetworkRequest::Recv {
+        request_id: 5,
+        socket_id: 10,
+        max_len: 8,
+    });
+    transport.submit(NetworkRequest::UdpRecv {
+        request_id: 6,
+        socket_id: 20,
+        max_len: 8,
+    });
+    let both = collect.wait(&mut transport, 2, Duration::from_secs(2));
+    assert!(both.iter().any(|c| matches!(
+        c,
+        NetworkCompletion::Recv {
+            request_id: 5,
+            result: Ok(Some(data))
+        } if data == b"ack"
+    )));
+    assert!(both.iter().any(|c| matches!(
+        c,
+        NetworkCompletion::UdpRecv {
+            request_id: 6,
+            result: Ok(UdpDatagram { source, data })
+        } if *source == localhost(udp_port) && data == b"uac"
+    )));
+
+    transport.submit(NetworkRequest::Close {
+        request_id: 7,
+        socket_id: 10,
+    });
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 8,
+        socket_id: 20,
+    });
+    let both = collect.wait(&mut transport, 2, Duration::from_secs(2));
+    assert!(both.contains(&NetworkCompletion::Close { request_id: 7 }));
+    assert!(both.contains(&NetworkCompletion::Close { request_id: 8 }));
+    tcp_thread.join().unwrap();
+    udp_thread.join().unwrap();
+}

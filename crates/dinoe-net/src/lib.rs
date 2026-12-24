@@ -17,7 +17,9 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 mod tcp;
+mod udp;
 pub use tcp::TcpTransport;
+pub use udp::UdpTransport;
 
 use dinoe_core::{
     Error, NetworkCompletion, NetworkPolicy, NetworkRequest, RunResult, RunStatus, Sandbox,
@@ -45,6 +47,73 @@ impl<T: NetworkTransport + ?Sized> NetworkTransport for Box<T> {
 
     fn poll(&mut self, timeout: Duration) -> Vec<NetworkCompletion> {
         (**self).poll(timeout)
+    }
+}
+
+/// Composite native transport routing TCP stream requests to
+/// [`TcpTransport`] and UDP datagram requests to [`UdpTransport`].
+pub struct HostTransport {
+    tcp: TcpTransport,
+    udp: UdpTransport,
+}
+
+impl HostTransport {
+    /// Create a composite transport enforcing `policy` for both protocols and
+    /// bounding each TCP connect attempt by `connect_timeout`.
+    #[must_use]
+    pub fn new(policy: NetworkPolicy, connect_timeout: Duration) -> Self {
+        Self {
+            tcp: TcpTransport::new(policy.clone(), connect_timeout),
+            udp: UdpTransport::new(policy),
+        }
+    }
+
+    /// Current policy enforced independently by both inner transports.
+    #[must_use]
+    pub fn policy(&self) -> &NetworkPolicy {
+        self.udp.policy()
+    }
+}
+
+impl NetworkTransport for HostTransport {
+    fn submit(&mut self, request: NetworkRequest) {
+        match request {
+            NetworkRequest::Connect { .. }
+            | NetworkRequest::Send { .. }
+            | NetworkRequest::Recv { .. }
+            | NetworkRequest::ShutdownWrite { .. }
+            | NetworkRequest::Close { .. } => self.tcp.submit(request),
+            NetworkRequest::UdpOpen { .. }
+            | NetworkRequest::UdpSend { .. }
+            | NetworkRequest::UdpRecv { .. }
+            | NetworkRequest::UdpClose { .. } => self.udp.submit(request),
+        }
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Vec<NetworkCompletion> {
+        let mut completions = self.tcp.poll(Duration::ZERO);
+        completions.extend(self.udp.poll(Duration::ZERO));
+        if !completions.is_empty() || timeout.is_zero() {
+            return completions;
+        }
+        let start = Instant::now();
+        loop {
+            if !self.tcp.has_pending_work() && !self.udp.has_pending_work() {
+                break;
+            }
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                break;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            completions.extend(self.tcp.poll(Duration::ZERO));
+            completions.extend(self.udp.poll(Duration::ZERO));
+            if !completions.is_empty() {
+                break;
+            }
+        }
+        completions
     }
 }
 
@@ -285,37 +354,40 @@ pub fn run_with_network(
 ///
 /// Returns a human-readable validation message.
 pub fn parse_allow_literal(spec: &str) -> Result<(std::net::IpAddr, u16), String> {
+    parse_allow_literal_for(spec, "--net-allow")
+}
+
+fn parse_allow_literal_for(
+    spec: &str,
+    flag: &str,
+) -> Result<(std::net::IpAddr, u16), String> {
     let (host, port_text) = if let Some(rest) = spec.strip_prefix('[') {
         let Some((host, tail)) = rest.split_once(']') else {
-            return Err(format!("invalid --net-allow {spec:?}: missing closing ']'"));
+            return Err(format!("invalid {flag} {spec:?}: missing closing ']'"));
         };
         let Some(port) = tail.strip_prefix(':') else {
-            return Err(format!(
-                "invalid --net-allow {spec:?}: expected [IPv6]:PORT"
-            ));
+            return Err(format!("invalid {flag} {spec:?}: expected [IPv6]:PORT"));
         };
         (host, port)
     } else {
         let Some((host, port)) = spec.rsplit_once(':') else {
-            return Err(format!("invalid --net-allow {spec:?}: expected IP:PORT"));
+            return Err(format!("invalid {flag} {spec:?}: expected IP:PORT"));
         };
         if host.contains(':') {
             return Err(format!(
-                "invalid --net-allow {spec:?}: IPv6 addresses must use [IPv6]:PORT"
+                "invalid {flag} {spec:?}: IPv6 addresses must use [IPv6]:PORT"
             ));
         }
         (host, port)
     };
     let ip: std::net::IpAddr = host
         .parse()
-        .map_err(|_| format!("invalid --net-allow {spec:?}: host must be a literal IP address"))?;
+        .map_err(|_| format!("invalid {flag} {spec:?}: host must be a literal IP address"))?;
     let port: u16 = port_text
         .parse()
-        .map_err(|_| format!("invalid --net-allow {spec:?}: port must be 1..65535"))?;
+        .map_err(|_| format!("invalid {flag} {spec:?}: port must be 1..65535"))?;
     if port == 0 {
-        return Err(format!(
-            "invalid --net-allow {spec:?}: port must be 1..65535"
-        ));
+        return Err(format!("invalid {flag} {spec:?}: port must be 1..65535"));
     }
     Ok((ip, port))
 }
@@ -329,12 +401,33 @@ pub fn parse_allow_literal(spec: &str) -> Result<(std::net::IpAddr, u16), String
 pub fn policy_from_allow_literals<'a>(
     specs: impl IntoIterator<Item = &'a str>,
 ) -> Result<NetworkPolicy, String> {
+    policy_from_allow_literals_with_udp(specs, std::iter::empty::<&'a str>())
+}
+
+/// Build one combined TCP+UDP [`NetworkPolicy`] from separate `--net-allow`
+/// (TCP) and `--net-allow-udp` (UDP) literal lists. Duplicate rules are
+/// deduplicated and the combined rule set stays bounded by the policy limit.
+///
+/// # Errors
+///
+/// Returns a human-readable message naming the offending flag for invalid
+/// literals, invalid destinations and combined-limit overflow.
+pub fn policy_from_allow_literals_with_udp<'a, 'b>(
+    tcp_specs: impl IntoIterator<Item = &'a str>,
+    udp_specs: impl IntoIterator<Item = &'b str>,
+) -> Result<NetworkPolicy, String> {
     let mut policy = NetworkPolicy::new();
-    for spec in specs {
-        let (ip, port) = parse_allow_literal(spec)?;
+    for spec in tcp_specs {
+        let (ip, port) = parse_allow_literal_for(spec, "--net-allow")?;
         policy = policy
             .allow_tcp(ip, port)
             .map_err(|err| format!("invalid --net-allow {spec:?}: {err}"))?;
+    }
+    for spec in udp_specs {
+        let (ip, port) = parse_allow_literal_for(spec, "--net-allow-udp")?;
+        policy = policy
+            .allow_udp(ip, port)
+            .map_err(|err| format!("invalid --net-allow-udp {spec:?}: {err}"))?;
     }
     Ok(policy)
 }
@@ -378,5 +471,71 @@ mod tests {
         ));
         assert!(policy_from_allow_literals(["0.0.0.0:80"]).is_err());
         assert!(policy_from_allow_literals(["224.0.0.1:80"]).is_err());
+    }
+
+    #[test]
+    fn combined_tcp_and_udp_policy_literals_share_the_rule_limit() {
+        let policy = policy_from_allow_literals_with_udp(
+            ["127.0.0.1:8080"],
+            ["127.0.0.1:9090", "[::1]:9090", "[::1]:9090"],
+        )
+        .unwrap();
+        assert_eq!(policy.len(), 3);
+        assert!(policy.allows(
+            dinoe_core::NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080),
+            dinoe_core::NetworkProtocol::Tcp
+        ));
+        assert!(policy.allows(
+            dinoe_core::NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 9090),
+            dinoe_core::NetworkProtocol::Udp
+        ));
+        assert!(policy.allows(
+            dinoe_core::NetworkEndpoint::from_ip("::1".parse().unwrap(), 9090),
+            dinoe_core::NetworkProtocol::Udp
+        ));
+        assert!(!policy.allows(
+            dinoe_core::NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 9090),
+            dinoe_core::NetworkProtocol::Tcp
+        ));
+        assert!(!policy.allows(
+            dinoe_core::NetworkEndpoint::from_ip("127.0.0.1".parse().unwrap(), 8080),
+            dinoe_core::NetworkProtocol::Udp
+        ));
+
+        let tcp_specs: Vec<String> = (1..=33).map(|port| format!("127.0.0.1:{port}")).collect();
+        let udp_specs: Vec<String> = (1..=31)
+            .map(|port| format!("127.0.0.1:{}", 1000 + port))
+            .collect();
+        let policy = policy_from_allow_literals_with_udp(
+            tcp_specs.iter().map(String::as_str),
+            udp_specs.iter().map(String::as_str),
+        )
+        .unwrap();
+        assert_eq!(policy.len(), 64);
+        // A duplicate within the full policy deduplicates without overflow.
+        let mut duplicate = udp_specs.clone();
+        duplicate.push("127.0.0.1:1001".to_string());
+        assert!(policy_from_allow_literals_with_udp(
+            tcp_specs.iter().map(String::as_str),
+            duplicate.iter().map(String::as_str),
+        )
+        .is_ok());
+        // One new combined rule overflows the shared 64-rule limit.
+        let mut overflow = udp_specs.clone();
+        overflow.push("127.0.0.1:2001".to_string());
+        let err = policy_from_allow_literals_with_udp(
+            tcp_specs.iter().map(String::as_str),
+            overflow.iter().map(String::as_str),
+        )
+        .unwrap_err();
+        assert!(err.contains("--net-allow-udp"), "{err}");
+        let err =
+            policy_from_allow_literals_with_udp([], ["localhost:53"]).unwrap_err();
+        assert!(err.contains("--net-allow-udp"), "{err}");
+        assert!(err.contains("literal IP"), "{err}");
+        let err = policy_from_allow_literals_with_udp([], ["127.0.0.1:0"]).unwrap_err();
+        assert!(err.contains("--net-allow-udp"), "{err}");
+        let err = policy_from_allow_literals_with_udp([], ["::1:53"]).unwrap_err();
+        assert!(err.contains("--net-allow-udp"), "{err}");
     }
 }

@@ -20,7 +20,9 @@ use dinoe_control::{
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, DeviceId, FaultKind, Limits, RunResult, RunStatus, Sandbox,
 };
-use dinoe_net::{NetworkPump, TcpTransport, policy_from_allow_literals, run_with_network};
+use dinoe_net::{
+    HostTransport, NetworkPump, policy_from_allow_literals_with_udp, run_with_network,
+};
 use dinoe_oci::{
     LayoutOptions, RegistryPolicy, UreqTransport, import_layout_empty, import_registry_empty,
 };
@@ -109,6 +111,9 @@ struct RunArgs {
     /// Allow outbound TCP to an exact literal IP:PORT (IPv4:PORT or [IPv6]:PORT, repeatable; default deny)
     #[arg(long = "net-allow", value_name = "IP:PORT")]
     net_allow: Vec<String>,
+    /// Allow outbound UDP to an exact literal IP:PORT (IPv4:PORT or [IPv6]:PORT, repeatable; default deny)
+    #[arg(long = "net-allow-udp", value_name = "IP:PORT")]
+    net_allow_udp: Vec<String>,
     /// Host TCP connect timeout in milliseconds for --net-allow destinations (1..=300000)
     #[arg(
         long = "net-connect-timeout-ms",
@@ -374,7 +379,10 @@ fn run(args: RunArgs) -> Result<u8, String> {
     if !(1..=300_000).contains(&args.net_connect_timeout_ms) {
         return Err("--net-connect-timeout-ms must be between 1 and 300000".to_string());
     }
-    let network_policy = policy_from_allow_literals(args.net_allow.iter().map(String::as_str))?;
+    let network_policy = policy_from_allow_literals_with_udp(
+        args.net_allow.iter().map(String::as_str),
+        args.net_allow_udp.iter().map(String::as_str),
+    )?;
     let net_connect_timeout_ms = args.net_connect_timeout_ms;
     let max_steps = args.max_steps;
     let program = fs::read(&args.program)
@@ -451,7 +459,7 @@ fn run(args: RunArgs) -> Result<u8, String> {
     let result = if network_policy.is_empty() {
         sandbox.run()
     } else {
-        let transport = TcpTransport::new(
+        let transport = HostTransport::new(
             network_policy.clone(),
             Duration::from_millis(net_connect_timeout_ms),
         );

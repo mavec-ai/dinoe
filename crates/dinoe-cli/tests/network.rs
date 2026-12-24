@@ -156,5 +156,60 @@ fn run_net_allow_help_documents_explicit_ip_port() {
     assert!(out.status.success());
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(text.contains("--net-allow"));
+    assert!(text.contains("--net-allow-udp"));
     assert!(text.contains("--net-connect-timeout-ms"));
+}
+
+#[test]
+fn run_rejects_invalid_udp_allowlist_flags_before_running() {
+    let net = fixture("net");
+    for (args, needle) in [
+        (
+            vec!["run", "--net-allow-udp", "localhost:53", net.to_str().unwrap()],
+            "literal IP",
+        ),
+        (
+            vec!["run", "--net-allow-udp", "127.0.0.1:0", net.to_str().unwrap()],
+            "--net-allow-udp",
+        ),
+        (
+            vec!["run", "--net-allow-udp", "[::1:53", net.to_str().unwrap()],
+            "--net-allow-udp",
+        ),
+        (
+            vec!["run", "--net-allow-udp", "::1:53", net.to_str().unwrap()],
+            "--net-allow-udp",
+        ),
+        (
+            vec!["run", "--net-allow-udp", "127.0.0.1:99999", net.to_str().unwrap()],
+            "--net-allow-udp",
+        ),
+    ] {
+        let out = dinoe(&args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(needle), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn run_combined_tcp_and_udp_allowlists_share_the_64_rule_limit() {
+    let net = fixture("net");
+    let mut args: Vec<String> = vec!["run".to_string()];
+    for port in 1..=33 {
+        args.push("--net-allow".to_string());
+        args.push(format!("127.0.0.1:{port}"));
+    }
+    for port in 1..=32 {
+        args.push("--net-allow-udp".to_string());
+        args.push(format!("127.0.0.1:{}", 1000 + port));
+    }
+    args.push(net.to_string_lossy().into_owned());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_dinoe"))
+        .args(&args)
+        .output()
+        .expect("failed to spawn dinoe");
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--net-allow-udp"), "{stderr}");
 }
