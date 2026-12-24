@@ -8,6 +8,7 @@ use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -19,6 +20,7 @@ use dinoe_control::{
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, DeviceId, FaultKind, Limits, RunResult, RunStatus, Sandbox,
 };
+use dinoe_net::{NetworkPump, TcpTransport, policy_from_allow_literals, run_with_network};
 use dinoe_oci::{
     LayoutOptions, RegistryPolicy, UreqTransport, import_layout_empty, import_registry_empty,
 };
@@ -104,6 +106,16 @@ struct RunArgs {
     /// Maximum guest instructions to execute before stopping with exit code 124
     #[arg(long, value_name = "N", default_value_t = DEFAULT_STEP_LIMIT)]
     max_steps: u64,
+    /// Allow outbound TCP to an exact literal IP:PORT (IPv4:PORT or [IPv6]:PORT, repeatable; default deny)
+    #[arg(long = "net-allow", value_name = "IP:PORT")]
+    net_allow: Vec<String>,
+    /// Host TCP connect timeout in milliseconds for --net-allow destinations (1..=300000)
+    #[arg(
+        long = "net-connect-timeout-ms",
+        value_name = "MS",
+        default_value_t = 10_000
+    )]
+    net_connect_timeout_ms: u64,
     /// Override the combined stdout+stderr capture budget in bytes
     #[arg(long, value_name = "BYTES")]
     max_output_bytes: Option<usize>,
@@ -359,6 +371,12 @@ fn open_store(cli_store: Option<&Path>) -> Result<SandboxStore, String> {
 }
 
 fn run(args: RunArgs) -> Result<u8, String> {
+    if !(1..=300_000).contains(&args.net_connect_timeout_ms) {
+        return Err("--net-connect-timeout-ms must be between 1 and 300000".to_string());
+    }
+    let network_policy = policy_from_allow_literals(args.net_allow.iter().map(String::as_str))?;
+    let net_connect_timeout_ms = args.net_connect_timeout_ms;
+    let max_steps = args.max_steps;
     let program = fs::read(&args.program)
         .map_err(|err| format!("cannot read program {}: {err}", args.program.display()))?;
     let mut limits = Limits::default();
@@ -378,7 +396,8 @@ fn run(args: RunArgs) -> Result<u8, String> {
         .program_name(program_name)
         .seed(args.seed)
         .limits(limits.clone())
-        .max_steps(args.max_steps)
+        .max_steps(max_steps)
+        .network_policy(network_policy.clone())
         .credentials(credentials);
     if let Some(rootfs) = &args.rootfs {
         let tree = collect_rootfs(rootfs, &limits).map_err(|err| err.to_string())?;
@@ -429,7 +448,16 @@ fn run(args: RunArgs) -> Result<u8, String> {
     builder = builder.stdin(stdin);
 
     let mut sandbox = builder.build().map_err(|err| err.to_string())?;
-    let result = sandbox.run();
+    let result = if network_policy.is_empty() {
+        sandbox.run()
+    } else {
+        let transport = TcpTransport::new(
+            network_policy.clone(),
+            Duration::from_millis(net_connect_timeout_ms),
+        );
+        let mut pump = NetworkPump::new(transport);
+        run_with_network(&mut sandbox, &mut pump, max_steps).map_err(|err| err.to_string())?
+    };
     emit_result(&result, args.json)?;
     Ok(exit_code_for(&result))
 }

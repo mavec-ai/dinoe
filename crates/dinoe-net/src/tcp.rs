@@ -1,0 +1,613 @@
+//! Native nonblocking TCP transport for Dinoe's host-mediated network sockets.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::io::{self, ErrorKind, Read, Write};
+use std::net::{Shutdown, SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
+
+use dinoe_core::{
+    NET_MAX_MESSAGE_BYTES, NetError, NetIp, NetworkCompletion, NetworkEndpoint, NetworkPolicy,
+    NetworkProtocol, NetworkRequest,
+};
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
+
+use crate::NetworkTransport;
+
+struct Connection {
+    stream: TcpStream,
+    state: ConnectionState,
+    pending_send: Option<PendingSend>,
+    pending_recv: Option<PendingRecv>,
+}
+
+enum ConnectionState {
+    Connecting { request_id: u64, deadline: Instant },
+    Connected,
+}
+
+struct PendingSend {
+    request_id: u64,
+    data: Vec<u8>,
+}
+
+struct PendingRecv {
+    request_id: u64,
+    max_len: usize,
+}
+
+/// Policy-aware nonblocking host TCP client transport.
+///
+/// Uses `socket2` to create a nonblocking IPv4/IPv6 TCP socket, initiates the
+/// connect in `submit`, and polls connect/data readiness on a 1 ms slice in
+/// `poll` (bounded by the configured connect timeout). All OS resources are
+/// owned by `TcpStream` and released on close or drop.
+pub struct TcpTransport {
+    policy: NetworkPolicy,
+    connect_timeout: Duration,
+    connections: BTreeMap<u64, Connection>,
+    ready: VecDeque<NetworkCompletion>,
+}
+
+impl TcpTransport {
+    /// Create a transport that enforces `policy` (independently of the kernel
+    /// policy) and bounds each connect attempt by `connect_timeout`.
+    #[must_use]
+    pub fn new(policy: NetworkPolicy, connect_timeout: Duration) -> Self {
+        Self {
+            policy,
+            connect_timeout,
+            connections: BTreeMap::new(),
+            ready: VecDeque::new(),
+        }
+    }
+
+    /// Current policy used for defense-in-depth destination checks.
+    #[must_use]
+    pub fn policy(&self) -> &NetworkPolicy {
+        &self.policy
+    }
+
+    fn complete(&mut self, completion: NetworkCompletion) {
+        self.ready.push_back(completion);
+    }
+
+    fn connect_failed(&mut self, request_id: u64, error: NetError) {
+        self.complete(NetworkCompletion::Connect {
+            request_id,
+            result: Err(error),
+        });
+    }
+
+    fn start_connect(
+        &mut self,
+        request_id: u64,
+        socket_id: u64,
+        endpoint: NetworkEndpoint,
+        nodelay: bool,
+    ) {
+        let endpoint = endpoint.canonical();
+        if !self.policy.allows(endpoint, NetworkProtocol::Tcp) {
+            self.connect_failed(request_id, NetError::Denied);
+            return;
+        }
+        // A socket id is single-use in the kernel; if a duplicate appears,
+        // replace the stale connection cleanly.
+        self.connections.remove(&socket_id);
+        let domain = match endpoint.ip {
+            NetIp::V4(_) => Domain::IPV4,
+            NetIp::V6(_) => Domain::IPV6,
+        };
+        let socket = match Socket::new(domain, Type::STREAM, Some(Protocol::TCP)) {
+            Ok(socket) => socket,
+            Err(err) => {
+                self.connect_failed(request_id, map_io_error(&err));
+                return;
+            }
+        };
+        if let Err(err) = socket.set_nonblocking(true) {
+            self.connect_failed(request_id, map_io_error(&err));
+            return;
+        }
+        if let Err(err) = socket.set_tcp_nodelay(nodelay) {
+            self.connect_failed(request_id, map_io_error(&err));
+            return;
+        }
+        let addr = SocketAddr::new(endpoint.ip.to_ip(), endpoint.port);
+        let sock_addr = SockAddr::from(addr);
+        match socket.connect(&sock_addr) {
+            Ok(()) => {
+                let stream: TcpStream = socket.into();
+                match self.finish_connected(request_id, socket_id, stream) {
+                    Ok(()) => {}
+                    Err(error) => self.connect_failed(request_id, error),
+                }
+            }
+            Err(err) if is_in_progress(&err) => {
+                let stream: TcpStream = socket.into();
+                let deadline = Instant::now() + self.connect_timeout;
+                self.connections.insert(
+                    socket_id,
+                    Connection {
+                        stream,
+                        state: ConnectionState::Connecting {
+                            request_id,
+                            deadline,
+                        },
+                        pending_send: None,
+                        pending_recv: None,
+                    },
+                );
+            }
+            Err(err) => self.connect_failed(request_id, map_io_error(&err)),
+        }
+    }
+
+    fn finish_connected(
+        &mut self,
+        request_id: u64,
+        socket_id: u64,
+        stream: TcpStream,
+    ) -> Result<(), NetError> {
+        let local = stream.local_addr().map_err(|err| map_io_error(&err))?;
+        let local_endpoint = NetworkEndpoint::from_ip(local.ip(), local.port());
+        if local_endpoint.validate_local().is_err() {
+            return Err(NetError::Other);
+        }
+        self.connections.insert(
+            socket_id,
+            Connection {
+                stream,
+                state: ConnectionState::Connected,
+                pending_send: None,
+                pending_recv: None,
+            },
+        );
+        self.complete(NetworkCompletion::Connect {
+            request_id,
+            result: Ok(local_endpoint),
+        });
+        Ok(())
+    }
+
+    fn maybe_connected(&mut self, socket_id: u64) {
+        let mut completed = None;
+        let mut remove = false;
+        if let Some(conn) = self.connections.get_mut(&socket_id) {
+            if let ConnectionState::Connecting {
+                request_id,
+                deadline,
+            } = conn.state
+            {
+                match conn.stream.peer_addr() {
+                    Ok(_) => match conn.stream.local_addr() {
+                        Ok(addr) => {
+                            let local = NetworkEndpoint::from_ip(addr.ip(), addr.port());
+                            if local.validate_local().is_err() {
+                                completed = Some(NetworkCompletion::Connect {
+                                    request_id,
+                                    result: Err(NetError::Other),
+                                });
+                                remove = true;
+                            } else {
+                                conn.state = ConnectionState::Connected;
+                                completed = Some(NetworkCompletion::Connect {
+                                    request_id,
+                                    result: Ok(local),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            completed = Some(NetworkCompletion::Connect {
+                                request_id,
+                                result: Err(map_io_error(&err)),
+                            });
+                            remove = true;
+                        }
+                    },
+                    Err(_) => match conn.stream.take_error() {
+                        Ok(Some(err)) => {
+                            completed = Some(NetworkCompletion::Connect {
+                                request_id,
+                                result: Err(map_io_error(&err)),
+                            });
+                            remove = true;
+                        }
+                        Ok(None) => {
+                            if Instant::now() >= deadline {
+                                completed = Some(NetworkCompletion::Connect {
+                                    request_id,
+                                    result: Err(NetError::TimedOut),
+                                });
+                                remove = true;
+                            }
+                        }
+                        Err(err) => {
+                            completed = Some(NetworkCompletion::Connect {
+                                request_id,
+                                result: Err(map_io_error(&err)),
+                            });
+                            remove = true;
+                        }
+                    },
+                }
+            }
+        }
+        if let Some(completion) = completed {
+            self.complete(completion);
+        }
+        if remove {
+            self.connections.remove(&socket_id);
+        }
+    }
+
+    fn progress_send(&mut self, socket_id: u64) {
+        let mut outcome = None;
+        if let Some(conn) = self.connections.get_mut(&socket_id) {
+            if matches!(conn.state, ConnectionState::Connected) {
+                if let Some(pending) = conn.pending_send.take() {
+                    match write_some(&conn.stream, &pending.data) {
+                        Ok(0) => {
+                            outcome = Some(NetworkCompletion::Send {
+                                request_id: pending.request_id,
+                                result: Err(NetError::Other),
+                            });
+                        }
+                        Ok(n) => {
+                            outcome = Some(NetworkCompletion::Send {
+                                request_id: pending.request_id,
+                                result: Ok(n as u32),
+                            });
+                        }
+                        Err(err) if is_would_block(&err) => {
+                            conn.pending_send = Some(pending);
+                        }
+                        Err(err) => {
+                            outcome = Some(NetworkCompletion::Send {
+                                request_id: pending.request_id,
+                                result: Err(map_io_error(&err)),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(completion) = outcome {
+            self.complete(completion);
+        }
+    }
+
+    fn progress_recv(&mut self, socket_id: u64) {
+        let mut outcome = None;
+        if let Some(conn) = self.connections.get_mut(&socket_id) {
+            if matches!(conn.state, ConnectionState::Connected) {
+                if let Some(pending) = conn.pending_recv.take() {
+                    let mut buf = vec![0u8; pending.max_len];
+                    match read_some(&conn.stream, &mut buf) {
+                        Ok(0) => {
+                            outcome = Some(NetworkCompletion::Recv {
+                                request_id: pending.request_id,
+                                result: Ok(None),
+                            });
+                        }
+                        Ok(n) => {
+                            buf.truncate(n);
+                            outcome = Some(NetworkCompletion::Recv {
+                                request_id: pending.request_id,
+                                result: Ok(Some(buf)),
+                            });
+                        }
+                        Err(err) if is_would_block(&err) => {
+                            conn.pending_recv = Some(pending);
+                        }
+                        Err(err) => {
+                            outcome = Some(NetworkCompletion::Recv {
+                                request_id: pending.request_id,
+                                result: Err(map_io_error(&err)),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(completion) = outcome {
+            self.complete(completion);
+        }
+    }
+
+    fn progress(&mut self) {
+        let keys: Vec<u64> = self.connections.keys().copied().collect();
+        for socket_id in keys {
+            match self.connections.get(&socket_id).map(|c| &c.state) {
+                Some(ConnectionState::Connecting { .. }) => self.maybe_connected(socket_id),
+                Some(ConnectionState::Connected) => {
+                    self.progress_send(socket_id);
+                    self.progress_recv(socket_id);
+                }
+                None => {}
+            }
+        }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.connections.values().any(|conn| {
+            matches!(conn.state, ConnectionState::Connecting { .. })
+                || conn.pending_send.is_some()
+                || conn.pending_recv.is_some()
+        })
+    }
+
+    fn take_ready(&mut self) -> Vec<NetworkCompletion> {
+        self.ready.drain(..).collect()
+    }
+}
+
+impl NetworkTransport for TcpTransport {
+    fn submit(&mut self, request: NetworkRequest) {
+        match request {
+            NetworkRequest::Connect {
+                request_id,
+                socket_id,
+                endpoint,
+                nodelay,
+                keepalive: _,
+            } => {
+                self.start_connect(request_id, socket_id, endpoint, nodelay);
+            }
+            NetworkRequest::Send {
+                request_id,
+                socket_id,
+                data,
+            } => {
+                if data.is_empty() || data.len() > NET_MAX_MESSAGE_BYTES {
+                    self.complete(NetworkCompletion::Send {
+                        request_id,
+                        result: Err(NetError::Other),
+                    });
+                    return;
+                }
+                let mut outcome = None;
+                let mut pending = None;
+                if let Some(conn) = self.connections.get_mut(&socket_id) {
+                    if matches!(conn.state, ConnectionState::Connected)
+                        && conn.pending_send.is_none()
+                    {
+                        match write_some(&conn.stream, &data) {
+                            Ok(0) => {
+                                outcome = Some(NetworkCompletion::Send {
+                                    request_id,
+                                    result: Err(NetError::Other),
+                                });
+                            }
+                            Ok(n) => {
+                                outcome = Some(NetworkCompletion::Send {
+                                    request_id,
+                                    result: Ok(n as u32),
+                                });
+                            }
+                            Err(err) if is_would_block(&err) => {
+                                pending = Some(PendingSend { request_id, data });
+                            }
+                            Err(err) => {
+                                outcome = Some(NetworkCompletion::Send {
+                                    request_id,
+                                    result: Err(map_io_error(&err)),
+                                });
+                            }
+                        }
+                    } else {
+                        outcome = Some(NetworkCompletion::Send {
+                            request_id,
+                            result: Err(NetError::Other),
+                        });
+                    }
+                } else {
+                    outcome = Some(NetworkCompletion::Send {
+                        request_id,
+                        result: Err(NetError::Other),
+                    });
+                }
+                if let Some(conn) = self.connections.get_mut(&socket_id) {
+                    conn.pending_send = pending;
+                }
+                if let Some(completion) = outcome {
+                    self.complete(completion);
+                }
+            }
+            NetworkRequest::Recv {
+                request_id,
+                socket_id,
+                max_len,
+            } => {
+                let max_len = max_len as usize;
+                if max_len == 0 || max_len > NET_MAX_MESSAGE_BYTES {
+                    self.complete(NetworkCompletion::Recv {
+                        request_id,
+                        result: Err(NetError::Other),
+                    });
+                    return;
+                }
+                let mut outcome = None;
+                let mut pending = None;
+                if let Some(conn) = self.connections.get_mut(&socket_id) {
+                    if matches!(conn.state, ConnectionState::Connected)
+                        && conn.pending_recv.is_none()
+                    {
+                        let mut buf = vec![0u8; max_len];
+                        match read_some(&conn.stream, &mut buf) {
+                            Ok(0) => {
+                                outcome = Some(NetworkCompletion::Recv {
+                                    request_id,
+                                    result: Ok(None),
+                                });
+                            }
+                            Ok(n) => {
+                                buf.truncate(n);
+                                outcome = Some(NetworkCompletion::Recv {
+                                    request_id,
+                                    result: Ok(Some(buf)),
+                                });
+                            }
+                            Err(err) if is_would_block(&err) => {
+                                pending = Some(PendingRecv {
+                                    request_id,
+                                    max_len,
+                                });
+                            }
+                            Err(err) => {
+                                outcome = Some(NetworkCompletion::Recv {
+                                    request_id,
+                                    result: Err(map_io_error(&err)),
+                                });
+                            }
+                        }
+                    } else {
+                        outcome = Some(NetworkCompletion::Recv {
+                            request_id,
+                            result: Err(NetError::Other),
+                        });
+                    }
+                } else {
+                    outcome = Some(NetworkCompletion::Recv {
+                        request_id,
+                        result: Err(NetError::Other),
+                    });
+                }
+                if let Some(conn) = self.connections.get_mut(&socket_id) {
+                    conn.pending_recv = pending;
+                }
+                if let Some(completion) = outcome {
+                    self.complete(completion);
+                }
+            }
+            NetworkRequest::ShutdownWrite {
+                request_id,
+                socket_id,
+            } => {
+                let result = if let Some(conn) = self.connections.get(&socket_id) {
+                    if matches!(conn.state, ConnectionState::Connected) {
+                        conn.stream
+                            .shutdown(Shutdown::Write)
+                            .map_err(|err| map_io_error(&err))
+                    } else {
+                        Err(NetError::Other)
+                    }
+                } else {
+                    Err(NetError::Other)
+                };
+                self.complete(NetworkCompletion::ShutdownWrite { request_id, result });
+            }
+            NetworkRequest::Close {
+                request_id,
+                socket_id,
+            } => {
+                self.connections.remove(&socket_id);
+                self.complete(NetworkCompletion::Close { request_id });
+            }
+        }
+    }
+
+    fn poll(&mut self, timeout: Duration) -> Vec<NetworkCompletion> {
+        self.progress();
+        let ready = self.take_ready();
+        if !ready.is_empty() {
+            return ready;
+        }
+        if timeout.is_zero() || !self.has_pending_work() {
+            return Vec::new();
+        }
+        let start = Instant::now();
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                break;
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            self.progress();
+            let ready = self.take_ready();
+            if !ready.is_empty() {
+                return ready;
+            }
+            if !self.has_pending_work() {
+                break;
+            }
+        }
+        self.take_ready()
+    }
+}
+
+fn is_would_block(err: &io::Error) -> bool {
+    err.kind() == ErrorKind::WouldBlock
+        || err
+            .raw_os_error()
+            .is_some_and(|code| code == libc::EAGAIN || code == libc::EWOULDBLOCK)
+}
+
+fn is_in_progress(err: &io::Error) -> bool {
+    is_would_block(err) || err.raw_os_error() == Some(libc::EINPROGRESS)
+}
+
+fn is_interrupted(err: &io::Error) -> bool {
+    err.kind() == ErrorKind::Interrupted || err.raw_os_error() == Some(libc::EINTR)
+}
+
+fn write_some(stream: &TcpStream, data: &[u8]) -> io::Result<usize> {
+    let mut stream = stream;
+    loop {
+        match stream.write(data) {
+            Err(err) if is_interrupted(&err) => continue,
+            other => return other,
+        }
+    }
+}
+
+fn read_some(stream: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
+    let mut stream = stream;
+    loop {
+        match stream.read(buf) {
+            Err(err) if is_interrupted(&err) => continue,
+            other => return other,
+        }
+    }
+}
+
+fn map_io_error(err: &io::Error) -> NetError {
+    if let Some(code) = err.raw_os_error() {
+        if code == libc::ECONNREFUSED {
+            return NetError::Refused;
+        }
+        if code == libc::ETIMEDOUT {
+            return NetError::TimedOut;
+        }
+        if code == libc::ENETUNREACH || code == libc::ENETDOWN {
+            return NetError::Unreachable;
+        }
+        if code == libc::EHOSTUNREACH || code == libc::EHOSTDOWN {
+            return NetError::HostUnreachable;
+        }
+        if code == libc::ECONNRESET {
+            return NetError::Reset;
+        }
+        if code == libc::ECONNABORTED {
+            return NetError::Aborted;
+        }
+        if code == libc::EADDRNOTAVAIL {
+            return NetError::AddrNotAvail;
+        }
+        if code == libc::ENOBUFS || code == libc::ENOMEM {
+            return NetError::NoBuffer;
+        }
+        if code == libc::EACCES || code == libc::EPERM {
+            return NetError::Denied;
+        }
+    }
+    match err.kind() {
+        ErrorKind::ConnectionRefused => NetError::Refused,
+        ErrorKind::TimedOut => NetError::TimedOut,
+        ErrorKind::ConnectionReset => NetError::Reset,
+        ErrorKind::ConnectionAborted => NetError::Aborted,
+        ErrorKind::AddrNotAvailable => NetError::AddrNotAvail,
+        ErrorKind::PermissionDenied => NetError::Denied,
+        _ => NetError::Other,
+    }
+}

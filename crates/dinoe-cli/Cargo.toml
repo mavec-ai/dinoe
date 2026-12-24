@@ -12,6 +12,7 @@ description = "Command-line interface for the Dinoe portable Linux ABI sandbox."
 base64 = { workspace = true }
 clap = { workspace = true }
 dinoe-core = { workspace = true }
+dinoe-net = { workspace = true }
 dinoe-control = { workspace = true }
 dinoe-mcp = { workspace = true }
 dinoe-oci = { workspace = true, features = ["layout", "ureq"] }
