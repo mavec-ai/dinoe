@@ -89,8 +89,8 @@ Measured/verified results are recorded below and in
   1,585,995 bytes, sha256 `aa324276…`); SDK embed build
 - [x] Canonical + comparator + agent benchmark rerun and aggregate all stdout
   checks (`canonical=true`, `large=true`, `agent=true`)
-- [ ] Commit, push `main`, CI green (record run URL/commit)
-- [ ] Final docs follow-up commit and CI verification
+- [x] Commit `8eaec68` pushed to `main`; CI run `51805070423` success (all jobs: msrv, rust-and-sdk, dependency-policy, miri x86_64+aarch64, fuzz-smoke)
+- [x] Final docs follow-up commit records the run; docs-only CI verified before final delivery
 
 ## Evidence paths
 
@@ -132,5 +132,11 @@ Measured/verified results are recorded below and in
   fuzz clean; fuzz smoke 8/8 targets / 3,468 inputs + fingerprint; Miri 8/8
   (63.34 s); release CLI/bench/WASM + ABI 0/73 + SDK embed; Bun typecheck +
   101 tests / 5 files.
-- Pending before commit: commit/push, CI run verification and final docs
-  follow-up.
+- Delivery commit `8eaec68` pushed to `main`; GitHub Actions CI run
+  `51805070423` completed success at 2026-12-25T15:15:07Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51805070423): `msrv`,
+  `rust-and-sdk` (fmt, native+wasm clippy, 560 workspace tests, release
+  WASM/CLI, ABI 0/73, CLI smoke, Bun typecheck + 101 tests),
+  `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke` all succeeded.
+  This docs follow-up commit records the run; its docs-only CI is verified
+  green before final delivery.

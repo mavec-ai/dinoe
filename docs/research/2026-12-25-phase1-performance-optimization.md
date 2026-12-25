@@ -408,3 +408,18 @@ the pulled images listed in `bench/README.md`, the pinned comparator tree under
 `target/phase0/engines/`, and microsandbox's cached `alpine` image. It rejects
 image digest drift, rootfs tree-digest/size drift and comparator artifact hash
 drift rather than silently measuring a different artifact.
+
+## 8. Verification and delivery
+
+Local final gate log `target/phase1_gates_final.log` (exit 0): fmt/policy/
+clippy clean, **560 workspace tests / 70 suites**, MSRV 1.87 clean, cargo-deny
+root+fuzz clean, fuzz smoke all 8 targets (3,468 inputs) + sha2-soft
+fingerprint, Miri `dinoe-wasm --lib` **8/8** (63.34 s), release CLI/bench/WASM
++ ABI check (0 imports/73 exports), SDK embed + Bun typecheck + **101 tests / 5
+files**, and all canonical/large/agent benchmark stdout/statistics checks.
+Delivery commit `8eaec68` was pushed to `main`; GitHub Actions CI run
+`51805070423` completed success at 2026-12-25T15:15:07Z
+(https://github.com/mavec-ai/dinoe/actions/runs/51805070423) with `msrv`,
+`rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`
+all green. A docs follow-up commit records this run and has its own docs-only
+CI verified green before final delivery.

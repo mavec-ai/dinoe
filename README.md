@@ -672,6 +672,14 @@ bun test
   (`canonical`, `large`, `agent`, recomputed stats) pass. Details:
   `docs/research/2026-12-25-phase1-performance-optimization.md`,
   `docs/superpowers/plans/2026-12-25-phase1-performance-optimization.md`.
+  Delivery commit `8eaec68` is pushed to `main`; GitHub Actions CI run
+  `51805070423` completed success at 2026-12-25T15:15:07Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51805070423): jobs `msrv`,
+  `rust-and-sdk` (unsafe-code policy, fmt, native+wasm clippy, 560 workspace
+  tests, release WASM + exact 0/73 ABI check, release CLI, CLI smoke, Bun
+  typecheck and 101 SDK tests), `dependency-policy`, `miri` x86_64+aarch64,
+  and `fuzz-smoke` all succeeded. This docs follow-up records the run and its
+  docs-only CI is verified green before final delivery.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the

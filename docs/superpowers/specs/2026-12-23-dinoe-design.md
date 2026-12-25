@@ -3521,5 +3521,10 @@ format change:
   73 exports) and SDK embed builds succeeded; WASM ABI check passed; CLI smoke
   via benchmarks; all canonical/large/agent stdout and recomputed statistics
   checks matched.
-- Final gate log: `target/phase1_gates_final.log` (all stages exit 0); final CI
-  run and commit recorded in README/plan after push.
+- Final gate log: `target/phase1_gates_final.log` (all stages exit 0).
+- Delivery commit `8eaec68` pushed to `main`; GitHub Actions CI run
+  `51805070423` completed success at 2026-12-25T15:15:07Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51805070423): `msrv`,
+  `rust-and-sdk` (560 workspace tests, 0/73 ABI, 101 Bun tests),
+  `dependency-policy`, `miri` on x86_64 + aarch64, and `fuzz-smoke` all
+  succeeded. This docs follow-up records the run.
