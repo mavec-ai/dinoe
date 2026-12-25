@@ -644,14 +644,14 @@ regression gates.
     and `gap_probes.json` still validate against expected metadata/output checks.
   - Check clean tree of generated artifacts (`git status --short`), no new third-party
     binaries/rootfs, no warnings in logs.
-- [ ] **Step 2: Fresh read-only review** (fresh reviewer subagent or equivalent) against
+- [x] **Step 2: Fresh read-only review** (fresh reviewer subagent or equivalent) against
   the spec/gap study/plan: verify cache security/atomicity, CLI compatibility/JSON/doctor
   contract, syscall layout/behavior and snapshot v15/ABI 9 invariants, docs evidence and
   tests. Fix findings with tests first, rerun affected/full gates.
-- [ ] **Step 3: Commit and push `main`**; watch GitHub Actions (`msrv`, `rust-and-sdk`,
+- [x] **Step 3: Commit and push `main`**; watch GitHub Actions (`msrv`, `rust-and-sdk`,
   `dependency-policy`, `miri` x86_64+arm64, `fuzz-smoke`) until all green. Record run
   URLs/IDs and final test counts/hashes in the plan/research/README verification follow-up.
-- [ ] **Step 4: Docs verification follow-up commit** (CI links, measured final numbers,
+- [x] **Step 4: Docs verification follow-up commit** (CI links, measured final numbers,
   ledger); push; watch docs-only CI green; confirm `git status` clean.
 
 ## Verification ledger
@@ -705,5 +705,16 @@ regression gates.
   OCI-style provenance grammar; canonical DINOEFS v3 re-encode check; digest-pin registry
   hint; sorted sandbox entry scanning; explicit single-writer concurrency docs; statfs
   symlink/relative/loop tests.
-- Pending: round 2 read-only review confirmation, push, CI runs, docs follow-up with CI
-  links.
+- Round 2 read-only verification at `HEAD 619a442` confirmed all prior findings resolved
+  with no new blocker/high/medium issues; three low documentation mismatches (research
+  binary byte count, research added-test counts, README doctor schema row) were fixed in
+  `c647561` (plus tracked raw files present, `cargo fmt --check`/`cargo metadata --locked
+  --offline` clean).
+- Delivery commit `c647561` pushed to `main`; GitHub Actions CI run `51841067655`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51841067655) completed success at
+  2026-12-25T20:11:42Z on `c647561ca00e0374063535d49d70d8db649ffeb1`: jobs `msrv`,
+  `rust-and-sdk` (unsafe policy, fmt, native+wasm clippy, 583 workspace tests, release
+  WASM/ABI 0/73, release CLI smoke, Bun typecheck + 101 tests), `dependency-policy`,
+  `miri (ubuntu-latest)`, `miri (ubuntu-24.04-arm)` and `fuzz-smoke` all succeeded.
+  This docs follow-up records the review/CI run; its docs-only CI is verified green
+  before final delivery.

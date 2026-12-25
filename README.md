@@ -590,7 +590,13 @@ bun test
   non-repository package warning instead of the old `[32,44]` lock failure). Full details:
   `docs/research/2026-12-25-m4a1-image-cache-compat.md` and
   `docs/superpowers/plans/2026-12-25-m4a1-image-cache-run-doctor.md`. Fresh read-only
-  review/CI links are recorded there after delivery.
+  review rounds 1/2 found one high/5 medium/4 low issues fixed in `63a6633` and only
+  three low documentation corrections in `c647561`; delivery commit `c647561` CI run
+  `51841067655` succeeded at 2026-12-25T20:11:42Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51841067655) with `msrv`,
+  `rust-and-sdk` (583 tests, ABI 0 imports/73 exports, Bun 101), `dependency-policy`,
+  `miri` x86_64+aarch64 and `fuzz-smoke` all green. This docs follow-up records the run;
+  its docs-only CI is verified green before final delivery.
 
 - `cargo fmt --all -- --check` and fuzz workspace fmt — clean.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`, wasm32 `dinoe-wasm`

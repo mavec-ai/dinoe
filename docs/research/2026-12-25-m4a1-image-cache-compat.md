@@ -291,8 +291,14 @@ all match, `special_checks` literal HTTP ok/hostname blocked true):
   `flockfs.elf` seeds; release WASM **1,587,888 bytes** sha256 `854a6bf0…` with 0 imports /
   73 exports; release CLI 0.18.0 sha256 `1473c862…`; Bun typecheck + **101 tests / 5 files**
   pass; Python **36 tests** pass; `bench/aggregate.py` and raw JSON validation pass.
-- Fresh read-only review and GitHub Actions CI/run links are recorded in the plan ledger
-  and README verification follow-up after the delivery commit.
+- Fresh read-only review round 1 findings were fixed with regression tests; round 2
+  verification at `619a442` confirmed resolution with only three low documentation
+  corrections (fixed in `c647561`). Delivery commit `c647561` pushed to `main`;
+  GitHub Actions CI run `51841067655`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51841067655) completed success at
+  2026-12-25T20:11:42Z across `msrv`, `rust-and-sdk` (583 tests, ABI 0/73, Bun 101),
+  `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`. This docs follow-up
+  records the run; its docs-only CI is verified green before final delivery.
 - Remaining limits: no MCP/TS image-cache API in M4a1 (host-side Rust/CLI `ImageStore`
   only; TS/MCP remain unchanged); no OCI runtime config application; no
   multi-process `flock` exclusion; synthetic `statfs` is not host capacity;
