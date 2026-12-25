@@ -534,8 +534,8 @@ Refreshed evidence (`bench/results/raw/gap_probes.json`, 0.18.0 release CLI):
 - Literal-IP HTTP allowlist still succeeds (`gap-http-ok`), hostname HTTP still
   fails without DNS, and deterministic probes still match across all six
   engines.
-- `bench/results/raw/m4a1_dx.json` records pull 101.13 ms and cached-image
-  `sh -c 'echo ok'` median 35.49 ms (10 runs, digest-verified cache).
+- `bench/results/raw/m4a1_dx.json` records pull 67.17 ms and cached-image
+  `sh -c 'echo ok'` median 49.82 ms (10 runs, digest-verified canonical-v3 cache).
 
 The original 0.17.0 matrix above remains the historical pre-M4a1 baseline; the
 current status and remaining M4a2/M4a3 gaps are reflected in that research note

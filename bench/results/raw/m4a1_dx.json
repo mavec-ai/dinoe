@@ -1,0 +1,146 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-12-25T19:59:23Z",
+    "host": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "cpu_brand": "Apple M3"
+    },
+    "git_head": "45d26ed0220ff4e667df09c1e9efe7d88de99650",
+    "git_dirty": false,
+    "dinoe": {
+      "version": "dinoe 0.18.0",
+      "sha256": "1473c86253e1d3c39d3681c9c513025e784f80685e85091c356c2500b18a37f7",
+      "bytes": 6004640
+    },
+    "rootfs": {
+      "source": "target/phase1/alpine-rootfs",
+      "alpine_release": "3.22.8",
+      "sha256": "53a025b0a3be29e2f15277abcdfb571b83b7a55a4ce7e7e660af25c012aa2a93",
+      "entries": 524,
+      "file_bytes": 8531961
+    },
+    "script": {
+      "path": "bench/run_m4a1_dx.py",
+      "sha256": "3f5c724597ace9844703ef988bcb7a9d2218d512536532cfb18de31578ddf3de"
+    },
+    "harness": {
+      "path": "bench/m4a1_dx_harness.py",
+      "sha256": "f9247cd9d73a9e23f282611437efc3db794e17c97cc9953789ce307e676cfa17"
+    },
+    "expected": {
+      "hello": "hello from dinoe\n",
+      "cached": "alpine:3.22.8 sh -c 'echo ok'",
+      "cached_stdout": "ok\n"
+    }
+  },
+  "cache": {
+    "reference": "docker.io/library/alpine:3.22.8",
+    "manifestDigest": "sha256:d2d4bef1bda027d087eea5ab280fe4c947fed557844d50cc6e6c8fbaffd35bea",
+    "rootfsDigest": "sha256:9b3ded59380cc29f6da803671dcc994a9df5f4bc5f07acb7bc25b8639bc0a9d5",
+    "architecture": "linux/arm64",
+    "blobBytes": 8578361,
+    "pullMs": 67.1685,
+    "firstRunMs": 53.7035
+  },
+  "runs": {
+    "hello": {
+      "command": "target/release/dinoe run guest/fixtures/hello.elf",
+      "durationsMs": [
+        4.4915,
+        3.4668,
+        2.9592,
+        3.4285,
+        3.2448,
+        3.0059,
+        3.1291,
+        3.2079,
+        3.0288,
+        3.1947
+      ],
+      "summary": {
+        "runs": 10,
+        "minMs": 2.9592,
+        "medianMs": 3.2013,
+        "maxMs": 4.4915
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "stdout": "hello from dinoe\n",
+      "stderr": ""
+    },
+    "cached": {
+      "command": "target/release/dinoe --store <store> run alpine:3.22.8 -- sh -c 'echo ok'",
+      "durationsMs": [
+        51.7364,
+        49.501,
+        50.941,
+        49.8536,
+        49.7112,
+        48.6805,
+        50.4705,
+        49.7957,
+        50.5814,
+        49.7653
+      ],
+      "summary": {
+        "runs": 10,
+        "minMs": 48.6805,
+        "medianMs": 49.8246,
+        "maxMs": 51.7364
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "stdout": "ok\n",
+      "stderr": ""
+    },
+    "rootfs": {
+      "command": "target/release/dinoe --store <store> run --rootfs target/phase1/alpine-rootfs target/phase1/alpine-rootfs/bin/busybox -- sh -c 'echo ok'",
+      "durationsMs": [
+        14.3967,
+        14.4731,
+        14.1107,
+        14.705,
+        13.9148,
+        14.4125,
+        14.7597,
+        14.1042,
+        13.162,
+        13.242
+      ],
+      "summary": {
+        "runs": 10,
+        "minMs": 13.162,
+        "medianMs": 14.2537,
+        "maxMs": 14.7597
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "stdout": "ok\n",
+      "stderr": ""
+    }
+  },
+  "doctor": {
+    "ok": true,
+    "wasmAbi": 9,
+    "snapshotVersion": 15,
+    "syscalls": 131,
+    "imagesCount": 1,
+    "hasShell": true,
+    "issues": 0
+  },
+  "jsonRun": {
+    "command": "target/release/dinoe --store <store> run --json alpine:3.22.8 -- sh -c 'echo ok'",
+    "status": "exited",
+    "exitCode": 0,
+    "unsupportedSyscalls": [],
+    "stdout": "ok\n",
+    "stderr": ""
+  },
+  "checks": {
+    "allMatch": true,
+    "exactStdout": true,
+    "noUnsupportedSyscalls": true,
+    "cacheDigestsVerified": true
+  }
+}

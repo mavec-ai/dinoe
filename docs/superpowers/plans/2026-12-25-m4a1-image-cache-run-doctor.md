@@ -654,55 +654,56 @@ regression gates.
 - [ ] **Step 4: Docs verification follow-up commit** (CI links, measured final numbers,
   ledger); push; watch docs-only CI green; confirm `git status` clean.
 
-## Verification ledger (in progress)
+## Verification ledger
 
-- Task commits: `c91516d` image cache store, `65527df` CLI image commands/cached run,
-  `793caf5` compatibility syscalls, `5430c54` typed JSON errors/hints + doctor; version
-  bump/docs/benchmark pending commit at first verification pass.
-- Local checks completed so far: `scripts/check-unsafe-policy.sh`,
-  `scripts/check-fuzz-sha2-soft.py`, fmt (root+fuzz), native/wasm/fuzz clippy `-D warnings`
-  clean (captured in `target/m4a1_gates_fast.log`). Target `dinoe-cli`/`dinoe-mcp` version
-  assertions updated for 0.18.0 after the workspace test run caught stale `0.17.0`
-  expectations.
-- `bench/run_m4a1_dx.py` wrote `bench/results/raw/m4a1_dx.json` (validated):
-  pull `101.1328 ms`, first cached run `34.9729 ms`, 10-run cached median `35.4865 ms`,
-  noop host median `2.6867 ms`, manual rootfs median `11.9439 ms`; manifest
-  `sha256:d2d4bef1…`, rootfs `sha256:9b3ded59…`, 8,578,361-byte blob; doctor ok with
-  1 image and `/bin/sh`; JSON run `unsupportedSyscalls: []`.
-- `bench/run_gap_probes.py` refreshed `bench/results/raw/gap_probes.json` (0.18.0 CLI
-  `edda48ca…`): deterministic checks true; literal-IP HTTP ok; hostname blocked; Dinoe
-  `package_offline` now records unsupported `[39, 40]` (`umount2`/`mount`) and apk's
-  non-repository package warning instead of the old `[32, 44]` lock/database failure.
-- `python3 -m unittest bench/test_m4a1_dx.py -v` 8/8; `bench/test_gap_probes.py` 28/28.
-- Full local gates passed 2026-12-26 (logs `target/m4a1_gates_stage1.log`,
-  `target/m4a1_gates_stage2.log`, `target/m4a1_gates_stage3.log`, ignored):
+- Implementation commits: `c91516d` image cache store, `65527df` CLI image commands/cached
+  run, `793caf5` compatibility syscalls, `5430c54` typed JSON errors/hints + doctor,
+  `63a6633` version 0.18.0/docs/bench scripts + review hardening, `45d26ed` clean-tree
+  refreshed gap probes raw, plus this raw DX/docs verification commit.
+- Local gates passed 2026-12-26 (logs `target/m4a1_gates_stage1.log`,
+  `target/m4a1_gates_stage2.log`, `target/m4a1_gates_stage3.log`, ignored; all commands
+  run with `set -e` or verified individually after a fuzz-lock refresh):
   - unsafe policy, sha2-soft fingerprint, root+fuzz fmt, native+WASM+fuzz clippy
-    `-D warnings`: clean; `cargo test --workspace --locked`: **583 passed, 0 failed,
-    0 ignored across 74 test binaries/doc-test suites**; MSRV `cargo +1.87.0 check
-    --workspace --all-targets --locked`: clean.
+    `-D warnings`: clean.
+  - `cargo test --workspace --locked`: **583 passed, 0 failed, 0 ignored across 74
+    test binaries/doc-test suites** (560 prior + 23 new/expanded M4a1 cache/CLI/doctor/
+    syscall/hardening regression tests); MSRV `cargo +1.87.0 check --workspace
+    --all-targets --locked`: clean.
   - `cargo-deny` root + fuzz (`-D warnings`): clean; release WASM **1,587,888 bytes**
-    sha256 `854a6bf0114d38003e9a5167cb2706a9417ebc510b76dbac2ac96389108109ac`, ABI
-    check **0 imports / 73 exports**; release CLI `dinoe 0.18.0` 6,004,640 bytes sha256
-    `1473c86253e1d3c39d3681c9c513025e784f80685e85091c356c2500b18a37f7`, CLI smoke ok.
+    sha256 `854a6bf0114d38003e9a5167cb2706a9417ebc510b76dbac2ac96389108109ac`, ABI check
+    **0 imports / 73 exports**; release CLI `dinoe 0.18.0` 6,004,640 bytes sha256
+    `1473c86253e1d3c39d3681c9c513025e784f80685e85091c356c2500b18a37f7`, CLI smoke
+    `hello from dinoe`.
   - Miri `dinoe-wasm --lib` **8/8** (63.34 s); fuzz smoke **8/8 targets**, **3,470**
     executed inputs including new `flockfs.elf` seeds; Bun frozen install/embed/typecheck
     clean and **101 tests / 5 files pass** (control JSON-error expectation aligned);
     Python `py_compile` + **36 tests pass**; `bench/aggregate.py` and raw JSON validation
-    (`m4a1_dx.json`, `gap_probes.json`) pass.
-- Version tests updated for 0.18.0 (`cli.rs`, `mcp_contract.rs`); SDK control test updated
-  for typed JSON errors.
-- Fresh read-only review round 1 found 1 high (intermediate symlinked cache directories
-  bypassed no-follow validation), 4 medium (rm/doctor recovery on corrupt manifests,
-  post-commit prune errors, undocumented concurrent image-cache mutation semantics,
-  path-like layout provenance, leaf TOCTOU/FIFO race) and 4 low (digest-pinned hint,
-  legacy v1/v2 cache blobs, doctor determinism with multiple corrupt sandboxes, stale
-  docs/raw cleanliness/untracked files). All fixed with regression tests:
-  component-wise no-follow directory validation/creation; `O_NOFOLLOW|O_NONBLOCK`
-  opened-descriptor reads; `rm` works on corrupt/missing refs; `references()` + per-ref
-  doctor issues; best-effort post-commit pruning; logical OCI-style provenance grammar;
-  canonical DINOEFS v3 re-encode check; digest-pin registry hint; sorted sandbox entry
-  scanning; explicit single-writer concurrency docs; statfs symlink/relative/loop tests.
-  Round 2 verification/review pending.
-- Pending: clean-tree raw regeneration (`m4a1_dx.json`/`gap_probes.json`) on the delivery
-  commit(s), round 2 read-only confirmation, commit/push, CI runs, docs follow-up with CI
+    pass.
+- Clean-tree evidence (raw metadata `git_dirty:false`):
+  - `bench/results/raw/gap_probes.json` (0.18.0 CLI `1473c862…`, git head `63a6633`,
+    timestamp `2026-12-25T19:59:12Z`): deterministic/special checks true; literal-IP HTTP
+    ok; hostname blocked; Dinoe `package_offline` records unsupported `[39, 40]`
+    (`umount2`/`mount`) and apk's non-repository package warning instead of the old
+    `[32, 44]` lock/database failure.
+  - `bench/results/raw/m4a1_dx.json` (0.18.0 CLI `1473c862…`, git head `45d26ed`,
+    timestamp `2026-12-25T19:59:23Z`, validated): pull `67.1685 ms`, first cached run
+    `53.7035 ms`, 10-run cached median `49.8246 ms` (min 48.6805 / max 51.7364), noop
+    host median `3.2013 ms`, manual rootfs median `14.2537 ms`; manifest
+    `sha256:d2d4bef1…`, rootfs `sha256:9b3ded59…`, 8,578,361-byte blob; doctor ok with
+    1 image and `/bin/sh`; JSON run `unsupportedSyscalls: []`.
+- Version tests updated for 0.18.0 (`cli.rs`, `mcp_contract.rs`); SDK control test aligned
+  with typed JSON errors.
+- Fresh read-only review round 1 findings (all fixed with regression tests): 1 high
+  (intermediate symlinked cache directories bypassed no-follow validation), 5 medium
+  (rm/doctor recovery on corrupt manifests, post-commit prune errors, undocumented
+  concurrent image-cache mutation semantics, path-like layout provenance, leaf
+  TOCTOU/FIFO race), and 4 low (digest-pinned hint, legacy v1/v2 cache blobs, doctor
+  determinism with multiple corrupt sandboxes, stale docs/raw cleanliness/untracked
+  files). Fixes: component-wise no-follow directory validation/creation;
+  `O_NOFOLLOW|O_NONBLOCK` opened-descriptor reads; `rm` works on corrupt/missing refs;
+  `references()` + per-ref doctor issues; best-effort post-commit pruning; logical
+  OCI-style provenance grammar; canonical DINOEFS v3 re-encode check; digest-pin registry
+  hint; sorted sandbox entry scanning; explicit single-writer concurrency docs; statfs
+  symlink/relative/loop tests.
+- Pending: round 2 read-only review confirmation, push, CI runs, docs follow-up with CI
   links.

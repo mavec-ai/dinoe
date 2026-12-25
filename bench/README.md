@@ -211,12 +211,12 @@ Container images pinned in raw JSON metadata:
   fixture, cached-image `sh -c 'echo ok'`, and manual `--rootfs` BusyBox; it
   verifies stdout/stderr/exit, cache SHA-256 digests, `doctor --json`, exact
   `unsupportedSyscalls: []`, and rejects host/temp path leakage in raw JSON.
-  Measured 2026-12-25 UTC (0.18.0 release CLI `edda48ca…`): pull 101.13 ms;
-  cached-image median 35.49 ms (first run 34.97 ms) vs manual rootfs median
-  11.94 ms and noop host median 2.69 ms. The cached path pays fail-closed blob
-  SHA-256 verification (pure-Rust soft backend pinned for MSRV/Miri) plus
-  `FilesystemImage` decode/validation; no JIT is involved. Raw evidence:
-  `results/raw/m4a1_dx.json`.
+  Measured 2026-12-25 19:59 UTC on clean tree `45d26ed` (0.18.0 release CLI
+  `1473c862…`): pull 67.17 ms; cached-image median 49.82 ms (first run 53.70 ms)
+  vs manual rootfs median 14.25 ms and noop host median 3.20 ms. The cached path
+  pays fail-closed blob SHA-256 verification (pure-Rust soft backend pinned for
+  MSRV/Miri), `FilesystemImage` decode/validation and canonical v3 re-encode
+  comparison; no JIT is involved. Raw evidence: `results/raw/m4a1_dx.json`.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

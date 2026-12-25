@@ -584,8 +584,8 @@ bun test
   SDK WASM embed, `typecheck` clean, **101 tests / 5 files pass** (control test updated for
   typed JSON errors). Python `test_gap_probes.py` + `test_m4a1_dx.py` **36 tests pass**,
   `bench/aggregate.py` validates canonical/agent raw, and both refreshed raw JSONs validate
-  (`bench/results/raw/m4a1_dx.json`: pull 101.13 ms, cached-image median 35.49 ms, manual
-  rootfs 11.94 ms, noop 2.69 ms; `gap_probes.json`: deterministic/special checks true,
+  (`bench/results/raw/m4a1_dx.json`: pull 67.17 ms, cached-image median 49.82 ms, manual
+  rootfs 14.25 ms, noop 3.20 ms; `gap_probes.json`: deterministic/special checks true,
   Dinoe offline `apk` now reports unsupported `[39,40]` `umount2`/`mount` and the
   non-repository package warning instead of the old `[32,44]` lock failure). Full details:
   `docs/research/2026-12-25-m4a1-image-cache-compat.md` and

@@ -222,7 +222,7 @@ JSON (`unsupportedSyscalls: []`).
 
 Harness: `bench/run_m4a1_dx.py` + `bench/m4a1_dx_harness.py` (8 unit tests).
 Inputs: release `dinoe 0.18.0` (`6,004,672` bytes, sha256
-`edda48cac3ff603475841e3d89ef4d9bf98efb6253b108e744a7c69e428023a0`), pinned
+`1473c86253e1d3c39d3681c9c513025e784f80685e85091c356c2500b18a37f7`), pinned
 Alpine 3.22.8 rootfs (`sha256 53a025b0…`, 524 entries, 8,531,961 file bytes).
 Raw JSON: `bench/results/raw/m4a1_dx.json` (validated by `validate_payload`).
 All runs exited 0 with empty stderr and exact stdout; cached image check
@@ -230,20 +230,21 @@ reported `unsupportedSyscalls: []`.
 
 | Measurement | Result |
 |---|---|
-| `dinoe pull alpine:3.22.8 --rootfs <pinned> --json` | 101.13 ms (blob 8,578,361 bytes) |
+| `dinoe pull alpine:3.22.8 --rootfs <pinned> --json` | 67.17 ms (blob 8,578,361 bytes) |
 | Cached image manifest / rootfs digests | `sha256:d2d4bef1…` / `sha256:9b3ded59…` |
-| First `run alpine:3.22.8 -- sh -c 'echo ok'` | 34.97 ms |
-| Cached image run, 10 sequential runs | min 35.38 / median **35.49** / max 35.67 ms |
-| Noop host fixture (`run guest/fixtures/hello.elf`), 10 runs | min 2.39 / median **2.69** / max 3.54 ms |
-| Manual rootfs (`run --rootfs <pinned> .../busybox -- sh -c 'echo ok'`), 10 runs | min 11.81 / median **11.94** / max 12.61 ms |
+| First `run alpine:3.22.8 -- sh -c 'echo ok'` | 53.70 ms |
+| Cached image run, 10 sequential runs | min 48.68 / median **49.82** / max 51.74 ms |
+| Noop host fixture (`run guest/fixtures/hello.elf`), 10 runs | min 2.96 / median **3.20** / max 4.49 ms |
+| Manual rootfs (`run --rootfs <pinned> .../busybox -- sh -c 'echo ok'`), 10 runs | min 13.16 / median **14.25** / max 14.76 ms |
 
-Honest interpretation: pull+first task is ~136 ms from a pinned local rootfs;
-subsequent cached-image commands start in ~35 ms with no `--rootfs` flag.
-The manual `--rootfs` path is faster (~12 ms) in this warm local comparison
+Honest interpretation: pull+first task is ~121 ms from a pinned local rootfs;
+subsequent cached-image commands start in ~50 ms with no `--rootfs` flag.
+The manual `--rootfs` path is faster (~14 ms) in this warm local comparison
 because the cached path reads and SHA-256-verifies the 8.58 MB blob (the
-workspace pins sha2 0.11.0's pure-Rust soft backend for MSRV/Miri safety) and
-decodes/validates the `FilesystemImage` before boot; that verification is part
-of the cache's fail-closed integrity guarantee, not host execution time.
+workspace pins sha2 0.11.0's pure-Rust soft backend for MSRV/Miri safety),
+decodes/validates the `FilesystemImage`, and re-encodes it to enforce canonical
+v3 bytes before boot; that verification is part of the cache's fail-closed
+integrity guarantee, not host execution time.
 No performance claim is made against gVisor/unkernel/nixvm here.
 
 ## 4. Gap battery refresh (2026-12-25 UTC; post-M4a1)
