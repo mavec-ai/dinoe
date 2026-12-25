@@ -32,6 +32,10 @@ use dinoe_oci::{
 };
 use serde::Serialize;
 
+use error::CliError;
+
+mod doctor;
+mod error;
 mod images;
 
 /// Exit code used when the guest exhausts its instruction budget.
@@ -70,6 +74,8 @@ enum Command {
     Pull(images::PullArgs),
     /// List or remove cached images
     Image(images::ImageArgs),
+    /// Report deterministic engine, limit, network, PTY and cache diagnostics
+    Doctor(doctor::DoctorArgs),
     /// Create a named persistent sandbox from a host rootfs/files
     Create(CreateArgs),
     /// Run a guest program inside a named sandbox and persist filesystem changes
@@ -326,6 +332,8 @@ struct JsonReport {
     stderr: String,
     unsupported_syscalls: Vec<u64>,
     fault: Option<JsonFault>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hint: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -343,8 +351,30 @@ struct JsonRemoved {
     removed: bool,
 }
 
+impl Command {
+    fn json_requested(&self) -> bool {
+        match self {
+            Self::Run(args) => args.json,
+            Self::Pull(args) => args.json,
+            Self::Image(args) => match &args.command {
+                images::ImageCommand::Ls(args) => args.json,
+                images::ImageCommand::Rm(args) => args.json,
+            },
+            Self::Doctor(args) => args.json,
+            Self::Create(args) => args.json,
+            Self::Exec(args) => args.json,
+            Self::Snap(args) => args.json,
+            Self::Fork(args) => args.json,
+            Self::Ls(args) => args.json,
+            Self::Rm(args) => args.json,
+            Self::Mcp => false,
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
+    let json = cli.command.json_requested();
     let store_dir = cli.store;
     let result = match cli.command {
         Command::Run(args) => run(args, store_dir.as_deref()),
@@ -354,6 +384,7 @@ fn main() -> ExitCode {
         Command::Image(args) => {
             resolve_store(store_dir.as_deref()).and_then(|root| image(args, &root))
         }
+        Command::Doctor(args) => doctor::doctor(args, store_dir.as_deref()),
         Command::Create(args) => create(args, store_dir.as_deref()),
         Command::Exec(args) => exec(args, store_dir.as_deref()),
         Command::Snap(args) => snap(args, store_dir.as_deref()),
@@ -365,16 +396,16 @@ fn main() -> ExitCode {
     match result {
         Ok(code) => ExitCode::from(code),
         Err(err) => {
-            let _ = writeln!(io::stderr(), "dinoe: {err}");
+            error::report_error(&err, json);
             ExitCode::from(EXIT_ERROR)
         }
     }
 }
 
-fn resolve_store(cli_store: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn resolve_store(cli_store: Option<&Path>) -> Result<PathBuf, CliError> {
     if let Some(path) = cli_store {
         if path.as_os_str().is_empty() {
-            return Err("--store path must not be empty".to_string());
+            return Err(CliError::invalid_input("--store path must not be empty"));
         }
         return Ok(path.to_path_buf());
     }
@@ -393,14 +424,16 @@ fn resolve_store(cli_store: Option<&Path>) -> Result<PathBuf, String> {
             return Ok(PathBuf::from(value).join(".local/state/dinoe"));
         }
     }
-    Err("cannot determine store directory: set DINOE_STORE or pass --store".to_string())
+    Err(CliError::invalid_input(
+        "cannot determine store directory: set DINOE_STORE or pass --store",
+    ))
 }
 
-fn open_store(cli_store: Option<&Path>) -> Result<SandboxStore, String> {
+fn open_store(cli_store: Option<&Path>) -> Result<SandboxStore, CliError> {
     Ok(SandboxStore::new(resolve_store(cli_store)?))
 }
 
-fn image(args: images::ImageArgs, store_root: &Path) -> Result<u8, String> {
+fn image(args: images::ImageArgs, store_root: &Path) -> Result<u8, CliError> {
     match args.command {
         images::ImageCommand::Ls(ls) => images::image_ls(ls, store_root),
         images::ImageCommand::Rm(rm) => images::image_rm(rm, store_root),
@@ -417,25 +450,19 @@ fn is_host_program_target(path: &Path) -> bool {
     text.is_empty() || text.starts_with('/') || text.starts_with('.') || text.ends_with(".elf")
 }
 
-fn cached_image_error(err: dinoe_control::ControlError, canonical: &str) -> String {
-    match err {
-        dinoe_control::ControlError::ImageNotFound(_) => format!(
-            "image {canonical:?} not found in cache; run `dinoe pull {canonical} --rootfs <DIR>` or `--oci <DIR>` (or an allowlisted registry), or `dinoe image ls` to list cached images"
-        ),
-        other => other.to_string(),
-    }
-}
-
-fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     if !(1..=300_000).contains(&args.net_connect_timeout_ms) {
-        return Err("--net-connect-timeout-ms must be between 1 and 300000".to_string());
+        return Err(CliError::invalid_input(
+            "--net-connect-timeout-ms must be between 1 and 300000",
+        ));
     }
     let network_policy = policy_from_allow_literals_with_udp_inbound(
         args.net_allow.iter().map(String::as_str),
         args.net_allow_udp.iter().map(String::as_str),
         args.net_allow_tcp_inbound.iter().map(String::as_str),
         args.net_allow_udp_inbound.iter().map(String::as_str),
-    )?;
+    )
+    .map_err(CliError::invalid_input)?;
     let net_connect_timeout_ms = args.net_connect_timeout_ms;
     let max_steps = args.max_steps;
     let mut limits = Limits::default();
@@ -447,8 +474,8 @@ fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, String> {
         gid: args.gid,
         groups: args.groups.clone(),
     };
-    identity.validate().map_err(|err| err.to_string())?;
-    let credentials = identity.to_credentials().map_err(|err| err.to_string())?;
+    identity.validate()?;
+    let credentials = identity.to_credentials()?;
     let env_entries = parse_env_entries(&args.env)?;
     let image_ref = if args.rootfs.is_none() && !is_host_program_target(&args.program) {
         args.program
@@ -466,9 +493,7 @@ fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, String> {
     if let Some(parsed) = image_ref {
         let canonical = parsed.canonical();
         let store_root = resolve_store(cli_store)?;
-        let cached = ImageStore::new(&store_root)
-            .get(&canonical)
-            .map_err(|err| cached_image_error(err, &canonical))?;
+        let cached = ImageStore::new(&store_root).get(&canonical)?;
         let resolved =
             images::resolve_guest_command(&cached.image, &canonical, &args.args, &env_entries)?;
         builder = builder
@@ -486,11 +511,16 @@ fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, String> {
             &args.program,
             &format!("program {}", args.program.display()),
             MAX_HOST_INPUT_BYTES,
-        )?;
+        )
+        .map_err(|err| {
+            err.with_fallback_hint(
+                "if this is a cached image, pass its reference (`dinoe image ls`); otherwise check the host path and pass a regular AArch64 ELF file",
+            )
+        })?;
         let program_name = program_name_for(&args.program, args.rootfs.as_deref());
         builder = builder.program(program).program_name(program_name);
         if let Some(rootfs) = &args.rootfs {
-            let tree = collect_rootfs(rootfs, &limits).map_err(|err| err.to_string())?;
+            let tree = collect_rootfs(rootfs, &limits)?;
             let HostTree {
                 dirs,
                 files,
@@ -552,8 +582,8 @@ fn run_built_sandbox(
     net_connect_timeout_ms: u64,
     max_steps: u64,
     json: bool,
-) -> Result<u8, String> {
-    let mut sandbox = builder.build().map_err(|err| err.to_string())?;
+) -> Result<u8, CliError> {
+    let mut sandbox = builder.build()?;
     let result = if network_policy.is_empty() {
         sandbox.run()
     } else {
@@ -562,16 +592,17 @@ fn run_built_sandbox(
             Duration::from_millis(net_connect_timeout_ms),
         );
         let mut pump = NetworkPump::new(transport);
-        run_with_network(&mut sandbox, &mut pump, max_steps).map_err(|err| err.to_string())?
+        run_with_network(&mut sandbox, &mut pump, max_steps)
+            .map_err(|err| CliError::new("execution", err.to_string()))?
     };
     emit_result(&result, json)?;
     Ok(exit_code_for(&result))
 }
 
-fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     let limits = Limits::default();
     let tree = match &args.rootfs {
-        Some(root) => Some(collect_rootfs(root, &limits).map_err(|err| err.to_string())?),
+        Some(root) => Some(collect_rootfs(root, &limits)?),
         None => None,
     };
     let identity = SandboxIdentity {
@@ -579,7 +610,7 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
         gid: args.gid,
         groups: args.groups,
     };
-    identity.validate().map_err(|err| err.to_string())?;
+    identity.validate()?;
     let mut files = Vec::with_capacity(args.files.len());
     for spec in &args.files {
         let (guest, data, mode) = load_host_file(spec, "--file")?;
@@ -589,11 +620,13 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
         args.dirs.iter().map(|dir| (dir.clone(), None)).collect();
     let mut symlinks = Vec::with_capacity(args.symlinks.len());
     for spec in &args.symlinks {
-        let (path, target) = spec
-            .split_once('=')
-            .ok_or_else(|| format!("invalid --symlink {spec:?}: expected GUEST=TARGET"))?;
+        let (path, target) = spec.split_once('=').ok_or_else(|| {
+            CliError::invalid_input(format!("invalid --symlink {spec:?}: expected GUEST=TARGET"))
+        })?;
         if path.is_empty() || target.is_empty() {
-            return Err(format!("invalid --symlink {spec:?}: expected GUEST=TARGET"));
+            return Err(CliError::invalid_input(format!(
+                "invalid --symlink {spec:?}: expected GUEST=TARGET"
+            )));
         }
         symlinks.push((path.to_string(), target.to_string()));
     }
@@ -607,22 +640,18 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
             .loopback_http_endpoint(args.registry_loopback_http_endpoint)
             .require_digest(args.registry_require_digest);
         for host in &args.registry_allow {
-            policy = policy.allow_host(host).map_err(|err| err.to_string())?;
+            policy = policy.allow_host(host)?;
         }
         let mut transport = UreqTransport::new();
-        let mut image = import_registry_empty(reference, &policy, &mut transport, &limits)
-            .map_err(|err| err.to_string())?;
-        apply_image_extras_with_devices(&mut image, &files, &dirs, &devices, &symlinks, &limits)
-            .map_err(|err| err.to_string())?;
+        let mut image = import_registry_empty(reference, &policy, &mut transport, &limits)?;
+        apply_image_extras_with_devices(&mut image, &files, &dirs, &devices, &symlinks, &limits)?;
         image
     } else if let Some(oci) = &args.oci {
         let options = LayoutOptions {
             reference: args.oci_ref.clone(),
         };
-        let mut image =
-            import_layout_empty(oci, &options, &limits).map_err(|err| err.to_string())?;
-        apply_image_extras_with_devices(&mut image, &files, &dirs, &devices, &symlinks, &limits)
-            .map_err(|err| err.to_string())?;
+        let mut image = import_layout_empty(oci, &options, &limits)?;
+        apply_image_extras_with_devices(&mut image, &files, &dirs, &devices, &symlinks, &limits)?;
         image
     } else {
         build_image_with_modes_and_devices(
@@ -632,20 +661,17 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, String> {
             &devices,
             &symlinks,
             &limits,
-        )
-        .map_err(|err| err.to_string())?
+        )?
     };
     let store = open_store(cli_store)?;
-    let info = store
-        .create_with_identity(&args.name, image, args.seed, &identity)
-        .map_err(|err| err.to_string())?;
+    let info = store.create_with_identity(&args.name, image, args.seed, &identity)?;
     if args.json {
         emit_json_line(&info)?;
     }
     Ok(0)
 }
 
-fn exec(args: ExecArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+fn exec(args: ExecArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     let store = open_store(cli_store)?;
     let stdin = read_stdin(args.stdin, args.stdin_file)?;
     let env = parse_env_entries(&args.env)?;
@@ -666,65 +692,61 @@ fn exec(args: ExecArgs, cli_store: Option<&Path>) -> Result<u8, String> {
             Some(args.groups)
         },
     };
-    let result = store
-        .exec_with_identity(&args.name, &args.program, &options, &overrides)
-        .map_err(|err| err.to_string())?;
+    let result = store.exec_with_identity(&args.name, &args.program, &options, &overrides)?;
     emit_result(&result, args.json)?;
     Ok(exit_code_for(&result))
 }
 
-fn snap(args: SnapArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+fn snap(args: SnapArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     let store = open_store(cli_store)?;
     let info = if let Some(snapshot) = args.snapshot {
-        store
-            .snap(&args.name, &snapshot)
-            .map_err(|err| err.to_string())?
+        store.snap(&args.name, &snapshot)?
     } else {
-        store.info(&args.name).map_err(|err| err.to_string())?
+        store.info(&args.name)?
     };
     if args.json {
         emit_json_line(&info)?;
     } else if args.list {
         let mut out = io::stdout().lock();
         for snapshot in &info.snapshots {
-            writeln!(out, "{snapshot}").map_err(|err| format!("cannot write stdout: {err}"))?;
+            writeln!(out, "{snapshot}")
+                .map_err(|err| CliError::new("io", format!("cannot write stdout: {err}")))?;
         }
         out.flush()
-            .map_err(|err| format!("cannot write stdout: {err}"))?;
+            .map_err(|err| CliError::new("io", format!("cannot write stdout: {err}")))?;
     }
     Ok(0)
 }
 
-fn fork(args: ForkArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+fn fork(args: ForkArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     let store = open_store(cli_store)?;
-    let info = store
-        .fork(&args.source, &args.name, args.snapshot.as_deref())
-        .map_err(|err| err.to_string())?;
+    let info = store.fork(&args.source, &args.name, args.snapshot.as_deref())?;
     if args.json {
         emit_json_line(&info)?;
     }
     Ok(0)
 }
 
-fn ls(args: LsArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+fn ls(args: LsArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     let store = open_store(cli_store)?;
-    let infos = store.ls().map_err(|err| err.to_string())?;
+    let infos = store.ls()?;
     if args.json {
         emit_json_line(&infos)?;
     } else {
         let mut out = io::stdout().lock();
         for info in &infos {
-            writeln!(out, "{}", info.name).map_err(|err| format!("cannot write stdout: {err}"))?;
+            writeln!(out, "{}", info.name)
+                .map_err(|err| CliError::new("io", format!("cannot write stdout: {err}")))?;
         }
         out.flush()
-            .map_err(|err| format!("cannot write stdout: {err}"))?;
+            .map_err(|err| CliError::new("io", format!("cannot write stdout: {err}")))?;
     }
     Ok(0)
 }
 
-fn rm(args: RmArgs, cli_store: Option<&Path>) -> Result<u8, String> {
+fn rm(args: RmArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     let store = open_store(cli_store)?;
-    store.rm(&args.name).map_err(|err| err.to_string())?;
+    store.rm(&args.name)?;
     if args.json {
         emit_json_line(&JsonRemoved {
             name: args.name,
@@ -734,15 +756,16 @@ fn rm(args: RmArgs, cli_store: Option<&Path>) -> Result<u8, String> {
     Ok(0)
 }
 
-fn mcp(cli_store: Option<&Path>) -> Result<u8, String> {
+fn mcp(cli_store: Option<&Path>) -> Result<u8, CliError> {
     let store = open_store(cli_store)?;
     let stdin = io::stdin();
     let stdout = io::stdout();
-    dinoe_mcp::serve_stdio(store, stdin.lock(), stdout.lock()).map_err(|err| err.to_string())?;
+    dinoe_mcp::serve_stdio(store, stdin.lock(), stdout.lock())
+        .map_err(|err| CliError::new("io", err.to_string()))?;
     Ok(0)
 }
 
-fn read_stdin(stdin: Option<String>, stdin_file: Option<PathBuf>) -> Result<Vec<u8>, String> {
+fn read_stdin(stdin: Option<String>, stdin_file: Option<PathBuf>) -> Result<Vec<u8>, CliError> {
     if let Some(text) = stdin {
         Ok(text.into_bytes())
     } else if let Some(path) = stdin_file {
@@ -757,6 +780,15 @@ fn read_stdin(stdin: Option<String>, stdin_file: Option<PathBuf>) -> Result<Vec<
     }
 }
 
+fn host_read_error(what: &str, err: std::io::Error) -> CliError {
+    let kind = if err.kind() == std::io::ErrorKind::NotFound {
+        "not_found"
+    } else {
+        "io"
+    };
+    CliError::new(kind, format!("cannot read {what}: {err}"))
+}
+
 /// Read a host-supplied regular file with a hard byte cap.
 ///
 /// Rejects directories, character devices, FIFOs and other non-regular files
@@ -767,93 +799,113 @@ fn read_regular_file_bounded(
     path: &Path,
     what: &str,
     max_bytes: u64,
-) -> Result<(Vec<u8>, fs::Metadata), String> {
-    let meta = fs::metadata(path).map_err(|err| format!("cannot read {what}: {err}"))?;
+) -> Result<(Vec<u8>, fs::Metadata), CliError> {
+    let meta = fs::metadata(path).map_err(|err| host_read_error(what, err))?;
     if !meta.is_file() {
-        return Err(format!("cannot read {what}: not a regular file"));
+        return Err(
+            CliError::invalid_input(format!("cannot read {what}: not a regular file"))
+                .with_hint("provide a regular file"),
+        );
     }
     if meta.len() > max_bytes {
-        return Err(format!(
-            "cannot read {what}: file exceeds {max_bytes} bytes"
+        return Err(CliError::new(
+            "limit_exceeded",
+            format!("cannot read {what}: file exceeds {max_bytes} bytes"),
         ));
     }
-    let file = File::open(path).map_err(|err| format!("cannot read {what}: {err}"))?;
-    let opened = file
-        .metadata()
-        .map_err(|err| format!("cannot read {what}: {err}"))?;
+    let file = File::open(path).map_err(|err| host_read_error(what, err))?;
+    let opened = file.metadata().map_err(|err| host_read_error(what, err))?;
     if !opened.is_file() {
-        return Err(format!("cannot read {what}: not a regular file"));
+        return Err(
+            CliError::invalid_input(format!("cannot read {what}: not a regular file"))
+                .with_hint("provide a regular file"),
+        );
     }
     if opened.len() > max_bytes {
-        return Err(format!(
-            "cannot read {what}: file exceeds {max_bytes} bytes"
+        return Err(CliError::new(
+            "limit_exceeded",
+            format!("cannot read {what}: file exceeds {max_bytes} bytes"),
         ));
     }
     let mut data = Vec::with_capacity(usize::try_from(opened.len()).unwrap_or(0));
     file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut data)
-        .map_err(|err| format!("cannot read {what}: {err}"))?;
+        .map_err(|err| host_read_error(what, err))?;
     if data.len() as u64 > max_bytes {
-        return Err(format!(
-            "cannot read {what}: file exceeds {max_bytes} bytes"
+        return Err(CliError::new(
+            "limit_exceeded",
+            format!("cannot read {what}: file exceeds {max_bytes} bytes"),
         ));
     }
     Ok((data, opened))
 }
 
-fn parse_env_entries(entries: &[String]) -> Result<Vec<(String, String)>, String> {
+fn parse_env_entries(entries: &[String]) -> Result<Vec<(String, String)>, CliError> {
     let mut out = Vec::with_capacity(entries.len());
     for env in entries {
-        let (key, value) = env
-            .split_once('=')
-            .ok_or_else(|| format!("invalid --env {env:?}: expected KEY=VALUE"))?;
+        let (key, value) = env.split_once('=').ok_or_else(|| {
+            CliError::invalid_input(format!("invalid --env {env:?}: expected KEY=VALUE"))
+                .with_hint("environment entries use KEY=VALUE (repeat --env per entry)")
+        })?;
         out.push((key.to_string(), value.to_string()));
     }
     Ok(out)
 }
 
-fn parse_device_spec(spec: &str) -> Result<(String, u32, u32, u32), String> {
-    let (guest, numbers) = spec
-        .split_once('=')
-        .ok_or_else(|| format!("invalid --device {spec:?}: expected GUEST=MAJOR:MINOR[:MODE]"))?;
-    if guest.is_empty() {
-        return Err(format!(
+fn parse_device_spec(spec: &str) -> Result<(String, u32, u32, u32), CliError> {
+    let bad = |message: String| {
+        CliError::invalid_input(message)
+            .with_hint("expected GUEST=MAJOR:MINOR[:OCTAL_MODE] with major <= 4095, minor <= 1048575 and mode <= 07777")
+    };
+    let (guest, numbers) = spec.split_once('=').ok_or_else(|| {
+        bad(format!(
             "invalid --device {spec:?}: expected GUEST=MAJOR:MINOR[:MODE]"
-        ));
+        ))
+    })?;
+    if guest.is_empty() {
+        return Err(bad(format!(
+            "invalid --device {spec:?}: expected GUEST=MAJOR:MINOR[:MODE]"
+        )));
     }
     let parts: Vec<&str> = numbers.split(':').collect();
     if parts.len() != 2 && parts.len() != 3 {
-        return Err(format!(
+        return Err(bad(format!(
             "invalid --device {spec:?}: expected GUEST=MAJOR:MINOR[:MODE]"
-        ));
+        )));
     }
-    let major = parts[0]
-        .parse::<u32>()
-        .map_err(|_| format!("invalid --device {spec:?}: major must be a decimal u32"))?;
-    let minor = parts[1]
-        .parse::<u32>()
-        .map_err(|_| format!("invalid --device {spec:?}: minor must be a decimal u32"))?;
+    let major = parts[0].parse::<u32>().map_err(|_| {
+        bad(format!(
+            "invalid --device {spec:?}: major must be a decimal u32"
+        ))
+    })?;
+    let minor = parts[1].parse::<u32>().map_err(|_| {
+        bad(format!(
+            "invalid --device {spec:?}: minor must be a decimal u32"
+        ))
+    })?;
     if DeviceId::new(major, minor).is_none() {
-        return Err(format!(
+        return Err(bad(format!(
             "invalid --device {spec:?}: major must be <= 4095 and minor <= 1048575"
-        ));
+        )));
     }
     let mode = if parts.len() == 3 {
         if parts[2].is_empty() || !parts[2].bytes().all(|b| (b'0'..=b'7').contains(&b)) {
-            return Err(format!(
+            return Err(bad(format!(
                 "invalid --device {spec:?}: mode must be an octal mode <= 07777"
-            ));
+            )));
         }
         u32::from_str_radix(parts[2], 8).map_err(|_| {
-            format!("invalid --device {spec:?}: mode must be an octal mode <= 07777")
+            bad(format!(
+                "invalid --device {spec:?}: mode must be an octal mode <= 07777"
+            ))
         })?
     } else {
         0o666
     };
     if mode > 0o7777 {
-        return Err(format!(
+        return Err(bad(format!(
             "invalid --device {spec:?}: mode must be an octal mode <= 07777"
-        ));
+        )));
     }
     Ok((guest.to_string(), major, minor, mode))
 }
@@ -869,52 +921,71 @@ fn host_file_mode(_meta: &fs::Metadata) -> u32 {
     0o644
 }
 
-fn load_host_file(spec: &str, flag: &str) -> Result<(String, Vec<u8>, u32), String> {
-    let (guest, host) = spec
-        .split_once('=')
-        .ok_or_else(|| format!("invalid {flag} {spec:?}: expected GUEST=HOST"))?;
+fn load_host_file(spec: &str, flag: &str) -> Result<(String, Vec<u8>, u32), CliError> {
+    let (guest, host) = spec.split_once('=').ok_or_else(|| {
+        CliError::invalid_input(format!("invalid {flag} {spec:?}: expected GUEST=HOST"))
+            .with_hint("expected GUEST=HOST with a readable regular host file")
+    })?;
     if guest.is_empty() || host.is_empty() {
-        return Err(format!("invalid {flag} {spec:?}: expected GUEST=HOST"));
+        return Err(CliError::invalid_input(format!(
+            "invalid {flag} {spec:?}: expected GUEST=HOST"
+        ))
+        .with_hint("expected GUEST=HOST with a readable regular host file"));
     }
     let limits = Limits::default();
     let path = Path::new(host);
-    let meta =
-        fs::metadata(path).map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
+    let host_read = |err: std::io::Error| {
+        let kind = if err.kind() == std::io::ErrorKind::NotFound {
+            "not_found"
+        } else {
+            "io"
+        };
+        CliError::new(kind, format!("cannot read {flag} host path {host}: {err}"))
+    };
+    let meta = fs::metadata(path).map_err(host_read)?;
     if !meta.is_file() {
-        return Err(format!(
+        return Err(CliError::invalid_input(format!(
             "cannot read {flag} host path {host}: not a regular file"
-        ));
+        ))
+        .with_hint("expected GUEST=HOST with a readable regular host file"));
     }
     if meta.len() > limits.max_file_bytes {
-        return Err(format!(
-            "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
-            limits.max_file_bytes
+        return Err(CliError::new(
+            "limit_exceeded",
+            format!(
+                "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
+                limits.max_file_bytes
+            ),
         ));
     }
-    let file =
-        File::open(path).map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
-    let opened = file
-        .metadata()
-        .map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
+    let file = File::open(path).map_err(host_read)?;
+    let opened = file.metadata().map_err(host_read)?;
     if !opened.is_file() {
-        return Err(format!(
+        return Err(CliError::invalid_input(format!(
             "cannot read {flag} host path {host}: not a regular file"
-        ));
+        ))
+        .with_hint("expected GUEST=HOST with a readable regular host file"));
     }
     if opened.len() > limits.max_file_bytes {
-        return Err(format!(
-            "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
-            limits.max_file_bytes
+        return Err(CliError::new(
+            "limit_exceeded",
+            format!(
+                "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
+                limits.max_file_bytes
+            ),
         ));
     }
     let mut data = Vec::with_capacity(usize::try_from(opened.len()).unwrap_or(0));
     file.take(limits.max_file_bytes.saturating_add(1))
         .read_to_end(&mut data)
-        .map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
+        .map_err(host_read)?;
     if data.len() as u64 > limits.max_file_bytes {
-        return Err(format!(
-            "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
-            limits.max_file_bytes
+        return Err(CliError::new(
+            "limit_exceeded",
+            format!(
+                "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
+                limits.max_file_bytes
+            ),
         ));
     }
     Ok((guest.to_string(), data, host_file_mode(&meta)))
@@ -956,7 +1027,7 @@ fn program_name_for(program: &Path, rootfs: Option<&Path>) -> String {
     program.to_string_lossy().into_owned()
 }
 
-fn emit_result(result: &RunResult, json: bool) -> Result<(), String> {
+fn emit_result(result: &RunResult, json: bool) -> Result<(), CliError> {
     if json {
         emit_json(result)
     } else {
@@ -964,16 +1035,26 @@ fn emit_result(result: &RunResult, json: bool) -> Result<(), String> {
     }
 }
 
-fn emit_human(result: &RunResult) -> Result<(), String> {
+fn run_status_hint(status: &RunStatus) -> Option<&'static str> {
+    match status {
+        RunStatus::StepLimit => Some("rerun with a larger --max-steps"),
+        RunStatus::NetworkWait => {
+            Some("ensure the host network pump is active (CLI run --net-allow ...)")
+        }
+        RunStatus::Exited(_) | RunStatus::Deadlock | RunStatus::Fault(_) => None,
+    }
+}
+
+fn emit_human(result: &RunResult) -> Result<(), CliError> {
     let mut stdout = io::stdout().lock();
     stdout
         .write_all(&result.stdout)
         .and_then(|()| stdout.flush())
-        .map_err(|err| format!("cannot write stdout: {err}"))?;
+        .map_err(|err| CliError::new("io", format!("cannot write stdout: {err}")))?;
     let mut stderr = io::stderr().lock();
-    stderr
-        .write_all(&result.stderr)
-        .map_err(|err| format!("cannot write stderr: {err}"))?;
+    let write_err =
+        |err: std::io::Error| CliError::new("io", format!("cannot write stderr: {err}"));
+    stderr.write_all(&result.stderr).map_err(write_err)?;
     match &result.status {
         RunStatus::Exited(_) => {}
         RunStatus::StepLimit => {
@@ -982,21 +1063,21 @@ fn emit_human(result: &RunResult) -> Result<(), String> {
                 "dinoe: guest reached the instruction budget after {} steps",
                 result.steps
             )
-            .map_err(|err| format!("cannot write stderr: {err}"))?;
+            .map_err(write_err)?;
         }
         RunStatus::Deadlock => {
             writeln!(
                 stderr,
                 "dinoe: guest deadlocked: every task is blocked with no wakeup"
             )
-            .map_err(|err| format!("cannot write stderr: {err}"))?;
+            .map_err(write_err)?;
         }
         RunStatus::NetworkWait => {
             writeln!(
                 stderr,
                 "dinoe: guest is blocked on host-mediated network I/O without an active transport pump"
             )
-            .map_err(|err| format!("cannot write stderr: {err}"))?;
+            .map_err(write_err)?;
         }
         RunStatus::Fault(fault) => {
             let kind = fault_kind_name(fault.kind);
@@ -1012,13 +1093,16 @@ fn emit_human(result: &RunResult) -> Result<(), String> {
                     fault.pc, fault.signal
                 ),
             }
-            .map_err(|err| format!("cannot write stderr: {err}"))?;
+            .map_err(write_err)?;
         }
+    }
+    if let Some(hint) = run_status_hint(&result.status) {
+        writeln!(stderr, "dinoe: hint: {hint}").map_err(write_err)?;
     }
     Ok(())
 }
 
-fn emit_json(result: &RunResult) -> Result<(), String> {
+fn emit_json(result: &RunResult) -> Result<(), CliError> {
     let (status, exit_code, fault) = match &result.status {
         RunStatus::Exited(code) => ("exited", Some(*code), None),
         RunStatus::StepLimit => ("step_limit", None, None),
@@ -1043,16 +1127,18 @@ fn emit_json(result: &RunResult) -> Result<(), String> {
         stderr: BASE64.encode(&result.stderr),
         unsupported_syscalls: result.unsupported_syscalls.clone(),
         fault,
+        hint: run_status_hint(&result.status),
     };
     emit_json_line(&report)
 }
 
-fn emit_json_line<T: Serialize>(value: &T) -> Result<(), String> {
-    let json = serde_json::to_string(value).map_err(|err| format!("cannot encode JSON: {err}"))?;
+pub(crate) fn emit_json_line<T: Serialize>(value: &T) -> Result<(), CliError> {
+    let json = serde_json::to_string(value)
+        .map_err(|err| CliError::new("internal", format!("cannot encode JSON: {err}")))?;
     let mut stdout = io::stdout().lock();
     writeln!(stdout, "{json}")
         .and_then(|()| stdout.flush())
-        .map_err(|err| format!("cannot write stdout: {err}"))
+        .map_err(|err| CliError::new("io", format!("cannot write stdout: {err}")))
 }
 
 fn exit_code_for(result: &RunResult) -> u8 {

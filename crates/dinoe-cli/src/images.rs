@@ -15,6 +15,8 @@ use dinoe_oci::{
 };
 use serde::Serialize;
 
+use crate::error::CliError;
+
 /// Default guest PATH used for bare command lookup in cached images and, when
 /// no explicit `--env PATH=...` is supplied, the guest environment.
 pub(crate) const DEFAULT_GUEST_PATH: &str =
@@ -122,27 +124,33 @@ struct JsonImageRemoved {
     removed: bool,
 }
 
-pub(crate) fn pull(args: PullArgs, store_root: &Path) -> Result<u8, String> {
+pub(crate) fn pull(args: PullArgs, store_root: &Path) -> Result<u8, CliError> {
     let parsed = ImageReference::parse(&args.reference).map_err(|err| {
         let message = match err {
             OciError::Reference(message) => message,
             other => other.to_string(),
         };
-        format!("invalid image reference {:?}: {message}", args.reference)
+        CliError::invalid_input(format!(
+            "invalid image reference {:?}: {message}",
+            args.reference
+        ))
+        .with_hint("image references use registry/repository[:tag][@sha256:...]")
     })?;
     let canonical = parsed.canonical();
     let pinned = parsed.digest().is_some();
     let local = args.oci.is_some() || args.rootfs.is_some();
     if local && pinned {
-        return Err(format!(
+        return Err(CliError::invalid_input(format!(
             "invalid image reference {canonical:?}: digest-pinned cache references require an oci-registry source"
+        ))
+        .with_hint(
+            "pull digest-pinned references from an allowlisted registry; use a tag for local --rootfs/--oci imports",
         ));
     }
     let limits = Limits::default();
     let (image, provenance) = if let Some(rootfs) = &args.rootfs {
-        let tree = collect_rootfs(rootfs, &limits).map_err(|err| err.to_string())?;
-        let image = build_image_with_modes_and_devices(Some(&tree), &[], &[], &[], &[], &limits)
-            .map_err(|err| err.to_string())?;
+        let tree = collect_rootfs(rootfs, &limits)?;
+        let image = build_image_with_modes_and_devices(Some(&tree), &[], &[], &[], &[], &limits)?;
         (
             image,
             ImageProvenance {
@@ -155,10 +163,8 @@ pub(crate) fn pull(args: PullArgs, store_root: &Path) -> Result<u8, String> {
         let options = LayoutOptions {
             reference: args.oci_ref.clone(),
         };
-        let mut image =
-            import_layout_empty(oci, &options, &limits).map_err(|err| err.to_string())?;
-        apply_image_extras_with_devices(&mut image, &[], &[], &[], &[], &limits)
-            .map_err(|err| err.to_string())?;
+        let mut image = import_layout_empty(oci, &options, &limits)?;
+        apply_image_extras_with_devices(&mut image, &[], &[], &[], &[], &limits)?;
         (
             image,
             ImageProvenance {
@@ -173,13 +179,11 @@ pub(crate) fn pull(args: PullArgs, store_root: &Path) -> Result<u8, String> {
             .loopback_http_endpoint(args.registry_loopback_http_endpoint)
             .require_digest(args.registry_require_digest);
         for host in &args.registry_allow {
-            policy = policy.allow_host(host).map_err(|err| err.to_string())?;
+            policy = policy.allow_host(host)?;
         }
         let mut transport = UreqTransport::new();
-        let mut image = import_registry_empty(&canonical, &policy, &mut transport, &limits)
-            .map_err(|err| err.to_string())?;
-        apply_image_extras_with_devices(&mut image, &[], &[], &[], &[], &limits)
-            .map_err(|err| err.to_string())?;
+        let mut image = import_registry_empty(&canonical, &policy, &mut transport, &limits)?;
+        apply_image_extras_with_devices(&mut image, &[], &[], &[], &[], &limits)?;
         (
             image,
             ImageProvenance {
@@ -189,37 +193,40 @@ pub(crate) fn pull(args: PullArgs, store_root: &Path) -> Result<u8, String> {
             },
         )
     };
-    let info = ImageStore::new(store_root)
-        .put(&canonical, image, provenance)
-        .map_err(|err| err.to_string())?;
+    let info = ImageStore::new(store_root).put(&canonical, image, provenance)?;
     if args.json {
         crate::emit_json_line(&info)?;
     }
     Ok(0)
 }
 
-pub(crate) fn image_ls(args: ImageLsArgs, store_root: &Path) -> Result<u8, String> {
-    let infos = ImageStore::new(store_root)
-        .ls()
-        .map_err(|err| err.to_string())?;
+pub(crate) fn image_ls(args: ImageLsArgs, store_root: &Path) -> Result<u8, CliError> {
+    let infos = ImageStore::new(store_root).ls()?;
     if args.json {
         crate::emit_json_line(&infos)?;
     } else {
         let mut out = io::stdout().lock();
+        let write_err =
+            |err: std::io::Error| CliError::new("io", format!("cannot write stdout: {err}"));
         for info in &infos {
-            writeln!(out, "{}", info.reference)
-                .map_err(|err| format!("cannot write stdout: {err}"))?;
+            writeln!(out, "{}", info.reference).map_err(write_err)?;
         }
-        out.flush()
-            .map_err(|err| format!("cannot write stdout: {err}"))?;
+        out.flush().map_err(write_err)?;
     }
     Ok(0)
 }
 
-pub(crate) fn image_rm(args: ImageRmArgs, store_root: &Path) -> Result<u8, String> {
+pub(crate) fn image_rm(args: ImageRmArgs, store_root: &Path) -> Result<u8, CliError> {
     let removed = ImageStore::new(store_root)
         .rm(&args.reference)
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| {
+            let cli = CliError::from_control(err);
+            if cli.kind == "not_found" {
+                cli.with_hint("list cached images with `dinoe image ls`")
+            } else {
+                cli
+            }
+        })?;
     if args.json {
         crate::emit_json_line(&JsonImageRemoved {
             reference: removed.reference,
@@ -236,10 +243,11 @@ pub(crate) fn resolve_guest_command(
     reference: &str,
     command: &[String],
     env: &[(String, String)],
-) -> Result<GuestCommand, String> {
+) -> Result<GuestCommand, CliError> {
     let Some((name, args)) = command.split_first() else {
         let program = image.read_file("/bin/sh").ok_or_else(|| {
-            format!("image {reference:?} has no /bin/sh; pass a guest command after --")
+            CliError::not_found(format!("image {reference:?} has no /bin/sh"))
+                .with_hint("pass a guest command after --")
         })?;
         return Ok(GuestCommand {
             path: "/bin/sh".to_string(),
@@ -248,13 +256,16 @@ pub(crate) fn resolve_guest_command(
         });
     };
     if name.is_empty() || name.contains('\0') {
-        return Err(format!(
+        return Err(CliError::invalid_input(format!(
             "invalid guest command {name:?} for image {reference:?}"
-        ));
+        )));
     }
     if name.contains('/') {
         let program = image.read_file(name).ok_or_else(|| {
-            format!("guest command {name:?} not found or not a regular file in image {reference:?}")
+            CliError::not_found(format!(
+                "guest command {name:?} not found or not a regular file in image {reference:?}"
+            ))
+            .with_hint("use a guest path that exists in the cached image")
         })?;
         return Ok(GuestCommand {
             path: name.clone(),
@@ -285,7 +296,8 @@ pub(crate) fn resolve_guest_command(
             });
         }
     }
-    Err(format!(
-        "guest command {name:?} not found in image {reference:?} using PATH={path_value:?}; pass an absolute guest path or set --env PATH=..."
+    Err(CliError::not_found(format!(
+        "guest command {name:?} not found in image {reference:?} using PATH={path_value:?}"
     ))
+    .with_hint("pass an absolute guest path or set --env PATH=..."))
 }

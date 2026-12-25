@@ -269,6 +269,7 @@ version = "0.17.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
+ "dinoe-abi",
  "dinoe-control",
  "dinoe-core",
  "dinoe-mcp",

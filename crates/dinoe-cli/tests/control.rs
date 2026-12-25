@@ -413,12 +413,12 @@ fn help_lists_control_verbs_and_store_flag() {
     assert!(out.status.success());
     let help = stdout(&out);
     for needle in [
-        "pull", "image", "run", "create", "exec", "snap", "fork", "ls", "rm", "--store",
+        "pull", "image", "doctor", "run", "create", "exec", "snap", "fork", "ls", "rm", "--store",
     ] {
         assert!(help.contains(needle), "missing {needle} in help:\n{help}");
     }
     for verb in [
-        "pull", "image", "create", "exec", "snap", "fork", "ls", "rm",
+        "pull", "image", "doctor", "create", "exec", "snap", "fork", "ls", "rm",
     ] {
         let out = dinoe(&[verb, "--help"]);
         assert!(out.status.success(), "help failed for {verb}");
