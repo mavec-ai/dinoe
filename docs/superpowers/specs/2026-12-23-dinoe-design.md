@@ -3416,5 +3416,7 @@ fuzz results and residual limits:
   legacy/modern tool sequences). Benchmark
   evidence was refreshed on the Phase 0.5 working tree (`raw/dinoe.json`
   records base `2dad553`, `git_dirty=true`); final WASM sha matches. Details in
-  the Phase 0.5 research note. GitHub Actions run/commit evidence is recorded
-  in README/plan after push.
+  the Phase 0.5 research note. Delivery commit `4c8a7fd` pushed to `main`; CI
+  run `51776398646` succeeded (x86_64+aarch64 Miri, dependency-policy,
+  fuzz-smoke, rust-and-sdk, msrv), and manual Fuzz campaign run `51776925117`
+  succeeded with corpus cache/fingerprint check.

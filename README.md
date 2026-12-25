@@ -618,6 +618,18 @@ bun test
   sha2 soft backend (`RUSTFLAGS` propagation). Details:
   `docs/research/2026-12-25-phase0.5-security-guardrails.md`,
   `docs/security/README.md`, `docs/superpowers/plans/2026-12-25-security-guardrails.md`.
+- Phase 0.5 delivery commit `4c8a7fd` is pushed to `main`. GitHub Actions CI run
+  `51776398646` completed success at 2026-12-25T11:20:01Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51776398646): jobs `msrv`,
+  `rust-and-sdk` (unsafe-code policy, fmt, native+wasm clippy, 552 tests,
+  release WASM + exact ABI check, CLI smoke, Bun 101 tests), `dependency-policy`,
+  `miri` on both `ubuntu-latest` (x86_64) and `ubuntu-24.04-arm` (aarch64), and
+  `fuzz-smoke` all succeeded. A manual `Fuzz` workflow dispatch (run
+  `51776925117`, `seconds=5`) completed success at 2026-12-25T11:22:50Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51776925117), including
+  corpus cache restore/save and the fuzz sha2-soft fingerprint check. This docs
+  follow-up records the runs and its docs-only CI is verified green before
+  final delivery.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the

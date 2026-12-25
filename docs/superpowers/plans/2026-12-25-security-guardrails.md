@@ -86,8 +86,8 @@
 
 - [x] **Step 1:** Run full local gates: fmt root+fuzz, clippy workspace+wasm `-D warnings`, fuzz workspace fmt/clippy/build, `cargo test --workspace --locked`, MSRV 1.87 check, cargo-deny root+fuzz, Miri dinoe-wasm, fuzz smoke all targets, release CLI/bench/WASM builds, Bun typecheck/tests.
 - [x] **Step 2:** Run fresh read-only review of the guardrail diff (dependencies, fuzz targets, CI pins, docs); fix any findings with regression tests.
-- [ ] **Step 3:** Commit, push `main`, verify GitHub Actions CI including new security jobs and scheduled/manual fuzz smoke; record run/commit/hash in docs.
-- [ ] **Step 4:** Confirm clean tree, final CI green, and report results honestly including residual limits.
+- [x] **Step 3:** Commit, push `main`, verify GitHub Actions CI including new security jobs and scheduled/manual fuzz smoke; record run/commit/hash in docs.
+- [x] **Step 4:** Confirm clean tree, final CI green, and report results honestly including residual limits.
 
 ---
 
@@ -163,3 +163,22 @@ Two fresh read-only reviewers checked the guardrail diff. Findings fixed:
   performance provenance updated to base `2dad553` + Phase 0.5 working tree.
 Re-review confirmed no remaining blocking/high/medium issues; final campaign
 stats refreshed to 909,752 inputs / 0 crashes.
+
+### Final delivery evidence (2026-12-25)
+
+- Commit `4c8a7fd` (Phase 0.5) pushed to `main`. GitHub Actions CI run
+  `51776398646` completed **success** at 2026-12-25T11:20:01Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51776398646): `msrv` (1.87.0),
+  `rust-and-sdk` (unsafe policy, fmt, native/wasm clippy `-D warnings`, 552
+  workspace tests, release WASM + exact ABI check, CLI smoke, Bun 1.3.14
+  typecheck + 101 tests), `dependency-policy` (root + fuzz cargo-deny with
+  `-D warnings`), `miri (ubuntu-latest)` and `miri (ubuntu-24.04-arm)` (8/8
+  tests each), and `fuzz-smoke` (fuzz fmt/clippy, 8 targets × 16 runs,
+  fingerprint check) all succeeded.
+- Manual `Fuzz` workflow dispatch run `51776925117` (`seconds=5`) completed
+  **success** at 2026-12-25T11:22:50Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51776925117), validating
+  scheduled/manual campaign execution, corpus cache restore/save, fingerprint
+  check, and crash-artifact step wiring.
+- Docs follow-up commit records these runs; docs-only CI verified green before
+  final delivery; working tree clean.
