@@ -60,10 +60,14 @@ runner with a host-side image cache and no daemon or account.
   `HOME=/tmp` and fixed guest PATH defaults). Ctrl-] (`0x1d`) detaches and
   atomically saves the full live machine to
   `<store>/sandboxes/<name>/session.dinoesnap` (max 384 MiB); rerun
-  `dinoe shell NAME` to resume. Guest exit writes `fs.dinoefs`, removes the
-  session and returns the guest code; step limit saves a resumable snapshot
-  (124). While detached, `exec`/`snap`/`fork` reject with a `conflict` hint;
-  resume or use `dinoe rm NAME`.
+  `dinoe shell NAME` to resume. Guest exit writes `fs.dinoefs` (removing the
+  detached marker before committing the synced image rename, best-effort
+  restoring the session on rename failure) and returns the guest code; step
+  limit saves a resumable snapshot (124); timers/deadlines advance even while a
+  shell waits on host input. While detached, `exec`/`snap`/`fork` reject with a
+  `conflict` hint; resume or use `dinoe rm NAME`. Canonical lines >64 KiB are
+  bounded (host input closes in scripts/MCP; MCP clears its queue and returns a
+  typed error, then stays usable for output/close).
 
 ## Interpret results and errors
 
@@ -100,9 +104,12 @@ runner with a host-side image cache and no daemon or account.
   (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`; cached runs default to
   `/bin/sh` plus an explicit command).
 - Session snapshots (`session.dinoesnap`) are trusted local artifacts with
-  FNV-1a corruption detection, not authentication; caches/stores are
-  single-writer per store/sandbox. Never treat them as secure transport or
-  multi-writer locks.
+  FNV-1a corruption detection, not authentication. Caches/stores are
+  single-writer per store/sandbox with no cross-process lock: serialize
+  overlapping `shell`/`exec`/`snap`/`fork` or control-plane writers externally.
+  Never treat snapshots as secure transport or locks. MCP sessions are
+  in-memory/non-durable; `args` max 256, queued input 1 MiB, output 16 MiB per
+  call. Encoded image cap is 384 MiB with metadata headroom.
 - `flock` is advisory and does not exclude other guest processes; `statfs`/
   `fstatfs` report deterministic synthetic statistics derived from sandbox
   limits, not host filesystem capacity.

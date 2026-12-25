@@ -551,29 +551,38 @@ The original 0.17.0 matrix above remains the historical pre-M4a1 baseline; the
 ## 10. Post-M4a2 update (0.19.0, 2026-12-26)
 
 M4a2 (`docs/research/2026-12-26-m4a2-templates-pty-sessions.md`,
-`bench/results/raw/m4a2_templates.json` on clean tree `1cc3261`) closes the
-two agent blockers this study identified while preserving the clean-room,
-default-deny and deterministic boundaries:
+`bench/results/raw/m4a2_templates.json` on clean tree `a9701e3`, after review
+hardening on top of `1cc3261`) closes the two agent blockers this study
+identified while preserving the clean-room, default-deny and deterministic
+boundaries:
 
 - **Offline pinned templates:** bounded template-profile defaults
   (`max_guest_pages=32768`/128 MiB, `max_fs_bytes=128 MiB`,
   `max_file_bytes=32 MiB`, `max_files=16384`, `max_ptys=16`, encoded image cap
-  128 MiB) accept real prepared toolchains via the existing host-side verified
-  `pull --rootfs/--oci/--registry-allow` paths. The pinned
+  384 MiB with metadata headroom so every valid default-limits filesystem is
+  persistable) accept real prepared toolchains via the existing host-side
+  verified `pull --rootfs/--oci/--registry-allow` paths. The pinned
   `python:3.11-alpine3.22` image (58,319,759 file bytes, 4,074 entries) runs
-  offline (`python3 -S -c ...`: 55,781,537 steps, median 1284.03 ms, zero
+  offline (`python3 -S -c ...`: 55,781,537 steps, median 1283.9975 ms, zero
   unsupported syscalls). Required AdvSIMD compatibility instructions were
-  implemented and regression-tested. No guest network/DNS/proxy or in-guest
-  package installation was added; host-side pull remains the provisioning
-  boundary.
+  implemented and regression-tested (including trapping unallocated Q=0 INS
+  forms). No guest network/DNS/proxy or in-guest package installation was
+  added; host-side pull remains the provisioning boundary.
 - **PTY/sessions/streaming:** a bounded deterministic PTY/devpts/termios kernel
   subset (`/dev/ptmx`, synthetic `/dev/pts/N`, termios/tty ioctls, canonical/
-  raw line discipline, echo, ISIG signals, winsize/`SIGWINCH`, foreground pgrp/
-  ctty, poll/epoll/blocking waits) backs host-attached sessions in core, CLI
-  `run --tty`/`exec --tty` and durable daemonless `shell` detach/attach
-  (`session.dinoesnap`), TS SDK `attachTty`/`tty*` over WASM ABI 10 (0 imports,
-  78 exports), and four bounded in-memory pull-polled MCP session tools (10
-  tools total). Snapshot wire format is v16 (v15 and earlier rejected).
+  raw line discipline with ordered CR/NL flags/UTF-8 erase/actual VEOL
+  delimiters, echo, ISIG signals, winsize/`SIGWINCH`, session-safe
+  foreground pgrp/ctty steal+exit cleanup, poll/epoll/blocking waits without
+  ONLCR/VEOF retry spin, timers advancing before `pty_wait`) backs host-attached
+  sessions in core, CLI `run --tty`/`exec --tty` and durable daemonless `shell`
+  detach/attach (`session.dinoesnap`, stale-marker-safe finalization), TS SDK
+  `attachTty`/`tty*` over WASM ABI 10 (0 imports, 78 exports; `ttyRead` capped
+  at 64 KiB, no-tty throws `ERR_TTY`, async run returns `pty_wait`,
+  `LocalSandboxStore` guards detached sessions), and four bounded in-memory
+  pull-polled MCP session tools (10 tools total; 1 MiB per-send/pending input,
+  256 args, 16 MiB output/call with resumable `output_limit`, overlong
+  canonical input recovery). Snapshot wire format is v16 (v15 and earlier
+  rejected).
 - **Honest remaining gaps:** online guest `apk add` still lacks
   `mount`/`umount2` and a DNS/TLS gateway; PTY support is a subset (no
   job-control stop/continue, packet mode, non-N_TTY disciplines, baud/flow
@@ -581,4 +590,7 @@ default-deny and deterministic boundaries:
   restarts; CLI one-shot `--tty` has no JSON report; live `.dinoesnap`
   CLI/TS/WASM/MCP artifact APIs other than CLI `shell` remain M4a3; x86-64 and
   private registry auth remain future work. `flock` still has no
-  cross-process exclusion and `statfs` stays synthetic.
+  cross-process exclusion and `statfs` stays synthetic; stores/caches/sessions
+  remain single-writer with no cross-process lock, so overlapping
+  shell/exec/snap/fork or control-plane writers can race and must be
+  serialized externally.

@@ -28,7 +28,8 @@
 
 - Offline pinned templates run in the deterministic guest: bounded
   template-profile defaults (`128 MiB` guest pages and filesystem, `32 MiB`
-  max file, `16,384` files, `16` PTYs, `128 MiB` encoded image cap). Host-side
+  max file, `16,384` files, `16` PTYs, `384 MiB` encoded image cap with metadata
+  headroom). Host-side
   `dinoe pull <ref> --rootfs DIR` / `--oci DIR [--oci-ref REF]` / explicit
   allowlisted registry pull fills the content-addressed cache; no guest network,
   DNS, proxy or `apk` online install is added. `python:3.11-alpine3.22`
@@ -62,7 +63,10 @@
   (16), WASM ABI (10), implemented syscall count (131), default limits, default
   deny network policy, PTY/session status (supported with bounded-subset
   reason), store/cache counts including `store.sessions`, per-reference cache
-  health and deterministic issues. Runtime errors in `--json` commands emit one
+  health and deterministic issues. Canonical lines over 64 KiB in scripts/MCP
+  are bounded (MCP closes host input and clears its queue instead of wedging);
+  virtual timers/deadlines advance before `pty_wait`; async TS network runs
+  return `"pty_wait"`; `ttyRead` drains at most 64 KiB and throws without a tty. Runtime errors in `--json` commands emit one
   JSON object (`status: "error"`, `error: {kind, message, hint?}`) to stdout
   with no stderr and exit 1.
 - Implemented AArch64 ABI: 131 syscalls, including `flock(32)` (validated
@@ -74,8 +78,9 @@
   `Sandbox.ttyWrite/ttyRead/ttyCloseInput/ttyResize`, `"pty_wait"` status and
   template `DEFAULT_LIMITS`. MCP exposes 10 tools: existing 6 plus bounded
   in-memory pull-polled `sandbox_session_start/send/resize/close` (4 sessions,
-  1 MiB input/send, 16 MiB output/call, 10M steps/call, `close {save:true}`
-  persists filesystem; non-durable across server restarts).
+  256 args, 1 MiB input/send and total queued input, 16 MiB output/call, 10M
+  steps/call, `close {save:true}` persists filesystem; non-durable across server
+  restarts; save failures keep sessions live).
 
 ## Guarantees and boundaries
 
@@ -88,7 +93,11 @@
 - Apache-2.0 clean-room implementation; no gVisor/nixvm/microsandbox/unkernel
   source copied. `#![forbid(unsafe_code)]` outside the audited WASM FFI crate.
   Session snapshots are trusted local artifacts (FNV-1a corruption detection,
-  not authentication), single-writer per sandbox.
+  not authentication), single-writer per sandbox: there is no cross-process
+  lock, so overlapping shell/exec/snap/fork or control-plane writers on one
+  store can race/lose updates and must be serialized externally. Session
+  finalization removes the detached marker before committing the synced image
+  rename so stale snapshots cannot overwrite newer filesystem state.
 
 ## Not implemented yet
 

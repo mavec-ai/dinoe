@@ -129,17 +129,32 @@ printf 'hello\nexit\n' | ./target/release/dinoe run --tty guest/fixtures/ptytool
   complete live snapshot to `<store>/sandboxes/<name>/session.dinoesnap`
   (max 384 MiB). Rerun `dinoe shell <name>` to resume exact processes, fds,
   clock, RNG and PTY state; new-session options are rejected while resuming.
-  Guest exit validates/writes `fs.dinoefs`, removes the session snapshot and
-  returns the guest exit code. Step limit (124) saves a resumable snapshot;
-  faults/deadlocks leave prior persisted state.
+  Guest exit validates/encodes `fs.dinoefs`, prepares a synced temp image,
+  removes the session marker before committing the image rename (best-effort
+  snapshot restore on rename failure) and returns the guest exit code. Step
+  limit (124) saves a resumable snapshot; faults/deadlocks leave prior persisted
+  state. Pending virtual timers/deadlines advance before a `pty_wait`, so
+  background timers still fire while a shell waits for host input.
+- Canonical scripted input lines are bounded to 64 KiB: interactive/scripted
+  drivers close terminal input on overflow rather than spinning. MCP sessions
+  cap args at 256, queued input at 1 MiB, and close host input + clear the
+  queue with a typed error for a >64 KiB canonical line while keeping the
+  session usable for output/close. Session/type snapshot writes are trusted
+  local state (max 384 MiB); store access is **single-writer per sandbox** with
+  no cross-process lock, so serialize concurrent `shell`/`exec`/`snap`/`fork`
+  or control-plane writers externally.
 - While a detached session exists, `exec`, `snap` and `fork` from the current
   filesystem reject with a typed `conflict` hint; use `dinoe rm` to discard the
   session or resume with `dinoe shell`.
 - MCP clients can use in-memory pull-polled `sandbox_session_start/send/resize/
-  close` tools for interactive sessions over stdio (bounded 4 sessions, 1 MiB
-  input/send, 16 MiB output/call, 10M steps/call; non-durable across server
-  restarts). The TS SDK exposes `attachTty` and `ttyWrite/ttyRead/ttyCloseInput/
-  ttyResize`.
+  close` tools for interactive sessions over stdio (bounded 4 sessions, 256
+  args, 1 MiB input/send and queued input, 16 MiB output/call, 10M steps/call;
+  non-durable across server restarts). The TS SDK exposes `attachTty` and
+  `ttyWrite/ttyRead/ttyCloseInput/ttyResize` (`ttyRead` drains at most 64 KiB per
+  call and all tty methods throw without a tty; async network runs return
+  `"pty_wait"`; `LocalSandboxStore` also rejects `exec`/`snap`/current-FS `fork`
+  while a detached `session.dinoesnap` exists; one-shot `Sandbox.run` does not
+  expose `attachTty`).
 
 ## 4. Handle errors
 
@@ -161,8 +176,9 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
 
 - Default limits (template profile): 128 MiB guest pages, 4 MiB captured
   output, 128 MiB total filesystem bytes (32 MiB max file), 16,384 files, 16 PTY
-  pairs (64 KiB input/edit/output buffers each), 64 processes, and bounded
-  pipes/threads/event objects/sockets; see `doctor --json` for the exact table.
+  pairs (64 KiB input/edit/output buffers each), 384 MiB encoded image cap with
+  metadata headroom, 64 processes, and bounded pipes/threads/event
+  objects/sockets; see `doctor --json` for the exact table.
 - Network is default-deny. Only explicit literal `IP:PORT` allowlists work
   through host-mediated transports; there is no guest DNS/hostname resolution,
   ambient proxy, or environment fallback.
@@ -183,7 +199,9 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
   artifact API beyond CLI `shell`, and OCI runtime config fields
   (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`) are not applied. Session
   snapshots are trusted local artifacts (corruption detection, not
-  authentication); the store/cache remains single-writer per sandbox/store.
+  authentication). The store/cache is single-writer per sandbox/store with no
+  cross-process lock: overlapping writers can race/lose updates and must be
+  serialized externally.
 
 ## 6. Troubleshooting
 

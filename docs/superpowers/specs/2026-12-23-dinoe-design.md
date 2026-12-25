@@ -3839,9 +3839,11 @@ MSRV 1.87 unchanged. Research/evidence:
   `max_output_bytes=4 MiB`, `max_fs_bytes=128 MiB`, `max_file_bytes=32 MiB`,
   `max_files=16384`, `max_processes=64`, `max_pipes=64`, `max_threads=256`,
   `max_eventfds=64`, `max_epolls=64`, `max_timerfds=64`, `max_sockets=64`,
-  `max_posix_timers=64`, **`max_ptys=16`**. `MAX_ENCODED_FILESYSTEM_BYTES=128
-  MiB`; structural image entry cap remains 65,536. TS `DEFAULT_LIMITS` and
-  control `MAX_ENCODED_FILESYSTEM_BYTES` mirror these values.
+  `max_posix_timers=64`, **`max_ptys=16`**. `MAX_ENCODED_FILESYSTEM_BYTES=384
+  MiB` (above the 128 MiB data budget with metadata headroom for worst-case
+  entry/path/symlink records, so every default-limits filesystem is encodable;
+  structural image entry cap remains 65,536). TS `DEFAULT_LIMITS` and control
+  `MAX_ENCODED_FILESYSTEM_BYTES` mirror these values.
 - Template preparation remains host-side and verified: `dinoe pull <ref>
   --rootfs DIR`, `--oci DIR [--oci-ref REF]`, or allowlisted registry pull
   (`--registry-allow`, `--registry-require-digest`). Provenance stays
@@ -3849,12 +3851,14 @@ MSRV 1.87 unchanged. Research/evidence:
   content-addressed manifest/rootfs SHA-256 digests. No guest network, DNS,
   proxy, `apk` online installation, `mount`/`umount2` or third-party binaries
   are added; no rootfs/binary is committed.
-- CPU compatibility additions (ordinary AArch64 AdvSIMD): `SMLAL/UMLAL`,
-  `SADDL/UADDL/SSUBL/USUBL`, `SADDW/UADDW/SSUBW/USUBW`, `TBL/TBX`, `INS`
-  element-to-element, scalar `DUP` (element), and correct `UZP1/2`, `ZIP1/2`,
-  `TRN1/2` dispatch (previously the mask included `Rm`); regression coverage
-  in `dinoe-cpu/tests/isa_contract.rs`. This enables real Python 3.11 Alpine
-  templates to run offline (see §30.5).
+- CPU compatibility additions (ordinary AArch64 AdvSIMD): `SMLAL/UMLAL` and
+  `SMULL/UMULL`, `SADDL/UADDL/SSUBL/USUBL`, `SADDW/UADDW/SSUBW/USUBW`, `TBL/TBX`,
+  `INS` element-to-element, scalar `DUP` (element), and correct `UZP1/2`,
+  `ZIP1/2`, `TRN1/2` dispatch (previously the mask included `Rm`); unallocated
+  Q=0 `INS` element/general encodings trap as illegal instructions. Table-driven
+  regression coverage in `dinoe-cpu/tests/isa_contract.rs` spans all widening
+  families, Q halves, six permutes and multiple `Rm` values. This enables real
+  Python 3.11 Alpine templates to run offline (see §30.5).
 
 ### 30.2 Deterministic PTY subset (`dinoe-kernel` / `dinoe-abi`)
 
@@ -3872,32 +3876,53 @@ MSRV 1.87 unchanged. Research/evidence:
   `EIO`; `/dev/pts` mutations are denied (`EACCES`/`EXDEV`); the last close
   removes the node; `/dev/tty` opens the controlling slave or `ENXIO`.
 - `FdEntry::Pty { id, side: Master|Slave, access, nonblock }` participates in
-  `dup`/`fork`/`exec`/`close` refcounts, epoll interests and blocked-wait pins.
-  `read`/`write`/`readv`/`writev` honor PTY buffers (`BlockReason::PtyRead/
-  PtyWrite`), `O_NONBLOCK` (`EAGAIN`), `ESPIPE` for `lseek`, `EIO` on closed
-  peers, EOF semantics, and `fstat`/`/proc/self/fd` char-device metadata.
+  `dup`/`fork`/`exec`/`close` refcounts, epoll interests and blocked-wait pins;
+  `epoll_ctl` ADD/MOD/DEL compare targets by `(id, side)`. `read`/`write`/
+  `readv`/`writev` honor PTY buffers (`BlockReason::PtyRead/PtyWrite`),
+  `O_NONBLOCK` (`EAGAIN`), `ESPIPE` for `lseek`, `EIO` on closed peers, EOF
+  semantics, and consistent synthetic `fstat`/`/proc/self/fd` stat/access
+  metadata (master 5:2 mode 0666 inode `0x900+2*id`; slave 136:`id` mode 0620
+  inode `0x900+2*id+1`).
 - `ioctl` on PTY descriptors supports `TCGETS`, `TCSETS/W/F` (`TCSETSF` flushes
   pending input; line discipline must be N_TTY=0), `TIOCGWINSZ/SWINSZ`
   (changed size raises `SIGWINCH` to fg pgrp), `TIOCGPGRP/SPGRP` (same-session
-  pgrp), `TIOCGSID`, `TIOCSCTTY/NOTTY` (session-leader/steal rules; `setsid`
-  clears ctty), `TIOCGPTN`, `TIOCSPTLCK`, `FIONREAD`; non-tty/unknown requests
-  remain `ENOTTY`.
-- Line discipline (deterministic): canonical line buffering with `ICRNL`,
-  echo (`ECHO/ECHOE/ECHOK/ECHONL/ECHOCTL`), `VERASE` (UTF-8-aware with `IUTF8`),
-  `VKILL`, `VEOF` (partial-line delivery or zero-length read), `VEOL/VEOL2`;
-  raw mode delivers immediately; `ISIG` `VINTR/VQUIT/VSUSP` deliver
-  `SIGINT/SIGQUIT/SIGTSTP` to the foreground pgrp, flush input unless `NOFLSH`
-  and echo control chars; slave output applies `OPOST|ONLCR`. Echo is bounded
-  by the output cap; master writes may return partial acceptance.
-- `ppoll`/`epoll` readiness and wakeups cover PTY input/output/hangup. An
-  all-blocked state with a host-attached waiter (PTY read/write or indefinite
-  poll/epoll on the host tty) yields resumable `RunStatus::PtyWait`; without
-  host attachment it remains `Deadlock`. Timed polls advance virtual deadlines
-  normally.
-- Snapshot v16 adds PTY table/next id and validates buffers/termios/session,
-  fd/wait/epoll refcounts, `ctty` liveness, single host-attached terminal and
-  exact `/dev/pts/<id>` node correspondence. `Sandbox::filesystem_image()`
-  strips synthetic devpts char nodes (major 136) before export.
+  pgrp), `TIOCGSID`, `TIOCSCTTY/NOTTY`, `TIOCGPTN`, `TIOCSPTLCK`, `FIONREAD`;
+  non-tty/unknown requests remain `ENOTTY`. `TIOCSCTTY` requires a session
+  leader and returns `EPERM` if another session owns the terminal unless the
+  caller is privileged with `arg == 1`; a successful steal or detach clears
+  the old pty session/foreground group and old ctty holders. `setsid`,
+  session-leader exit and last-session-member exit prune stale session/ctty
+  links; closing the last PTY ref clears any process `ctty` naming it, and
+  `/dev/tty` returns `ENXIO` when unattached/missing.
+- Line discipline (deterministic): canonical line buffering with ordered
+  input flags (`IGNCR` before `ICRNL`; `INLCR` applies only to original `\n`),
+  echo (`ECHO/ECHOE/ECHOK/ECHONL/ECHOCTL`), `VERASE` (complete UTF-8 character
+  erase with `IUTF8`), `VKILL`, `VEOF` (partial-line delivery or zero-length
+  read), and `VEOL/VEOL2` (actual delimiter byte stored/returned and canonical
+  reads scan all active delimiters); raw mode delivers immediately; `ISIG`
+  `VINTR/VQUIT/VSUSP` deliver `SIGINT/SIGQUIT/SIGTSTP` to the foreground pgrp,
+  flush input unless `NOFLSH` and echo control chars; slave output applies
+  `OPOST|ONLCR`. Echo is bounded by the output cap; master writes may return
+  partial acceptance/backpressure.
+- `ppoll`/`epoll` readiness and wakeups cover PTY input/output/hangup (queued
+  canonical VEOF reports `POLLIN`, not `POLLHUP`; hangup is peer closure).
+  Blocked `PtyWrite` carries the exact byte need of its first pending byte
+  (2 for a newline under `OPOST|ONLCR`) and a `PTY_EOF_SLOT_NEEDED` sentinel
+  when all 1024 canonical EOF slots are full; wake predicates check the need
+  so retries cannot spin. An all-blocked state with a host-attached waiter
+  (PTY read/write, indefinite `ppoll` directly or via an epoll fd watching
+  the host tty, or `epoll_pwait`) yields resumable `RunStatus::PtyWait`; the
+  scheduler advances pending virtual deadlines/timers before returning it, so
+  timers still fire while a shell waits for host input. Without host
+  attachment the same blocked state remains `Deadlock`.
+- Snapshot v16 adds PTY table/next id and validates buffers/termios/refs
+  (`slave_refs>0 => slave_opened`, raw mode has no edit line/EOF markers),
+  fd/wait/epoll refcounts, `ctty` against a live pty whose session equals the
+  process `sid`, live pty session/foreground-group owners, blocked
+  `PtyWrite.needed`/EOF-slot requirements, single host-attached terminal and
+  exact bidirectional `/dev/pts/<id>` node correspondence (no orphan or
+  unexpected entries). `Sandbox::filesystem_image()` strips synthetic devpts
+  char nodes (major 136) before export.
 
 ### 30.3 Host-attached session API and CLI
 
@@ -3909,7 +3934,8 @@ MSRV 1.87 unchanged. Research/evidence:
   line flushed, idempotent), `read_tty_output(max)`/`drain_tty_output`/
   `tty_output_pending`, `resize_tty(rows, cols)` (SIGWINCH on change), and
   `Error::Terminal`. `RunStatus::PtyWait` is resumable and preserved by
-  snapshot/restore/fork; host methods work after restore/fork.
+  snapshot/restore/fork; host methods work after restore/fork. The scheduler
+  advances due virtual timers/deadlines before yielding `PtyWait`.
 - CLI driver `dinoe-cli/src/tty.rs`: interactive stdin uses safe `rustix`
   termios raw-mode RAII + `poll` slices + host window-size detection; non-TTY
   stdin/`--stdin` scripts are staged one line or one control byte per host turn;
@@ -3927,13 +3953,20 @@ MSRV 1.87 unchanged. Research/evidence:
   written atomically to `<store>/sandboxes/<name>/session.dinoesnap` (max
   384 MiB, regular-file/no-symlink validation, full restore + host-tty check)
   and printed to stderr. Resume restores exact live process/fd/clock/RNG/PTY
-  state. Guest exit validates/encodes the filesystem to `fs.dinoefs`, removes
-  the session file and returns the guest code; `step_limit` saves a resumable
-  snapshot (exit 124); faults/deadlocks leave prior persisted state unchanged
-  (new sessions create no session file); driver I/O errors best-effort save a
-  resumed/current session snapshot. While a detached session exists,
-  `exec`/`snap`/`fork` (current filesystem) return `ControlError::SessionActive`
-  -> typed `conflict` with `dinoe shell`/`dinoe rm` hint; `ls`/`rm` still work.
+  state. Guest exit validates/encodes the filesystem, prepares a synced temp
+  image, removes the session marker, then commits the image rename (a
+  transient rename failure best-effort restores the detached snapshot), and
+  returns the guest code; a crash/failure cannot leave a stale session
+  snapshot that later overwrites newer filesystem state (though a crash
+  between marker removal and rename may lose unsaved session changes).
+  `step_limit` saves a resumable snapshot (exit 124); faults/deadlocks leave
+  prior persisted state unchanged (new sessions create no session file);
+  driver I/O errors best-effort save a resumed/current session snapshot. While
+  a detached session exists, `exec`/`snap`/`fork` (current filesystem) return
+  `ControlError::SessionActive` -> typed `conflict` with `dinoe shell`/`dinoe
+  rm` hint; `ls`/`rm` still work. The store is single-writer per sandbox:
+  overlapping shell/exec/snap/fork or control-plane writers across processes
+  are not serialized by a lock and may race/lose updates.
 - `dinoe doctor --json` reports `pty: {supported:true, guestPty:true,
   devPts:true, termios:true, persistentSessions:true, reason:"bounded
   deterministic PTY subset: ..."}`, `store.sessions` count, and validates each
@@ -3949,32 +3982,47 @@ MSRV 1.87 unchanged. Research/evidence:
   `dinoe_sandbox_tty_read(handle, dst, cap)`,
   `dinoe_sandbox_tty_close_input(handle)`,
   `dinoe_sandbox_tty_resize(handle, rows, cols)`. `run`/`run_steps` return
-  status code 5 for `PtyWait`; `ERR_TTY=-6` reports terminal misuse, invalid
-  rows/cols return `ERR_INVALID_ARGUMENT`, phase violations
-  `ERR_WRONG_PHASE`, null read destination `ERR_NULL_POINTER`.
-  `scripts/check-wasm-abi.py` pins the exact names/kinds/counts and 0 imports.
+  status code 5 for `PtyWait`; `ERR_TTY=-6` reports terminal misuse including
+  `tty_read` without an attached tty, invalid rows/cols return
+  `ERR_INVALID_ARGUMENT`, phase violations `ERR_WRONG_PHASE`, null read
+  destination with non-zero cap `ERR_NULL_POINTER`. `scripts/check-wasm-abi.py`
+  exposes `inspect()` and pins the exact names/kinds/counts and 0 imports.
 - TS SDK: `SandboxBuilder.attachTty(rows=24, cols=80)` (u16 validation);
   `Sandbox.ttyWrite(input) -> number`, `ttyRead(maxBytes=65536) -> Uint8Array`,
   `ttyCloseInput()`, `ttyResize(rows, cols)`; `RunStatus` adds `"pty_wait"`;
   `DEFAULT_LIMITS` adds `maxPtys:16` and new defaults; control
-  `MAX_ENCODED_FILESYSTEM_BYTES=128 MiB`. `ttyRead` drains at most the
-  requested bytes; `ttyWrite` returns accepted prefix (0 = full).
+  `MAX_ENCODED_FILESYSTEM_BYTES=384 MiB`. `ttyRead` drains at most
+  `min(maxBytes, 64 KiB)` per call and clamps its allocation accordingly (no
+  GiB allocation for large `maxBytes`); all tty methods including `ttyRead`
+  throw without `attachTty`; `ttyWrite` returns accepted prefix (0 = full).
+  Async `sandbox.run({networkTransport?})` returns `"pty_wait"` with cumulative
+  steps instead of spinning; one-shot `Sandbox.run(opts)` does not expose
+  `attachTty` (use the builder). `LocalSandboxStore` rejects
+  `exec`/`snap`/current-FS `fork` when `<sandbox>/session.dinoesnap` exists
+  (snapshot-based fork remains allowed) and mirrors the 384 MiB encoded cap.
 - MCP (`dinoe-mcp`) tool count 6 -> **10**, adding `sandbox_session_start`,
   `sandbox_session_send`, `sandbox_session_resize`, `sandbox_session_close`.
   In-memory bounded sessions (`MAX_TOOL_SESSIONS=4`) are pull-polled: start
-  builds a host-attached PTY session for a named sandbox and returns
-  `{sessionId, sandbox, status, exitCode, steps, output(base64),
-  outputTruncated, pendingInputBytes, fault}`; `send` accepts UTF-8 or strict
-  base64 input (max 1 MiB decoded), stages one line/control byte per guest
-  wait, runs up to `steps` (<=10M, default 10M) and returns drained output
-  (max 16 MiB per call; status may be `pty_wait`, `step_limit` or
-  `output_limit` to resume); `resize` updates rows/cols/SIGWINCH; `close`
-  discards or (`save:true`) validates/writes the current guest filesystem to
-  `fs.dinoefs`. Guest exit/fault/deadlock writes the filesystem and retires the
-  id; live sessions reject conflicting `exec`/`snap`/`fork`/duplicate start;
-  `sandbox_rm` drops live sessions first. MCP sessions are non-durable in
-  memory; CLI `shell` is the durable detach/attach path. No network or host
-  paths are exposed; `sandbox_exec` remains network-free/default-deny.
+  builds a host-attached PTY session for a named sandbox (`args` max 256
+  entries) and returns `{sessionId, sandbox, status, exitCode, steps,
+  output(base64), outputTruncated, pendingInputBytes, fault}`; `send` accepts
+  UTF-8 or strict base64 input (max 1 MiB decoded per send; total queued
+  pending input capped at `MAX_SESSION_PENDING_INPUT_BYTES=1 MiB`), stages one
+  line/control byte per guest wait, runs up to `steps` (<=10M, default 10M)
+  and returns drained output (max 16 MiB per call; status may be `pty_wait`,
+  `step_limit` or `output_limit` to resume). `run_session` keeps draining
+  while output unblocks guest progress until idle or the 16 MiB cap. A
+  canonical line exceeding the 64 KiB kernel buffer closes host input, clears
+  the pending queue and returns a model-facing error so the session never
+  wedges and remains live for output/close. `resize` updates
+  rows/cols/SIGWINCH; `close` discards or (`save:true`) validates/writes the
+  current guest filesystem to `fs.dinoefs`; persistence errors keep the
+  session live for retry. Guest exit/fault/deadlock writes the filesystem and
+  retires the id; live sessions reject conflicting
+  `exec`/`snap`/`fork`/duplicate start; `sandbox_rm` removes the store sandbox
+  before dropping live sessions. MCP sessions are non-durable in memory; CLI
+  `shell` is the durable detach/attach path. No network or host paths are
+  exposed; `sandbox_exec` remains network-free/default-deny.
 
 ### 30.5 Threat model, known limits and verification
 
@@ -3983,10 +4031,14 @@ MSRV 1.87 unchanged. Research/evidence:
   terminal input is external input; snapshots capture exact kernel/PTY state.
   Synthetic devpts nodes cannot be created/linked/renamed/metadata-mutated;
   all PTY/session objects and buffers are bounded and snapshot-validated.
-  Templates remain bounded (128 MiB filesystem, 32 MiB file, 16,384 entries,
-  OCI limits unchanged) and host-side verified; no guest DNS/proxy/network or
-  third-party artifacts are added. Session snapshots are FNV/SHA-integrity
-  trusted local state, single-writer per sandbox, not authentication.
+  Templates remain bounded (128 MiB filesystem, 384 MiB encoded image with
+  metadata headroom, 32 MiB file, 16,384 entries, OCI limits unchanged) and
+  host-side verified; no guest DNS/proxy/network or third-party artifacts are
+  added. Session snapshots are FNV/SHA-integrity trusted local state, not
+  authentication. The store is single-writer per sandbox without a
+  cross-process lock or ownership claim: overlapping shell/exec/snap/fork or
+  control-plane writers across processes, MCP servers, or TS control instances
+  can race/lose updates and must be serialized externally.
 - Not modeled/known limits: job-control stopped/continued state, packet-mode/
   injection/console ioctls, non-N_TTY line disciplines, baud/flow-control/
   `VMIN`/`VTIME` timing, `SIGHUP` on hangup (`TIOCNOTTY` detaches without
@@ -4000,18 +4052,23 @@ MSRV 1.87 unchanged. Research/evidence:
   OCI runtime config still ignored; live `.dinoesnap` CLI/MCP artifacts remain
   M4a3; x86-64 remains M4b.
 - Verification: `bench/results/raw/m4a2_templates.json` (clean-tree
-  `git_head 1cc3261`) records pinned Python template pull 353.01 ms, cached
-  offline `python3 -S` 5-run median 1284.03 ms (55,781,537 steps,
-  `unsupportedSyscalls:[]`), 50-line scripted PTY median 3.06 ms and shell
-  detach/attach 1,076,121-byte session roundtrip. An additional local check
-  (not in raw JSON) ran full Python `import sys,json`, exiting 0 in
-  409,816,291 steps. Local gates: fmt,
-  unsafe policy, sha2-soft check, native/wasm/fuzz clippy `-D warnings`,
-  cargo-deny root+fuzz, MSRV 1.87, workspace **605 tests / 78 suites** (583
-  prior + 22 new), Miri **9/9** (79.53 s), fuzz smoke **8/8 targets / 3,472
-  inputs**, release WASM **1,635,216 bytes** sha256
-  `d9c2087816e6f777c5045fa36aee90d515e30833a1c105b829d1a2762ad0ecc9` (0/78),
-  release CLI `0.19.0` **6,553,088 bytes** sha256
-  `560de8ad6a428b09499040d351606257bd0db2a7d6d32a15cff4a5c3d727b45e`, Bun
-  **103 tests / 5 files**, Python **39 tests**. Review/CI delivery links are
+  `git_head a9701e3` after the review hardening commit) records pinned Python
+  template pull 399.47 ms, cached offline `python3 -S` 5-run median 1283.9975
+  ms (55,781,537 steps, `unsupportedSyscalls:[]`), 50-line scripted PTY median
+  2.8667 ms and shell detach/attach 1,076,121-byte session roundtrip; binary
+  metadata records CLI 6,553,216 bytes sha256 `3812a1d6…bb5323` and WASM
+  1,644,613 bytes sha256 `901a528b…a8aa2` (ABI 10, 0 imports/78 exports/75
+  functions), with runner/harness hashes and derived checks. The raw scripted
+  PTY entry contains no fabricated step/status/unsupported fields. An
+  additional local check on the same release ran full Python `import sys,json`,
+  exiting 0 in 409,816,291 steps. Local gates on `a9701e3`: fmt, unsafe policy,
+  sha2-soft check, native/wasm/fuzz clippy `-D warnings`, cargo-deny root+fuzz,
+  MSRV 1.87, workspace **615 tests / 78 suites** (583 prior + 32 new M4a2
+  tests), Miri **9/9** (79.59 s), fuzz smoke **8/8 targets / 3,473 inputs**
+  (v16 snapshot seeds, `ptytool` arg `ptmx` sandbox execution, MCP session
+  seed), release WASM **1,644,613 bytes** sha256
+  `901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2` (0/78),
+  release CLI `0.19.0` **6,553,216 bytes** sha256
+  `3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323`, Bun
+  **106 tests / 5 files**, Python **40 tests**. Review/CI delivery links are
   recorded in the plan ledger and research note.

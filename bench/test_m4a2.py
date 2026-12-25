@@ -36,7 +36,7 @@ def sample_payload():
                 "source": "python:3.11-alpine3.22",
                 "repo_digest": "python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
                 "tree_sha256": "c" * 64,
-                "entries": 4075,
+                "entries": 4074,
                 "file_bytes": 58319759,
             },
             "pty_fixture": {"path": "guest/fixtures/ptytool.elf", "sha256": "d" * 64, "bytes": 7544},

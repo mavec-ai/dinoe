@@ -17,12 +17,19 @@ back into ad-hoc patching.
   corruption detection, not authentication; do not restore untrusted blobs.
   Rootfs/store paths are trusted local paths; symlinked roots are rejected.
   Detached shell snapshots (`session.dinoesnap`, max 384 MiB) follow the same
-  trusted-local rule and are fully validated on restore; the store remains
-  single-writer per sandbox.
+  trusted-local rule and are fully validated on restore; finalization removes
+  the detached marker before committing the synced image rename (best-effort
+  snapshot restore on failure) so stale sessions cannot overwrite newer state.
+  The store remains single-writer per sandbox with no cross-process lock;
+  overlapping writers can race and must be serialized externally.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
 - **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal
   I/O is explicit bytes/API calls in the CLI/embedder; no host terminal fd
-  enters the engine and `/dev/pts` node mutations are denied.
+  enters the engine and `/dev/pts` node mutations are denied. PTY blocking
+  waits carry exact byte/EOF-slot needs checked by wake predicates; snapshot
+  validation enforces live session/ctty/foreground links and bidirectional
+  `/dev/pts` node correspondence. Canonical lines are bounded to 64 KiB
+  (overflow is closed/cleared with a typed error in MCP, never spun).
 - **Network policy is default deny** with exact literal IP+port+protocol rules;
   no DNS/wildcards/ambient proxies. TS registry pulls use raw
   `node:net`/`node:tls` HTTP/1.1 (never `fetch`/`node:http`, which can honor

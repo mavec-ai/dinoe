@@ -240,14 +240,20 @@ Container images pinned in raw JSON metadata:
   is exported from the pinned Docker arm64 image on the host, imported with
   `dinoe pull py:3.11 --rootfs`, and executed fully offline from the
   content-addressed cache. Raw metadata records git head/dirty state (runner
-  rejects a dirty tree), CLI/WASM/fixture/script/rootfs digests, the cached
-  manifest/rootfs blob digests and the measured template/PTY/session results.
-  Measured 2026-12-25 21:31 UTC on clean tree `1cc3261` (0.19.0 release CLI
-  `560de8ad…`, ABI 10 WASM `d9c20878…`): pull 353.01 ms; cached offline
-  `python3 -S` 5-run median 1284.03 ms (55,781,537 steps, no unsupported
-  syscalls, stdout `py-ok (3, 11)`); 50-line scripted PTY 3-run median
-  3.06 ms (867 bytes, all lines present); `dinoe shell` detach wrote a
-  1,076,121-byte snapshot and resume exited 0 removing it. Raw evidence:
+  rejects a dirty tree), CLI/WASM/fixture/script/rootfs digests, WASM
+  ABI/import/export/function counts parsed from the binary via
+  `scripts/check-wasm-abi.py`, the cached manifest/rootfs blob digests and the
+  measured template/PTY/session results; `checks` are derived from the
+  observations, host paths are scanned with expanded patterns, and the
+  scripted `--tty` entry contains only measured fields (no fabricated
+  step/status/unsupported-syscall markers because CLI `--tty` has no JSON
+  report). Measured 2026-12-25 22:25 UTC on clean tree `a9701e3` (review-hardened
+  0.19.0 release CLI `3812a1d6…` 6,553,216 bytes, ABI 10 WASM `901a528b…`
+  1,644,613 bytes): pull 399.47 ms; cached offline `python3 -S` 5-run median
+  1283.9975 ms (55,781,537 steps, no unsupported syscalls, stdout
+  `py-ok (3, 11)`); 50-line scripted PTY 3-run median 2.8667 ms (867 bytes,
+  all lines present, exit 0); `dinoe shell` detach wrote a 1,076,121-byte
+  snapshot and resume exited 0 removing it. Raw evidence:
   `results/raw/m4a2_templates.json`; analysis:
   `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`.
 - Phase 1 agent workloads compare expected stdout after stripping trailing

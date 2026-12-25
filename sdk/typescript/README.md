@@ -10,8 +10,14 @@ real AArch64 Linux ELF fixtures.
 > `Sandbox.ttyWrite(input)`, `ttyRead(maxBytes?)`, `ttyCloseInput()`, `ttyResize(rows,
 > cols)`, resumable `"pty_wait"` run status, `DEFAULT_LIMITS.maxPtys=16`/template limits
 > (128 MiB fs, 32 MiB file, 16,384 files, 128 MiB guest pages) and matching control-plane
-> bounds; the wasm module stays **zero-import**. Input/output cross only as explicit byte
-> buffers; host terminal raw mode belongs to the CLI/MCP host, never the engine.
+> bounds (384 MiB encoded image cap with metadata headroom); the wasm module stays
+> **zero-import**. `ttyRead(maxBytes)` drains at most 64 KiB per call and clamps its
+> allocation accordingly, all tty methods throw without `attachTty`, async network
+> `run()` returns `"pty_wait"` instead of spinning, and `LocalSandboxStore` rejects
+> `exec`/`snap`/current-FS `fork` when a detached `session.dinoesnap` exists (snapshot
+> forks remain allowed). One-shot `Sandbox.run` does not expose `attachTty`. Input/output
+> cross only as explicit byte buffers; host terminal raw mode belongs to the CLI/MCP
+> host, never the engine.
 > **Previously — M4a1 host-side image cache/doctor/CLI/syscall release and M3h2d
 > host-mediated UDP server sockets with explicit default-deny inbound UDP policy**, plus
 > M3h2c TCP servers/listeners and host-mediated TCP/UDP clients, on top of M3h1 deterministic
@@ -572,12 +578,17 @@ sandbox.close();
 ```
 
 `ttyWrite`/`ttyRead` exchange raw terminal bytes only (never host descriptors);
-`ttyRead(maxBytes)` drains at most the requested bytes (default 64 KiB);
-`run`/`runSteps` return `"pty_wait"` when all tasks wait for host terminal
-progress (write more input, drain output, resize or close input). Calling tty
-methods without `attachTty` throws `DinoeError` (`terminal session error`).
-`attachTty` uses fds 0/1/2 plus a controlling terminal and takes precedence over
-captured `stdin`; scripted/interactive host drivers live in the CLI and MCP.
+`ttyRead(maxBytes)` drains at most `min(maxBytes, 64 KiB)` per call (default and cap
+64 KiB; larger logical limits are clamped so no oversized buffer is allocated) and
+returns an empty array when nothing is pending. `run`/`runSteps` return `"pty_wait"`
+when all tasks wait for host terminal progress (write more input, drain output,
+resize or close input); async `run({ networkTransport?, datagramTransport? })` returns
+`"pty_wait"` with cumulative steps instead of spinning. Calling any tty method,
+including `ttyRead`, without `attachTty` throws `DinoeError` (`terminal session
+error`); the WASM export returns `ERR_TTY`. `attachTty` uses fds 0/1/2 plus a
+controlling terminal and takes precedence over captured `stdin`; scripted/interactive
+host drivers live in the CLI and MCP. `Sandbox.run(opts)` one-shot does not accept
+`attachTty`; use `Sandbox.builder().attachTty(...)` for terminals.
 
 ## Engine ABI
 
@@ -694,8 +705,8 @@ accept with pre-allocated child id; UDP 32-datagram/64 KiB queues per
 direction with 65507/65527-byte payload bounds; one in-flight request per operation, max 64
 combined TCP+UDP exact-endpoint policy rules, 4096-request codec cap),
 and 10,000,000 steps per `run()` call.
-`FilesystemImage` blobs are capped at 128 MiB and validated with the
-same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
+`FilesystemImage` blobs are capped at 384 MiB (metadata headroom above the
+128 MiB filesystem data budget) and validated with the same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
 regular-file/dir/symlink/char-device entries (block/FIFO/socket nodes rejected), a 256-level depth
 cap, and 4096-byte guest path/target lengths.
 OCI `applyOciLayer` bounds blobs at 64 MiB and decompressed tars at 64 MiB with a 32 MiB
@@ -733,9 +744,11 @@ after local `end()`, so the fixture sequence receives the peer response before g
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.
 SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
 model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB, and its four
-pull-polled in-memory session tools cap 4 live sessions, 1 MiB input/send, 16 MiB
-output/call and 10M steps/call (non-durable across server restarts; `close {save:true}`
-persists the guest filesystem). `seed` accepts `bigint`, safe integer
+pull-polled in-memory session tools cap 4 live sessions, 256 args, 1 MiB input/send
+and 1 MiB total queued input, 16 MiB output/call and 10M steps/call (non-durable across
+server restarts; `close {save:true}` persists the guest filesystem, and a >64 KiB
+canonical line closes host input/clears the queue with a typed error instead of
+wedging). `seed` accepts `bigint`, safe integer
 `number`, or decimal/`0x` string within u64. The MCP server CLI (`dinoe mcp`) supports
 legacy MCP `2025-11-25`/`2025-06-18` and modern `2026-07-28` over newline-delimited stdio
 with a 32 MiB message cap and no host-path tools (10 tools including

@@ -1,24 +1,25 @@
 {
   "metadata": {
-    "timestamp_utc": "2026-12-25T21:31:57Z",
+    "timestamp_utc": "2026-12-25T22:25:05Z",
     "host": {
       "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
       "machine": "arm64",
       "cpu_brand": "Apple M3"
     },
-    "git_head": "1cc32618fd10d7cb8a6be349e7738cbcc4e6bb05",
+    "git_head": "a9701e3d3a4ead8acc3067ab1a3c1cb2b71d64cc",
     "git_dirty": false,
     "dinoe": {
       "version": "dinoe 0.19.0",
-      "sha256": "560de8ad6a428b09499040d351606257bd0db2a7d6d32a15cff4a5c3d727b45e",
-      "bytes": 6553088
+      "sha256": "3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323",
+      "bytes": 6553216
     },
     "wasm": {
-      "sha256": "d9c2087816e6f777c5045fa36aee90d515e30833a1c105b829d1a2762ad0ecc9",
-      "bytes": 1635216,
+      "sha256": "901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2",
+      "bytes": 1644613,
       "abi": 10,
       "imports": 0,
-      "exports": 78
+      "exports": 78,
+      "functions": 75
     },
     "template": {
       "source": "python:3.11-alpine3.22",
@@ -34,13 +35,13 @@
     },
     "script": {
       "path": "bench/run_m4a2_templates.py",
-      "sha256": "64c221993dc2b7e69350e68262e419f510fa77ef7e02d66bada03c52e6004675",
-      "bytes": 16687
+      "sha256": "27a2fc4dd0bdd3821d22dd7db74e194d2d44be026067b8d301cbe1aece97cd8f",
+      "bytes": 19066
     },
     "harness": {
       "path": "bench/m4a2_harness.py",
-      "sha256": "2c13d3deb0d1378cb25ebb1f11a549eb7fde1661db1e38852d8ebfe17a57e6fa",
-      "bytes": 8283
+      "sha256": "e05116b5e7e1b7f6bc0bf9aeffa3fd8ca4323a1e0ee7b28c9c00e906126de474",
+      "bytes": 9382
     }
   },
   "template": {
@@ -49,7 +50,7 @@
       "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
       "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
       "blobBytes": 58782471,
-      "durationMs": 353.0077,
+      "durationMs": 399.474,
       "cacheVerified": true
     },
     "doctor": {
@@ -70,17 +71,17 @@
       "guestPath": "/usr/local/bin/python3",
       "networkFlags": [],
       "durationsMs": [
-        1282.036,
-        1281.8524,
-        1290.8107,
-        1284.0308,
-        1286.2266
+        1283.9464,
+        1283.9975,
+        1295.3409,
+        1293.2694,
+        1275.2085
       ],
       "summary": {
         "runs": 5,
-        "minMs": 1281.8524,
-        "medianMs": 1284.0308,
-        "maxMs": 1290.8107
+        "minMs": 1275.2085,
+        "medianMs": 1283.9975,
+        "maxMs": 1295.3409
       },
       "status": "exited",
       "exitCode": 0,
@@ -97,22 +98,18 @@
       "missingLines": [],
       "outputBytes": 867,
       "durationsMs": [
-        4.0065,
-        2.9095,
-        3.0629
+        3.7474,
+        2.8667,
+        2.7722
       ],
       "summary": {
         "runs": 3,
-        "minMs": 2.9095,
-        "medianMs": 3.0629,
-        "maxMs": 4.0065
+        "minMs": 2.7722,
+        "medianMs": 2.8667,
+        "maxMs": 3.7474
       },
-      "status": "exited",
       "exitCode": 0,
-      "steps": 1,
-      "stderr": "",
-      "unsupportedSyscalls": [],
-      "stepsNote": "scripted CLI --tty has no JSON step counter; 1 is a schema marker"
+      "stderr": ""
     },
     "shellSession": {
       "detached": true,

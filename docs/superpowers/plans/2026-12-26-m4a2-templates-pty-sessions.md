@@ -61,7 +61,7 @@ template profile; keep all bounds finite and validated:
 | `max_file_bytes` | 8 MiB | 32 MiB |
 | `max_files` | 4,096 | 16,384 |
 | `max_ptys` (new) | — | 16 |
-| `MAX_ENCODED_FILESYSTEM_BYTES` | 64 MiB | 128 MiB |
+| `MAX_ENCODED_FILESYSTEM_BYTES` | 64 MiB | 384 MiB (metadata headroom) |
 
 All other limits unchanged. `DINOEFS` v3, sandbox manifest v2 and image
 manifest v1 formats stay byte-compatible. `doctor --json` reports the new
@@ -218,7 +218,8 @@ Add `crates/dinoe-kernel/src/pty.rs`:
 - TS SDK: `SandboxBuilder.attachTty(rows?, cols?)`; `Sandbox.ttyWrite`,
   `ttyRead`, `ttyCloseInput`, `ttyResize`, `hasTty`; `RunStatus` adds
   `"pty_wait"`; `DEFAULT_LIMITS` updated; docs/tests with new fixture
-  `tty.elf`. Control-plane `MAX_ENCODED_FILESYSTEM_BYTES` mirrors 128 MiB.
+  `tty.elf`. Control-plane `MAX_ENCODED_FILESYSTEM_BYTES` mirrors 384 MiB
+  (metadata headroom above the 128 MiB data budget).
 - New guest fixture `guest/programs/ptytool.c` + `guest/fixtures/ptytool.elf`
   (zig): supports modes for kernel contract tests:
   - `ptmx`: open `/dev/ptmx` (O_RDWR), `TIOCGPTN`, unlock, open
@@ -299,7 +300,7 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
   added beyond the engine). WASM ABI 10 has **78** exports (75 functions +
   memory + `__data_end`/`__heap_base`), **0 imports**.
 - **Doctor/limits:** `Limits::default()` also adds `max_ptys=16` to serialized
-  limits (`maxPtys` in JSON/TS); `MAX_ENCODED_FILESYSTEM_BYTES=128 MiB`;
+  limits (`maxPtys` in JSON/TS); `MAX_ENCODED_FILESYSTEM_BYTES=384 MiB`;
   `DINOEFS` v3, sandbox manifest 2 and image manifest/index 1 remain
   byte-compatible. Snapshot **v16** adds PTY table/`ctty`/limits and validates
   refs, buffers, ctty, single host terminal and exact devpts node
@@ -387,7 +388,7 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
    `ptytool.elf`: attachTty, writeTty, readTty, resizeTty, closeTtyInput,
    pty_wait handshake, snapshot? TS has no snapshot API (not public), fork with
    tty should work.
-4. `control.ts` encoded limit mirror 128 MiB; control tests still pass; Bun
+4. `control.ts` encoded limit mirror 384 MiB; control tests still pass; Bun
    build scripts embed new WASM; typecheck/tests.
 5. Update bench wasm module checks if export counts/hashes referenced.
 
@@ -419,46 +420,98 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
 6. Two fresh read-only reviews; fix all blocker/high/medium/low; regressions.
 7. Commit/push `main`, green CI, docs follow-up recording CI links, clean tree.
 
+## Post-review hardening (commit `a9701e3`)
+
+Two fresh read-only review rounds over `1cc3261` found real defects; all
+code/doc/evidence findings were fixed with regression tests in `a9701e3`
+(cross-process single-writer locking remains the documented limitation):
+
+- **Kernel PTY correctness/security:** exact `PtyWrite.needed` (2 for
+  ONLCR newline) and `PTY_EOF_SLOT_NEEDED` sentinel + wake predicates eliminate
+  retry spin on full output buffer/1024 queued VEOFs; `TIOCSCTTY` enforces
+  session ownership with privileged `arg=1` steal cleanup; setsid/exit prune
+  session/foreground links; last pty close clears stale `ctty` and `/dev/tty`
+  returns `ENXIO`; scheduler advances virtual timers/deadlines before
+  `PtyWait`; epoll ADD/MOD/DEL PTY target matching; canonical VEOF poll reports
+  POLLIN not POLLHUP; host waiter detection follows epoll-watched ttys in
+  `ppoll`; IUTF8 erase removes whole UTF-8 characters; CR flag ordering and
+  actual VEOL delimiter storage/scanning; fstat/proc fd-link pty device/mode/
+  inode consistency; snapshot validation adds bidirectional `/dev/pts` checks,
+  live session/foreground-group/ctty-session invariants, slave-opened/raw-EOF
+  invariants and blocked-write sentinel validation; `ttytimer.elf` regression
+  proves timers fire while blocked on host tty.
+- **Limits/MCP/TS:** `MAX_ENCODED_FILESYSTEM_BYTES` raised to 384 MiB (Rust +
+  TS mirror) with near-limit 128 MiB roundtrip test; MCP session pending input
+  capped at 1 MiB total, overlong canonical >64 KiB closes host input/clears
+  queue with a recoverable typed error, output draining continues until
+  idle/16 MiB cap (resumable `output_limit`), `args` max 256 enforced,
+  save/terminal persistence failures keep sessions live, `sandbox_rm` removes
+  store before dropping sessions; TS `LocalSandboxStore` guards detached
+  `session.dinoesnap`; `ttyRead` clamps to 64 KiB and no-tty returns `ERR_TTY`;
+  async TS network run returns `pty_wait` instead of spinning; SIMD rejects
+  unallocated Q=0 INS encodings and table-driven tests cover all widening/
+  permute paths; `finish_session` prepares temp image then removes session
+  marker before commit rename (best-effort restore on rename failure).
+- **Evidence/fuzz/docs:** raw runner parses real WASM ABI/import/export/function
+  counts via `check-wasm-abi.py`, derives checks, removes fabricated `--tty`
+  step/status/unsupported fields, expands host-path scans and test coverage;
+  snapshot fuzz seeds regenerated v16, sandbox fuzz executes `ptytool.elf` with
+  `ptmx`, new `fuzz/seeds/mcp/session_pty.jsonl` lifecycle seed; docs updated
+  to measured clean-tree `a9701e3` evidence (`bench/results/raw/m4a2_templates.json`).
+
 ## Verification and delivery ledger
 
 **Commits/evidence:** implementation `1cc3261` (`feat: add M4a2 templates, PTY
-sessions, TS/MCP transport and v0.19.0`); clean-tree raw evidence
-`bench/results/raw/m4a2_templates.json` (`git_head 1cc3261`, `git_dirty:false`;
-metadata above) is committed in the docs/evidence commit on top of `1cc3261`.
-A final docs follow-up records review closure and CI links.
+sessions, TS/MCP transport and v0.19.0`); initial docs/evidence `9cab782`;
+review-hardening fix commit `a9701e3` (`fix: harden M4a2 PTY sessions, limits
+and evidence`). Clean-tree raw evidence `bench/results/raw/m4a2_templates.json`
+was regenerated on `a9701e3` (`git_head
+a9701e3d3a4ead8acc3067ab1a3c1cb2b71d64cc`, `git_dirty:false`, timestamp
+`2026-12-25T22:25:05Z`) and is committed with the docs update on top of
+`a9701e3`. A final docs follow-up records round-2 review closure and CI links.
 
-**Local gates on `1cc3261` (2026-12-26):**
+**Local gates on `a9701e3` (2026-12-26):**
 
 - `cargo fmt --all --check` and fuzz workspace fmt clean;
   `scripts/check-unsafe-policy.sh` and `scripts/check-fuzz-sha2-soft.py` clean.
-- `cargo clippy --workspace --all-targets --locked -- -D warnings`,
-  wasm32 clippy `-D warnings`, and fuzz clippy `-D warnings` clean.
-- `cargo test --workspace --locked`: **605 passed, 0 failed, 0 ignored, 78 test
-  suites** (583 prior + 22 new M4a2 tests).
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`, wasm32
+  clippy `-D warnings`, and fuzz clippy `-D warnings` clean.
+- `cargo test --workspace --locked`: **615 passed, 0 failed, 0 ignored, 78 test
+  suites** (583 prior + 32 new M4a2 tests).
 - `cargo +1.87.0 check --workspace --all-targets --locked`: clean (MSRV 1.87).
 - `cargo deny --locked check -D warnings` root + fuzz: clean.
 - Miri `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`:
-  **9/9 pass** in 79.53 s.
-- `FUZZ_RUNS=16 ./fuzz/run.sh smoke`: **8/8 targets, 3,472 executed inputs**.
-- `python3 scripts/check-wasm-abi.py` release WASM: **0 imports / 78 exports**
-  (1,635,216 bytes, sha256 `d9c20878…d0ecc9`, ABI 10).
-- Release CLI `dinoe 0.19.0`: 6,553,088 bytes, sha256 `560de8ad…d27b45e`;
-  `hello from dinoe` smoke and real BusyBox `sh -i`/job-control host-PTY test.
-- Bun 1.3.14 SDK embed/typecheck: **103 tests / 5 files pass**.
+  **9/9 pass** in 79.59 s.
+- `FUZZ_RUNS=16 ./fuzz/run.sh smoke`: **8/8 targets, 3,473 executed inputs**
+  (v16 snapshot seeds, sandbox `ptytool.elf` arg `ptmx`, MCP session seed).
+- `python3 scripts/check-wasm-abi.py` release WASM: **0 imports / 78 exports
+  (75 functions)** (1,644,613 bytes, sha256
+  `901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2`, ABI 10).
+- Release CLI `dinoe 0.19.0`: 6,553,216 bytes, sha256
+  `3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323`; smoke
+  `hello from dinoe` and scripted Alpine BusyBox `sh -i` `--tty` check.
+- Bun 1.3.14 SDK embed/typecheck: **106 tests / 5 files pass**.
 - Python: `test_m4a2.py` + `test_gap_probes.py` + `test_m4a1_dx.py`:
-  **39 tests pass**; `bench/aggregate.py` clean;
+  **40 tests pass**; `bench/aggregate.py` clean;
   `bench/results/raw/m4a2_templates.json` validates via
   `m4a2_harness.validate_payload`.
-- Real template evidence: `python:3.11-alpine3.22` pinned Docker repo digest,
-  rootfs tree `4f18b572…8f6b0` (4,074 entries, 58,319,759 bytes); pull
-  353.0077 ms; cached offline `python3 -S` 55,781,537 steps, `unsupportedSyscalls: []`,
-  5-run median 1284.0308 ms; full `python3 -c 'import sys,json;...'` exits 0 in
-  409,816,291 steps (records unsupported `mremap(216)`); 50-line scripted PTY
-  3-run median 3.0629 ms (867 bytes); `dinoe shell` detach 1,076,121-byte
-  session, resume/exit removes session.
+- Real template evidence (`a9701e3`): `python:3.11-alpine3.22` pinned Docker
+  repo digest, rootfs tree `4f18b572…8f6b0` (4,074 entries, 58,319,759 bytes);
+  pull 399.474 ms; cached offline `python3 -S` 55,781,537 steps,
+  `unsupportedSyscalls: []`, 5-run median 1283.9975 ms (min 1275.2085/max
+  1295.3409); local full `python3 -c 'import sys,json;...'` on the same release
+  exits 0 in 409,816,291 steps (records unsupported `mremap(216)`); 50-line
+  scripted PTY 3-run median 2.8667 ms (867 bytes, exit 0); `dinoe shell` detach
+  1,076,121-byte session, resume/exit removes session. Raw runner records real
+  WASM counts, derived checks, no fabricated `--tty` fields and script/harness
+  hashes (`27a2fc4d…` / `e05116b5…`).
 
-**Fresh read-only review:** pending (two fresh reviewers launched over
-`1cc3261`; findings/closure recorded after responses).
+**Review round 1 (fresh read-only over `1cc3261`):** two reviewers reported
+blocker/high/medium/low findings; all actionable code/evidence findings fixed in
+`a9701e3` with regression tests (see Post-review hardening above). Remaining
+accepted limitation: cross-process single-writer store concurrency is not locked
+and is documented in spec §30/README/research §6 (store/cache callers must
+serialize writes). Round 2 read-only closure in progress.
 
 **Delivery:** pending commit/push `main`, green GitHub Actions CI, docs
 follow-up recording run links, and clean tree (`HEAD == origin/main`).
