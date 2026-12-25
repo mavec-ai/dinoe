@@ -219,4 +219,11 @@ changes.
 - Final Dinoe benchmark rerun on that build (`bench/results/raw/dinoe.json`
   sanitized of developer absolute paths; `summary.{md,json}` regenerated; all
   engine stdout checksums matched).
-- Commit hash, push, and CI run recorded in README after completion.
+- **Delivery:** commits `ec1c478` (Phase 0 implementation/docs) and `c957bde`
+  (raw `node:net`/`node:tls` registry transport after first CI surfaced Bun
+  1.3.14 Linux proxy-env behavior) pushed to `main`. CI run `51715090696` for
+  `c957bde` completed **success** at 2026-12-25T03:16:52Z; both `msrv` and
+  `rust-and-sdk` jobs green (workspace tests, native+wasm clippy, release
+  builds, CLI smoke, Bun typecheck, 101 SDK tests). First run `51713572603`
+  failed only the 7 TS registry tests before the transport fix. Docs follow-up
+  records this run; its docs-only CI is verified green and working tree clean.

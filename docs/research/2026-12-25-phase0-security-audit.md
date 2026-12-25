@@ -236,6 +236,8 @@ All final gates passed on the post-re-review tree:
   and without dead proxy env vars, plus an HTTPS localhost/IP TLS probe with
   certificate verification and a Node 24 HTTP probe. Final Bun test count: 101
   tests across 5 files.
-- Commit, push, and GitHub Actions CI evidence are recorded in
-  `docs/superpowers/plans/2026-12-25-dinoe-phase0-audit-benchmark-dx.md` and
-  README after the push/CI check.
+- **Delivery:** commits `ec1c478` and `c957bde` pushed to `main`; GitHub
+  Actions CI run `51715090696` for `c957bde` completed **success** at
+  2026-12-25T03:16:52Z (`msrv` and `rust-and-sdk` jobs, including the full SDK
+  suite on Ubuntu with 101 tests). The docs follow-up commit records this run
+  and its docs-only CI is verified green; final tree clean.

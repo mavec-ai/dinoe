@@ -581,6 +581,19 @@ bun test
   `bench/results/summary.md`; DX study and roadmap recommendation:
   `docs/research/2026-12-25-phase0-dx-study.md` and
   `docs/research/2026-12-25-phase0-comparison-and-roadmap.md`.
+- Phase 0 delivery commits `ec1c478` (implementation/docs) and `c957bde` (registry
+  transport follow-up after Linux CI) are pushed to `main`. GitHub Actions CI run
+  `51715090696` for `c957bde` completed success at 2026-12-25T03:16:52Z
+  (2026-12-25 10:16:52 +07:00):
+  https://github.com/mavec-ai/dinoe/actions/runs/51715090696 — both `msrv`
+  (`cargo check --workspace --all-targets --locked` on 1.87.0) and `rust-and-sdk`
+  (fmt, native/wasm clippy `-D warnings`, workspace tests, release WASM/CLI,
+  CLI smoke, Bun 1.3.14 embed/typecheck/101 SDK tests) succeeded. The first run
+  `51713572603` for `ec1c478` failed only the TS registry tests on Ubuntu
+  because Bun 1.3.14 Linux routed `node:http` through ambient proxy env; that
+  was fixed in `c957bde` with the raw-socket transport recorded above. This
+  docs follow-up records the green run and its docs-only CI is verified green
+  before final delivery.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the

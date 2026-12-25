@@ -3328,4 +3328,8 @@ WASM: **1,575,478 bytes**, sha256
 imports**, **73 exports**, ABI 9. The Dinoe benchmark suite was rerun on this
 final build (`bench/results/summary.{md,json}`, all stdout checksums matched).
 §24.3's 518-test/92-test/hash figures are the historical M3h2d milestone
-record; current verification is in README and this section.
+record; current verification is in README and this section. Delivery commits
+`ec1c478` and `c957bde` are pushed to `main`; GitHub Actions CI run
+`51715090696` for `c957bde` completed success at 2026-12-25T03:16:52Z (`msrv`
+and `rust-and-sdk`, including 101 Bun tests). The docs follow-up records the
+green run and its docs-only CI is verified green before final delivery.
