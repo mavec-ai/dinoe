@@ -221,7 +221,7 @@ JSON (`unsupportedSyscalls: []`).
 ## 3. Measured time-to-first-task (2026-12-25 UTC)
 
 Harness: `bench/run_m4a1_dx.py` + `bench/m4a1_dx_harness.py` (8 unit tests).
-Inputs: release `dinoe 0.18.0` (`6,004,672` bytes, sha256
+Inputs: release `dinoe 0.18.0` (`6,004,640` bytes, sha256
 `1473c86253e1d3c39d3681c9c513025e784f80685e85091c356c2500b18a37f7`), pinned
 Alpine 3.22.8 rootfs (`sha256 53a025b0…`, 524 entries, 8,531,961 file bytes).
 Raw JSON: `bench/results/raw/m4a1_dx.json` (validated by `validate_payload`).
@@ -272,11 +272,18 @@ all match, `special_checks` literal HTTP ok/hostname blocked true):
 
 ## 5. Verification and limits
 
-- Added tests: `dinoe-control` image cache contract (6), `dinoe-abi` ABI
-  constants/syscall count, `dinoe-kernel` flock/statfs/fstatfs contract (2),
-  `dinoe-core` fixture snapshot v15 roundtrip (1), `dinoe-cli` image lifecycle
-  (3), registry pull + digest pin (1), diagnostics/doctor/JSON errors (3),
-  fixture CLI (1), Python DX harness (8) plus existing gap harness (28).
+- Added/expanded tests: `dinoe-control` image cache contract **10** tests
+  (lifecycle/dedupe/pins, corruption/symlink-bounds including intermediate
+  directories, corrupt-ref removal, best-effort prune, non-canonical v3 legacy
+  blob, invalid refs/metadata/path-like provenance/limits); `dinoe-abi` ABI
+  constants/syscall count expanded; `dinoe-kernel` flock/statfs/fstatfs
+  contract **3** tests (including statfs symlink-follow/relative/trailing-slash/
+  dangling/loop); `dinoe-core` fixture snapshot v15 roundtrip (1); `dinoe-cli`
+  image lifecycle (3), registry pull + digest pin (1), diagnostics/doctor/JSON
+  errors **4** tests (including per-ref corrupt-manifest recovery, sorted
+  multiple-corrupt-sandbox determinism, pinned hint), fixture CLI (1); SDK
+  control JSON-error expectation aligned; Python DX harness (8) plus existing
+  gap harness (28).
 - Full local gate evidence (2026-12-26 local run; logs in `target/m4a1_gates_stage*.log`,
   ignored): `cargo test --workspace --locked` passed **583 tests / 74 suites**;
   fmt/clippy native+WASM/fuzz clean; MSRV 1.87 check clean; `cargo-deny` root+fuzz clean;
