@@ -38,11 +38,22 @@ engines.
   nixvm, unkernel and microsandbox agent workloads; generates deterministic
   `input.tar.gz`/`input.log` fixtures under `target/phase1/agent-work/` and
   verifies exact stdout on every engine.
+- `gap_probes/scripts/` — in-repo shell probes for the M4a comparative gap
+  battery (deterministic shell/file/process checks, tool inventory, offline
+  package-manager behavior, and Dinoe literal-IP/hostname HTTP probes).
+- `gap_probes/comparators/unkernel_probe.mjs` — unkernel VM probe runner.
+- `gap_harness.py` — pure normalization/validation helpers; stdlib-only
+  module with unit tests in `test_gap_probes.py`.
+- `gap_probes_driver.py` — in-container Linux/gVisor/nixvm probe driver.
+- `run_gap_probes.py` — host orchestrator for the comparative gap battery;
+  asserts image/rootfs/comparator/binary hashes and writes
+  `results/raw/gap_probes.json`.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
   engines (including agent workloads), writes `results/summary.json` and
   `results/summary.md`.
-- `results/raw/` — raw per-iteration JSON evidence (including
-  `agent_workloads.json`); `results/summary.*` — aggregated tables.
+- `results/raw/` — raw per-iteration/evidence JSON (including
+  `agent_workloads.json` and `gap_probes.json`); `results/summary.*` —
+  aggregated benchmark tables.
 
 ## Reproduce
 
@@ -76,6 +87,10 @@ docker export phase1-rootfs | tar -x -C target/phase1/alpine-rootfs
 docker rm phase1-rootfs
 python3 bench/run_agent_workloads.py
 python3 bench/aggregate.py
+
+# Phase 2/M4a comparative gap battery (same prerequisites)
+python3 -m unittest bench/test_gap_probes.py -v
+python3 bench/run_gap_probes.py
 ```
 
 Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
@@ -166,6 +181,16 @@ Container images pinned in raw JSON metadata:
   (~14 ms); cold `msb run` and `msb fork` include full microVM lifecycle costs.
 - Cloud platforms (Daytona, E2B) are not benchmarked locally; no API keys or
   hosted accounts are used in Phase 0.
+- Phase 2/M4a gap probes record deterministic shell/file/process checks,
+  verbatim capability outputs (tool inventory, offline `apk` error path) and
+  Dinoe-only literal-IP vs hostname HTTP against a host loopback server.
+  Linux/gVisor chroot drivers stage standard `/dev/null,zero,tty` nodes so
+  process probes are not penalized by raw rootfs-export artifacts; capability
+  differences from base images remain recorded honestly. `gap_probes.json`
+  includes host/git/binary/rootfs/image/artifact/script digests and probe
+  commands; `run_gap_probes.py` rejects digest drift, deterministic mismatches
+  and missing special-probe behavior. Results and recommendations:
+  `docs/research/2026-12-25-m4a-comparative-gap-study.md`.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

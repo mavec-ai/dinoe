@@ -3528,3 +3528,40 @@ format change:
   `rust-and-sdk` (560 workspace tests, 0/73 ABI, 101 Bun tests),
   `dependency-policy`, `miri` on x86_64 + aarch64, and `fuzz-smoke` all
   succeeded. This docs follow-up records the run.
+
+
+## 28. M4a comparative gap study (2026-12-25)
+
+Research-only follow-up after Phase 1; no engine ABI, snapshot format, WASM ABI
+or product command was changed. An in-repo task battery
+(`bench/run_gap_probes.py`, `bench/gap_probes/`, `bench/gap_harness.py`, raw
+`bench/results/raw/gap_probes.json`) ran deterministic shell/file/process probes
+across Dinoe, Linux, gVisor, nixvm, unkernel and microsandbox with matching
+stdout; capability probes isolated concrete gaps:
+
+- Dinoe's offline `apk` path reaches `apk-tools 2.14.13` but fails database
+  lock/open with `ENOSYS` for AArch64 syscalls 32 (`flock`) and 44 (`fstatfs`)
+  (9,131,091 guest steps); Linux/gVisor/nixvm with the same rootfs reach the
+  expected missing-file error. These are small, testable compatibility quick
+  wins (with `statfs`).
+- Dinoe's explicit literal-IP `--net-allow 127.0.0.1:<port>` HTTP probe fetches
+  successfully (`gap-http-ok`), while `localhost` fails (`wget: bad address`);
+  the host transport seam works but DNS/hostname/TLS policy and offline
+  package/template preparation are missing.
+- Base Alpine images contain only BusyBox (`apk`/`wget`; no Python/Node/gcc/
+  curl/git); Dinoe has no one-command image/template/doctor flow, no PTY/
+  session/streaming API, and no live snapshot artifact in CLI/TS/MCP.
+
+Deep dives (gVisor architecture/security/platforms/compatibility/checkpoint,
+nixvm README, microsandbox README/CLI, E2B/Daytona docs snapshots, unkernel
+README) reject cloning gVisor or porting Linux and preserve Dinoe's no-import
+WASM/determinism/snapshot/clean-room boundaries. Recommended sequence:
+M4a1 content-addressed image/template cache + one-command `dinoe run` +
+`doctor`/errors/agent docs + `flock`/`statfs` quick wins; M4a2 host-mediated
+package/network provisioning (offline template preparation first, explicit
+pinned gateway only if needed) + PTY/persistent sessions; M4a3 live
+`.dinoesnap` artifact end-to-end (CLI/TS/WASM/MCP, optional authenticated
+envelope); M4b Linux/x86-64 compatibility and M4c deterministic JIT remain
+evidence-gated. Full evidence, gap matrix and plan:
+`docs/research/2026-12-25-m4a-comparative-gap-study.md` and
+`docs/superpowers/plans/2026-12-25-m4a-gap-study.md`.

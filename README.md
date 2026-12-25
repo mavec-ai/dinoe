@@ -680,6 +680,21 @@ bun test
   typecheck and 101 SDK tests), `dependency-policy`, `miri` x86_64+aarch64,
   and `fuzz-smoke` all succeeded. This docs follow-up records the run and its
   docs-only CI is verified green before final delivery.
+- M4a comparative gap study (2026-12-25): in-repo reusable task battery
+  (`bench/run_gap_probes.py`, `bench/gap_probes/`, `bench/gap_harness.py`,
+  28 unit tests) ran deterministic shell/file/process probes successfully
+  across Dinoe/Linux/gVisor/nixvm/unkernel/microsandbox and recorded capability
+  differences in `bench/results/raw/gap_probes.json`. Key evidence: Dinoe
+  offline `apk` fails with unsupported syscalls 32=`flock`/44=`fstatfs`;
+  explicit literal-IP HTTP allowlist works (`gap-http-ok`) while hostname HTTP
+  fails without DNS; base Alpine images contain only BusyBox tools; Dinoe lacks
+  one-command image run/doctor, PTY/sessions and live snapshot CLI. Deep dives
+  of gVisor, nixvm, microsandbox, E2B/Daytona and unkernel produce the gap matrix
+  and M4a1→M4a3 roadmap (image/template cache + doctor + quick syscall wins;
+  optional offline/pinned package-network provisioning + PTY/sessions; live
+  `.dinoesnap` CLI/TS/WASM/MCP) while rejecting a gVisor clone. Details:
+  `docs/research/2026-12-25-m4a-comparative-gap-study.md` and
+  `docs/superpowers/plans/2026-12-25-m4a-gap-study.md`.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the

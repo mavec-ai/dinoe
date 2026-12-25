@@ -1,0 +1,543 @@
+{
+  "metadata": {
+    "host": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "macos": "27.3.1",
+      "cpu_brand": "Apple M3",
+      "kernel": "27.3.0",
+      "python": "3.14.3"
+    },
+    "timestamp_utc": "2026-12-25T16:09:34Z",
+    "git_head": "3321135136b0f0c3705bebbfa1ac80af337e04c2",
+    "git_dirty": true,
+    "dinoe": {
+      "version": "dinoe 0.17.0",
+      "sha256": "a90fb42c83b9bd5b87204694eeb8996f7e4422a3032fc763e272dccb285a6dce",
+      "bytes": 5839264
+    },
+    "rootfs": {
+      "source": "target/phase1/alpine-rootfs",
+      "alpine_release": "3.22.8",
+      "sha256": "53a025b0a3be29e2f15277abcdfb571b83b7a55a4ce7e7e660af25c012aa2a93",
+      "entries": 524,
+      "file_bytes": 8531961
+    },
+    "docker": {
+      "architecture": "aarch64"
+    },
+    "images": {
+      "alpine:3.22.8": {
+        "image": "alpine:3.22.8",
+        "id": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+        "digest": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
+      },
+      "python:3.11-alpine3.22": {
+        "image": "python:3.11-alpine3.22",
+        "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+        "digest": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+      },
+      "python:3.11-slim-bookworm": {
+        "image": "python:3.11-slim-bookworm",
+        "id": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254",
+        "digest": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
+      },
+      "node:24-bookworm-slim": {
+        "image": "node:24-bookworm-slim",
+        "id": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+        "digest": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
+      }
+    },
+    "comparator_artifacts": {
+      "gvisor_runsc": {
+        "sha256": "53e58ff275c40a44c95f98f1b4a188286c29450642e5191a4e11c1bce7cc6948"
+      },
+      "nixvm_bin": {
+        "sha256": "b9604ba16d4a764ffcab3b38029291a679afc764830a0abbd64351948987a8ed"
+      },
+      "unkernel_package": {
+        "sha256": "33aa2d4e5f2f1ac5c480b1ea90366f151e09a235234c9b0992f10f1a560e145c",
+        "version": "0.3.0-261211-8c60aa6"
+      },
+      "microsandbox_msb": {
+        "sha256": "5f2392c9ff838fb6df111d9c178592b5362c57eb29401ebdb0f04c6d58fed1ac"
+      }
+    },
+    "runtime_bundles": {
+      "gvisor_runtime": {
+        "sha256": "3ada6c7c1104cf323c7d63e911056765d7254f103248cac638a92fbb2fbb297b",
+        "entries": 7,
+        "file_bytes": 138340878
+      },
+      "unkernel_dist": {
+        "sha256": "bdf8ab3d211c2396f86fc0a0ba0f37823f1bcf0024f88eb2a4716bea30a630c5",
+        "entries": 19,
+        "file_bytes": 18274439
+      }
+    },
+    "microsandbox_libkrunfw": {
+      "sha256": "ffce321daf9a1d17c4d6fe6d54104ccce45815630ae6daa81e281050d8055da7",
+      "bytes": 24933536
+    },
+    "scripts": {
+      "shell_basic": {
+        "file": "shell_basic.sh",
+        "bytes": 95,
+        "sha256": "67e5cd3ad618abd801bae9b748646f78fb95a28db13bab1f08269909224f4e12"
+      },
+      "files_edit": {
+        "file": "files_edit.sh",
+        "bytes": 400,
+        "sha256": "b6247d800aef5037f89b1241ce7f38315657c72d6ec42bc5586a867426d7ab39"
+      },
+      "process_pipeline": {
+        "file": "process_pipeline.sh",
+        "bytes": 192,
+        "sha256": "d96da06489ab92764e69d8caeb2f67664c15417ae878f83865d8eea535e2f5e7"
+      },
+      "tool_inventory": {
+        "file": "tool_inventory.sh",
+        "bytes": 255,
+        "sha256": "3d31f72709c0d72357345f89843a6e40a35ef6a8430af9203b98719ac73a6310"
+      },
+      "package_offline": {
+        "file": "package_offline.sh",
+        "bytes": 369,
+        "sha256": "1f374cb06ed1ee48f46e4d95a414006763084dc4ea2a6d6878ffac2c9cc94d10"
+      },
+      "dinoe_literal_http": {
+        "file": "net_literal_http.sh",
+        "bytes": 214,
+        "sha256": "1e6104e58d052f57697d8fd0104386715e99d421333b38ca8b5b54810f2ebae5"
+      },
+      "dinoe_hostname_http": {
+        "file": "net_hostname_http.sh",
+        "bytes": 215,
+        "sha256": "4b0b8fa26fe9fd7f0853b5f6c15f06b5863054d533c07545f67340b2b654d7e5"
+      }
+    },
+    "probes": [
+      "shell_basic",
+      "files_edit",
+      "process_pipeline",
+      "tool_inventory",
+      "package_offline"
+    ],
+    "deterministic_probes": [
+      "shell_basic",
+      "files_edit",
+      "process_pipeline"
+    ],
+    "deterministic_expected": {
+      "shell_basic": "shell-ok",
+      "files_edit": "grep_count=1\nsha256=b0d5fcac7492427d0767380786c6d7843c342299a8a447ac2ccc8deaa78ca153",
+      "process_pipeline": "a,b,c,\nchild-job\nwait=ok"
+    },
+    "special_probes": [
+      "dinoe_literal_http",
+      "dinoe_hostname_http"
+    ],
+    "probe_timeout_seconds": 20,
+    "methodology": "Each shell probe runs once with a 20s timeout. Deterministic probes compare stripped stdout across engines; capability probes record differences verbatim. Dinoe CLI runs probes via `--json` to capture steps/unsupported syscalls; Linux/gVisor/nixvm run exact Alpine 3.22.8 rootfs in arm64 Docker containers; unkernel runs its base BusyBox image on Node 24; microsandbox runs its cached Alpine 3.25.1 image on HVF. Linux/gVisor chroot drivers stage standard /dev/null,zero,tty nodes so process probes are not penalized by raw rootfs export artifacts. Special probes run only against Dinoe with a host loopback HTTP server and an explicit 127.0.0.1:PORT network allowlist; hostname probes are expected to fail (no DNS)."
+  },
+  "engines": {
+    "dinoe_cli": {
+      "metadata": {
+        "version": "dinoe 0.17.0",
+        "harness": "bench/run_gap_probes.py (CLI --json)"
+      },
+      "cases": {
+        "shell_basic": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "shell-ok",
+          "stderr": "",
+          "duration_ms": 14.0298,
+          "steps": 203854,
+          "unsupported_syscalls": [],
+          "command": "target/release/dinoe run --json --rootfs target/phase1/alpine-rootfs --max-steps 200000000 --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --file /work/shell_basic.sh=target/phase2/gap-work/shell_basic.sh target/phase1/alpine-rootfs/bin/busybox -- sh /work/shell_basic.sh"
+        },
+        "files_edit": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "grep_count=1\nsha256=b0d5fcac7492427d0767380786c6d7843c342299a8a447ac2ccc8deaa78ca153",
+          "stderr": "",
+          "duration_ms": 29.0129,
+          "steps": 1377411,
+          "unsupported_syscalls": [],
+          "command": "target/release/dinoe run --json --rootfs target/phase1/alpine-rootfs --max-steps 200000000 --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --file /work/files_edit.sh=target/phase2/gap-work/files_edit.sh target/phase1/alpine-rootfs/bin/busybox -- sh /work/files_edit.sh"
+        },
+        "process_pipeline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "a,b,c,\nchild-job\nwait=ok",
+          "stderr": "",
+          "duration_ms": 18.2629,
+          "steps": 602854,
+          "unsupported_syscalls": [],
+          "command": "target/release/dinoe run --json --rootfs target/phase1/alpine-rootfs --max-steps 200000000 --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --file /work/process_pipeline.sh=target/phase2/gap-work/process_pipeline.sh target/phase1/alpine-rootfs/bin/busybox -- sh /work/process_pipeline.sh"
+        },
+        "tool_inventory": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk=1\npython3=0\nnode=0\ngcc=0\nmake=0\ncurl=0\nwget=1\ngit=0",
+          "stderr": "",
+          "duration_ms": 15.4678,
+          "steps": 414632,
+          "unsupported_syscalls": [],
+          "command": "target/release/dinoe run --json --rootfs target/phase1/alpine-rootfs --max-steps 200000000 --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --file /work/tool_inventory.sh=target/phase2/gap-work/tool_inventory.sh target/phase1/alpine-rootfs/bin/busybox -- sh /work/tool_inventory.sh"
+        },
+        "package_offline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk_version=apk-tools 2.14.13, compiled for aarch64.\nERROR: Unable to lock database: Function not implemented\nERROR: Failed to open apk database: Function not implemented\npackage_probe=done",
+          "stderr": "",
+          "duration_ms": 129.6925,
+          "steps": 9131091,
+          "unsupported_syscalls": [
+            32,
+            44
+          ],
+          "command": "target/release/dinoe run --json --rootfs target/phase1/alpine-rootfs --max-steps 200000000 --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --file /work/package_offline.sh=target/phase2/gap-work/package_offline.sh target/phase1/alpine-rootfs/bin/busybox -- sh /work/package_offline.sh"
+        }
+      }
+    },
+    "linux": {
+      "metadata": {
+        "guest_alpine_release": "3.22.8",
+        "driver_uname": {
+          "system": "Linux",
+          "node": "87c33c168da8",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "driver_python": "3.11.15 (main, Apr 17 2026, 00:34:48) [GCC 14.2.0]",
+        "engine_version": null,
+        "devices": "standard /dev null,zero,tty staged for chroot fairness",
+        "harness": "bench/gap_probes_driver.py",
+        "container_image": {
+          "image": "python:3.11-alpine3.22",
+          "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+          "digest": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+        },
+        "runner": "docker run --rm --name dinoe-gap-linux-33021-1798214974797204000 --platform linux/arm64 -v target/phase1/alpine-rootfs:/src-root:ro -v target/phase2/gap-work:/agent-work:ro -v bench/gap_probes_driver.py:/driver.py:ro -v bench/gap_harness.py:/gap_harness.py:ro python:3.11-alpine3.22 python3 /driver.py linux --timeout-seconds 20"
+      },
+      "cases": {
+        "shell_basic": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "shell-ok",
+          "stderr": "",
+          "duration_ms": 1.1825,
+          "command": "chroot /tmp/dinoe-gap-rootfs /bin/sh /work/shell_basic.sh"
+        },
+        "files_edit": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "grep_count=1\nsha256=b0d5fcac7492427d0767380786c6d7843c342299a8a447ac2ccc8deaa78ca153",
+          "stderr": "",
+          "duration_ms": 1.7367,
+          "command": "chroot /tmp/dinoe-gap-rootfs /bin/sh /work/files_edit.sh"
+        },
+        "process_pipeline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "a,b,c,\nchild-job\nwait=ok",
+          "stderr": "",
+          "duration_ms": 0.8902,
+          "command": "chroot /tmp/dinoe-gap-rootfs /bin/sh /work/process_pipeline.sh"
+        },
+        "tool_inventory": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk=1\npython3=0\nnode=0\ngcc=0\nmake=0\ncurl=0\nwget=1\ngit=0",
+          "stderr": "",
+          "duration_ms": 0.5438,
+          "command": "chroot /tmp/dinoe-gap-rootfs /bin/sh /work/tool_inventory.sh"
+        },
+        "package_offline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk_version=apk-tools 2.14.13, compiled for aarch64.\nERROR: /nonexistent-gap.apk: No such file or directory\npackage_probe=done",
+          "stderr": "",
+          "duration_ms": 4.8064,
+          "command": "chroot /tmp/dinoe-gap-rootfs /bin/sh /work/package_offline.sh"
+        }
+      }
+    },
+    "gvisor": {
+      "metadata": {
+        "guest_alpine_release": "3.22.8",
+        "driver_uname": {
+          "system": "Linux",
+          "node": "a852af4134b0",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "driver_python": "3.11.18 (main, Dec 19 2026, 03:15:35) [GCC 12.2.0]",
+        "engine_version": "runsc version release-20261224.0\nspec: 1.2.1",
+        "devices": "standard /dev null,zero,tty staged for chroot fairness",
+        "harness": "bench/gap_probes_driver.py",
+        "container_image": {
+          "image": "python:3.11-slim-bookworm",
+          "id": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254",
+          "digest": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
+        },
+        "runner": "docker run --rm --name dinoe-gap-gvisor-33021-1798214975220948000 --platform linux/arm64 --privileged -v target/phase0/engines/gvisor:/gvisor:ro -v target/phase1/alpine-rootfs:/src-root:ro -v target/phase2/gap-work:/agent-work:ro -v bench/gap_probes_driver.py:/driver.py:ro -v bench/gap_harness.py:/gap_harness.py:ro python:3.11-slim-bookworm sh -c cp /gvisor/runsc /usr/local/bin/runsc && mkdir -p /usr/local/bin/gvisor-bin && cp /gvisor/gvisor-bin/* /usr/local/bin/gvisor-bin/ && exec python3 /driver.py gvisor --timeout-seconds 20"
+      },
+      "cases": {
+        "shell_basic": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "shell-ok",
+          "stderr": "",
+          "duration_ms": 18.2697,
+          "command": "/usr/local/bin/runsc -ignore-cgroups do --quiet -- chroot /opt/dinoe-gap-rootfs /bin/sh /work/shell_basic.sh"
+        },
+        "files_edit": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "grep_count=1\nsha256=b0d5fcac7492427d0767380786c6d7843c342299a8a447ac2ccc8deaa78ca153",
+          "stderr": "",
+          "duration_ms": 21.9191,
+          "command": "/usr/local/bin/runsc -ignore-cgroups do --quiet -- chroot /opt/dinoe-gap-rootfs /bin/sh /work/files_edit.sh"
+        },
+        "process_pipeline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "a,b,c,\nchild-job\nwait=ok",
+          "stderr": "",
+          "duration_ms": 16.9052,
+          "command": "/usr/local/bin/runsc -ignore-cgroups do --quiet -- chroot /opt/dinoe-gap-rootfs /bin/sh /work/process_pipeline.sh"
+        },
+        "tool_inventory": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk=1\npython3=0\nnode=0\ngcc=0\nmake=0\ncurl=0\nwget=1\ngit=0",
+          "stderr": "",
+          "duration_ms": 15.1895,
+          "command": "/usr/local/bin/runsc -ignore-cgroups do --quiet -- chroot /opt/dinoe-gap-rootfs /bin/sh /work/tool_inventory.sh"
+        },
+        "package_offline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk_version=apk-tools 2.14.13, compiled for aarch64.\nERROR: /nonexistent-gap.apk: No such file or directory\npackage_probe=done",
+          "stderr": "",
+          "duration_ms": 30.4299,
+          "command": "/usr/local/bin/runsc -ignore-cgroups do --quiet -- chroot /opt/dinoe-gap-rootfs /bin/sh /work/package_offline.sh"
+        }
+      }
+    },
+    "nixvm": {
+      "metadata": {
+        "guest_alpine_release": "3.22.8",
+        "driver_uname": {
+          "system": "Linux",
+          "node": "264c6b71f97f",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "driver_python": "3.11.15 (main, Apr 17 2026, 00:34:48) [GCC 14.2.0]",
+        "engine_version": "nixvm 0.0.18 (linux-aarch64)",
+        "devices": "guest synthetic devfs",
+        "harness": "bench/gap_probes_driver.py",
+        "container_image": {
+          "image": "python:3.11-alpine3.22",
+          "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+          "digest": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+        },
+        "runner": "docker run --rm --name dinoe-gap-nixvm-33021-1798214976091139000 --platform linux/arm64 -v target/phase0/engines/nixvm:/nixvm:ro -v target/phase1/alpine-rootfs:/src-root:ro -v target/phase2/gap-work:/agent-work:ro -v bench/gap_probes_driver.py:/driver.py:ro -v bench/gap_harness.py:/gap_harness.py:ro python:3.11-alpine3.22 python3 /driver.py nixvm --nixvm /nixvm/bin/nixvm --timeout-seconds 20"
+      },
+      "cases": {
+        "shell_basic": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "shell-ok",
+          "stderr": "",
+          "duration_ms": 13.3617,
+          "command": "/nixvm/bin/nixvm run --root /tmp/dinoe-gap-rootfs -- /bin/sh /work/shell_basic.sh"
+        },
+        "files_edit": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "grep_count=1\nsha256=b0d5fcac7492427d0767380786c6d7843c342299a8a447ac2ccc8deaa78ca153",
+          "stderr": "",
+          "duration_ms": 50.6224,
+          "command": "/nixvm/bin/nixvm run --root /tmp/dinoe-gap-rootfs -- /bin/sh /work/files_edit.sh"
+        },
+        "process_pipeline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "a,b,c,\nchild-job\nwait=ok",
+          "stderr": "",
+          "duration_ms": 37.5638,
+          "command": "/nixvm/bin/nixvm run --root /tmp/dinoe-gap-rootfs -- /bin/sh /work/process_pipeline.sh"
+        },
+        "tool_inventory": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk=1\npython3=0\nnode=0\ngcc=0\nmake=0\ncurl=0\nwget=1\ngit=0",
+          "stderr": "",
+          "duration_ms": 20.3831,
+          "command": "/nixvm/bin/nixvm run --root /tmp/dinoe-gap-rootfs -- /bin/sh /work/tool_inventory.sh"
+        },
+        "package_offline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk_version=apk-tools 2.14.13, compiled for aarch64.\nERROR: /nonexistent-gap.apk: No such file or directory\npackage_probe=done",
+          "stderr": "",
+          "duration_ms": 387.3297,
+          "command": "/nixvm/bin/nixvm run --root /tmp/dinoe-gap-rootfs -- /bin/sh /work/package_offline.sh"
+        }
+      }
+    },
+    "unkernel": {
+      "metadata": {
+        "node": "v24.24.0",
+        "platform": "linux",
+        "arch": "arm64",
+        "boot_to_create_ms": 61.936,
+        "package_version": "0.3.0-261211-8c60aa6",
+        "guest_rootfs": "unkernel base busybox image (no distro)",
+        "guest_busybox": "BusyBox v1.37.0 (2026-12-01 09:54:04 UTC) multi-call binary.",
+        "container_image": {
+          "image": "node:24-bookworm-slim",
+          "id": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+          "digest": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
+        },
+        "runner": "docker run --rm --name dinoe-gap-unkernel-33021-1798214976963202000 --platform linux/arm64 -v target/phase0/engines/unkernel-pkg:/work/node_modules/unkernel:ro -v bench/gap_probes/comparators/unkernel_probe.mjs:/work/probe.mjs:ro -v target/phase2/gap-work:/agent-work:ro node:24-bookworm-slim node /work/probe.mjs"
+      },
+      "cases": {
+        "shell_basic": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "shell-ok",
+          "stderr": "",
+          "duration_ms": 3.5604,
+          "command": "sh /work/shell_basic.sh"
+        },
+        "files_edit": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "grep_count=1\nsha256=b0d5fcac7492427d0767380786c6d7843c342299a8a447ac2ccc8deaa78ca153",
+          "stderr": "",
+          "duration_ms": 4.5766,
+          "command": "sh /work/files_edit.sh"
+        },
+        "process_pipeline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "a,b,c,\nchild-job\nwait=ok",
+          "stderr": "",
+          "duration_ms": 2.813,
+          "command": "sh /work/process_pipeline.sh"
+        },
+        "tool_inventory": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk=0\npython3=0\nnode=0\ngcc=0\nmake=0\ncurl=0\nwget=1\ngit=0",
+          "stderr": "",
+          "duration_ms": 2.5692,
+          "command": "sh /work/tool_inventory.sh"
+        },
+        "package_offline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "no-apk",
+          "stderr": "",
+          "duration_ms": 1.5999,
+          "command": "sh /work/package_offline.sh"
+        }
+      }
+    },
+    "microsandbox": {
+      "metadata": {
+        "version": "msb 0.8.7",
+        "image": "alpine",
+        "image_digest": "sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a",
+        "image_list": "REFERENCE                                                                                           DIGEST                 SIZE       CREATED\ndocker.io/library/alpine@sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a    sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:44:46\nalpine                                                                                              sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:39:51",
+        "guest_alpine_release": "3.25.1",
+        "guest_busybox": "BusyBox v1.38.0 (2026-12-01 09:52:13 UTC) multi-call binary.",
+        "runner": "msb exec dinoe-gap-probes -- sh /work/<probe>.sh"
+      },
+      "cases": {
+        "shell_basic": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "shell-ok",
+          "stderr": "",
+          "duration_ms": 46.745,
+          "command": "target/phase0/engines/microsandbox/msb exec dinoe-gap-probes -- sh /work/shell_basic.sh"
+        },
+        "files_edit": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "grep_count=1\nsha256=b0d5fcac7492427d0767380786c6d7843c342299a8a447ac2ccc8deaa78ca153",
+          "stderr": "",
+          "duration_ms": 14.4029,
+          "command": "target/phase0/engines/microsandbox/msb exec dinoe-gap-probes -- sh /work/files_edit.sh"
+        },
+        "process_pipeline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "a,b,c,\nchild-job\nwait=ok",
+          "stderr": "",
+          "duration_ms": 13.6154,
+          "command": "target/phase0/engines/microsandbox/msb exec dinoe-gap-probes -- sh /work/process_pipeline.sh"
+        },
+        "tool_inventory": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk=1\npython3=0\nnode=0\ngcc=0\nmake=0\ncurl=0\nwget=1\ngit=0",
+          "stderr": "",
+          "duration_ms": 12.6071,
+          "command": "target/phase0/engines/microsandbox/msb exec dinoe-gap-probes -- sh /work/tool_inventory.sh"
+        },
+        "package_offline": {
+          "status": "ok",
+          "exit_code": 0,
+          "stdout": "apk_version=apk-tools 3.0.12-r0, compiled for aarch64.\nERROR: unable to select packages:\n  /nonexistent-gap.apk (no such package):\n    required by: world[/nonexistent-gap.apk]\npackage_probe=done",
+          "stderr": "",
+          "duration_ms": 30.0359,
+          "command": "target/phase0/engines/microsandbox/msb exec dinoe-gap-probes -- sh /work/package_offline.sh"
+        }
+      }
+    }
+  },
+  "special_probes": {
+    "dinoe_literal_http": {
+      "status": "ok",
+      "exit_code": 0,
+      "stdout": "gap-http-ok\nwget_literal_rc=0",
+      "stderr": "",
+      "duration_ms": 22.0135,
+      "steps": 446047,
+      "unsupported_syscalls": [],
+      "command": "target/release/dinoe run --json --rootfs target/phase1/alpine-rootfs --max-steps 200000000 --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --env GAP_PROBE_PORT=49742 --net-allow 127.0.0.1:49742 --file /work/net_literal_http.sh=target/phase2/gap-work/net_literal_http.sh target/phase1/alpine-rootfs/bin/busybox -- sh /work/net_literal_http.sh"
+    },
+    "dinoe_hostname_http": {
+      "status": "nonzero",
+      "exit_code": 1,
+      "stdout": "wget: bad address 'localhost:49742'\nwget_hostname_rc=1",
+      "stderr": "",
+      "duration_ms": 16.2908,
+      "steps": 438041,
+      "unsupported_syscalls": [],
+      "command": "target/release/dinoe run --json --rootfs target/phase1/alpine-rootfs --max-steps 200000000 --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin --env GAP_PROBE_PORT=49742 --net-allow 127.0.0.1:49742 --file /work/net_hostname_http.sh=target/phase2/gap-work/net_hostname_http.sh target/phase1/alpine-rootfs/bin/busybox -- sh /work/net_hostname_http.sh"
+    }
+  },
+  "special_checks": {
+    "literal_ok": true,
+    "hostname_blocked": true
+  },
+  "deterministic_checks": {
+    "all_match": true,
+    "details": []
+  }
+}
