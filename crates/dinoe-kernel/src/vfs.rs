@@ -276,6 +276,7 @@ pub const DEFAULT_CHAR_DEVICES: &[(&str, u32, u32)] = &[
     ("/dev/random", 1, 8),
     ("/dev/urandom", 1, 9),
     ("/dev/tty", 5, 0),
+    ("/dev/ptmx", 5, 2),
 ];
 
 /// Standard runtime `/dev` symlinks seeded into new images/sandboxes.
@@ -466,6 +467,10 @@ impl MemFs {
             let _ = self.add_dir_with_meta("/dev", root_dir);
         } else if self.kind_direct("/dev") != Some(FileKind::Dir) {
             return;
+        }
+        let pts_dir = NodeMeta::new(0o755, 0, 0, Timestamp::INITIAL);
+        if self.node_info("/dev/pts").is_none() {
+            let _ = self.add_dir_with_meta("/dev/pts", pts_dir);
         }
         let root_dev = NodeMeta::new(0o666, 0, 0, Timestamp::INITIAL);
         for &(path, major, minor) in DEFAULT_CHAR_DEVICES {
@@ -856,6 +861,33 @@ impl MemFs {
         };
         source.links = links;
         self.insert_dir_entry_structural(parent, leaf.to_string(), source_id)
+    }
+
+    /// Remove synthetic `/dev/pts/<n>` slave nodes (char major 136) while
+    /// keeping the directory and any non-devpts entries. Used when exporting
+    /// a persisted filesystem image from a live session.
+    pub fn strip_devpts_nodes(&mut self) {
+        let Some(pts_id) = self.resolve_ino_direct("/dev/pts") else {
+            return;
+        };
+        let names: Vec<String> = match self.inodes.get(&pts_id).map(|inode| &inode.node) {
+            Some(Node::Dir(children)) => children
+                .iter()
+                .filter_map(|(name, id)| {
+                    let inode = self.inodes.get(id)?;
+                    match &inode.node {
+                        Node::CharDevice(device) if device.major == crate::pty::PTY_PTS_MAJOR => {
+                            Some(name.clone())
+                        }
+                        _ => None,
+                    }
+                })
+                .collect(),
+            _ => return,
+        };
+        for name in names {
+            let _ = self.remove_path_structural(&format!("/dev/pts/{name}"));
+        }
     }
 
     /// Structural recursive removal used by image builders: remove the entry

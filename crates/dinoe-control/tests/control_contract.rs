@@ -559,6 +559,32 @@ fn rootfs_collection_is_bounded_and_symlinks_are_not_followed() {
 
 #[cfg(unix)]
 #[test]
+fn collect_rootfs_accepts_template_sized_userlands() {
+    use std::io::Write;
+    let temp = TempDir::new("template-rootfs");
+    let root = temp.path.join("rootfs");
+    fs::create_dir_all(root.join("usr/lib")).unwrap();
+    fs::create_dir_all(root.join("bin")).unwrap();
+    // Real distributions exceed the old 16 MiB / 8 MiB / 4096-entry limits.
+    let big = root.join("usr/lib/libpython.so");
+    let mut file = fs::File::create(&big).unwrap();
+    file.set_len(20 * 1024 * 1024).unwrap();
+    file.write_all(b"tail").unwrap();
+    for i in 0..4200 {
+        fs::write(root.join(format!("bin/tool-{i:04}")), b"x").unwrap();
+    }
+    let tree = collect_rootfs(&root, &Limits::default()).unwrap();
+    assert!(
+        tree.files
+            .iter()
+            .any(|(path, _)| path == "/usr/lib/libpython.so")
+    );
+    assert!(tree.files.iter().any(|(path, _)| path == "/bin/tool-4199"));
+    let image = build_image_with_modes(Some(&tree), &[], &[], &[], &Limits::default()).unwrap();
+    image.validate(&Limits::default()).unwrap();
+}
+
+#[test]
 fn rootfs_root_symlink_bypass_with_dot_or_trailing_separator_is_rejected() {
     let temp = TempDir::new("rootfs-root-link");
     let root = temp.path.join("root");

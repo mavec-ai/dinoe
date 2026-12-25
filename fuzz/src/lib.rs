@@ -223,6 +223,7 @@ pub fn sandbox(data: &[u8]) {
         max_timerfds: 8,
         max_sockets: 8,
         max_posix_timers: 8,
+        max_ptys: 4,
     };
     let Ok(mut sandbox) = Sandbox::builder()
         .program(data.to_vec())

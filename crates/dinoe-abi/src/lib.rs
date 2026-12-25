@@ -13,6 +13,7 @@ pub mod mman;
 pub mod socket;
 pub mod statfs;
 pub mod sysno;
+pub mod termios;
 pub mod time;
 pub mod timerfd;
 

@@ -149,7 +149,7 @@ fn legacy_handshake_tools_errors_and_notifications() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
     assert_eq!(init["result"]["serverInfo"]["name"], "dinoe");
-    assert_eq!(init["result"]["serverInfo"]["version"], "0.18.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "0.19.0");
     assert!(init["result"].get("resultType").is_none());
 
     // The previous initialize failed, then succeeded; tools now work.
@@ -167,7 +167,11 @@ fn legacy_handshake_tools_errors_and_notifications() {
             "sandbox_fork",
             "sandbox_ls",
             "sandbox_rm",
-            "sandbox_snap"
+            "sandbox_snap",
+            "sandbox_session_start",
+            "sandbox_session_send",
+            "sandbox_session_resize",
+            "sandbox_session_close"
         ]
     );
     for tool in tools {
@@ -319,7 +323,7 @@ fn modern_discover_tools_lifecycle_and_validation() {
     assert_eq!(list["result"]["cacheScope"], "public");
     assert_eq!(
         list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
-        "0.18.0"
+        "0.19.0"
     );
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -335,7 +339,11 @@ fn modern_discover_tools_lifecycle_and_validation() {
             "sandbox_fork",
             "sandbox_ls",
             "sandbox_rm",
-            "sandbox_snap"
+            "sandbox_snap",
+            "sandbox_session_start",
+            "sandbox_session_send",
+            "sandbox_session_resize",
+            "sandbox_session_close"
         ]
     );
     // Deterministic list order across repeated calls.
@@ -610,7 +618,7 @@ fn dual_era_server_can_serve_both_legacy_and_modern_clients() {
     legacy_initialize(&mut server, "2025-06-18");
     let legacy_list = request(&mut server, 2, "tools/list", json!({}));
     assert!(legacy_list["result"].get("resultType").is_none());
-    assert_eq!(legacy_list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(legacy_list["result"]["tools"].as_array().unwrap().len(), 10);
     let modern_list = modern_request(&mut server, 3, "tools/list", json!({}));
     assert_eq!(modern_list["result"]["resultType"], "complete");
     assert_eq!(modern_list["result"]["ttlMs"], 60000);
@@ -695,7 +703,7 @@ fn legacy_requests_with_meta_are_served_as_legacy() {
         "tools/list",
         json!({"_meta": {"progressToken": "p1", "custom/key": 1}}),
     );
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 6);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
     assert!(list["result"].get("resultType").is_none());
 
     let ping = request(
@@ -792,7 +800,7 @@ fn tool_exec_budgets_and_create_sizes_are_hard_bounded() {
     );
 
     // Over-count inline entries are rejected before any image is built.
-    let dirs = vec!["/d"; 4097];
+    let dirs = vec!["/d"; dinoe_core::Limits::default().max_files + 1];
     let create = request(
         &mut server,
         4,
@@ -1093,4 +1101,294 @@ fn tool_errors_do_not_expose_host_store_paths() {
         "tool error leaked store-relative path: {text}"
     );
     assert_eq!(text, "sandbox store is corrupt");
+}
+
+fn session_setup() -> (TempDir, SandboxStore, McpServer) {
+    let temp = TempDir::new("session");
+    let store = SandboxStore::new(temp.path.join("store"));
+    let mut image = FilesystemImage::new();
+    image.add_file("/bin/ptytool", &fixture("ptytool")).unwrap();
+    store.create("pty", image, 7).unwrap();
+    let server = McpServer::new(store.clone());
+    (temp, store, server)
+}
+
+fn session_call(server: &mut McpServer, id: u64, name: &str, arguments: Value) -> Value {
+    modern_request(
+        server,
+        id,
+        "tools/call",
+        json!({"name": name, "arguments": arguments}),
+    )
+}
+
+fn session_error_text(response: &Value) -> String {
+    assert_eq!(response["result"]["isError"], true, "response: {response}");
+    response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string()
+}
+
+#[test]
+fn tool_session_pty_roundtrip_streams_output_resize_signals_and_persists() {
+    let (_temp, _store, mut server) = session_setup();
+    let start = session_call(
+        &mut server,
+        2,
+        "sandbox_session_start",
+        json!({
+            "name": "pty",
+            "program": "/bin/ptytool",
+            "args": ["host"],
+            "rows": 30,
+            "cols": 90
+        }),
+    );
+    let started = tool_result_structured(&start);
+    assert_eq!(started["sessionId"], "s1");
+    assert_eq!(started["sandbox"], "pty");
+    assert_eq!(started["status"], "pty_wait");
+    assert_eq!(started["exitCode"], Value::Null);
+    assert_eq!(started["fault"], Value::Null);
+    assert_eq!(started["pendingInputBytes"], 0);
+    assert!(started["steps"].as_u64().unwrap() > 0);
+    assert_eq!(
+        BASE64.decode(started["output"].as_str().unwrap()).unwrap(),
+        b"ready tty=1 rows=30 cols=90\r\n> "
+    );
+
+    // Live sessions block conflicting mutating tools on the same sandbox.
+    let blocked_exec = session_call(
+        &mut server,
+        3,
+        "sandbox_exec",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    assert!(session_error_text(&blocked_exec).contains("live session"));
+    let blocked_snap = session_call(
+        &mut server,
+        4,
+        "sandbox_snap",
+        json!({"name": "pty", "snapshot": "s"}),
+    );
+    assert!(session_error_text(&blocked_snap).contains("live session"));
+    let blocked_fork = session_call(
+        &mut server,
+        5,
+        "sandbox_fork",
+        json!({"name": "pty", "into": "copy"}),
+    );
+    assert!(session_error_text(&blocked_fork).contains("live session"));
+    let duplicate = session_call(
+        &mut server,
+        6,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    assert!(session_error_text(&duplicate).contains("already has live session"));
+
+    // UTF-8 input produces echo + guest output.
+    let send = session_call(
+        &mut server,
+        7,
+        "sandbox_session_send",
+        json!({"sessionId": "s1", "input": "hello\n"}),
+    );
+    let sent = tool_result_structured(&send);
+    assert_eq!(sent["status"], "pty_wait");
+    assert_eq!(
+        BASE64.decode(sent["output"].as_str().unwrap()).unwrap(),
+        b"hello\r\nline:hello\r\n> "
+    );
+
+    // Tiny step budget returns step_limit with a resumable session; an empty
+    // send resumes and drains the guest output.
+    let limited = session_call(
+        &mut server,
+        8,
+        "sandbox_session_send",
+        json!({"sessionId": "s1", "input": "slow\n", "steps": 1}),
+    );
+    let limited = tool_result_structured(&limited);
+    assert_eq!(limited["status"], "step_limit");
+    let resume = session_call(
+        &mut server,
+        9,
+        "sandbox_session_send",
+        json!({"sessionId": "s1", "steps": 1000000}),
+    );
+    let resumed = tool_result_structured(&resume);
+    assert_eq!(resumed["status"], "pty_wait");
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&BASE64.decode(limited["output"].as_str().unwrap()).unwrap()),
+        String::from_utf8_lossy(&BASE64.decode(resumed["output"].as_str().unwrap()).unwrap())
+    );
+    assert!(combined.contains("line:slow\r\n"), "{combined:?}");
+
+    let resize = session_call(
+        &mut server,
+        10,
+        "sandbox_session_resize",
+        json!({"sessionId": "s1", "rows": 40, "cols": 100}),
+    );
+    let resized = tool_result_structured(&resize);
+    assert_eq!(resized["resized"], true);
+    let winch = session_call(
+        &mut server,
+        11,
+        "sandbox_session_send",
+        json!({"sessionId": "s1", "steps": 1000000}),
+    );
+    let winch = tool_result_structured(&winch);
+    let winch_bytes = BASE64.decode(winch["output"].as_str().unwrap()).unwrap();
+    let winch_out = String::from_utf8_lossy(&winch_bytes);
+    assert!(
+        winch_out.contains("winch rows=40 cols=100\r\n"),
+        "{winch_out:?}"
+    );
+
+    // Base64 input can send control bytes (Ctrl-C -> SIGINT handler).
+    let ctrl_c = session_call(
+        &mut server,
+        12,
+        "sandbox_session_send",
+        json!({"sessionId": "s1", "input": "Aw==", "encoding": "base64"}),
+    );
+    let ctrl_c = tool_result_structured(&ctrl_c);
+    let ctrl_bytes = BASE64.decode(ctrl_c["output"].as_str().unwrap()).unwrap();
+    let ctrl_out = String::from_utf8_lossy(&ctrl_bytes);
+    assert!(ctrl_out.contains("^C\r\n"), "{ctrl_out:?}");
+    assert!(ctrl_out.contains("sigint\r\n"), "{ctrl_out:?}");
+
+    // Guest exit commits the filesystem and retires the session id.
+    let exit = session_call(
+        &mut server,
+        13,
+        "sandbox_session_send",
+        json!({"sessionId": "s1", "input": "exit\n"}),
+    );
+    let exited = tool_result_structured(&exit);
+    assert_eq!(exited["status"], "exited");
+    assert_eq!(exited["exitCode"], 0);
+    assert_eq!(
+        BASE64.decode(exited["output"].as_str().unwrap()).unwrap(),
+        b"exit\r\n"
+    );
+    let after = session_call(
+        &mut server,
+        14,
+        "sandbox_session_send",
+        json!({"sessionId": "s1", "input": "x"}),
+    );
+    assert!(session_error_text(&after).contains("unknown session"));
+    // Sandbox is usable again after the session exits.
+    let list = session_call(&mut server, 15, "sandbox_ls", json!({}));
+    assert_eq!(
+        tool_result_structured(&list)["sandboxes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn tool_session_close_save_discard_and_input_errors_are_bounded() {
+    let (_temp, _store, mut server) = session_setup();
+    let start = session_call(
+        &mut server,
+        2,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let id = tool_result_structured(&start)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(id, "s1");
+
+    // Invalid input encodings/schema/step bounds fail as model-facing errors.
+    let too_big = session_call(
+        &mut server,
+        3,
+        "sandbox_session_send",
+        json!({"sessionId": id, "steps": 10_000_001}),
+    );
+    assert!(session_error_text(&too_big).contains("steps must be <="));
+    let bad_b64 = session_call(
+        &mut server,
+        4,
+        "sandbox_session_send",
+        json!({"sessionId": id, "input": "***", "encoding": "base64"}),
+    );
+    assert!(session_error_text(&bad_b64).contains("invalid base64"));
+    let bad_enc = session_call(
+        &mut server,
+        5,
+        "sandbox_session_send",
+        json!({"sessionId": id, "input": "x", "encoding": "hex"}),
+    );
+    assert!(session_error_text(&bad_enc).contains("unsupported input encoding"));
+    let unknown_field = session_call(
+        &mut server,
+        6,
+        "sandbox_session_send",
+        json!({"sessionId": id, "bogus": true}),
+    );
+    assert!(session_error_text(&unknown_field).contains("invalid arguments"));
+    let unknown = session_call(
+        &mut server,
+        7,
+        "sandbox_session_resize",
+        json!({"sessionId": "nope", "rows": 30, "cols": 90}),
+    );
+    assert!(session_error_text(&unknown).contains("unknown session"));
+    let bad_rows = session_call(
+        &mut server,
+        8,
+        "sandbox_session_resize",
+        json!({"sessionId": id, "rows": 70000, "cols": 90}),
+    );
+    assert!(session_error_text(&bad_rows).contains("invalid arguments"));
+
+    // close without save discards live guest state and leaves the sandbox FS.
+    let close = session_call(
+        &mut server,
+        9,
+        "sandbox_session_close",
+        json!({"sessionId": id}),
+    );
+    let closed = tool_result_structured(&close);
+    assert_eq!(closed["closed"], true);
+    assert_eq!(closed["saved"], false);
+    let after = session_call(
+        &mut server,
+        10,
+        "sandbox_session_close",
+        json!({"sessionId": id}),
+    );
+    assert!(session_error_text(&after).contains("unknown session"));
+
+    // A new session gets a fresh deterministic id and can be closed with save.
+    let second = session_call(
+        &mut server,
+        11,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let second = tool_result_structured(&second);
+    assert_eq!(second["sessionId"], "s2");
+    let close_save = session_call(
+        &mut server,
+        12,
+        "sandbox_session_close",
+        json!({"sessionId": "s2", "save": true}),
+    );
+    let closed_save = tool_result_structured(&close_save);
+    assert_eq!(closed_save["saved"], true);
+    // rm succeeds with no live session and removes sandbox state.
+    let rm = session_call(&mut server, 13, "sandbox_rm", json!({"name": "pty"}));
+    assert_eq!(tool_result_structured(&rm)["removed"], true);
 }

@@ -88,7 +88,7 @@ fn timer_fixture_is_deterministic_and_snapshot_version_is_v11() {
     let mut initial = timer_sandbox(&[]);
     let blob = initial.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 15u16.to_le_bytes());
+    assert_eq!(blob[8..10], dinoe_core::SNAPSHOT_VERSION.to_le_bytes());
     let restored = Sandbox::restore(&blob).unwrap();
     assert_eq!(restored.snapshot().unwrap(), blob);
     // v10 snapshots are intentionally rejected.

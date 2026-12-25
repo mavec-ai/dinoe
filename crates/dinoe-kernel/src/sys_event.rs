@@ -239,6 +239,7 @@ impl Kernel {
                 | FdEntry::PipeWrite { .. }
                 | FdEntry::EventFd { .. }
                 | FdEntry::TimerFd { .. }
+                | FdEntry::Pty { .. }
                 | FdEntry::Socket { .. }
                 | FdEntry::NetSocket { .. } => {}
             }

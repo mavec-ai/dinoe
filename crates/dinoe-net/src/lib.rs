@@ -306,6 +306,9 @@ pub fn run_with_network(
                 }
                 pump.pump(sandbox, Duration::ZERO)?;
             }
+            RunStatus::PtyWait => {
+                return Ok(finalize_result(RunStatus::PtyWait, total_steps, result));
+            }
             RunStatus::NetworkWait => {
                 if sandbox.pending_network_count() == 0 {
                     deadline_tracker = None;

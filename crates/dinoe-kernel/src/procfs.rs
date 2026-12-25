@@ -783,6 +783,10 @@ impl Kernel {
             FdEntry::Dir(dir) => dir.path.clone(),
             FdEntry::CharDevice(device) => device.path.clone(),
             FdEntry::ProcFile(proc) => proc.path.clone(),
+            FdEntry::Pty { id, side, .. } => match side {
+                crate::pty::PtySide::Master => "/dev/ptmx".to_string(),
+                crate::pty::PtySide::Slave => crate::pty::pts_path(*id),
+            },
             FdEntry::Stdin => "pipe:[65537]".to_string(),
             FdEntry::Stdout => "pipe:[65538]".to_string(),
             FdEntry::Stderr => "pipe:[65539]".to_string(),
@@ -1438,6 +1442,11 @@ impl Kernel {
             FdEntry::CharDevice(device) => {
                 access_bits(device.access) | nonblock(device.nonblock) | O_LARGEFILE
             }
+            FdEntry::Pty {
+                access,
+                nonblock: nb,
+                ..
+            } => access_bits(*access) | nonblock(*nb) | O_LARGEFILE,
             FdEntry::ProcFile(_) => O_RDONLY | O_LARGEFILE,
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => O_RDWR,
         }
@@ -1497,19 +1506,36 @@ impl Kernel {
             return Ok(None);
         };
         let now = Timestamp::from_unix_ns(REALTIME_EPOCH_NS.saturating_add(self.clock_ns));
-        let (kind, mode, ino, size) = match entry {
-            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
-                (FileKind::CharDevice, 0o666, 0x100u64 + u64::from(fd), 0)
-            }
+        let (kind, mode, ino, size, device) = match entry {
+            FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => (
+                FileKind::CharDevice,
+                0o666,
+                0x100u64 + u64::from(fd),
+                0,
+                None,
+            ),
             FdEntry::PipeRead { id, .. } | FdEntry::PipeWrite { id, .. } => {
-                (FileKind::File, 0o600, 0x500u64 + *id, 0)
+                (FileKind::File, 0o600, 0x500u64 + *id, 0, None)
             }
             FdEntry::EventFd { id } | FdEntry::Epoll { id } => {
-                (FileKind::File, 0o600, 0x200u64 + *id, 0)
+                (FileKind::File, 0o600, 0x200u64 + *id, 0, None)
             }
-            FdEntry::TimerFd { id } => (FileKind::File, 0o600, 0x300u64 + *id, 0),
-            FdEntry::Socket { id } => (FileKind::Socket, 0o777, 0x700u64 + *id, 0),
-            FdEntry::NetSocket { id } => (FileKind::Socket, 0o777, 0x800u64 + *id, 0),
+            FdEntry::TimerFd { id } => (FileKind::File, 0o600, 0x300u64 + *id, 0, None),
+            FdEntry::Socket { id } => (FileKind::Socket, 0o777, 0x700u64 + *id, 0, None),
+            FdEntry::NetSocket { id } => (FileKind::Socket, 0o777, 0x800u64 + *id, 0, None),
+            FdEntry::Pty { id, side, .. } => {
+                let minor = u32::try_from(*id).unwrap_or(0);
+                let device = match side {
+                    crate::pty::PtySide::Master => crate::vfs::DeviceId::new(
+                        crate::pty::PTY_PTMX_MAJOR,
+                        crate::pty::PTY_PTMX_MINOR,
+                    ),
+                    crate::pty::PtySide::Slave => {
+                        crate::vfs::DeviceId::new(crate::pty::PTY_PTS_MAJOR, minor)
+                    }
+                };
+                (FileKind::CharDevice, 0o620, 0x900u64 + *id * 2, 0, device)
+            }
             FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => {
                 return Ok(None);
             }
@@ -1525,7 +1551,7 @@ impl Kernel {
             atime: now,
             mtime: now,
             ctime: now,
-            device: None,
+            device,
         }))
     }
 }

@@ -373,7 +373,7 @@ fn snapshot_v11_preserves_and_validates_credentials() {
         .unwrap();
     let blob = sandbox.snapshot().unwrap();
     assert_eq!(&blob[..8], b"DINOESNP");
-    assert_eq!(blob[8..10], 15u16.to_le_bytes());
+    assert_eq!(blob[8..10], dinoe_core::SNAPSHOT_VERSION.to_le_bytes());
     let mut v8 = blob.clone();
     v8[8] = 8;
     v8[9] = 0;

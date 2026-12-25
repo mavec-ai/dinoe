@@ -152,6 +152,7 @@ impl Kernel {
                 ppid: parent_tgid,
                 pgid: parent.pgid,
                 sid: parent.sid,
+                ctty: parent.ctty,
                 exit_signal,
                 fds,
                 cloexec: parent.cloexec.clone(),
@@ -455,6 +456,7 @@ impl Kernel {
         if let Some(process) = self.process_mut(pid) {
             process.sid = pid;
             process.pgid = pid;
+            process.ctty = None;
         }
         Ok(pid)
     }

@@ -510,6 +510,12 @@ pub(crate) fn try_dp(cpu: &mut CpuState, insn: u32, _pc: u64) -> Result<Option<S
         return modified_immediate(cpu, insn);
     }
     // Advanced SIMD copy: DUP (general) and DUP (element).
+    if insn & 0xbfe0_fc00 == 0x2e00_0400 {
+        return ins_element_to_element(cpu, insn);
+    }
+    if insn & 0xdfe0_fc00 == 0x5e00_0400 {
+        return dup_element_scalar(cpu, insn);
+    }
     if insn & 0xbfe0_fc00 == 0x0e00_0c00 {
         return dup_general(cpu, insn);
     }
@@ -561,6 +567,15 @@ pub(crate) fn try_dp(cpu: &mut CpuState, insn: u32, _pc: u64) -> Result<Option<S
     if insn & 0xff20_1fe0 == 0x1e20_1000 {
         return fmov_scalar_imm(cpu, insn);
     }
+    // Vector permute (UZP/ZIP/TRN): bits 20-16 are Rm, so the key must
+    // ignore size, Rm and Q while keeping the fixed bit 21 clear.
+    let permute_key = insn & 0xbf20_fc00;
+    match permute_key {
+        0x0e00_1800 | 0x0e00_5800 | 0x0e00_3800 | 0x0e00_7800 | 0x0e00_2800 | 0x0e00_6800 => {
+            return simd_permute(cpu, insn, permute_key);
+        }
+        _ => {}
+    }
     // Two-register miscellaneous (keys ignore Q, size, Rn, Rd).
     let misc_key = insn & 0xbf3f_fc00;
     match misc_key {
@@ -572,9 +587,6 @@ pub(crate) fn try_dp(cpu: &mut CpuState, insn: u32, _pc: u64) -> Result<Option<S
         0x1e31_b800 => return simd_addp_scalar(cpu, insn),
         0x0e22_bc00 => return simd_addp_vector(cpu, insn),
         0x0e21_2800 => return simd_xtn(cpu, insn),
-        0x0e02_1800 | 0x0e02_5800 | 0x0e02_3800 | 0x0e02_2800 => {
-            return simd_permute(cpu, insn, misc_key);
-        }
         _ => {}
     }
     // Shift left long (USHLL/SSHLL) has its own fixed bit layout.
@@ -587,11 +599,45 @@ pub(crate) fn try_dp(cpu: &mut CpuState, insn: u32, _pc: u64) -> Result<Option<S
             return Ok(Some(step));
         }
     }
+    // Advanced SIMD table lookup: TBL/TBX Vd.16B/8B, {Vn...}, Vm.
+    if insn & 0xbfe0_8c00 == 0x0e00_0000 {
+        return simd_table_lookup(cpu, insn);
+    }
     // Three-same arithmetic/logical-shift group.
     if insn & 0x9f20_0000 == 0x0e20_0000 {
         return three_same(cpu, insn);
     }
     Ok(None)
+}
+
+fn simd_table_lookup(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
+    let q = (insn >> 30) & 1 != 0;
+    let rm = ((insn >> 16) & 0x1f) as usize;
+    let len = (((insn >> 13) & 0x3) as usize) + 1;
+    let is_tbx = (insn >> 12) & 1 != 0;
+    let rn = ((insn >> 5) & 0x1f) as usize;
+    let rd = (insn & 0x1f) as usize;
+    let mut table = [0u8; 64];
+    for reg in 0..len {
+        let bytes = vbytes(cpu, (rn + reg) % 32);
+        table[reg * 16..(reg + 1) * 16].copy_from_slice(&bytes);
+    }
+    let index = vbytes(cpu, rm);
+    let old = vbytes(cpu, rd);
+    let mut out = [0u8; 16];
+    let lanes = if q { 16 } else { 8 };
+    for i in 0..lanes {
+        let idx = index[i] as usize;
+        out[i] = if idx < len * 16 {
+            table[idx]
+        } else if is_tbx {
+            old[i]
+        } else {
+            0
+        };
+    }
+    set_vbytes(cpu, rd, &out, q);
+    Ok(Some(Step::Continue))
 }
 
 fn modified_immediate(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
@@ -743,6 +789,47 @@ fn dup_element(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> 
         write_elem(&mut out, lane, elem_bytes, value);
     }
     set_vbytes(cpu, rd, &out, q);
+    Ok(Some(Step::Continue))
+}
+
+/// `MOV Vd.<T>[index1], Vn.<T>[index2]` (INS element to element).
+fn ins_element_to_element(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
+    let q = (insn >> 30) & 1 != 0;
+    let Some((elem_bytes, dst_index)) = lane_fields(insn) else {
+        return Ok(None);
+    };
+    if elem_bytes == 8 && !q {
+        return Ok(None);
+    }
+    let src_index = ((insn >> 11) & 0xf) as usize;
+    if src_index * elem_bytes >= 16 {
+        return Ok(None);
+    }
+    let rn = ((insn >> 5) & 0x1f) as usize;
+    let rd = (insn & 0x1f) as usize;
+    let src = vbytes(cpu, rn);
+    let mut dst = vbytes(cpu, rd);
+    let value = read_elem(&src, src_index, elem_bytes);
+    write_elem(&mut dst, dst_index, elem_bytes, value);
+    set_vbytes(cpu, rd, &dst, q);
+    Ok(Some(Step::Continue))
+}
+
+/// `DUP Bd/Hd/Sd/Dd, Vn.<T>[index]` (scalar form).
+fn dup_element_scalar(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
+    let Some((elem_bytes, index)) = lane_fields(insn) else {
+        return Ok(None);
+    };
+    if index * elem_bytes >= 16 {
+        return Ok(None);
+    }
+    let rn = ((insn >> 5) & 0x1f) as usize;
+    let rd = (insn & 0x1f) as usize;
+    let src = vbytes(cpu, rn);
+    let value = read_elem(&src, index, elem_bytes);
+    let mut out = [0u8; 16];
+    write_elem(&mut out, 0, elem_bytes, value);
+    cpu.set_vreg(rd, half_words(&out));
     Ok(Some(Step::Continue))
 }
 
@@ -962,32 +1049,46 @@ fn simd_permute(cpu: &mut CpuState, insn: u32, key: u32) -> Result<Option<Step>,
     let m = vbytes(cpu, rm);
     let mut out = [0u8; 16];
     match key {
-        0x0e02_1800 => {
+        0x0e00_1800 => {
             // UZP1: even elements of Vn then even elements of Vm.
             for i in 0..half {
                 write_elem(&mut out, i, elem, read_elem(&n, 2 * i, elem));
                 write_elem(&mut out, half + i, elem, read_elem(&m, 2 * i, elem));
             }
         }
-        0x0e02_5800 => {
-            // UZP2: odd elements of Vn then odd elements of Vm (high halves).
+        0x0e00_5800 => {
+            // UZP2: odd elements of Vn then odd elements of Vm.
             for i in 0..half {
                 write_elem(&mut out, i, elem, read_elem(&n, 2 * i + 1, elem));
                 write_elem(&mut out, half + i, elem, read_elem(&m, 2 * i + 1, elem));
             }
         }
-        0x0e02_3800 => {
+        0x0e00_3800 => {
             // ZIP1: interleave the low halves of Vn and Vm.
             for i in 0..half {
                 write_elem(&mut out, 2 * i, elem, read_elem(&n, i, elem));
                 write_elem(&mut out, 2 * i + 1, elem, read_elem(&m, i, elem));
             }
         }
-        _ => {
+        0x0e00_7800 => {
+            // ZIP2: interleave the high halves of Vn and Vm.
+            for i in 0..half {
+                write_elem(&mut out, 2 * i, elem, read_elem(&n, half + i, elem));
+                write_elem(&mut out, 2 * i + 1, elem, read_elem(&m, half + i, elem));
+            }
+        }
+        0x0e00_2800 => {
             // TRN1: interleave even-indexed elements: n[0], m[0], n[2], m[2], ...
             for i in 0..half {
                 write_elem(&mut out, 2 * i, elem, read_elem(&n, 2 * i, elem));
                 write_elem(&mut out, 2 * i + 1, elem, read_elem(&m, 2 * i, elem));
+            }
+        }
+        _ => {
+            // TRN2: interleave odd-indexed elements.
+            for i in 0..half {
+                write_elem(&mut out, 2 * i, elem, read_elem(&n, 2 * i + 1, elem));
+                write_elem(&mut out, 2 * i + 1, elem, read_elem(&m, 2 * i + 1, elem));
             }
         }
     }
@@ -1186,16 +1287,88 @@ fn three_same(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
             set_vbytes(cpu, rd, &out, q);
             Ok(Some(Step::Continue))
         }
-        (false, 0x30) | (true, 0x30) => {
-            // SMULL (U=0) / UMULL (U=1), optionally taking the high half (Q=1).
+        (_, 0x00) | (_, 0x08) => {
+            // SADDL/UADDL (opcode 0x00) and SSUBL/USUBL (opcode 0x08):
+            // widening add/sub of the low (Q=0) or high (Q=1) source halves.
             if size_code > 2 {
                 return Ok(None);
             }
+            let subtract = opcode == 0x08;
             let src_elem = 1usize << size_code;
             let dst_elem = src_elem * 2;
             let count = 8 / src_elem;
             let offset = if q { 8 } else { 0 };
             let src_bits = elem_size(size_code);
+            for i in 0..count {
+                let a_raw = read_elem(&n, (offset + i * src_elem) / src_elem, src_elem);
+                let b_raw = read_elem(&m, (offset + i * src_elem) / src_elem, src_elem);
+                let value = if u {
+                    if subtract {
+                        a_raw.wrapping_sub(b_raw)
+                    } else {
+                        a_raw.wrapping_add(b_raw)
+                    }
+                } else {
+                    let a = (sign_extend(a_raw, src_bits) as i64) as i128;
+                    let b = (sign_extend(b_raw, src_bits) as i64) as i128;
+                    let r = if subtract { a - b } else { a + b };
+                    r as u64
+                };
+                write_elem(&mut out, i, dst_elem, value);
+            }
+            cpu.set_vreg(rd, half_words(&out));
+            Ok(Some(Step::Continue))
+        }
+        (_, 0x04) | (_, 0x0c) => {
+            // SADDW/UADDW (opcode 0x04) and SSUBW/USUBW (opcode 0x0c):
+            // add/sub the low (Q=0) or high (Q=1) narrow Vm half to the wide Vn.
+            if size_code > 2 {
+                return Ok(None);
+            }
+            let subtract = opcode == 0x0c;
+            let src_elem = 1usize << size_code;
+            let dst_elem = src_elem * 2;
+            let count = 8 / src_elem;
+            let offset = if q { 8 } else { 0 };
+            let src_bits = elem_size(size_code);
+            for i in 0..count {
+                let a_raw = read_elem(&n, i, dst_elem);
+                let b_raw = read_elem(&m, (offset + i * src_elem) / src_elem, src_elem);
+                let value = if u {
+                    if subtract {
+                        a_raw.wrapping_sub(b_raw)
+                    } else {
+                        a_raw.wrapping_add(b_raw)
+                    }
+                } else {
+                    let a = (sign_extend(a_raw, dst_elem as u32 * 8) as i64) as i128;
+                    let b = (sign_extend(b_raw, src_bits) as i64) as i128;
+                    let r = if subtract { a - b } else { a + b };
+                    r as u64
+                };
+                write_elem(&mut out, i, dst_elem, value);
+            }
+            cpu.set_vreg(rd, half_words(&out));
+            Ok(Some(Step::Continue))
+        }
+        (false, 0x30) | (true, 0x30) | (false, 0x20) | (true, 0x20) => {
+            // SMULL/UMULL (opcode 0x30) and SMLAL/UMLAL (opcode 0x20),
+            // optionally taking the high source half (Q=1). Destination is
+            // always the full 128-bit widening result.
+            if size_code > 2 {
+                return Ok(None);
+            }
+            let accumulate = opcode == 0x20;
+            let src_elem = 1usize << size_code;
+            let dst_elem = src_elem * 2;
+            let count = 8 / src_elem;
+            let offset = if q { 8 } else { 0 };
+            let src_bits = elem_size(size_code);
+            let old = if accumulate {
+                vbytes(cpu, rd)
+            } else {
+                [0u8; 16]
+            };
             for i in 0..count {
                 let a = read_elem(&n, (offset + i * src_elem) / src_elem, src_elem);
                 let b = read_elem(&m, (offset + i * src_elem) / src_elem, src_elem);
@@ -1206,7 +1379,12 @@ fn three_same(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
                     let sb = sign_extend(b, src_bits) as i64;
                     sa.wrapping_mul(sb) as u64
                 };
-                write_elem(&mut out, i, dst_elem, prod);
+                let value = if accumulate {
+                    read_elem(&old, i, dst_elem).wrapping_add(prod)
+                } else {
+                    prod
+                };
+                write_elem(&mut out, i, dst_elem, value);
             }
             cpu.set_vreg(rd, half_words(&out));
             Ok(Some(Step::Continue))

@@ -20,8 +20,8 @@ use dinoe_control::{
     apply_image_extras_with_devices, build_image_with_modes_and_devices, collect_rootfs,
 };
 use dinoe_core::{
-    DEFAULT_SEED, DEFAULT_STEP_LIMIT, DeviceId, FaultKind, Limits, NetworkPolicy, RunResult,
-    RunStatus, Sandbox, SandboxBuilder,
+    DEFAULT_SEED, DeviceId, FaultKind, Limits, NetworkPolicy, RunResult, RunStatus, Sandbox,
+    SandboxBuilder,
 };
 use dinoe_net::{
     HostTransport, NetworkPump, policy_from_allow_literals_with_udp_inbound, run_with_network,
@@ -37,6 +37,7 @@ use error::CliError;
 mod doctor;
 mod error;
 mod images;
+mod tty;
 
 /// Exit code used when the guest exhausts its instruction budget.
 const EXIT_STEP_LIMIT: u8 = 124;
@@ -44,10 +45,16 @@ const EXIT_STEP_LIMIT: u8 = 124;
 const EXIT_DEADLOCK: u8 = 125;
 /// Exit code used when guests wait on host network I/O without a transport pump.
 const EXIT_NETWORK_WAIT: u8 = 126;
+/// Exit code used when guests wait on a host-attached terminal without a driver.
+const EXIT_PTY_WAIT: u8 = 127;
 /// Exit code used for host-side CLI or build errors.
 const EXIT_ERROR: u8 = 1;
+/// CLI default instruction budget: large enough for real Python/tool templates
+/// while remaining a bounded deterministic stop (SDK/MCP keep the smaller core
+/// default).
+const CLI_DEFAULT_STEP_LIMIT: u64 = 500_000_000;
 /// Maximum bytes read from host-supplied `PROGRAM` or `--stdin-file` inputs.
-/// Matches the default guest address-space budget (16,384 4 KiB pages).
+/// Matches the default guest address-space budget (32,768 4 KiB pages).
 const MAX_HOST_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
@@ -80,6 +87,8 @@ enum Command {
     Create(CreateArgs),
     /// Run a guest program inside a named sandbox and persist filesystem changes
     Exec(ExecArgs),
+    /// Start or resume an interactive host-attached shell session for a sandbox
+    Shell(ShellArgs),
     /// Create or list immutable filesystem snapshots of a named sandbox
     Snap(SnapArgs),
     /// Create a new named sandbox from another sandbox or snapshot
@@ -100,6 +109,15 @@ struct RunArgs {
     /// Supply a host file's bytes as guest standard input
     #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
     stdin_file: Option<PathBuf>,
+    /// Attach a host-controlled PTY (fds 0/1/2) and stream terminal I/O
+    #[arg(long)]
+    tty: bool,
+    /// Initial PTY rows for --tty (defaults to the host window or 24)
+    #[arg(long, value_name = "N")]
+    rows: Option<u16>,
+    /// Initial PTY cols for --tty (defaults to the host window or 80)
+    #[arg(long, value_name = "N")]
+    cols: Option<u16>,
     /// Preload a host file at a guest path, e.g. --file /etc/motd=./motd.txt (repeatable)
     #[arg(long = "file", value_name = "GUEST=HOST")]
     files: Vec<String>,
@@ -125,7 +143,7 @@ struct RunArgs {
     #[arg(long, value_name = "U64", default_value_t = DEFAULT_SEED, value_parser = parse_u64)]
     seed: u64,
     /// Maximum guest instructions to execute before stopping with exit code 124
-    #[arg(long, value_name = "N", default_value_t = DEFAULT_STEP_LIMIT)]
+    #[arg(long, value_name = "N", default_value_t = CLI_DEFAULT_STEP_LIMIT)]
     max_steps: u64,
     /// Allow outbound TCP to an exact literal IP:PORT (IPv4:PORT or [IPv6]:PORT, repeatable; default deny)
     #[arg(long = "net-allow", value_name = "IP:PORT")]
@@ -237,6 +255,15 @@ struct ExecArgs {
     /// Supply a host file's bytes as guest standard input
     #[arg(long, value_name = "PATH", conflicts_with = "stdin")]
     stdin_file: Option<PathBuf>,
+    /// Attach a host-controlled PTY (fds 0/1/2) and stream terminal I/O
+    #[arg(long)]
+    tty: bool,
+    /// Initial PTY rows for --tty (defaults to the host window or 24)
+    #[arg(long, value_name = "N")]
+    rows: Option<u16>,
+    /// Initial PTY cols for --tty (defaults to the host window or 80)
+    #[arg(long, value_name = "N")]
+    cols: Option<u16>,
     /// Set a guest environment variable, e.g. --env KEY=VALUE (repeatable)
     #[arg(long = "env", value_name = "KEY=VALUE")]
     env: Vec<String>,
@@ -253,7 +280,7 @@ struct ExecArgs {
     #[arg(long = "group", value_name = "U32")]
     groups: Vec<u32>,
     /// Maximum guest instructions before stopping with exit code 124
-    #[arg(long, value_name = "N", default_value_t = DEFAULT_STEP_LIMIT)]
+    #[arg(long, value_name = "N", default_value_t = CLI_DEFAULT_STEP_LIMIT)]
     max_steps: u64,
     /// Override the combined stdout+stderr capture budget in bytes for this exec
     #[arg(long, value_name = "BYTES")]
@@ -265,6 +292,31 @@ struct ExecArgs {
     #[arg(value_name = "PROGRAM")]
     program: String,
     /// Arguments passed after argv[0] (put `--` before arguments that begin with `-`)
+    #[arg(value_name = "ARGS")]
+    args: Vec<String>,
+}
+
+#[derive(Debug, Parser)]
+struct ShellArgs {
+    /// Name of an existing sandbox
+    #[arg(value_name = "NAME")]
+    name: String,
+    /// Guest program for a new session (default /bin/sh)
+    #[arg(long, value_name = "GUEST")]
+    program: Option<String>,
+    /// Set a guest environment variable for a new session (repeatable)
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    env: Vec<String>,
+    /// Initial PTY rows for a new session (defaults to the host window or 24)
+    #[arg(long, value_name = "N")]
+    rows: Option<u16>,
+    /// Initial PTY cols for a new session (defaults to the host window or 80)
+    #[arg(long, value_name = "N")]
+    cols: Option<u16>,
+    /// Maximum guest instructions per attach before saving a resumable snapshot
+    #[arg(long, value_name = "N", default_value_t = CLI_DEFAULT_STEP_LIMIT)]
+    max_steps: u64,
+    /// Arguments passed to the guest program (for a new session)
     #[arg(value_name = "ARGS")]
     args: Vec<String>,
 }
@@ -363,6 +415,7 @@ impl Command {
             Self::Doctor(args) => args.json,
             Self::Create(args) => args.json,
             Self::Exec(args) => args.json,
+            Self::Shell(_) => false,
             Self::Snap(args) => args.json,
             Self::Fork(args) => args.json,
             Self::Ls(args) => args.json,
@@ -387,6 +440,7 @@ fn main() -> ExitCode {
         Command::Doctor(args) => doctor::doctor(args, store_dir.as_deref()),
         Command::Create(args) => create(args, store_dir.as_deref()),
         Command::Exec(args) => exec(args, store_dir.as_deref()),
+        Command::Shell(args) => shell(args, store_dir.as_deref()),
         Command::Snap(args) => snap(args, store_dir.as_deref()),
         Command::Fork(args) => fork(args, store_dir.as_deref()),
         Command::Ls(args) => ls(args, store_dir.as_deref()),
@@ -451,6 +505,50 @@ fn is_host_program_target(path: &Path) -> bool {
 }
 
 fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
+    if !args.tty && (args.rows.is_some() || args.cols.is_some()) {
+        return Err(CliError::invalid_input("--rows/--cols require --tty")
+            .with_hint("pass --tty to attach a host-controlled pseudo-terminal"));
+    }
+    let tty_input = if args.tty {
+        if !args.net_allow.is_empty()
+            || !args.net_allow_udp.is_empty()
+            || !args.net_allow_tcp_inbound.is_empty()
+            || !args.net_allow_udp_inbound.is_empty()
+        {
+            return Err(CliError::invalid_input(
+                "--tty cannot be combined with host network allowlist flags",
+            )
+            .with_hint(
+                "run network workloads without --tty (the interactive driver owns the host event loop)",
+            ));
+        }
+        if args.max_output_bytes.is_some() {
+            return Err(CliError::invalid_input(
+                "--tty cannot be combined with --max-output-bytes",
+            )
+            .with_hint(
+                "interactive terminal output is streamed to stdout; omit --max-output-bytes with --tty",
+            ));
+        }
+        if args.json {
+            return Err(CliError::invalid_input(
+                "--tty cannot be combined with --json",
+            )
+            .with_hint(
+                "terminal output is streamed raw to stdout; omit --tty for a base64 JSON report",
+            ));
+        }
+        if args.stdin.is_some() || args.stdin_file.is_some() {
+            Some(tty::TtyInput::Script(read_stdin(
+                args.stdin.clone(),
+                args.stdin_file.clone(),
+            )?))
+        } else {
+            Some(tty::TtyInput::Host)
+        }
+    } else {
+        None
+    };
     if !(1..=300_000).contains(&args.net_connect_timeout_ms) {
         return Err(CliError::invalid_input(
             "--net-connect-timeout-ms must be between 1 and 300000",
@@ -565,6 +663,12 @@ fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
         let (path, major, minor, mode) = parse_device_spec(spec)?;
         builder = builder.char_device_with_mode(path, major, minor, mode);
     }
+    if let Some(input) = tty_input {
+        let host_stdin = matches!(&input, tty::TtyInput::Host);
+        let (rows, cols) = tty::initial_size(args.rows, args.cols, host_stdin);
+        builder = builder.attach_tty(rows, cols);
+        return run_tty_built(builder, input, max_steps);
+    }
     let stdin = read_stdin(args.stdin, args.stdin_file)?;
     builder = builder.stdin(stdin);
     run_built_sandbox(
@@ -574,6 +678,41 @@ fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
         max_steps,
         args.json,
     )
+}
+
+fn run_tty_built(
+    builder: SandboxBuilder,
+    input: tty::TtyInput,
+    max_steps: u64,
+) -> Result<u8, CliError> {
+    let mut sandbox = builder.build()?;
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let outcome = tty::drive(
+        &mut sandbox,
+        tty::TtyOptions {
+            input,
+            max_steps,
+            allow_detach: false,
+            out: &mut out,
+        },
+    )?;
+    drop(out);
+    emit_tty_outcome(&outcome)
+}
+
+fn emit_tty_outcome(outcome: &tty::TtyOutcome) -> Result<u8, CliError> {
+    if !matches!(outcome.status, RunStatus::Exited(_)) {
+        let result = RunResult {
+            status: outcome.status.clone(),
+            steps: outcome.steps,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            unsupported_syscalls: Vec::new(),
+        };
+        emit_human(&result)?;
+    }
+    Ok(exit_code_for_status(&outcome.status))
 }
 
 fn run_built_sandbox(
@@ -672,17 +811,27 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
 }
 
 fn exec(args: ExecArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
+    if !args.tty && (args.rows.is_some() || args.cols.is_some()) {
+        return Err(CliError::invalid_input("--rows/--cols require --tty")
+            .with_hint("pass --tty to attach a host-controlled pseudo-terminal"));
+    }
+    if args.tty && args.max_output_bytes.is_some() {
+        return Err(CliError::invalid_input(
+            "--tty cannot be combined with --max-output-bytes",
+        )
+        .with_hint(
+            "interactive terminal output is streamed to stdout; omit --max-output-bytes with --tty",
+        ));
+    }
+    if args.tty && args.json {
+        return Err(
+            CliError::invalid_input("--tty cannot be combined with --json").with_hint(
+                "terminal output is streamed raw to stdout; omit --tty for a base64 JSON report",
+            ),
+        );
+    }
     let store = open_store(cli_store)?;
-    let stdin = read_stdin(args.stdin, args.stdin_file)?;
     let env = parse_env_entries(&args.env)?;
-    let options = ExecOptions {
-        args: args.args,
-        env,
-        stdin,
-        seed: args.seed,
-        max_steps: args.max_steps,
-        max_output_bytes: args.max_output_bytes,
-    };
     let overrides = IdentityOverrides {
         uid: args.uid,
         gid: args.gid,
@@ -692,9 +841,139 @@ fn exec(args: ExecArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
             Some(args.groups)
         },
     };
+    if args.tty {
+        let input = if args.stdin.is_some() || args.stdin_file.is_some() {
+            tty::TtyInput::Script(read_stdin(args.stdin.clone(), args.stdin_file.clone())?)
+        } else {
+            tty::TtyInput::Host
+        };
+        let host_stdin = matches!(&input, tty::TtyInput::Host);
+        let (rows, cols) = tty::initial_size(args.rows, args.cols, host_stdin);
+        let mut sandbox = store.build_session_with_identity(
+            &args.name,
+            &args.program,
+            &args.args,
+            &env,
+            rows,
+            cols,
+            &overrides,
+            args.seed,
+        )?;
+        let stdout = io::stdout();
+        let mut out = stdout.lock();
+        let outcome = tty::drive(
+            &mut sandbox,
+            tty::TtyOptions {
+                input,
+                max_steps: args.max_steps,
+                allow_detach: false,
+                out: &mut out,
+            },
+        )?;
+        drop(out);
+        store.finish_session(&args.name, &sandbox)?;
+        return emit_tty_outcome(&outcome);
+    }
+    let stdin = read_stdin(args.stdin, args.stdin_file)?;
+    let options = ExecOptions {
+        args: args.args,
+        env,
+        stdin,
+        seed: args.seed,
+        max_steps: args.max_steps,
+        max_output_bytes: args.max_output_bytes,
+    };
     let result = store.exec_with_identity(&args.name, &args.program, &options, &overrides)?;
     emit_result(&result, args.json)?;
     Ok(exit_code_for(&result))
+}
+
+fn shell(args: ShellArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
+    let store = open_store(cli_store)?;
+    let resumed = store.resume_session(&args.name)?;
+    let (rows, cols) = tty::initial_size(args.rows, args.cols, true);
+    let mut sandbox = match resumed {
+        Some(sandbox) => {
+            if args.program.is_some()
+                || !args.args.is_empty()
+                || !args.env.is_empty()
+                || args.rows.is_some()
+                || args.cols.is_some()
+            {
+                return Err(CliError::invalid_input(format!(
+                    "sandbox {:?} already has a detached session; new-session options are not accepted when resuming",
+                    args.name
+                ))
+                .with_hint(format!(
+                    "resume with `dinoe shell {}` without --program/--env/--rows/--cols/args, or remove it with `dinoe rm {}`",
+                    args.name, args.name
+                )));
+            }
+            sandbox
+        }
+        None => {
+            let program = args.program.unwrap_or_else(|| "/bin/sh".to_string());
+            let program_args = if program == "/bin/sh" && args.args.is_empty() {
+                vec!["-i".to_string()]
+            } else {
+                args.args
+            };
+            let user_env = parse_env_entries(&args.env)?;
+            let mut env = Vec::new();
+            if !user_env.iter().any(|(key, _)| key == "PATH") {
+                env.push(("PATH".to_string(), images::DEFAULT_GUEST_PATH.to_string()));
+            }
+            if !user_env.iter().any(|(key, _)| key == "HOME") {
+                env.push(("HOME".to_string(), "/tmp".to_string()));
+            }
+            env.extend(user_env);
+            store.build_session_with_identity(
+                &args.name,
+                &program,
+                &program_args,
+                &env,
+                rows,
+                cols,
+                &IdentityOverrides::default(),
+                None,
+            )?
+        }
+    };
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    let driven = tty::drive(
+        &mut sandbox,
+        tty::TtyOptions {
+            input: tty::TtyInput::Host,
+            max_steps: args.max_steps,
+            allow_detach: true,
+            out: &mut out,
+        },
+    );
+    drop(out);
+    let outcome = match driven {
+        Ok(outcome) => outcome,
+        Err(err) => {
+            let _ = store.save_session(&args.name, &sandbox);
+            return Err(err);
+        }
+    };
+    if outcome.detached {
+        store.save_session(&args.name, &sandbox)?;
+        eprintln!("dinoe: detached; resume with `dinoe shell {}`", args.name);
+        return Ok(0);
+    }
+    match &outcome.status {
+        RunStatus::Exited(_) => {
+            store.finish_session(&args.name, &sandbox)?;
+            emit_tty_outcome(&outcome)
+        }
+        RunStatus::StepLimit => {
+            store.save_session(&args.name, &sandbox)?;
+            emit_tty_outcome(&outcome)
+        }
+        _ => emit_tty_outcome(&outcome),
+    }
 }
 
 fn snap(args: SnapArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
@@ -1041,6 +1320,7 @@ fn run_status_hint(status: &RunStatus) -> Option<&'static str> {
         RunStatus::NetworkWait => {
             Some("ensure the host network pump is active (CLI run --net-allow ...)")
         }
+        RunStatus::PtyWait => Some("drive the terminal with a --tty session (input/output/resize)"),
         RunStatus::Exited(_) | RunStatus::Deadlock | RunStatus::Fault(_) => None,
     }
 }
@@ -1079,6 +1359,13 @@ fn emit_human(result: &RunResult) -> Result<(), CliError> {
             )
             .map_err(write_err)?;
         }
+        RunStatus::PtyWait => {
+            writeln!(
+                stderr,
+                "dinoe: guest is blocked on a host-attached terminal waiting for host input/output progress"
+            )
+            .map_err(write_err)?;
+        }
         RunStatus::Fault(fault) => {
             let kind = fault_kind_name(fault.kind);
             match fault.address {
@@ -1108,6 +1395,7 @@ fn emit_json(result: &RunResult) -> Result<(), CliError> {
         RunStatus::StepLimit => ("step_limit", None, None),
         RunStatus::Deadlock => ("deadlock", None, None),
         RunStatus::NetworkWait => ("network_wait", None, None),
+        RunStatus::PtyWait => ("pty_wait", None, None),
         RunStatus::Fault(fault) => (
             "fault",
             None,
@@ -1141,14 +1429,19 @@ pub(crate) fn emit_json_line<T: Serialize>(value: &T) -> Result<(), CliError> {
         .map_err(|err| CliError::new("io", format!("cannot write stdout: {err}")))
 }
 
-fn exit_code_for(result: &RunResult) -> u8 {
-    match &result.status {
+fn exit_code_for_status(status: &RunStatus) -> u8 {
+    match status {
         RunStatus::Exited(code) => (*code & 0xff) as u8,
         RunStatus::StepLimit => EXIT_STEP_LIMIT,
         RunStatus::Deadlock => EXIT_DEADLOCK,
         RunStatus::NetworkWait => EXIT_NETWORK_WAIT,
+        RunStatus::PtyWait => EXIT_PTY_WAIT,
         RunStatus::Fault(fault) => (128 + fault.signal).clamp(0, 255) as u8,
     }
+}
+
+fn exit_code_for(result: &RunResult) -> u8 {
+    exit_code_for_status(&result.status)
 }
 
 fn fault_kind_name(kind: FaultKind) -> &'static str {

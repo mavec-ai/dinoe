@@ -82,6 +82,26 @@ fn ffi_null_pointers_invalid_handles_and_lifecycle_fail_closed() {
     assert_eq!(dinoe_sandbox_error_len(u32::MAX), -1);
     assert_eq!(dinoe_sandbox_network_pending_len(u32::MAX), -1);
     assert_eq!(dinoe_sandbox_run_steps(u32::MAX, 1), ERR_INVALID_HANDLE);
+    assert_eq!(
+        dinoe_sandbox_attach_tty(u32::MAX, 24, 80),
+        ERR_INVALID_HANDLE
+    );
+    assert_eq!(dinoe_sandbox_tty_close_input(u32::MAX), ERR_INVALID_HANDLE);
+    assert_eq!(
+        dinoe_sandbox_tty_resize(u32::MAX, 24, 80),
+        ERR_INVALID_HANDLE
+    );
+    // SAFETY: null with len 0 / invalid handle is rejected before dereference.
+    unsafe {
+        assert_eq!(
+            dinoe_sandbox_tty_read(u32::MAX, std::ptr::null_mut(), 1),
+            ERR_INVALID_HANDLE
+        );
+        assert_eq!(
+            dinoe_sandbox_tty_write(u32::MAX, valid.as_ptr(), 5),
+            ERR_INVALID_HANDLE
+        );
+    }
     // SAFETY: all pointers below are either null with len > 0 (must be rejected
     // before dereference) or valid slices; handles are invalid.
     let null = std::ptr::null::<u8>();
@@ -614,4 +634,135 @@ fn ffi_prechecks_handle_phase_before_pointer_reads_and_clears_stale_errors() {
         assert_eq!(dinoe_sandbox_error_len(builder), -1);
     }
     assert_eq!(dinoe_sandbox_close(builder), OK);
+}
+
+#[test]
+fn tty_abi_session_roundtrip_status_resize_and_errors() {
+    let ptytool = include_bytes!("../../../guest/fixtures/ptytool.elf");
+    let builder = dinoe_sandbox_new();
+    assert_ne!(builder, 0);
+    // SAFETY: valid slices and live builder handle.
+    unsafe {
+        assert_eq!(
+            dinoe_sandbox_set_program(builder, ptytool.as_ptr(), ptytool.len() as u32),
+            OK
+        );
+        assert_eq!(dinoe_sandbox_add_arg(builder, b"host".as_ptr(), 4), OK);
+    }
+    assert_eq!(dinoe_sandbox_attach_tty(builder, 24, 80), OK);
+    // SAFETY: valid pointer/length and live builder handle.
+    assert_eq!(
+        unsafe { dinoe_sandbox_tty_write(builder, ptytool.as_ptr(), 1) },
+        ERR_WRONG_PHASE
+    );
+    assert_eq!(dinoe_sandbox_tty_close_input(builder), ERR_WRONG_PHASE);
+    assert_eq!(dinoe_sandbox_tty_resize(builder, 24, 80), ERR_WRONG_PHASE);
+    assert_eq!(dinoe_sandbox_build(builder), OK);
+    assert_eq!(dinoe_sandbox_attach_tty(builder, 24, 80), ERR_WRONG_PHASE);
+
+    let run_until_wait = |handle: u32, out: &mut Vec<u8>| -> i32 {
+        loop {
+            let status = dinoe_sandbox_run_steps(handle, 100_000);
+            let mut buffer = [0u8; 4096];
+            loop {
+                // SAFETY: buffer is valid for its full length.
+                let read = unsafe {
+                    dinoe_sandbox_tty_read(handle, buffer.as_mut_ptr(), buffer.len() as u32)
+                };
+                if read <= 0 {
+                    assert_eq!(read, 0, "tty read error {read}");
+                    break;
+                }
+                out.extend_from_slice(&buffer[..read as usize]);
+            }
+            if status != 1 {
+                return status;
+            }
+        }
+    };
+    let mut out = Vec::new();
+    assert_eq!(run_until_wait(builder, &mut out), STATUS_PTY_WAIT);
+    assert_eq!(
+        String::from_utf8(out.clone()).unwrap(),
+        "ready tty=1 rows=24 cols=80\r\n> "
+    );
+
+    out.clear();
+    // SAFETY: valid input slice and live sandbox handle.
+    let accepted = unsafe { dinoe_sandbox_tty_write(builder, b"hello\n".as_ptr(), 6) };
+    assert_eq!(accepted, 6);
+    assert_eq!(run_until_wait(builder, &mut out), STATUS_PTY_WAIT);
+    assert_eq!(
+        String::from_utf8(out.clone()).unwrap(),
+        "hello\r\nline:hello\r\n> "
+    );
+
+    assert_eq!(dinoe_sandbox_tty_resize(builder, 40, 100), OK);
+    out.clear();
+    assert_eq!(run_until_wait(builder, &mut out), STATUS_PTY_WAIT);
+    let text = String::from_utf8(out.clone()).unwrap();
+    assert!(text.contains("winch rows=40 cols=100\r\n"), "{text:?}");
+
+    out.clear();
+    // SAFETY: valid input slice and live handle.
+    assert_eq!(
+        unsafe { dinoe_sandbox_tty_write(builder, b"\x03".as_ptr(), 1) },
+        1
+    );
+    assert_eq!(run_until_wait(builder, &mut out), STATUS_PTY_WAIT);
+    let text = String::from_utf8(out.clone()).unwrap();
+    assert!(text.contains("sigint\r\n"), "{text:?}");
+
+    assert_eq!(dinoe_sandbox_tty_close_input(builder), OK);
+    loop {
+        let status = dinoe_sandbox_run_steps(builder, 100_000);
+        if status == STATUS_EXITED {
+            break;
+        }
+        assert_eq!(status, 1, "expected step limit then exit, got {status}");
+    }
+    assert_eq!(dinoe_sandbox_exit_code(builder), 0);
+    // SAFETY: live handle; null destination with nonzero cap fails closed.
+    unsafe {
+        assert_eq!(
+            dinoe_sandbox_tty_read(builder, std::ptr::null_mut(), 8),
+            ERR_NULL_POINTER
+        );
+    }
+    assert_eq!(
+        dinoe_sandbox_attach_tty(builder, 70_000, 80),
+        ERR_WRONG_PHASE
+    );
+    assert_eq!(
+        dinoe_sandbox_tty_resize(builder, 70_000, 80),
+        ERR_INVALID_ARGUMENT
+    );
+    let invalid_builder = dinoe_sandbox_new();
+    assert_ne!(invalid_builder, 0);
+    assert_eq!(
+        dinoe_sandbox_attach_tty(invalid_builder, 70_000, 80),
+        ERR_INVALID_ARGUMENT
+    );
+    assert_eq!(dinoe_sandbox_close(invalid_builder), OK);
+    assert_eq!(dinoe_sandbox_close(builder), OK);
+
+    // TTY methods fail cleanly on a sandbox built without a terminal.
+    let no_tty = dinoe_sandbox_new();
+    // SAFETY: valid slices.
+    unsafe {
+        assert_eq!(
+            dinoe_sandbox_set_program(no_tty, ptytool.as_ptr(), ptytool.len() as u32),
+            OK
+        );
+        assert_eq!(dinoe_sandbox_add_arg(no_tty, b"host".as_ptr(), 4), OK);
+    }
+    assert_eq!(dinoe_sandbox_build(no_tty), OK);
+    // SAFETY: valid pointer/length for the call.
+    assert_eq!(
+        unsafe { dinoe_sandbox_tty_write(no_tty, b"x".as_ptr(), 1) },
+        ERR_TTY
+    );
+    assert_eq!(dinoe_sandbox_tty_close_input(no_tty), ERR_TTY);
+    assert_eq!(dinoe_sandbox_tty_resize(no_tty, 24, 80), ERR_TTY);
+    assert_eq!(dinoe_sandbox_close(no_tty), OK);
 }

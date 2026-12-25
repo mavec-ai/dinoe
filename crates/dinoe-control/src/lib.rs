@@ -41,6 +41,10 @@ pub const MANIFEST_FILE: &str = "meta.json";
 pub const IMAGE_FILE: &str = "fs.dinoefs";
 /// Snapshot directory name inside each sandbox directory.
 pub const SNAPSHOTS_DIR: &str = "snapshots";
+/// Detached live-session snapshot file name inside each sandbox directory.
+pub const SESSION_FILE: &str = "session.dinoesnap";
+/// Maximum bounded size of a detached live-session snapshot file.
+pub const MAX_SESSION_SNAPSHOT_BYTES: usize = 384 * 1024 * 1024;
 /// Directory under the store root holding cached images.
 pub const IMAGES_DIR: &str = "images";
 /// Image reference index file name inside the image store directory.
@@ -125,6 +129,11 @@ pub enum ControlError {
     /// Sandbox does not exist.
     #[error("sandbox {0:?} not found")]
     NotFound(String),
+    /// Sandbox has a detached live session snapshot; attach or remove it first.
+    #[error(
+        "sandbox {0:?} has a detached session that must be resumed or removed before this operation"
+    )]
+    SessionActive(String),
     /// Snapshot already exists.
     #[error("snapshot {snapshot:?} already exists in sandbox {sandbox:?}")]
     SnapshotExists {

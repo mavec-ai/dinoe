@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::error::CliError;
 
 /// WASM ABI version exposed by the current SDK/engine boundary.
-const WASM_ABI_VERSION: u32 = 9;
+const WASM_ABI_VERSION: u32 = 10;
 
 /// Report deterministic local capabilities and store/cache health.
 #[derive(Debug, Parser)]
@@ -37,6 +37,7 @@ struct JsonLimits {
     max_timerfds: usize,
     max_sockets: usize,
     max_posix_timers: usize,
+    max_ptys: usize,
 }
 
 impl From<&Limits> for JsonLimits {
@@ -55,6 +56,7 @@ impl From<&Limits> for JsonLimits {
             max_timerfds: limits.max_timerfds,
             max_sockets: limits.max_sockets,
             max_posix_timers: limits.max_posix_timers,
+            max_ptys: limits.max_ptys,
         }
     }
 }
@@ -85,6 +87,7 @@ struct JsonPty {
 struct JsonStore {
     root: String,
     sandboxes: usize,
+    sessions: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -149,8 +152,25 @@ pub(crate) fn doctor(args: DoctorArgs, cli_store: Option<&Path>) -> Result<u8, C
     let mut issues = Vec::new();
 
     let mut sandbox_count = 0usize;
-    match SandboxStore::new(&root).ls() {
-        Ok(sandboxes) => sandbox_count = sandboxes.len(),
+    let mut session_count = 0usize;
+    let sandbox_store = SandboxStore::new(&root);
+    match sandbox_store.ls() {
+        Ok(sandboxes) => {
+            sandbox_count = sandboxes.len();
+            for sandbox in &sandboxes {
+                match sandbox_store.resume_session(&sandbox.name) {
+                    Ok(Some(_)) => session_count += 1,
+                    Ok(None) => {}
+                    Err(err) => issues.push(control_issue(
+                        err,
+                        format!(
+                            "resume the shell with `dinoe shell {}` (or remove the sandbox with `dinoe rm {}`); corrupt session snapshots can be discarded by removing the sandbox",
+                            sandbox.name, sandbox.name
+                        ),
+                    )),
+                }
+            }
+        }
         Err(err) => issues.push(control_issue(
             err,
             "inspect the store with `dinoe ls --json`; remove or recreate the affected sandbox",
@@ -218,16 +238,17 @@ pub(crate) fn doctor(args: DoctorArgs, cli_store: Option<&Path>) -> Result<u8, C
             ambient_proxy: false,
         },
         pty: JsonPty {
-            supported: false,
-            guest_pty: false,
-            dev_pts: false,
-            termios: false,
-            persistent_sessions: false,
-            reason: "PTY/devpts/termios and persistent sessions are planned for M4a2",
+            supported: true,
+            guest_pty: true,
+            dev_pts: true,
+            termios: true,
+            persistent_sessions: true,
+            reason: "bounded deterministic PTY subset: /dev/ptmx, /dev/pts/N, core termios/tty ioctls, host-attached sessions with detach/attach",
         },
         store: JsonStore {
             root: root.to_string_lossy().into_owned(),
             sandboxes: sandbox_count,
+            sessions: session_count,
         },
         images: JsonImages {
             count: references.len(),

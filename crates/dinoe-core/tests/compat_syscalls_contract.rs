@@ -25,7 +25,7 @@ fn fixture() -> Vec<u8> {
 }
 
 #[test]
-fn flock_and_statfs_fixture_keeps_v15_snapshot_roundtrip_deterministic() {
+fn flock_and_statfs_fixture_keeps_current_snapshot_roundtrip_deterministic() {
     let mut sandbox = Sandbox::builder()
         .program(fixture())
         .program_name("/flockfs")

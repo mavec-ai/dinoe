@@ -19,7 +19,7 @@ import { gzipSync } from "node:zlib";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { DEFAULT_SEED, DinoeError, FilesystemImage } from "../src/index";
+import { DEFAULT_LIMITS, DEFAULT_SEED, DinoeError, FilesystemImage } from "../src/index";
 import { LocalSandboxStore } from "../src/control";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -272,7 +272,7 @@ describe("LocalSandboxStore control plane", () => {
         await expect(store.create(bad)).rejects.toThrow("invalid sandbox name");
       }
       await expect(
-        store.create("empty", { files: { "/big": new Uint8Array(8 * 1024 * 1024 + 1) } }),
+        store.create("empty", { files: { "/big": new Uint8Array(DEFAULT_LIMITS.maxFileBytes + 1) } }),
       ).rejects.toThrow("limit exceeded");
       expect(await store.ls()).toHaveLength(1);
 
@@ -403,7 +403,7 @@ describe("LocalSandboxStore control plane", () => {
       const root = join(temp, "root");
       await mkdir(join(root, "bin"), { recursive: true });
       await writeFile(join(root, "bin/echo"), await guest("echo"));
-      await writeFile(join(root, "big"), new Uint8Array(8 * 1024 * 1024 + 1));
+      await writeFile(join(root, "big"), new Uint8Array(DEFAULT_LIMITS.maxFileBytes + 1));
       await expect(store.create("big", { rootfs: root })).rejects.toThrow("limit exceeded");
       await rm(join(root, "big"));
       const info = await store.create("ok", { rootfs: root });

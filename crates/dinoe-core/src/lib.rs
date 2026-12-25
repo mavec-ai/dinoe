@@ -89,8 +89,8 @@ pub const GUEST_GID: u64 = 1000;
 
 /// Snapshot blob magic bytes (`DINOESNP`).
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-/// Snapshot wire-format version (v15).
-pub const SNAPSHOT_VERSION: u16 = 15;
+/// Snapshot wire-format version (v16).
+pub const SNAPSHOT_VERSION: u16 = 16;
 /// Snapshot header length: magic (8) + version (2) + payload FNV-1a checksum (8).
 pub const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
@@ -147,6 +147,9 @@ pub enum Error {
     /// The sandbox cannot be branched/forked in its current state.
     #[error("sandbox fork error: {0}")]
     Fork(String),
+    /// A host-attached terminal session operation failed.
+    #[error("terminal session error: {0}")]
+    Terminal(String),
 }
 
 /// Category of a guest fault.
@@ -194,6 +197,10 @@ pub enum RunStatus {
     /// waiting on a network socket) and pending host requests can make
     /// progress. The sandbox is resumable after completions/deadlines.
     NetworkWait,
+    /// Every live task is blocked and at least one waiter depends on the
+    /// host-attached terminal (input/output buffer space). The sandbox is
+    /// resumable after host terminal input/drain/resize/close-input calls.
+    PtyWait,
 }
 
 /// Result of a `run` or `run_steps` call.
@@ -214,6 +221,7 @@ pub struct RunResult {
 enum SelectOutcome {
     Runnable,
     NetworkWait,
+    PtyWait,
     Stopped,
 }
 
@@ -273,6 +281,7 @@ pub struct SandboxBuilder {
     limits: Limits,
     step_limit: u64,
     network_policy: NetworkPolicy,
+    tty: Option<(u16, u16)>,
 }
 
 impl Default for SandboxBuilder {
@@ -293,6 +302,7 @@ impl Default for SandboxBuilder {
             limits: Limits::default(),
             step_limit: DEFAULT_STEP_LIMIT,
             network_policy: NetworkPolicy::new(),
+            tty: None,
         }
     }
 }
@@ -336,6 +346,14 @@ impl SandboxBuilder {
     #[must_use]
     pub fn stdin(mut self, bytes: impl Into<Vec<u8>>) -> Self {
         self.stdin = bytes.into();
+        self
+    }
+
+    /// Attach a host-controlled pseudo-terminal to the initial process
+    /// (fds 0/1/2 plus controlling terminal) with the given window size.
+    #[must_use]
+    pub fn attach_tty(mut self, rows: u16, cols: u16) -> Self {
+        self.tty = Some((rows, cols));
         self
     }
 
@@ -710,6 +728,20 @@ impl SandboxBuilder {
         kernel
             .set_network_policy(self.network_policy)
             .map_err(Error::InvalidArgument)?;
+        if let Some((rows, cols)) = self.tty {
+            kernel
+                .attach_host_tty(rows, cols)
+                .map_err(|errno| match errno {
+                    dinoe_abi::errno::Errno::NFile | dinoe_abi::errno::Errno::NoSpc => {
+                        Error::LimitExceeded(
+                            "cannot attach host terminal within limits".to_string(),
+                        )
+                    }
+                    other => {
+                        Error::InvalidArgument(format!("cannot attach host terminal: {other:?}"))
+                    }
+                })?;
+        }
         Ok(Sandbox {
             state: MachineState {
                 tasks,
@@ -1268,11 +1300,16 @@ impl Sandbox {
     pub fn run_steps(&mut self, max_steps: u64) -> RunResult {
         let mut executed = 0u64;
         let mut network_wait = false;
+        let mut pty_wait = false;
         while self.state.stop.is_none() && executed < max_steps {
             match self.select_task() {
                 SelectOutcome::Runnable => {}
                 SelectOutcome::NetworkWait => {
                     network_wait = true;
+                    break;
+                }
+                SelectOutcome::PtyWait => {
+                    pty_wait = true;
                     break;
                 }
                 SelectOutcome::Stopped => break,
@@ -1451,6 +1488,8 @@ impl Sandbox {
         }
         let status = self.state.stop.clone().unwrap_or(if network_wait {
             RunStatus::NetworkWait
+        } else if pty_wait {
+            RunStatus::PtyWait
         } else {
             RunStatus::StepLimit
         });
@@ -1519,6 +1558,9 @@ impl Sandbox {
                 && self.state.kernel.pending_network_request_count() > 0
             {
                 return SelectOutcome::NetworkWait;
+            }
+            if self.state.kernel.has_host_pty_waiter() {
+                return SelectOutcome::PtyWait;
             }
             if self.state.kernel.advance_next_deadline() {
                 continue;
@@ -1955,10 +1997,101 @@ impl Sandbox {
         self.state.kernel.advance_next_deadline()
     }
 
-    /// Export the guest filesystem as a reusable image.
+    /// Export the guest filesystem as a reusable image. Ephemeral devpts
+    /// device nodes for live PTYs are stripped so persisted images stay clean.
     #[must_use]
     pub fn filesystem_image(&self) -> FilesystemImage {
-        FilesystemImage::from_memfs(self.state.kernel.fs().clone())
+        let mut fs = self.state.kernel.fs().clone();
+        fs.strip_devpts_nodes();
+        FilesystemImage::from_memfs(fs)
+    }
+
+    fn tty_errno(err: dinoe_abi::errno::Errno) -> Error {
+        Error::Terminal(format!("{err:?}"))
+    }
+
+    /// True when this sandbox has a host-attached terminal session.
+    #[must_use]
+    pub fn has_tty(&self) -> bool {
+        self.state.kernel.has_host_tty()
+    }
+
+    /// Feed bytes to the host-attached terminal master input. Returns the
+    /// number of bytes accepted (a bounded prefix; `0` means the input buffer
+    /// is currently full and no byte was consumed).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Terminal`] when no terminal is attached or its input
+    /// was closed/peer hung up.
+    pub fn write_tty(&mut self, bytes: &[u8]) -> Result<usize, Error> {
+        self.state
+            .kernel
+            .host_tty_write(bytes)
+            .map_err(Self::tty_errno)
+    }
+
+    /// Close host terminal input (stdin EOF): pending canonical input is
+    /// delivered and subsequent slave reads observe EOF once drained.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Terminal`] when no terminal is attached.
+    pub fn close_tty_input(&mut self) -> Result<(), Error> {
+        self.state
+            .kernel
+            .host_tty_close_input()
+            .map_err(Self::tty_errno)
+    }
+
+    /// Drain at most `max` pending output bytes from the host-attached
+    /// terminal master. Returns an empty vector when no terminal is attached
+    /// or no output is pending.
+    #[must_use]
+    pub fn read_tty_output(&mut self, max: usize) -> Vec<u8> {
+        if max == 0 {
+            return Vec::new();
+        }
+        let cap = max.min(64 * 1024);
+        self.state
+            .kernel
+            .host_tty_drain_output(cap)
+            .unwrap_or_default()
+    }
+
+    /// Drain all pending output bytes from the host-attached terminal master.
+    /// Returns an empty vector when no terminal is attached or no output is
+    /// pending.
+    #[must_use]
+    pub fn drain_tty_output(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        loop {
+            let chunk = self.read_tty_output(64 * 1024);
+            if chunk.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&chunk);
+        }
+        out
+    }
+
+    /// Pending output bytes readable from the host-attached terminal.
+    #[must_use]
+    pub fn tty_output_pending(&self) -> usize {
+        self.state.kernel.host_tty_output_pending()
+    }
+
+    /// Resize the host-attached terminal; raises `SIGWINCH` to its foreground
+    /// process group when the window size changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Terminal`] when no terminal is attached.
+    pub fn resize_tty(&mut self, rows: u16, cols: u16) -> Result<(), Error> {
+        self.state
+            .kernel
+            .host_tty_resize(rows, cols)
+            .map_err(Self::tty_errno)
     }
 
     /// Serialize the machine into a versioned, checksummed snapshot blob.
@@ -2465,6 +2598,47 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             limits.max_epolls
         )));
     }
+    let ptys = state.kernel.ptys();
+    if ptys.len() > limits.max_ptys {
+        return Err(Error::Snapshot(format!(
+            "pty count {} exceeds max_ptys {}",
+            ptys.len(),
+            limits.max_ptys
+        )));
+    }
+    if state.kernel.next_pty_id() > dinoe_kernel::PTY_MAX_ID {
+        return Err(Error::Snapshot(
+            "next pty id is outside the representable range".to_string(),
+        ));
+    }
+    let mut host_ptys = 0usize;
+    for (&id, pty) in ptys {
+        if id > dinoe_kernel::PTY_MAX_ID || !pty.is_valid() {
+            return Err(Error::Snapshot(format!(
+                "pty {id} has invalid or unbounded state"
+            )));
+        }
+        if pty.host_attached {
+            host_ptys += 1;
+        }
+        let node = fs.node_info(&dinoe_kernel::pty::pts_path(id));
+        let valid_node = node.is_some_and(|info| {
+            info.kind == FileKind::CharDevice
+                && info.device.is_some_and(|device| {
+                    device.major == dinoe_kernel::PTY_PTS_MAJOR && u64::from(device.minor) == id
+                })
+        });
+        if !valid_node {
+            return Err(Error::Snapshot(format!(
+                "pty {id} has no matching /dev/pts/{id} device node"
+            )));
+        }
+    }
+    if host_ptys > 1 {
+        return Err(Error::Snapshot(
+            "more than one host-attached terminal exists".to_string(),
+        ));
+    }
     for (&id, pipe) in pipes {
         if pipe.buffer.len() > PIPE_BUFFER_BYTES {
             return Err(Error::Snapshot("pipe buffer exceeds limit".to_string()));
@@ -2544,6 +2718,8 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
     let mut write_refs: BTreeMap<u64, u32> = BTreeMap::new();
     let mut eventfd_refs: BTreeMap<u64, u32> = BTreeMap::new();
     let mut epoll_refs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut pty_master_refs: BTreeMap<u64, u32> = BTreeMap::new();
+    let mut pty_slave_refs: BTreeMap<u64, u32> = BTreeMap::new();
     let mut thread_refs_by_tgid: BTreeMap<u64, usize> = BTreeMap::new();
     for &tid in &tids {
         let Some(thread) = state.kernel.thread(tid) else {
@@ -2611,6 +2787,33 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         )));
                     }
                     *write_refs.entry(*pipe).or_insert(0) += 1;
+                }
+                BlockReason::PtyRead { pty, side } => {
+                    if !ptys.contains_key(pty) {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing pty {pty}"
+                        )));
+                    }
+                    let refs = match side {
+                        dinoe_kernel::PtySide::Master => &mut pty_master_refs,
+                        dinoe_kernel::PtySide::Slave => &mut pty_slave_refs,
+                    };
+                    *refs.entry(*pty).or_insert(0) += 1;
+                }
+                BlockReason::PtyWrite { pty, side, needed } => {
+                    if !ptys.contains_key(pty)
+                        || *needed == 0
+                        || *needed > dinoe_kernel::PTY_BUFFER_BYTES
+                    {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} has invalid pty write wait"
+                        )));
+                    }
+                    let refs = match side {
+                        dinoe_kernel::PtySide::Master => &mut pty_master_refs,
+                        dinoe_kernel::PtySide::Slave => &mut pty_slave_refs,
+                    };
+                    *refs.entry(*pty).or_insert(0) += 1;
                 }
                 BlockReason::EventFdRead { eventfd }
                 | BlockReason::EventFdWrite { eventfd, .. } => {
@@ -2887,6 +3090,18 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     }
                     *epoll_refs.entry(*id).or_insert(0) += 1;
                 }
+                FdEntry::Pty { id, side, .. } => {
+                    if !ptys.contains_key(id) {
+                        return Err(Error::Snapshot(format!(
+                            "process {pid} descriptor {fd} references missing pty {id}"
+                        )));
+                    }
+                    let refs = match side {
+                        dinoe_kernel::PtySide::Master => &mut pty_master_refs,
+                        dinoe_kernel::PtySide::Slave => &mut pty_slave_refs,
+                    };
+                    *refs.entry(*id).or_insert(0) += 1;
+                }
                 FdEntry::CharDevice(device) => {
                     if !is_canonical_guest_path(&device.path)
                         || dinoe_kernel::procfs::is_proc_path(&device.path)
@@ -2957,6 +3172,13 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                         "live process {pid} is missing executable metadata"
                     )));
                 }
+                if let Some(ctty) = proc.ctty {
+                    if !ptys.contains_key(&ctty) {
+                        return Err(Error::Snapshot(format!(
+                            "live process {pid} references missing controlling terminal {ctty}"
+                        )));
+                    }
+                }
                 let Some(asid) = group_asids.get(&pid).copied() else {
                     return Err(Error::Snapshot(format!(
                         "live process {pid} has no address space"
@@ -2994,6 +3216,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     || !proc.cmdline.is_empty()
                     || !proc.environ.is_empty()
                     || !proc.vm_regions.is_empty()
+                    || proc.ctty.is_some()
                 {
                     return Err(Error::Snapshot(format!(
                         "zombie process {pid} still has live proc metadata"
@@ -3053,6 +3276,18 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     }
                     *eventfd_refs.entry(*id).or_insert(0) += 1;
                 }
+                FdEntry::Pty { id, side, .. } => {
+                    if !ptys.contains_key(id) {
+                        return Err(Error::Snapshot(format!(
+                            "epoll {epoll_id} interest {fd} references missing pty {id}"
+                        )));
+                    }
+                    let refs = match side {
+                        dinoe_kernel::PtySide::Master => &mut pty_master_refs,
+                        dinoe_kernel::PtySide::Slave => &mut pty_slave_refs,
+                    };
+                    *refs.entry(*id).or_insert(0) += 1;
+                }
                 FdEntry::TimerFd { .. } | FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {}
                 FdEntry::Socket { .. } | FdEntry::NetSocket { .. } => {}
                 FdEntry::File(_)
@@ -3094,6 +3329,18 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             )));
         }
     }
+    for (&id, pty) in ptys {
+        if pty_master_refs.get(&id).copied().unwrap_or(0) != pty.master_refs {
+            return Err(Error::Snapshot(format!(
+                "pty {id} master reference count does not match descriptors/interests/waits"
+            )));
+        }
+        if pty_slave_refs.get(&id).copied().unwrap_or(0) != pty.slave_refs {
+            return Err(Error::Snapshot(format!(
+                "pty {id} slave reference count does not match descriptors/interests/waits"
+            )));
+        }
+    }
     match &state.stop {
         Some(RunStatus::Exited(code)) => {
             if state.kernel.exit_code() != Some(*code) {
@@ -3109,7 +3356,7 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 ));
             }
         }
-        Some(RunStatus::StepLimit) | Some(RunStatus::NetworkWait) => {
+        Some(RunStatus::StepLimit) | Some(RunStatus::NetworkWait) | Some(RunStatus::PtyWait) => {
             return Err(Error::Snapshot(
                 "run result status is not a persisted terminal state".to_string(),
             ));
@@ -3127,6 +3374,7 @@ impl fmt::Display for RunStatus {
             Self::Fault(fault) => write!(f, "fault({:?}, pc=0x{:x})", fault.kind, fault.pc),
             Self::Deadlock => write!(f, "deadlock"),
             Self::NetworkWait => write!(f, "network_wait"),
+            Self::PtyWait => write!(f, "pty_wait"),
         }
     }
 }
@@ -3224,6 +3472,72 @@ mod validation_tests {
         assert_eq!(result.status, RunStatus::StepLimit);
         assert_eq!(sb.state.tasks.len(), 2, "step 20 has parent and child");
         sb.state
+    }
+
+    #[test]
+    fn pty_snapshot_validation_rejects_ref_node_and_bound_corruption() {
+        const PTYTOOL: &[u8] = include_bytes!("../../../guest/fixtures/ptytool.elf");
+        let mut sb = Sandbox::builder()
+            .program(PTYTOOL.to_vec())
+            .program_name("/bin/ptytool")
+            .arg("host")
+            .attach_tty(24, 80)
+            .max_steps(1_000_000)
+            .build()
+            .unwrap();
+        let mut guard = 0;
+        while sb.run_steps(10_000).status == RunStatus::StepLimit && guard < 100 {
+            guard += 1;
+        }
+        let state = sb.state.clone();
+        assert!(validate_machine(&state).is_ok());
+        assert!(Sandbox::restore(&sb.snapshot().unwrap()).is_ok());
+
+        let mut bad_master = state.clone();
+        bad_master
+            .kernel
+            .ptys_mut()
+            .get_mut(&0)
+            .unwrap()
+            .master_refs += 1;
+        let err = validate_machine(&bad_master).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("master reference count")),
+            "unexpected error: {err:?}"
+        );
+        let mut bad_slave = state.clone();
+        bad_slave.kernel.ptys_mut().get_mut(&0).unwrap().slave_refs += 1;
+        let err = validate_machine(&bad_slave).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("slave reference count")),
+            "unexpected error: {err:?}"
+        );
+        let mut missing_node = state.clone();
+        assert!(
+            missing_node
+                .kernel
+                .fs_mut()
+                .remove_path_structural("/dev/pts/0")
+                .unwrap()
+        );
+        let err = validate_machine(&missing_node).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("no matching /dev/pts/0")),
+            "unexpected error: {err:?}"
+        );
+        let mut oversized = state.clone();
+        oversized
+            .kernel
+            .ptys_mut()
+            .get_mut(&0)
+            .unwrap()
+            .input
+            .resize(dinoe_kernel::PTY_BUFFER_BYTES + 1, b'a');
+        let err = validate_machine(&oversized).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("invalid or unbounded")),
+            "unexpected error: {err:?}"
+        );
     }
 
     #[test]
@@ -3451,7 +3765,7 @@ mod validation_tests {
         validate_machine(&sb.state).unwrap();
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 15u16.to_le_bytes());
+        assert_eq!(blob[8..10], SNAPSHOT_VERSION.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let forked = sb.fork().unwrap();
@@ -3696,7 +4010,7 @@ mod validation_tests {
             .build()
             .unwrap();
         let mut image = FilesystemImage::new();
-        image.add_file("/f", b"x").unwrap(); // /tmp + /dev defaults + /f = 13 entries
+        image.add_file("/f", b"x").unwrap(); // /tmp + /dev defaults (incl. ptmx/pts) + /f = 15 entries
         let limits = Limits {
             max_files: 1,
             ..Limits::default()
@@ -3704,7 +4018,7 @@ mod validation_tests {
         sb.state.kernel = Kernel::new(image.into_memfs(), Vec::new(), 0, limits, 7);
         let err = validate_machine(&sb.state).unwrap_err();
         assert!(
-            matches!(&err, Error::Snapshot(message) if message.contains("filesystem has 13 entries")),
+            matches!(&err, Error::Snapshot(message) if message.contains("filesystem has 15 entries")),
             "unexpected error: {err:?}"
         );
 
@@ -4287,7 +4601,7 @@ mod m3e_validation_tests {
             .unwrap();
         assert!(validate_machine(&sb.state).is_ok());
         let blob = sb.snapshot().unwrap();
-        assert_eq!(blob[8..10], 15u16.to_le_bytes());
+        assert_eq!(blob[8..10], SNAPSHOT_VERSION.to_le_bytes());
         assert!(Sandbox::restore(&blob).is_ok());
         let proc = sb.state.kernel.process(1).unwrap();
         assert!(proc.exe_path.is_some());
@@ -4354,7 +4668,7 @@ mod m3e_validation_tests {
         assert!(zombie.vm_regions.is_empty());
         assert!(!zombie.comm.is_empty());
         let blob = finished.snapshot().unwrap();
-        assert_eq!(blob[8..10], 15u16.to_le_bytes());
+        assert_eq!(blob[8..10], SNAPSHOT_VERSION.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.snapshot().unwrap(), blob);
         let restored_zombie = restored.state.kernel.process(1).unwrap();
@@ -4920,7 +5234,7 @@ mod net_core_tests {
         assert_eq!(outcome, SyscallOutcome::Completed);
         assert_eq!(result, -(dinoe_abi::errno::Errno::InProgress as i64));
         assert_eq!(sb.pending_network_count(), 1);
-        // A crafted v15 blob containing live network state is rejected on restore.
+        // A crafted current-version blob containing live network state is rejected on restore.
         let live_envelope = SnapshotEnvelope {
             step_limit: sb.step_limit,
             state: sb.state.clone(),
@@ -4982,7 +5296,7 @@ mod net_core_tests {
         assert_eq!(restored.snapshot().unwrap(), blob);
         assert!(sb.fork().is_ok());
 
-        // v14 and earlier snapshots are rejected by v15 restore.
+        // Older snapshot versions are rejected by current restore.
         let mut v14 = blob.clone();
         v14[8..10].copy_from_slice(&14u16.to_le_bytes());
         assert!(matches!(Sandbox::restore(&v14), Err(Error::Snapshot(_))));
@@ -4990,7 +5304,7 @@ mod net_core_tests {
         v13[8..10].copy_from_slice(&13u16.to_le_bytes());
         assert!(matches!(Sandbox::restore(&v13), Err(Error::Snapshot(_))));
 
-        // After live-state cleanup, a fresh v15 envelope round-trips exactly.
+        // After live-state cleanup, a fresh envelope round-trips exactly.
         let envelope = SnapshotEnvelope {
             step_limit: sb.step_limit,
             state: sb.state.clone(),
@@ -5116,7 +5430,7 @@ mod net_core_tests {
     }
 
     #[test]
-    fn udp_policy_options_snapshot_v15_and_fork_roundtrip() {
+    fn udp_policy_options_snapshot_and_fork_roundtrip() {
         let policy = NetworkPolicy::new()
             .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
             .unwrap()
@@ -5150,7 +5464,7 @@ mod net_core_tests {
 
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 15u16.to_le_bytes());
+        assert_eq!(blob[8..10], SNAPSHOT_VERSION.to_le_bytes());
         let mut restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.state.kernel.network_policy(), &policy);
         assert_eq!(restored.snapshot().unwrap(), blob);
@@ -5218,7 +5532,7 @@ mod net_core_tests {
         assert_eq!(result, 0);
         assert_eq!(reads[0], 1i32.to_le_bytes());
 
-        for old_version in [14u16, 13u16, 12u16] {
+        for old_version in [15u16, 14u16, 13u16, 12u16] {
             let mut bad = blob.clone();
             bad[8..10].copy_from_slice(&old_version.to_le_bytes());
             let err = Sandbox::restore(&bad).unwrap_err();
@@ -5226,7 +5540,7 @@ mod net_core_tests {
                 matches!(err, Error::Snapshot(ref message)
                     if message.contains("unsupported version")
                         && message.contains(&old_version.to_string())
-                        && message.contains("expected 15")),
+                        && message.contains(&format!("expected {SNAPSHOT_VERSION}"))),
                 "{err:?}"
             );
         }
@@ -5739,7 +6053,7 @@ mod net_core_tests {
     }
 
     #[test]
-    fn tcp_listener_policy_snapshot_v15_and_live_state_rejection() {
+    fn tcp_listener_policy_snapshot_and_live_state_rejection() {
         let policy = NetworkPolicy::new()
             .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
             .unwrap()
@@ -5767,7 +6081,7 @@ mod net_core_tests {
         assert_eq!(fd, 3);
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 15u16.to_le_bytes());
+        assert_eq!(blob[8..10], SNAPSHOT_VERSION.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.state.kernel.network_policy(), &policy);
         assert_eq!(restored.snapshot().unwrap(), blob);
@@ -6006,7 +6320,7 @@ mod net_core_tests {
         assert!(sb.snapshot().is_ok());
     }
     #[test]
-    fn udp_server_policy_snapshot_v15_and_live_state_rejection() {
+    fn udp_server_policy_snapshot_and_live_state_rejection() {
         let policy = NetworkPolicy::new()
             .allow_tcp("127.0.0.1".parse().unwrap(), 8080)
             .unwrap()
@@ -6028,7 +6342,7 @@ mod net_core_tests {
         let fd = inject_socket_udp(&mut sb, AF_INET, false);
         let blob = sb.snapshot().unwrap();
         assert_eq!(&blob[..8], b"DINOESNP");
-        assert_eq!(blob[8..10], 15u16.to_le_bytes());
+        assert_eq!(blob[8..10], SNAPSHOT_VERSION.to_le_bytes());
         let restored = Sandbox::restore(&blob).unwrap();
         assert_eq!(restored.state.kernel.network_policy(), &policy);
         assert_eq!(restored.snapshot().unwrap(), blob);

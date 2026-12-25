@@ -451,9 +451,9 @@ fn v2_metadata_hardlinks_roundtrip_and_v1_compat() {
     assert_eq!(image.read_file("/etc/b"), Some(b"shared".to_vec()));
     assert_eq!(image.read_file("/etc/l2"), Some(b"shared".to_vec()));
     assert_eq!(image.total_bytes(), 6);
-    // /tmp + /dev defaults (11), /etc, 8 file links (a,b,a2..a7),
-    // 2 symlink links (l,l2) = 23 entries.
-    assert_eq!(image.entry_count(), 23);
+    // /tmp + /dev defaults (13 incl. /dev/ptmx + /dev/pts), /etc, 8 file
+    // links (a,b,a2..a7), 2 symlink links (l,l2) = 25 entries.
+    assert_eq!(image.entry_count(), 25);
     image.validate(&Limits::default()).unwrap();
 
     let encoded = image.encode().unwrap();
@@ -820,7 +820,7 @@ mkdir mode=040755 nlink=2 uid=0 gid=0 size=0\n"
 
     let snapshot = second.snapshot().unwrap();
     assert_eq!(&snapshot[..8], b"DINOESNP");
-    assert_eq!(snapshot[8..10], 15u16.to_le_bytes());
+    assert_eq!(snapshot[8..10], dinoe_core::SNAPSHOT_VERSION.to_le_bytes());
     let restored = Sandbox::restore(&snapshot).unwrap();
     assert_eq!(restored.snapshot().unwrap(), snapshot);
     assert_eq!(

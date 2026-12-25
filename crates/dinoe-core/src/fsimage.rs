@@ -35,7 +35,7 @@ use dinoe_kernel::vfs::{
 use crate::{Error, Limits};
 
 /// Maximum size of an encoded filesystem image (header + payload).
-pub const MAX_ENCODED_FILESYSTEM_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_ENCODED_FILESYSTEM_BYTES: usize = 128 * 1024 * 1024;
 /// Hard structural cap on entries in one decoded image (before `Limits`
 /// validation). Large enough for custom limits while bounding malformed blobs.
 pub const MAX_FILESYSTEM_IMAGE_ENTRIES: usize = 65_536;

@@ -8,7 +8,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{BufRead, Write};
 
 use base64::Engine;
@@ -16,6 +16,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use dinoe_control::{ExecOptions, IdentityOverrides, SandboxIdentity, SandboxInfo, SandboxStore};
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, FilesystemImage, Limits, RunResult, RunStatus,
+    Sandbox,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -33,18 +34,29 @@ pub const LEGACY_LATEST: &str = "2025-11-25";
 const SERVER_NAME: &str = "dinoe";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SUPPORTED_VERSIONS: [&str; 1] = [MODERN_VERSION];
-const TOOL_NAMES: [&str; 6] = [
+const TOOL_NAMES: [&str; 10] = [
     "sandbox_create",
     "sandbox_exec",
     "sandbox_fork",
     "sandbox_ls",
     "sandbox_rm",
     "sandbox_snap",
+    "sandbox_session_start",
+    "sandbox_session_send",
+    "sandbox_session_resize",
+    "sandbox_session_close",
 ];
 /// Hard ceiling on model-supplied `maxSteps` in `sandbox_exec`.
 pub const MAX_TOOL_STEPS: u64 = 10_000_000;
 /// Hard ceiling on model-supplied `maxOutputBytes` in `sandbox_exec`.
 pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum output bytes returned by one session tool call.
+pub const MAX_SESSION_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decoded input bytes accepted by one session `send` call.
+pub const MAX_SESSION_INPUT_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent in-memory PTY sessions per MCP server.
+pub const MAX_TOOL_SESSIONS: usize = 4;
+const SESSION_RUN_SLICE_STEPS: u64 = 100_000;
 const CACHE_TTL_MS: u64 = 60_000;
 const CACHE_SCOPE: &str = "public";
 
@@ -133,6 +145,8 @@ enum Era {
 pub struct McpServer {
     store: SandboxStore,
     legacy_initialized: bool,
+    sessions: BTreeMap<String, McpSession>,
+    next_session_id: u64,
 }
 
 impl McpServer {
@@ -142,6 +156,8 @@ impl McpServer {
         Self {
             store,
             legacy_initialized: false,
+            sessions: BTreeMap::new(),
+            next_session_id: 1,
         }
     }
 
@@ -329,6 +345,10 @@ impl McpServer {
             "sandbox_ls" => self.tool_sandbox_ls(&args_value),
             "sandbox_rm" => self.tool_sandbox_rm(&args_value),
             "sandbox_snap" => self.tool_sandbox_snap(&args_value),
+            "sandbox_session_start" => self.tool_sandbox_session_start(&args_value),
+            "sandbox_session_send" => self.tool_sandbox_session_send(&args_value),
+            "sandbox_session_resize" => self.tool_sandbox_session_resize(&args_value),
+            "sandbox_session_close" => self.tool_sandbox_session_close(&args_value),
             other => {
                 return Err(RpcError::new(
                     INVALID_PARAMS,
@@ -395,8 +415,21 @@ impl McpServer {
         to_tool_value(&info)
     }
 
+    fn live_session_for(&self, name: &str) -> Option<&str> {
+        self.sessions
+            .values()
+            .find(|session| session.sandbox_name == name)
+            .map(|session| session.id.as_str())
+    }
+
     fn tool_sandbox_exec(&self, args: &Value) -> Result<Value, String> {
         let args: ExecArgs = parse_tool_args(args)?;
+        if let Some(session) = self.live_session_for(&args.name) {
+            return Err(format!(
+                "sandbox {} has a live session {session}; close it first",
+                args.name
+            ));
+        }
         if let Some(max_steps) = args.max_steps {
             if max_steps > MAX_TOOL_STEPS {
                 return Err(format!("maxSteps must be <= {MAX_TOOL_STEPS}"));
@@ -437,8 +470,137 @@ impl McpServer {
         Ok(run_result_to_value(&args.name, &result))
     }
 
+    fn tool_sandbox_session_start(&mut self, args: &Value) -> Result<Value, String> {
+        let args: SessionStartArgs = parse_tool_args(args)?;
+        if args.program.is_empty() {
+            return Err("program must not be empty".to_string());
+        }
+        let max_steps = args.max_steps.unwrap_or(MAX_TOOL_STEPS);
+        if max_steps > MAX_TOOL_STEPS {
+            return Err(format!("maxSteps must be <= {MAX_TOOL_STEPS}"));
+        }
+        if self.sessions.len() >= MAX_TOOL_SESSIONS {
+            return Err(format!(
+                "at most {MAX_TOOL_SESSIONS} live sessions are allowed; close one first"
+            ));
+        }
+        if let Some(session) = self.live_session_for(&args.name) {
+            return Err(format!(
+                "sandbox {} already has live session {session}; close it first",
+                args.name
+            ));
+        }
+        let rows = args.rows.unwrap_or(24);
+        let cols = args.cols.unwrap_or(80);
+        let env: Vec<(String, String)> = args.env.into_iter().collect();
+        let sandbox = self
+            .store
+            .build_session_with_identity(
+                &args.name,
+                &args.program,
+                &args.args,
+                &env,
+                rows,
+                cols,
+                &IdentityOverrides::default(),
+                None,
+            )
+            .map_err(|err| tool_control_error(&err))?;
+        let id = format!("s{}", self.next_session_id);
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+        let mut session = McpSession {
+            id: id.clone(),
+            sandbox_name: args.name.clone(),
+            sandbox,
+            pending_input: VecDeque::new(),
+        };
+        let outcome = run_session(&mut session, max_steps)?;
+        let value = session_result_value(&id, &args.name, &session, &outcome);
+        if outcome.status.is_terminal() {
+            let name = session.sandbox_name.clone();
+            self.store
+                .finish_session(&name, &session.sandbox)
+                .map_err(|err| tool_control_error(&err))?;
+        } else {
+            self.sessions.insert(id, session);
+        }
+        Ok(value)
+    }
+
+    fn tool_sandbox_session_send(&mut self, args: &Value) -> Result<Value, String> {
+        let args: SessionSendArgs = parse_tool_args(args)?;
+        let steps = args.steps.unwrap_or(MAX_TOOL_STEPS);
+        if steps > MAX_TOOL_STEPS {
+            return Err(format!("steps must be <= {MAX_TOOL_STEPS}"));
+        }
+        let input = decode_session_input(args.input.as_deref(), args.encoding.as_deref())?;
+        let Some(mut session) = self.sessions.remove(&args.session_id) else {
+            return Err(format!("unknown session {:?}", args.session_id));
+        };
+        session.pending_input.extend(input);
+        let outcome = match run_session(&mut session, steps) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                self.sessions.insert(args.session_id, session);
+                return Err(err);
+            }
+        };
+        let value = session_result_value(&session.id, &session.sandbox_name, &session, &outcome);
+        if outcome.status.is_terminal() {
+            let name = session.sandbox_name.clone();
+            self.store
+                .finish_session(&name, &session.sandbox)
+                .map_err(|err| tool_control_error(&err))?;
+        } else {
+            self.sessions.insert(args.session_id, session);
+        }
+        Ok(value)
+    }
+
+    fn tool_sandbox_session_resize(&mut self, args: &Value) -> Result<Value, String> {
+        let args: SessionResizeArgs = parse_tool_args(args)?;
+        let Some(session) = self.sessions.get_mut(&args.session_id) else {
+            return Err(format!("unknown session {:?}", args.session_id));
+        };
+        session
+            .sandbox
+            .resize_tty(args.rows, args.cols)
+            .map_err(|err| format!("terminal resize failed: {err}"))?;
+        Ok(json!({
+            "sessionId": args.session_id,
+            "rows": args.rows,
+            "cols": args.cols,
+            "resized": true,
+        }))
+    }
+
+    fn tool_sandbox_session_close(&mut self, args: &Value) -> Result<Value, String> {
+        let args: SessionCloseArgs = parse_tool_args(args)?;
+        let Some(session) = self.sessions.remove(&args.session_id) else {
+            return Err(format!("unknown session {:?}", args.session_id));
+        };
+        let saved = args.save.unwrap_or(false);
+        if saved {
+            self.store
+                .finish_session(&session.sandbox_name, &session.sandbox)
+                .map_err(|err| tool_control_error(&err))?;
+        }
+        Ok(json!({
+            "sessionId": session.id,
+            "sandbox": session.sandbox_name,
+            "closed": true,
+            "saved": saved,
+        }))
+    }
+
     fn tool_sandbox_fork(&self, args: &Value) -> Result<Value, String> {
         let args: ForkArgs = parse_tool_args(args)?;
+        if let Some(session) = self.live_session_for(&args.name) {
+            return Err(format!(
+                "sandbox {} has a live session {session}; close it first",
+                args.name
+            ));
+        }
         let info = self
             .store
             .fork(&args.name, &args.into, args.snapshot.as_deref())
@@ -452,8 +614,10 @@ impl McpServer {
         Ok(json!({"sandboxes": infos}))
     }
 
-    fn tool_sandbox_rm(&self, args: &Value) -> Result<Value, String> {
+    fn tool_sandbox_rm(&mut self, args: &Value) -> Result<Value, String> {
         let args: RmArgs = parse_tool_args(args)?;
+        self.sessions
+            .retain(|_, session| session.sandbox_name != args.name);
         self.store
             .rm(&args.name)
             .map_err(|err| tool_control_error(&err))?;
@@ -462,6 +626,12 @@ impl McpServer {
 
     fn tool_sandbox_snap(&self, args: &Value) -> Result<Value, String> {
         let args: SnapArgs = parse_tool_args(args)?;
+        if let Some(session) = self.live_session_for(&args.name) {
+            return Err(format!(
+                "sandbox {} has a live session {session}; close it first",
+                args.name
+            ));
+        }
         let info = self
             .store
             .snap(&args.name, &args.snapshot)
@@ -692,6 +862,66 @@ fn tool_definitions() -> Vec<Value> {
             "additionalProperties": false
         }
     }));
+    tools.push(json!({
+        "name": "sandbox_session_start",
+        "description": "Start an in-memory host-attached PTY session for a named sandbox (bounded polling transport; deterministic, no host paths).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "program": {"type": "string", "description": "Guest ELF path inside the sandbox"},
+                "args": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
+                "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                "rows": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "cols": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "maxSteps": {"type": "integer", "minimum": 0, "maximum": MAX_TOOL_STEPS}
+            },
+            "required": ["name", "program"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_session_send",
+        "description": "Send bounded terminal input to a live session, run guest slices and return drained base64 output/status (status may be pty_wait, step_limit or output_limit to resume).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionId": {"type": "string"},
+                "input": {"type": "string", "description": "UTF-8 text or base64 bytes (see encoding); may be empty or omitted to resume/drain"},
+                "encoding": {"type": "string", "enum": ["utf8", "base64"], "description": "Input encoding (default utf8)"},
+                "steps": {"type": "integer", "minimum": 0, "maximum": MAX_TOOL_STEPS}
+            },
+            "required": ["sessionId"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_session_resize",
+        "description": "Resize a live session terminal; raises SIGWINCH when dimensions change.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionId": {"type": "string"},
+                "rows": {"type": "integer", "minimum": 0, "maximum": 65535},
+                "cols": {"type": "integer", "minimum": 0, "maximum": 65535}
+            },
+            "required": ["sessionId", "rows", "cols"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_session_close",
+        "description": "Close an in-memory session; save=true first persists the current guest filesystem image to the named sandbox (live process state is discarded).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionId": {"type": "string"},
+                "save": {"type": "boolean"}
+            },
+            "required": ["sessionId"],
+            "additionalProperties": false
+        }
+    }));
     debug_assert_eq!(tools.len(), TOOL_NAMES.len());
     tools
 }
@@ -702,6 +932,7 @@ fn run_result_to_value(sandbox: &str, result: &RunResult) -> Value {
         RunStatus::StepLimit => ("step_limit", None, Value::Null),
         RunStatus::Deadlock => ("deadlock", None, Value::Null),
         RunStatus::NetworkWait => ("network_wait", None, Value::Null),
+        RunStatus::PtyWait => ("pty_wait", None, Value::Null),
         RunStatus::Fault(fault) => (
             "fault",
             None,
@@ -733,6 +964,305 @@ fn fault_kind_name(kind: FaultKind) -> &'static str {
         FaultKind::MemoryAccess => "memory_access",
         FaultKind::Breakpoint => "breakpoint",
     }
+}
+
+struct McpSession {
+    id: String,
+    sandbox_name: String,
+    sandbox: Sandbox,
+    pending_input: VecDeque<u8>,
+}
+
+enum SessionStatus {
+    Exited(i32),
+    StepLimit,
+    Fault(dinoe_core::Fault),
+    Deadlock,
+    NetworkWait,
+    PtyWait,
+    OutputLimit,
+}
+
+impl SessionStatus {
+    fn name(&self) -> &'static str {
+        match self {
+            Self::Exited(_) => "exited",
+            Self::StepLimit => "step_limit",
+            Self::Fault(_) => "fault",
+            Self::Deadlock => "deadlock",
+            Self::NetworkWait => "network_wait",
+            Self::PtyWait => "pty_wait",
+            Self::OutputLimit => "output_limit",
+        }
+    }
+
+    fn exit_code(&self) -> Option<i32> {
+        match self {
+            Self::Exited(code) => Some(*code),
+            _ => None,
+        }
+    }
+
+    fn fault_value(&self) -> Value {
+        match self {
+            Self::Fault(fault) => json!({
+                "kind": fault_kind_name(fault.kind),
+                "pc": fault.pc,
+                "address": fault.address,
+                "signal": fault.signal,
+            }),
+            _ => Value::Null,
+        }
+    }
+
+    fn is_terminal(&self) -> bool {
+        matches!(self, Self::Exited(_) | Self::Fault(_) | Self::Deadlock)
+    }
+}
+
+struct SessionOutcome {
+    status: SessionStatus,
+    steps: u64,
+    output: Vec<u8>,
+    truncated: bool,
+}
+
+fn run_session(session: &mut McpSession, max_steps: u64) -> Result<SessionOutcome, String> {
+    let mut steps = 0u64;
+    let mut output: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut may_feed = true;
+    let mut feed_was_full = false;
+    loop {
+        if may_feed && !session.pending_input.is_empty() {
+            let first = *session
+                .pending_input
+                .front()
+                .expect("nonempty pending input");
+            let take = if first < 0x20 && first != b'\n' && first != b'\r' && first != b'\t' {
+                1
+            } else if let Some(pos) = session.pending_input.iter().position(|byte| *byte == b'\n') {
+                (pos + 1).min(64 * 1024)
+            } else {
+                session.pending_input.len().min(64 * 1024)
+            };
+            let bytes: Vec<u8> = session.pending_input.iter().take(take).copied().collect();
+            let accepted = session
+                .sandbox
+                .write_tty(&bytes)
+                .map_err(|err| format!("terminal write failed: {err}"))?;
+            let drain = accepted.min(session.pending_input.len());
+            session.pending_input.drain(..drain);
+            feed_was_full = accepted == 0;
+            may_feed = false;
+        }
+        if steps >= max_steps {
+            return Ok(SessionOutcome {
+                status: SessionStatus::StepLimit,
+                steps,
+                output,
+                truncated,
+            });
+        }
+        if output.len() >= MAX_SESSION_OUTPUT_BYTES {
+            return Ok(SessionOutcome {
+                status: SessionStatus::OutputLimit,
+                steps,
+                output,
+                truncated,
+            });
+        }
+        let slice = (max_steps - steps).min(SESSION_RUN_SLICE_STEPS);
+        let result = session.sandbox.run_steps(slice);
+        steps = steps.saturating_add(result.steps);
+        let remaining_cap = MAX_SESSION_OUTPUT_BYTES.saturating_sub(output.len());
+        if remaining_cap > 0 {
+            let chunk = session.sandbox.read_tty_output(remaining_cap);
+            output.extend_from_slice(&chunk);
+        }
+        let pending_output = session.sandbox.tty_output_pending();
+        let terminal = match &result.status {
+            RunStatus::Exited(code) => Some(SessionStatus::Exited(*code)),
+            RunStatus::Fault(fault) => Some(SessionStatus::Fault(fault.clone())),
+            RunStatus::Deadlock => Some(SessionStatus::Deadlock),
+            _ => None,
+        };
+        if let Some(status) = terminal {
+            let mut extra = session.sandbox.drain_tty_output();
+            let remaining_cap = MAX_SESSION_OUTPUT_BYTES.saturating_sub(output.len());
+            if extra.len() > remaining_cap {
+                truncated = true;
+                extra.truncate(remaining_cap);
+            }
+            output.extend_from_slice(&extra);
+            return Ok(SessionOutcome {
+                status,
+                steps,
+                output,
+                truncated,
+            });
+        }
+        match &result.status {
+            RunStatus::Exited(_) | RunStatus::Fault(_) | RunStatus::Deadlock => unreachable!(),
+            RunStatus::NetworkWait => {
+                return Ok(SessionOutcome {
+                    status: SessionStatus::NetworkWait,
+                    steps,
+                    output,
+                    truncated,
+                });
+            }
+            RunStatus::StepLimit => {
+                if steps >= max_steps {
+                    return Ok(SessionOutcome {
+                        status: SessionStatus::StepLimit,
+                        steps,
+                        output,
+                        truncated,
+                    });
+                }
+                if output.len() >= MAX_SESSION_OUTPUT_BYTES {
+                    return Ok(SessionOutcome {
+                        status: SessionStatus::OutputLimit,
+                        steps,
+                        output,
+                        truncated,
+                    });
+                }
+                // Continue running; do not inject the next input stage until
+                // the guest reaches a terminal/pty wait or exhausts the budget.
+                if session.pending_input.is_empty() {
+                    may_feed = true;
+                }
+            }
+            RunStatus::PtyWait => {
+                if output.len() >= MAX_SESSION_OUTPUT_BYTES && pending_output > 0 {
+                    return Ok(SessionOutcome {
+                        status: SessionStatus::OutputLimit,
+                        steps,
+                        output,
+                        truncated,
+                    });
+                }
+                if !session.pending_input.is_empty() {
+                    if feed_was_full && result.steps == 0 {
+                        return Err(
+                            "terminal input buffer is full (canonical line exceeds 64 KiB)"
+                                .to_string(),
+                        );
+                    }
+                    may_feed = true;
+                    continue;
+                }
+                return Ok(SessionOutcome {
+                    status: SessionStatus::PtyWait,
+                    steps,
+                    output,
+                    truncated,
+                });
+            }
+        }
+    }
+}
+
+fn session_result_value(
+    id: &str,
+    sandbox: &str,
+    session: &McpSession,
+    outcome: &SessionOutcome,
+) -> Value {
+    json!({
+        "sessionId": id,
+        "sandbox": sandbox,
+        "status": outcome.status.name(),
+        "exitCode": outcome.status.exit_code(),
+        "steps": outcome.steps,
+        "output": BASE64.encode(&outcome.output),
+        "outputTruncated": outcome.truncated,
+        "pendingInputBytes": session.pending_input.len(),
+        "fault": outcome.status.fault_value(),
+    })
+}
+
+fn decode_session_input(input: Option<&str>, encoding: Option<&str>) -> Result<Vec<u8>, String> {
+    let Some(input) = input else {
+        if encoding.is_some() {
+            return Err("encoding requires an input string".to_string());
+        }
+        return Ok(Vec::new());
+    };
+    match encoding.unwrap_or("utf8") {
+        "utf8" => {
+            let bytes = input.as_bytes();
+            if bytes.len() > MAX_SESSION_INPUT_BYTES {
+                return Err(format!("input exceeds {MAX_SESSION_INPUT_BYTES} bytes"));
+            }
+            Ok(bytes.to_vec())
+        }
+        "base64" => {
+            let max_encoded = MAX_SESSION_INPUT_BYTES.div_ceil(3).saturating_mul(4);
+            if input.len() > max_encoded {
+                return Err(format!(
+                    "base64 input exceeds {MAX_SESSION_INPUT_BYTES} decoded bytes"
+                ));
+            }
+            let bytes = BASE64
+                .decode(input)
+                .map_err(|err| format!("invalid base64 input: {err}"))?;
+            if bytes.len() > MAX_SESSION_INPUT_BYTES {
+                return Err(format!("input exceeds {MAX_SESSION_INPUT_BYTES} bytes"));
+            }
+            Ok(bytes)
+        }
+        other => Err(format!(
+            "unsupported input encoding {other:?}; expected \"utf8\" or \"base64\""
+        )),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SessionStartArgs {
+    name: String,
+    program: String,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    rows: Option<u16>,
+    #[serde(default)]
+    cols: Option<u16>,
+    #[serde(default)]
+    max_steps: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SessionSendArgs {
+    session_id: String,
+    #[serde(default)]
+    input: Option<String>,
+    #[serde(default)]
+    encoding: Option<String>,
+    #[serde(default)]
+    steps: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SessionResizeArgs {
+    session_id: String,
+    rows: u16,
+    cols: u16,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SessionCloseArgs {
+    session_id: String,
+    #[serde(default)]
+    save: Option<bool>,
 }
 
 fn parse_tool_args<T: DeserializeOwned>(args: &Value) -> Result<T, String> {

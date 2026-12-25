@@ -246,6 +246,51 @@ impl Kernel {
                 }
             },
             FdEntry::CharDevice(_) => events & (POLLIN | POLLOUT),
+            FdEntry::Pty {
+                id, side, access, ..
+            } => match self.ptys.get(id) {
+                None => POLLERR,
+                Some(pty) => {
+                    let mut out = 0;
+                    match side {
+                        crate::pty::PtySide::Master => {
+                            if events & POLLOUT != 0
+                                && access.can_write()
+                                && pty.master_write_ready()
+                            {
+                                out |= POLLOUT;
+                            }
+                            if events & POLLIN != 0 && access.can_read() && !pty.output.is_empty() {
+                                out |= POLLIN;
+                            }
+                            if pty.slave_closed() {
+                                out |= POLLHUP;
+                            }
+                        }
+                        crate::pty::PtySide::Slave => {
+                            if events & POLLOUT != 0
+                                && access.can_write()
+                                && pty.slave_write_ready()
+                            {
+                                out |= POLLOUT;
+                            }
+                            if events & POLLIN != 0
+                                && access.can_read()
+                                && (!pty.input.is_empty() || pty.input_eof_pending > 0)
+                            {
+                                out |= POLLIN;
+                            }
+                            if pty.input_eof_pending > 0 || !pty.input_open {
+                                out |= POLLHUP;
+                            }
+                            if !pty.master_exists() {
+                                out |= POLLHUP;
+                            }
+                        }
+                    }
+                    out
+                }
+            },
             FdEntry::ProcFile(_) => events & (POLLIN | POLLOUT),
             FdEntry::Epoll { .. } => 0,
             FdEntry::Socket { id } => self.socket_poll_revents(*id, events),

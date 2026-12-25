@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::FdEntry;
 use crate::credentials::Credentials;
+use crate::pty::PtySide;
 use crate::timer::{IntervalTimer, PosixTimer, TimerClock};
 
 /// Signal numbers used by the kernel and libc (Linux asm-generic).
@@ -513,6 +514,22 @@ pub enum BlockReason {
         /// Listening socket object id.
         sock: u64,
     },
+    /// `read`/`readv` waiting for PTY input/output or EOF.
+    PtyRead {
+        /// PTY pair id (pinned side reference).
+        pty: u64,
+        /// End being read.
+        side: PtySide,
+    },
+    /// `write`/`writev` waiting for PTY buffer space.
+    PtyWrite {
+        /// PTY pair id (pinned side reference).
+        pty: u64,
+        /// End being written.
+        side: PtySide,
+        /// Minimum bytes needed for progress.
+        needed: usize,
+    },
     /// Socket send waiting for peer/target queue space.
     SocketWrite {
         /// Sending socket object id (pinned reference).
@@ -959,6 +976,8 @@ pub struct Process {
     pub pgid: u64,
     /// Session id.
     pub sid: u64,
+    /// Controlling PTY pair id, if any.
+    pub ctty: Option<u64>,
     /// Signal sent to the parent when the whole group exits.
     pub exit_signal: u8,
     /// Open file descriptors (shared by all threads in the group).
@@ -1031,6 +1050,7 @@ impl Process {
             ppid,
             pgid: pid,
             sid: pid,
+            ctty: None,
             exit_signal: SIGCHLD,
             fds,
             cloexec: BTreeSet::new(),
@@ -1086,6 +1106,7 @@ impl Process {
         self.cmdline.clear();
         self.environ.clear();
         self.vm_regions.clear();
+        self.ctty = None;
     }
 
     /// Validate stored proc/VM metadata for snapshots.

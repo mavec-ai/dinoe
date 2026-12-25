@@ -20,6 +20,10 @@ use dinoe_abi::mman::{
 };
 use dinoe_abi::statfs::{STATFS_BSIZE, STATFS_NAMELEN, STATFS_SIZE, TMPFS_MAGIC};
 use dinoe_abi::sysno::Sysno;
+use dinoe_abi::termios::{
+    FIONREAD, TCGETS, TCSETS, TCSETSF, TCSETSW, TERMIOS_SIZE, TIOCGPGRP, TIOCGPTN, TIOCGSID,
+    TIOCGWINSZ, TIOCNOTTY, TIOCSCTTY, TIOCSPGRP, TIOCSPTLCK, TIOCSWINSZ, WINSIZE_SIZE,
+};
 use dinoe_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
     CLOCK_THREAD_CPUTIME_ID, NANOS_PER_SEC, REALTIME_EPOCH_NS,
@@ -38,6 +42,7 @@ use crate::credentials::{
 };
 use crate::process::{BlockReason, SIGPIPE, vm_insert_region, vm_protect_range, vm_remove_range};
 use crate::procfs::{PidFileKind, ProcFollow, ProcTarget, is_proc_path};
+use crate::pty::{PtyReadPlan, PtySide, Termios, Winsize, is_devpts_path, pts_device_minor};
 use crate::timer::TimerFd;
 use crate::vfs::{CharDeviceKind, FileKind, FsError, MODE_MASK, NodeInfo, NodeMeta, Timestamp};
 use crate::{
@@ -148,7 +153,7 @@ impl Kernel {
             Sysno::Flock => self.sys_flock(args),
             Sysno::Statfs => self.sys_statfs(args, mem),
             Sysno::Fstatfs => self.sys_fstatfs(args, mem),
-            Sysno::Ioctl => self.sys_ioctl(args),
+            Sysno::Ioctl => self.sys_ioctl(args, mem),
             Sysno::Sendfile => self.sys_sendfile(args, mem),
             Sysno::Symlinkat => self.sys_symlinkat(args, mem),
             Sysno::Linkat => self.sys_linkat(args, mem),
@@ -332,6 +337,7 @@ impl Kernel {
                     | FdEntry::TimerFd { .. }
                     | FdEntry::Epoll { .. }
                     | FdEntry::CharDevice(_)
+                    | FdEntry::Pty { .. }
                     | FdEntry::ProcFile(_)
                     | FdEntry::Socket { .. }
                     | FdEntry::NetSocket { .. } => return Err(Errno::NotDir),
@@ -580,6 +586,7 @@ impl Kernel {
             | FdEntry::EventFd { .. }
             | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. }
+            | FdEntry::Pty { .. }
             | FdEntry::Socket { .. }
             | FdEntry::NetSocket { .. } => Ok(None),
         }
@@ -765,6 +772,13 @@ impl Kernel {
                             device.nonblock = nonblock;
                         }
                     }
+                    FdEntry::Pty { .. } => {
+                        if let Some(FdEntry::Pty { nonblock: nb, .. }) =
+                            self.active_process_mut().fds.get_mut(&fd)
+                        {
+                            *nb = nonblock;
+                        }
+                    }
                     FdEntry::Socket { id } => {
                         if let Some(socket) = self.sockets.get_mut(&id) {
                             socket.nonblock = nonblock;
@@ -836,14 +850,191 @@ impl Kernel {
         Ok(())
     }
 
-    fn sys_ioctl(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
+    fn sys_ioctl(&mut self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
-        if !self.active_process().fds.contains_key(&fd) {
-            return Err(Errno::BadF);
+        let entry = self
+            .active_process()
+            .fds
+            .get(&fd)
+            .ok_or(Errno::BadF)?
+            .clone();
+        let FdEntry::Pty { id, side, .. } = entry else {
+            // Non-tty descriptors keep reporting ENOTTY (isatty() == false).
+            return Err(Errno::NotTy);
+        };
+        let request = args[1] as u32;
+        let arg = args[2];
+        match request {
+            TCGETS => {
+                let bytes = self.ptys.get(&id).ok_or(Errno::BadF)?.termios.to_bytes();
+                mem.write(arg, &bytes).map_err(|_| Errno::Fault)?;
+                Ok(0)
+            }
+            TCSETS | TCSETSW | TCSETSF => {
+                let raw = mem.read(arg, TERMIOS_SIZE).map_err(|_| Errno::Fault)?;
+                let new = Termios::from_bytes(&raw).ok_or(Errno::Inval)?;
+                if !new.is_supported() {
+                    return Err(Errno::Inval);
+                }
+                let pty = self.ptys.get_mut(&id).ok_or(Errno::BadF)?;
+                if !pty.set_termios(new) {
+                    return Err(Errno::Inval);
+                }
+                if request == TCSETSF {
+                    pty.flush_pending_input();
+                }
+                Ok(0)
+            }
+            TIOCGWINSZ => {
+                let bytes = self.ptys.get(&id).ok_or(Errno::BadF)?.winsize.to_bytes();
+                mem.write(arg, &bytes).map_err(|_| Errno::Fault)?;
+                Ok(0)
+            }
+            TIOCSWINSZ => {
+                let raw = mem.read(arg, WINSIZE_SIZE).map_err(|_| Errno::Fault)?;
+                let new = Winsize::from_bytes(&raw).ok_or(Errno::Inval)?;
+                let old = {
+                    let pty = self.ptys.get_mut(&id).ok_or(Errno::BadF)?;
+                    let old = pty.winsize;
+                    pty.winsize = new;
+                    old
+                };
+                self.pty_signal_if_changed(id, old, new);
+                Ok(0)
+            }
+            TIOCGPGRP => {
+                let pgrp = self
+                    .ptys
+                    .get(&id)
+                    .ok_or(Errno::BadF)?
+                    .fg_pgrp
+                    .ok_or(Errno::NotTy)?;
+                let pgrp = i32::try_from(pgrp).map_err(|_| Errno::Overflow)?;
+                mem.write(arg, &pgrp.to_le_bytes())
+                    .map_err(|_| Errno::Fault)?;
+                Ok(0)
+            }
+            TIOCSPGRP => {
+                let raw = mem.read(arg, 4).map_err(|_| Errno::Fault)?;
+                let raw = i32::from_le_bytes(raw.try_into().unwrap_or([0; 4]));
+                if raw <= 0 {
+                    return Err(Errno::Inval);
+                }
+                let pgrp = raw as u64;
+                let active_sid = self.active_process().sid;
+                let session = self.ptys.get(&id).ok_or(Errno::BadF)?.session;
+                if session != Some(active_sid) {
+                    return Err(Errno::NotTy);
+                }
+                let exists = self.processes.values().any(|process| {
+                    process.pgid == pgrp && process.sid == active_sid && !process.is_zombie()
+                });
+                if !exists {
+                    return Err(Errno::Perm);
+                }
+                self.ptys.get_mut(&id).ok_or(Errno::BadF)?.fg_pgrp = Some(pgrp);
+                Ok(0)
+            }
+            TIOCGSID => {
+                let sid = self
+                    .ptys
+                    .get(&id)
+                    .ok_or(Errno::BadF)?
+                    .session
+                    .ok_or(Errno::NotTy)?;
+                let sid = i32::try_from(sid).map_err(|_| Errno::Overflow)?;
+                mem.write(arg, &sid.to_le_bytes())
+                    .map_err(|_| Errno::Fault)?;
+                Ok(0)
+            }
+            TIOCSCTTY => {
+                if side != PtySide::Slave {
+                    return Err(Errno::NotTy);
+                }
+                let (pid, sid, pgid) = {
+                    let process = self.active_process();
+                    (process.pid, process.sid, process.pgid)
+                };
+                if pid != sid {
+                    return Err(Errno::Perm);
+                }
+                let existing = self.active_process().ctty;
+                if existing == Some(id) {
+                    return Ok(0);
+                }
+                if existing.is_some() {
+                    let steal = arg == 1 && self.active_credentials().is_privileged();
+                    if !steal {
+                        return Err(Errno::Perm);
+                    }
+                }
+                if !self.ptys.contains_key(&id) {
+                    return Err(Errno::NoXio);
+                }
+                self.active_process_mut().ctty = Some(id);
+                let pty = self.ptys.get_mut(&id).ok_or(Errno::NoXio)?;
+                pty.session = Some(sid);
+                pty.fg_pgrp = Some(pgid);
+                Ok(0)
+            }
+            TIOCNOTTY => {
+                if side != PtySide::Slave {
+                    return Err(Errno::NotTy);
+                }
+                let (pid, sid) = {
+                    let process = self.active_process();
+                    (process.pid, process.sid)
+                };
+                if self.active_process().ctty != Some(id) {
+                    return Err(Errno::NotTy);
+                }
+                if pid == sid {
+                    let tids: Vec<u64> = self
+                        .processes
+                        .values()
+                        .filter(|process| process.sid == sid && process.ctty == Some(id))
+                        .map(|process| process.pid)
+                        .collect();
+                    for pid in tids {
+                        if let Some(process) = self.process_mut(pid) {
+                            process.ctty = None;
+                        }
+                    }
+                    if let Some(pty) = self.ptys.get_mut(&id) {
+                        pty.session = None;
+                        pty.fg_pgrp = None;
+                    }
+                } else {
+                    self.active_process_mut().ctty = None;
+                }
+                Ok(0)
+            }
+            TIOCGPTN => {
+                if side != PtySide::Master {
+                    return Err(Errno::NotTy);
+                }
+                let minor = u32::try_from(id).map_err(|_| Errno::Overflow)?;
+                mem.write(arg, &minor.to_le_bytes())
+                    .map_err(|_| Errno::Fault)?;
+                Ok(0)
+            }
+            TIOCSPTLCK => {
+                if side != PtySide::Master {
+                    return Err(Errno::NotTy);
+                }
+                let raw = mem.read(arg, 4).map_err(|_| Errno::Fault)?;
+                let value = i32::from_le_bytes(raw.try_into().unwrap_or([0; 4]));
+                self.ptys.get_mut(&id).ok_or(Errno::BadF)?.locked = value != 0;
+                Ok(0)
+            }
+            FIONREAD => {
+                let bytes = self.ptys.get(&id).ok_or(Errno::BadF)?.readable_bytes(side);
+                mem.write(arg, &bytes.to_le_bytes())
+                    .map_err(|_| Errno::Fault)?;
+                Ok(0)
+            }
+            _ => Err(Errno::NotTy),
         }
-        // No terminal/device ioctls are modelled: ENOTTY makes isatty() false,
-        // which is the correct answer for captured pipes.
-        Err(Errno::NotTy)
     }
 
     fn sys_sched_getaffinity(
@@ -1087,6 +1278,17 @@ impl Kernel {
                 }
                 self.require_access_info(&info, mask)?;
                 let device = info.device.ok_or(Errno::NoXio)?;
+                if device.major == crate::pty::PTY_PTMX_MAJOR
+                    && device.minor == crate::pty::PTY_PTMX_MINOR
+                {
+                    return self.open_ptmx(access, flags);
+                }
+                if let Some(minor) = pts_device_minor(device.major, device.minor) {
+                    return self.open_pts(minor, access, flags);
+                }
+                if device.kind() == Some(CharDeviceKind::Tty) {
+                    return self.open_ctty(access, flags);
+                }
                 if !matches!(
                     device.kind(),
                     Some(
@@ -1119,6 +1321,11 @@ impl Kernel {
             None => {
                 if flags & O_CREAT == 0 || flags & O_DIRECTORY != 0 {
                     return Err(Errno::NoEnt);
+                }
+                if is_devpts_path(&path) {
+                    // Synthetic devpts entries are kernel-managed and never
+                    // created by guest open(O_CREAT).
+                    return Err(Errno::Acces);
                 }
                 let parent = self.require_dir_modify(parent_of(&path))?;
                 if self.fs.entry_count() >= self.limits.max_files {
@@ -1178,6 +1385,55 @@ impl Kernel {
         Ok(u64::from(newfd))
     }
 
+    fn install_pty_fd(&mut self, fd: u32, id: u64, side: PtySide, access: Access, flags: u32) {
+        let process = self.active_process_mut();
+        process.fds.insert(
+            fd,
+            FdEntry::Pty {
+                id,
+                side,
+                access,
+                nonblock: flags & O_NONBLOCK != 0,
+            },
+        );
+        if flags & O_CLOEXEC != 0 {
+            process.cloexec.insert(fd);
+        } else {
+            process.cloexec.remove(&fd);
+        }
+    }
+
+    fn open_ptmx(&mut self, access: Access, flags: u32) -> Result<u64, Errno> {
+        let fd = self.alloc_fd_from(0)?;
+        let now = self.now_timestamp()?;
+        let credentials = self.active_credentials().clone();
+        let id = self.create_pty_pair(24, 80, false, credentials.fsuid, credentials.fsgid, now)?;
+        if let Some(pty) = self.ptys.get_mut(&id) {
+            pty.master_refs = 1;
+        }
+        self.install_pty_fd(fd, id, PtySide::Master, access, flags);
+        Ok(u64::from(fd))
+    }
+
+    fn open_pts(&mut self, id: u64, access: Access, flags: u32) -> Result<u64, Errno> {
+        let fd = self.alloc_fd_from(0)?;
+        let pty = self.ptys.get_mut(&id).ok_or(Errno::NoEnt)?;
+        if pty.locked || !pty.master_exists() {
+            return Err(Errno::Io);
+        }
+        pty.slave_refs = pty.slave_refs.saturating_add(1);
+        pty.slave_opened = true;
+        self.install_pty_fd(fd, id, PtySide::Slave, access, flags);
+        Ok(u64::from(fd))
+    }
+
+    fn open_ctty(&mut self, access: Access, flags: u32) -> Result<u64, Errno> {
+        let Some(id) = self.active_process().ctty else {
+            return Err(Errno::NoXio);
+        };
+        self.open_pts(id, access, flags)
+    }
+
     fn open_file(&mut self, path: String, access: Access, append: bool) -> Result<u64, Errno> {
         let fd = self.alloc_fd_from(0)?;
         let offset = if append {
@@ -1216,7 +1472,7 @@ impl Kernel {
             raw.as_str()
         };
         let path = self.resolve_at(dirfd, resolve_raw, false)?;
-        if is_proc_path(&path) {
+        if is_proc_path(&path) || is_devpts_path(&path) {
             return Err(Errno::Acces);
         }
         if self.fs.node_info(&path).is_some() {
@@ -1278,7 +1534,7 @@ impl Kernel {
             raw.as_str()
         };
         let path = self.resolve_at(dirfd, resolve_raw, false)?;
-        if is_proc_path(&path) {
+        if is_proc_path(&path) || is_devpts_path(&path) {
             return Err(Errno::Acces);
         }
         if self.fs.node_info(&path).is_some() {
@@ -1312,7 +1568,7 @@ impl Kernel {
         }
         let trailing_slash = raw_has_trailing_slash(&raw);
         let path = self.resolve_at(dirfd, &raw, false)?;
-        if is_proc_path(&path) {
+        if is_proc_path(&path) || is_devpts_path(&path) {
             return Err(Errno::Acces);
         }
         if trailing_slash {
@@ -1365,6 +1621,7 @@ impl Kernel {
             }
             FdEntry::Dir(_) => return Err(Errno::IsDir),
             FdEntry::CharDevice(_)
+            | FdEntry::Pty { .. }
             | FdEntry::ProcFile(_)
             | FdEntry::Socket { .. }
             | FdEntry::NetSocket { .. } => {
@@ -1477,6 +1734,7 @@ impl Kernel {
             | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
+            | FdEntry::Pty { .. }
             | FdEntry::ProcFile(_)
             | FdEntry::Socket { .. }
             | FdEntry::NetSocket { .. } => return Err(Errno::NotDir),
@@ -1492,7 +1750,7 @@ impl Kernel {
     }
 
     fn apply_chmod(&mut self, path: &str, requested: u32, now: Timestamp) -> Result<(), Errno> {
-        if is_proc_path(path) {
+        if is_proc_path(path) || is_devpts_path(path) {
             return Err(Errno::Acces);
         }
         let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
@@ -1588,7 +1846,7 @@ impl Kernel {
         gid: Option<u32>,
         now: Timestamp,
     ) -> Result<(), Errno> {
-        if is_proc_path(path) {
+        if is_proc_path(path) || is_devpts_path(path) {
             return Err(Errno::Acces);
         }
         let info = self.fs.node_info(path).ok_or(Errno::NoEnt)?;
@@ -1664,14 +1922,38 @@ impl Kernel {
     ) -> Result<IoOutcome, Errno> {
         enum Plan {
             Stdin,
-            File { path: String, offset: u64 },
-            ProcFile { path: String, offset: u64 },
-            CharDevice { path: String },
-            PipeRead { id: u64, nonblock: bool },
-            EventFd { id: u64 },
-            TimerFd { id: u64 },
-            Socket { id: u64 },
-            NetSocket { id: u64 },
+            File {
+                path: String,
+                offset: u64,
+            },
+            ProcFile {
+                path: String,
+                offset: u64,
+            },
+            CharDevice {
+                path: String,
+            },
+            Pty {
+                id: u64,
+                side: PtySide,
+                nonblock: bool,
+            },
+            PipeRead {
+                id: u64,
+                nonblock: bool,
+            },
+            EventFd {
+                id: u64,
+            },
+            TimerFd {
+                id: u64,
+            },
+            Socket {
+                id: u64,
+            },
+            NetSocket {
+                id: u64,
+            },
         }
         let plan = match self.active_process().fds.get(&fd).ok_or(Errno::BadF)? {
             FdEntry::Stdin => Plan::Stdin,
@@ -1702,6 +1984,21 @@ impl Kernel {
                 }
                 Plan::CharDevice {
                     path: device.path.clone(),
+                }
+            }
+            FdEntry::Pty {
+                id,
+                side,
+                access,
+                nonblock,
+            } => {
+                if !access.can_read() {
+                    return Err(Errno::BadF);
+                }
+                Plan::Pty {
+                    id: *id,
+                    side: *side,
+                    nonblock: *nonblock,
                 }
             }
             FdEntry::Dir(_) => return Err(Errno::IsDir),
@@ -1788,6 +2085,43 @@ impl Kernel {
                         Ok(IoOutcome::Done(want as u64))
                     }
                     Some(CharDeviceKind::Tty) | None => Err(Errno::NoXio),
+                }
+            }
+            Plan::Pty { id, side, nonblock } => {
+                if count == 0 {
+                    return Ok(IoOutcome::Done(0));
+                }
+                let pty = self.ptys.get(&id).ok_or(Errno::BadF)?;
+                let plan = pty.plan_read(side, want);
+                match plan {
+                    PtyReadPlan::Empty => {
+                        if nonblock {
+                            Err(Errno::Again)
+                        } else {
+                            Ok(IoOutcome::Blocked(BlockReason::PtyRead { pty: id, side }))
+                        }
+                    }
+                    PtyReadPlan::Eof { .. } => {
+                        let _ = self
+                            .ptys
+                            .get_mut(&id)
+                            .ok_or(Errno::BadF)?
+                            .commit_read(side, plan);
+                        Ok(IoOutcome::Done(0))
+                    }
+                    PtyReadPlan::Data(n) => {
+                        let data = match side {
+                            PtySide::Master => pty.output[..n].to_vec(),
+                            PtySide::Slave => pty.input[..n].to_vec(),
+                        };
+                        mem.write(buf, &data).map_err(|_| Errno::Fault)?;
+                        let _ = self
+                            .ptys
+                            .get_mut(&id)
+                            .ok_or(Errno::BadF)?
+                            .commit_read(side, plan);
+                        Ok(IoOutcome::Done(n as u64))
+                    }
                 }
             }
             Plan::PipeRead { id, nonblock } => {
@@ -1886,6 +2220,11 @@ impl Kernel {
             CharDevice {
                 path: String,
             },
+            Pty {
+                id: u64,
+                side: PtySide,
+                nonblock: bool,
+            },
             Socket {
                 id: u64,
             },
@@ -1920,6 +2259,21 @@ impl Kernel {
                 }
                 Plan::CharDevice {
                     path: device.path.clone(),
+                }
+            }
+            FdEntry::Pty {
+                id,
+                side,
+                access,
+                nonblock,
+            } => {
+                if !access.can_write() {
+                    return Err(Errno::BadF);
+                }
+                Plan::Pty {
+                    id: *id,
+                    side: *side,
+                    nonblock: *nonblock,
                 }
             }
             FdEntry::TimerFd { .. } => return Err(Errno::Inval),
@@ -2006,6 +2360,54 @@ impl Kernel {
                     }
                     Some(CharDeviceKind::Tty) | None => Err(Errno::NoXio),
                 }
+            }
+            Plan::Pty { id, side, nonblock } => {
+                if count == 0 {
+                    return Ok(IoOutcome::Done(0));
+                }
+                let pty = self.ptys.get(&id).ok_or(Errno::BadF)?;
+                match side {
+                    PtySide::Master => {
+                        if !pty.input_open || pty.slave_closed() {
+                            return Err(Errno::Io);
+                        }
+                    }
+                    PtySide::Slave => {
+                        if !pty.master_exists() {
+                            return Err(Errno::Io);
+                        }
+                    }
+                }
+                let data = mem.read(buf, want).map_err(|_| Errno::Fault)?;
+                let (written, signals) = match side {
+                    PtySide::Master => self
+                        .ptys
+                        .get_mut(&id)
+                        .ok_or(Errno::BadF)?
+                        .write_master(&data),
+                    PtySide::Slave => {
+                        let n = self
+                            .ptys
+                            .get_mut(&id)
+                            .ok_or(Errno::BadF)?
+                            .write_slave(&data);
+                        (n, Vec::new())
+                    }
+                };
+                if side == PtySide::Master {
+                    self.deliver_pty_signals(id, &signals);
+                }
+                if written == 0 {
+                    if nonblock {
+                        return Err(Errno::Again);
+                    }
+                    return Ok(IoOutcome::Blocked(BlockReason::PtyWrite {
+                        pty: id,
+                        side,
+                        needed: 1,
+                    }));
+                }
+                Ok(IoOutcome::Done(written as u64))
             }
             Plan::PipeWrite { id, nonblock } => {
                 if count == 0 {
@@ -2286,6 +2688,9 @@ impl Kernel {
 
     fn sys_lseek(&mut self, args: [u64; 6]) -> Result<u64, Errno> {
         let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        if let Some(FdEntry::Pty { .. }) = self.active_process().fds.get(&fd) {
+            return Err(Errno::SPipe);
+        }
         if let Some(FdEntry::TimerFd { .. } | FdEntry::CharDevice(_)) =
             self.active_process().fds.get(&fd)
         {
@@ -2330,6 +2735,7 @@ impl Kernel {
             | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
+            | FdEntry::Pty { .. }
             | FdEntry::Socket { .. }
             | FdEntry::NetSocket { .. } => return Err(Errno::SPipe),
             FdEntry::Dir(_) => unreachable!(),
@@ -2389,6 +2795,7 @@ impl Kernel {
             | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
+            | FdEntry::Pty { .. }
             | FdEntry::ProcFile(_)
             | FdEntry::Socket { .. }
             | FdEntry::NetSocket { .. } => {
@@ -2467,6 +2874,7 @@ impl Kernel {
                 }
                 FdEntry::Dir(_) => return Err(Errno::IsDir),
                 FdEntry::CharDevice(_)
+                | FdEntry::Pty { .. }
                 | FdEntry::ProcFile(_)
                 | FdEntry::Socket { .. }
                 | FdEntry::NetSocket { .. } => {
@@ -2522,6 +2930,7 @@ impl Kernel {
             | FdEntry::TimerFd { .. }
             | FdEntry::Epoll { .. }
             | FdEntry::CharDevice(_)
+            | FdEntry::Pty { .. }
             | FdEntry::ProcFile(_)
             | FdEntry::Socket { .. }
             | FdEntry::NetSocket { .. } => return Err(Errno::BadF),
@@ -2606,7 +3015,7 @@ impl Kernel {
             raw_link.as_str()
         };
         let path = self.resolve_at(newdirfd, resolve_raw, false)?;
-        if is_proc_path(&path) {
+        if is_proc_path(&path) || is_devpts_path(&path) {
             return Err(Errno::Acces);
         }
         if self.fs.node_info(&path).is_some() {
@@ -2656,7 +3065,7 @@ impl Kernel {
         let new_path = if new_trailing {
             let stripped = new_raw.trim_end_matches('/');
             let stripped_path = self.resolve_at(newdirfd, stripped, false)?;
-            if is_proc_path(&stripped_path) {
+            if is_proc_path(&stripped_path) || is_devpts_path(&stripped_path) {
                 return Err(Errno::XDev);
             }
             if self.fs.node_info(&stripped_path).is_some() {
@@ -2666,7 +3075,11 @@ impl Kernel {
         } else {
             self.resolve_at(newdirfd, &new_raw, false)?
         };
-        if is_proc_path(&old_path) || is_proc_path(&new_path) {
+        if is_proc_path(&old_path)
+            || is_proc_path(&new_path)
+            || is_devpts_path(&old_path)
+            || is_devpts_path(&new_path)
+        {
             return Err(Errno::XDev);
         }
         let info = self.fs.node_info(&old_path).ok_or(Errno::NoEnt)?;
@@ -2728,7 +3141,8 @@ impl Kernel {
         } else {
             (self.resolve_at(newdirfd, &new_raw, false)?, false)
         };
-        if is_proc_path(&old) || is_proc_path(&new) {
+        if is_proc_path(&old) || is_proc_path(&new) || is_devpts_path(&old) || is_devpts_path(&new)
+        {
             return Err(Errno::XDev);
         }
         if old_final_symlink {
@@ -2932,6 +3346,34 @@ impl Kernel {
             FdEntry::CharDevice(device) => {
                 encode_stat(&self.fs.node_info(&device.path).ok_or(Errno::NoEnt)?)
             }
+            FdEntry::Pty { id, side, .. } => {
+                let (major, minor, mode) = match side {
+                    PtySide::Master => (
+                        crate::pty::PTY_PTMX_MAJOR,
+                        u32::try_from(*id).unwrap_or(0),
+                        0o666,
+                    ),
+                    PtySide::Slave => (
+                        crate::pty::PTY_PTS_MAJOR,
+                        u32::try_from(*id).unwrap_or(0),
+                        0o620,
+                    ),
+                };
+                let rdev = crate::vfs::DeviceId::new(major, minor)
+                    .map_or(0, |device| u64::from(device.encode_rdev()));
+                encode_stat_raw_with_rdev(
+                    S_IFCHR | mode,
+                    0x900u64 + *id * 2 + u64::from(*side == PtySide::Slave),
+                    1,
+                    GUEST_UID as u32,
+                    GUEST_GID as u32,
+                    0,
+                    rdev,
+                    now,
+                    now,
+                    now,
+                )
+            }
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => encode_stat_raw(
                 0o010000 | 0o600,
                 0x100u64 + u64::from(fd),
@@ -3023,6 +3465,26 @@ impl Kernel {
         let Some(entry) = process.fds.get(&fd) else {
             return Ok(None);
         };
+        if let FdEntry::Pty { id, side, .. } = entry {
+            let (major, minor) = match side {
+                PtySide::Master => (crate::pty::PTY_PTMX_MAJOR, u32::try_from(*id).unwrap_or(0)),
+                PtySide::Slave => (crate::pty::PTY_PTS_MAJOR, u32::try_from(*id).unwrap_or(0)),
+            };
+            let rdev = crate::vfs::DeviceId::new(major, minor)
+                .map_or(0, |device| u64::from(device.encode_rdev()));
+            return Ok(Some(encode_stat_raw_with_rdev(
+                S_IFCHR | 0o620,
+                0x900u64 + *id * 2 + u64::from(*side == PtySide::Slave),
+                1,
+                node.uid,
+                node.gid,
+                0,
+                rdev,
+                now,
+                now,
+                now,
+            )));
+        }
         let (type_mode, ino) = match entry {
             FdEntry::Stdin | FdEntry::Stdout | FdEntry::Stderr => {
                 (0o010000u32, 0x100u64 + u64::from(fd))
@@ -3034,7 +3496,11 @@ impl Kernel {
             FdEntry::TimerFd { id } => (S_IFREG, 0x300u64 + *id),
             FdEntry::Socket { id } => (S_IFSOCK, 0x700u64 + *id),
             FdEntry::NetSocket { id } => (S_IFSOCK, 0x800u64 + *id),
-            FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => {
+            FdEntry::File(_)
+            | FdEntry::Dir(_)
+            | FdEntry::CharDevice(_)
+            | FdEntry::Pty { .. }
+            | FdEntry::ProcFile(_) => {
                 return Ok(None);
             }
         };
@@ -3110,7 +3576,7 @@ impl Kernel {
         let Some(path) = operand else {
             return Ok(0);
         };
-        if is_proc_path(&path) {
+        if is_proc_path(&path) || is_devpts_path(&path) {
             return Err(Errno::Acces);
         }
         let any_explicit = matches!(atime_update, TimeUpdate::Set { explicit: true, .. })
@@ -3314,7 +3780,7 @@ impl Kernel {
                     }
                     Mapping::ZeroDevice
                 }
-                FdEntry::ProcFile(_) => return Err(Errno::NoDev),
+                FdEntry::ProcFile(_) | FdEntry::Pty { .. } => return Err(Errno::NoDev),
                 FdEntry::Dir(_)
                 | FdEntry::Stdin
                 | FdEntry::Stdout

@@ -129,17 +129,17 @@ fn doctor_json_reports_honest_deterministic_capabilities() {
         .unwrap()
         .to_string();
     assert_eq!(report["version"], expected_version);
-    assert_eq!(report["wasmAbi"], 9);
-    assert_eq!(report["snapshotVersion"], 15);
+    assert_eq!(report["wasmAbi"], 10);
+    assert_eq!(report["snapshotVersion"], 16);
     assert_eq!(report["syscalls"], 131);
     assert_eq!(
         report["limits"],
         serde_json::json!({
-            "maxGuestPages": 16384,
+            "maxGuestPages": 32768,
             "maxOutputBytes": 4194304,
-            "maxFsBytes": 16777216,
-            "maxFileBytes": 8388608,
-            "maxFiles": 4096,
+            "maxFsBytes": 134217728,
+            "maxFileBytes": 33554432,
+            "maxFiles": 16384,
             "maxProcesses": 64,
             "maxPipes": 64,
             "maxThreads": 256,
@@ -147,7 +147,8 @@ fn doctor_json_reports_honest_deterministic_capabilities() {
             "maxEpolls": 64,
             "maxTimerfds": 64,
             "maxSockets": 64,
-            "maxPosixTimers": 64
+            "maxPosixTimers": 64,
+            "maxPtys": 16
         })
     );
     assert_eq!(
@@ -163,17 +164,17 @@ fn doctor_json_reports_honest_deterministic_capabilities() {
     assert_eq!(
         report["pty"],
         serde_json::json!({
-            "supported": false,
-            "guestPty": false,
-            "devPts": false,
-            "termios": false,
-            "persistentSessions": false,
-            "reason": "PTY/devpts/termios and persistent sessions are planned for M4a2"
+            "supported": true,
+            "guestPty": true,
+            "devPts": true,
+            "termios": true,
+            "persistentSessions": true,
+            "reason": "bounded deterministic PTY subset: /dev/ptmx, /dev/pts/N, core termios/tty ioctls, host-attached sessions with detach/attach"
         })
     );
     assert_eq!(
         report["store"],
-        serde_json::json!({"root": store.to_str().unwrap(), "sandboxes": 0})
+        serde_json::json!({"root": store.to_str().unwrap(), "sandboxes": 0, "sessions": 0})
     );
     assert_eq!(
         report["images"],
@@ -219,8 +220,8 @@ fn doctor_json_reports_honest_deterministic_capabilities() {
     let text = stdout(&human);
     for needle in [
         "dinoe ",
-        "snapshot v15",
-        "WASM ABI 9",
+        "snapshot v16",
+        "WASM ABI 10",
         "131 syscalls",
         "network:",
         "pty:",

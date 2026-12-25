@@ -2,7 +2,7 @@
 """Verify the release Dinoe WASM ABI surface without third-party packages.
 
 Checks the binary magic/version, 0 imports, and the exact expected export
-allowlist (70 C functions + memory + __data_end + __heap_base = 73 exports).
+allowlist (75 C functions + memory + __data_end + __heap_base = 78 exports).
 Update EXPECTED_EXPORTS deliberately when the ABI is versioned.
 """
 
@@ -46,6 +46,7 @@ EXPECTED_EXPORTS = {
     "dinoe_sandbox_add_net_allow_udp",
     "dinoe_sandbox_add_net_allow_udp_inbound",
     "dinoe_sandbox_add_symlink",
+    "dinoe_sandbox_attach_tty",
     "dinoe_sandbox_build",
     "dinoe_sandbox_close",
     "dinoe_sandbox_error_copy",
@@ -80,6 +81,10 @@ EXPECTED_EXPORTS = {
     "dinoe_sandbox_stdout_copy",
     "dinoe_sandbox_stdout_len",
     "dinoe_sandbox_steps",
+    "dinoe_sandbox_tty_close_input",
+    "dinoe_sandbox_tty_read",
+    "dinoe_sandbox_tty_resize",
+    "dinoe_sandbox_tty_write",
     "dinoe_sandbox_unsupported_at",
     "dinoe_sandbox_unsupported_count",
     "memory",
@@ -142,13 +147,13 @@ def check(path: Path) -> None:
         raise ValueError(f"export mismatch: missing={missing} unexpected={unexpected}")
     kinds = dict(exports)
     functions = [name for name, kind in exports if kind == 0]
-    if len(functions) != 70 or len(exports) != 73:
+    if len(functions) != 75 or len(exports) != 78:
         raise ValueError(
-            f"expected 70 function exports + 3 non-function exports, got {len(functions)}/{len(exports)}"
+            f"expected 75 function exports + 3 non-function exports, got {len(functions)}/{len(exports)}"
         )
     if kinds.get("memory") != 2 or kinds.get("__data_end") != 3 or kinds.get("__heap_base") != 3:
         raise ValueError("unexpected non-function export kinds")
-    print(f"WASM ABI surface ok: 0 imports, {len(exports)} exports (70 functions + memory + 2 globals)")
+    print(f"WASM ABI surface ok: 0 imports, {len(exports)} exports (75 functions + memory + 2 globals)")
 
 
 def main() -> int:

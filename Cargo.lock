@@ -93,6 +93,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
 
 [[package]]
+name = "bitflags"
+version = "2.13.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
+
+[[package]]
 name = "block-buffer"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -235,14 +241,14 @@ dependencies = [
 
 [[package]]
 name = "dinoe-abi"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "dinoe-audit"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-control",
  "dinoe-core",
@@ -258,14 +264,14 @@ dependencies = [
 
 [[package]]
 name = "dinoe-bench"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-core",
 ]
 
 [[package]]
 name = "dinoe-cli"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -276,6 +282,7 @@ dependencies = [
  "dinoe-net",
  "dinoe-oci",
  "flate2",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -284,7 +291,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-control"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-core",
  "dinoe-oci",
@@ -296,7 +303,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -310,7 +317,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-cpu"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -320,7 +327,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-elf"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -329,7 +336,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-kernel"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -340,7 +347,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-mcp"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "base64 0.22.1",
  "dinoe-control",
@@ -352,7 +359,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-mem"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-abi",
  "serde",
@@ -362,7 +369,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-net"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-core",
  "libc",
@@ -371,7 +378,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-oci"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-core",
  "dinoe-kernel",
@@ -387,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-wasm"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "dinoe-core",
  "dinoe-oci",
@@ -410,6 +417,16 @@ name = "embedded-io"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
+
+[[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys 0.61.2",
+]
 
 [[package]]
 name = "filetime"
@@ -519,6 +536,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -612,6 +635,19 @@ dependencies = [
  "libc",
  "untrusted",
  "windows-sys 0.52.0",
+]
+
+[[package]]
+name = "rustix"
+version = "1.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

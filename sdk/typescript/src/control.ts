@@ -47,7 +47,7 @@ export type { RegistryPolicy } from "./oci-registry";
 const MANIFEST_FORMAT = 2;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_ENCODED_FILESYSTEM_BYTES = 64 * 1024 * 1024;
+const MAX_ENCODED_FILESYSTEM_BYTES = 128 * 1024 * 1024;
 const MAX_NAME_LEN = 64;
 const MAX_ROOTFS_DEPTH = 256;
 const MAX_GUEST_PATH = 4096;

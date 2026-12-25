@@ -64,7 +64,7 @@ export type {
 } from "./network-types";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 9;
+const EXPECTED_ABI = 10;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MODE = 0o7777;
@@ -76,11 +76,11 @@ export const DEFAULT_SEED = 15_105_088_951_066_558_465n;
 
 /** Default engine limits mirrored from `dinoe_core::Limits::default()`. */
 export const DEFAULT_LIMITS = Object.freeze({
-  maxGuestPages: 16_384,
+  maxGuestPages: 32_768,
   maxOutputBytes: 4 * 1024 * 1024,
-  maxFsBytes: 16 * 1024 * 1024,
-  maxFileBytes: 8 * 1024 * 1024,
-  maxFiles: 4_096,
+  maxFsBytes: 128 * 1024 * 1024,
+  maxFileBytes: 32 * 1024 * 1024,
+  maxFiles: 16_384,
   maxProcesses: 64,
   maxPipes: 64,
   maxThreads: 256,
@@ -89,6 +89,7 @@ export const DEFAULT_LIMITS = Object.freeze({
   maxTimerfds: 64,
   maxPosixTimers: 64,
   maxSockets: 64,
+  maxPtys: 16,
 });
 
 /** Status returned by `Sandbox.run()`. */
@@ -97,7 +98,8 @@ export type RunStatus =
   | "step_limit"
   | "fault"
   | "deadlock"
-  | "network_wait";
+  | "network_wait"
+  | "pty_wait";
 
 /** Default instruction budget for one sandbox run (mirrors core). */
 export const DEFAULT_MAX_STEPS = 10_000_000;
@@ -272,6 +274,11 @@ interface DinoeExports {
     targetLen: number,
   ): number;
   dinoe_sandbox_set_filesystem(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_attach_tty(handle: number, rows: number, cols: number): number;
+  dinoe_sandbox_tty_write(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_tty_read(handle: number, dst: number, cap: number): number;
+  dinoe_sandbox_tty_close_input(handle: number): number;
+  dinoe_sandbox_tty_resize(handle: number, rows: number, cols: number): number;
   dinoe_sandbox_set_seed(handle: number, lo: number, hi: number): number;
   dinoe_sandbox_set_max_steps(handle: number, steps: number): number;
   dinoe_sandbox_set_max_output_bytes(handle: number, limit: number): number;
@@ -584,6 +591,8 @@ function statusFromCode(code: number): RunStatus {
       return "deadlock";
     case 4:
       return "network_wait";
+    case 5:
+      return "pty_wait";
     default:
       throw new DinoeError(`engine returned unknown run status code ${code}`);
   }
@@ -703,6 +712,7 @@ export class SandboxBuilder {
   #seed: bigint | undefined;
   #maxSteps: number | undefined;
   #maxOutputBytes: number | undefined;
+  #tty: { rows: number; cols: number } | undefined;
   readonly #netAllows: NetworkAllowEntry[] = [];
   readonly #netUdpAllows: NetworkAllowEntry[] = [];
   readonly #netTcpInboundAllows: NetworkAllowEntry[] = [];
@@ -755,6 +765,26 @@ export class SandboxBuilder {
   /** Set the guest's standard input. */
   stdin(input: Uint8Array | ArrayBuffer | string): this {
     this.#stdin = toBytes(input).slice();
+    return this;
+  }
+
+  /**
+   * Attach a host-controlled pseudo-terminal instead of captured stdio.
+   * The initial process gets the PTY slave on fds 0/1/2 plus a controlling
+   * terminal; drive it with {@link Sandbox.ttyWrite},
+   * {@link Sandbox.ttyRead}, {@link Sandbox.ttyResize} and
+   * {@link Sandbox.ttyCloseInput}. Defaults to 24x80.
+   */
+  attachTty(rows = 24, cols = 80): this {
+    for (const [label, value] of [
+      ["rows", rows],
+      ["cols", cols],
+    ] as const) {
+      if (!Number.isInteger(value) || value < 0 || value > 65_535) {
+        throw new DinoeError(`terminal ${label} must be an integer between 0 and 65535`);
+      }
+    }
+    this.#tty = { rows, cols };
     return this;
   }
 
@@ -1113,6 +1143,15 @@ export class SandboxBuilder {
             : `engine rejected the sandbox configuration: ${message}`,
         );
       }
+      if (this.#tty !== undefined) {
+        const code = ex.dinoe_sandbox_attach_tty(handle, this.#tty.rows, this.#tty.cols);
+        if (code !== 0) {
+          const message = readError(engine, handle);
+          throw new DinoeError(
+            message === "" ? "failed to attach terminal" : message,
+          );
+        }
+      }
       if (ex.dinoe_sandbox_build(handle) !== 0) {
         const message = readError(engine, handle);
         throw new DinoeError(message === "" ? "sandbox build failed" : `sandbox build failed: ${message}`);
@@ -1240,6 +1279,69 @@ export class Sandbox {
       this.#engine.exports.dinoe_sandbox_set_stdin(handle, ptr, len),
     );
     if (code !== 0) throw new DinoeError(`replaceStdin failed (code ${code})`);
+  }
+
+  /**
+   * Feed bytes to the host-attached terminal input. Returns the number of
+   * bytes accepted; a bounded prefix can be accepted when the kernel input
+   * buffer is full, and `0` means no byte fit (run guest steps to drain it).
+   */
+  ttyWrite(input: Uint8Array | ArrayBuffer | string): number {
+    const handle = this.#requireOpen();
+    const bytes = toBytes(input);
+    const code = this.#engine.withBytes(bytes, (ptr, len) =>
+      this.#engine.exports.dinoe_sandbox_tty_write(handle, ptr, len),
+    );
+    if (code < 0) {
+      throw this.#resultError(handle, code, "terminal write failed");
+    }
+    return code;
+  }
+
+  /** Read and drain up to `maxBytes` of pending terminal output (default 64 KiB). */
+  ttyRead(maxBytes = 65_536): Uint8Array {
+    const handle = this.#requireOpen();
+    if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > 0xffff_ffff) {
+      throw new DinoeError("maxBytes must be an integer between 0 and 2^32-1");
+    }
+    if (maxBytes === 0) return new Uint8Array(0);
+    const { ptr, len: cap } = this.#engine.allocBytes(new Uint8Array(maxBytes));
+    try {
+      const read = this.#engine.exports.dinoe_sandbox_tty_read(handle, ptr, cap);
+      if (read < 0) {
+        throw this.#resultError(handle, read, "terminal read failed");
+      }
+      if (read === 0) return new Uint8Array(0);
+      return new Uint8Array(this.#engine.exports.memory.buffer, ptr, read).slice();
+    } finally {
+      this.#engine.freeBytes(ptr, cap);
+    }
+  }
+
+  /** Close host terminal input (stdin EOF). Idempotent at the guest level. */
+  ttyCloseInput(): void {
+    const handle = this.#requireOpen();
+    const code = this.#engine.exports.dinoe_sandbox_tty_close_input(handle);
+    if (code !== 0) {
+      throw this.#resultError(handle, code, "terminal close-input failed");
+    }
+  }
+
+  /** Resize the host-attached terminal; raises SIGWINCH when dimensions change. */
+  ttyResize(rows: number, cols: number): void {
+    const handle = this.#requireOpen();
+    for (const [label, value] of [
+      ["rows", rows],
+      ["cols", cols],
+    ] as const) {
+      if (!Number.isInteger(value) || value < 0 || value > 65_535) {
+        throw new DinoeError(`terminal ${label} must be an integer between 0 and 65535`);
+      }
+    }
+    const code = this.#engine.exports.dinoe_sandbox_tty_resize(handle, rows, cols);
+    if (code !== 0) {
+      throw this.#resultError(handle, code, "terminal resize failed");
+    }
   }
 
   /**

@@ -56,6 +56,9 @@ impl CliError {
                     "choose a new name or remove the existing entry with `dinoe rm <name>` / `dinoe image rm <ref>`",
                 )
             }
+            ControlError::SessionActive(name) => Self::new("conflict", message).with_hint(format!(
+                "resume the session with `dinoe shell {name}` or remove the sandbox with `dinoe rm {name}`"
+            )),
             ControlError::NotFound(_) => Self::new("not_found", message).with_hint(
                 "list sandboxes with `dinoe ls`, or create one with `dinoe create <name> ...`",
             ),

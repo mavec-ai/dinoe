@@ -1635,3 +1635,155 @@ fn pair_load_second_element_faults_report_base_address_and_leave_registers() {
     assert_eq!(h.cpu.reg(0), 0x3333_3333_3333_3333);
     assert_eq!(h.cpu.reg(4), 0x4444_4444_4444_4444);
 }
+
+#[test]
+fn simd_python_template_regressions_widening_permute_table_lookup_and_scalar_dup() {
+    // umlal v31.2d, v23.2s, v25.2s; umlal2 v31.2d, v23.4s, v25.4s
+    let mut h = host(&[0x2eb9_82ff, 0x6eb9_82ff]);
+    let mut n = [0u8; 16];
+    for (i, value) in [2u32, 3, 5, 7].into_iter().enumerate() {
+        n[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut m = [0u8; 16];
+    for (i, value) in [11u32, 13, 17, 19].into_iter().enumerate() {
+        m[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    set_v(&mut h, 23, n);
+    set_v(&mut h, 25, m);
+    h.cpu.set_vreg(31, [100, 1_000]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.vreg(31), [100 + 2 * 11, 1_000 + 3 * 13]);
+    run(&mut h, 1); // uses high half source elements and accumulates
+    assert_eq!(
+        h.cpu.vreg(31),
+        [100 + 2 * 11 + 5 * 17, 1_000 + 3 * 13 + 7 * 19]
+    );
+
+    // ssubw v29.4s, v29.4s, v28.4h; uaddw v29.4s, v29.4s, v28.4h
+    let mut h = host(&[0x0e7c_33bd, 0x2e7c_13bd]);
+    let mut wide = [0u8; 16];
+    for (i, value) in [1_000u32, 200, 30, 4].into_iter().enumerate() {
+        wide[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    let narrow = [10u16, 20, 40, 50, 99, 98, 97, 96];
+    let mut narrow_bytes = [0u8; 16];
+    for (i, value) in narrow.into_iter().enumerate() {
+        narrow_bytes[2 * i..2 * i + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    set_v(&mut h, 29, wide);
+    set_v(&mut h, 28, narrow_bytes);
+    run(&mut h, 1); // signed wide subtract; low four H source lanes
+    let out = get_v(&h, 29);
+    let got: [u32; 4] =
+        std::array::from_fn(|i| u32::from_le_bytes(out[4 * i..4 * i + 4].try_into().unwrap()));
+    assert_eq!(
+        got,
+        [
+            990,
+            180,
+            u32::wrapping_sub(30, 40),
+            u32::wrapping_sub(4, 50)
+        ]
+    );
+    let mut hw = [0u8; 16];
+    hw[..4].copy_from_slice(&(-1i32).to_le_bytes());
+    set_v(&mut h, 29, hw);
+    run(&mut h, 1); // unsigned wide add preserves wrapping low result
+    let out = get_v(&h, 29);
+    let got0 = u32::from_le_bytes(out[..4].try_into().unwrap());
+    assert_eq!(got0, u32::wrapping_add(0xffff_ffff, 10));
+
+    // Permute dispatch must ignore Rm/Q/size: uzp1 v21.8h, v22.8h, v21.8h.
+    let mut h = host(&[0x4e55_1ad5]);
+    let mut v22 = [0u8; 16];
+    for (i, value) in (0u16..8).map(|i| 100 + i).enumerate() {
+        v22[2 * i..2 * i + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    let mut v21 = [0u8; 16];
+    for (i, value) in (0u16..8).map(|i| 200 + i).enumerate() {
+        v21[2 * i..2 * i + 2].copy_from_slice(&value.to_le_bytes());
+    }
+    set_v(&mut h, 22, v22);
+    set_v(&mut h, 21, v21);
+    run(&mut h, 1);
+    let out = get_v(&h, 21);
+    let got: [u16; 8] =
+        std::array::from_fn(|i| u16::from_le_bytes(out[2 * i..2 * i + 2].try_into().unwrap()));
+    assert_eq!(got, [100, 102, 104, 106, 200, 202, 204, 206]);
+
+    // mov v31.h[2], v30.h[0]; preserves all other lanes.
+    let mut h = host(&[0x6e0a_07df]);
+    let bytes: [u8; 16] = std::array::from_fn(|i| i as u8);
+    let mut src = bytes;
+    src[0..2].copy_from_slice(&0xabcdu16.to_le_bytes());
+    set_v(&mut h, 30, src);
+    set_v(&mut h, 31, bytes);
+    run(&mut h, 1);
+    let mut expected = bytes;
+    expected[4..6].copy_from_slice(&0xabcdu16.to_le_bytes());
+    assert_eq!(get_v(&h, 31), expected);
+
+    // tbl/tbx with two-table range and out-of-range behavior.
+    let table0: [u8; 16] = std::array::from_fn(|i| i as u8);
+    let table1: [u8; 16] = std::array::from_fn(|i| (0xa0 + i) as u8);
+    let mut indexes = [0u8; 16];
+    for (i, idx) in indexes.iter_mut().enumerate() {
+        *idx = if i < 4 {
+            (i * 5) as u8
+        } else if i < 8 {
+            (16 + i) as u8
+        } else {
+            0x40 // out of range
+        };
+    }
+    let mut h = host(&[0x4e1d_23c0, 0x4e1d_33c0]);
+    set_v(&mut h, 30, table0);
+    set_v(&mut h, 31, table1);
+    set_v(&mut h, 29, indexes);
+    run(&mut h, 1); // tbl v0.16b, {v30, v31}, v29
+    let out = get_v(&h, 0);
+    for (i, idx) in indexes.into_iter().enumerate() {
+        let expected = if (idx as usize) < 32 {
+            if (idx as usize) < 16 {
+                table0[idx as usize]
+            } else {
+                table1[idx as usize - 16]
+            }
+        } else {
+            0
+        };
+        assert_eq!(out[i], expected, "tbl lane {i}");
+    }
+    let old: [u8; 16] = std::array::from_fn(|i| (0x50 + i) as u8);
+    set_v(&mut h, 0, old);
+    set_v(&mut h, 30, table0);
+    set_v(&mut h, 31, table1);
+    set_v(&mut h, 29, indexes);
+    run(&mut h, 1); // tbx keeps destination bytes for out-of-range indexes
+    let out = get_v(&h, 0);
+    for (i, idx) in indexes.into_iter().enumerate() {
+        let expected = if (idx as usize) < 32 {
+            if (idx as usize) < 16 {
+                table0[idx as usize]
+            } else {
+                table1[idx as usize - 16]
+            }
+        } else {
+            old[i]
+        };
+        assert_eq!(out[i], expected, "tbx lane {i}");
+    }
+
+    // mov s30, v31.s[3] copies one lane to a scalar register and zeros the rest.
+    let mut h = host(&[0x5e1c_07fe]);
+    let mut src = [0u8; 16];
+    for (i, value) in [11u32, 22, 33, 44].into_iter().enumerate() {
+        src[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+    }
+    set_v(&mut h, 31, src);
+    set_v(&mut h, 30, [0xff; 16]);
+    run(&mut h, 1);
+    let out = get_v(&h, 30);
+    assert_eq!(&out[..4], &44u32.to_le_bytes());
+    assert_eq!(&out[4..], &[0u8; 12]);
+}

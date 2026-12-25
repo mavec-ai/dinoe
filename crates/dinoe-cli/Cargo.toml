@@ -17,6 +17,7 @@ dinoe-net = { workspace = true }
 dinoe-control = { workspace = true }
 dinoe-mcp = { workspace = true }
 dinoe-oci = { workspace = true, features = ["layout", "ureq"] }
+rustix = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 

@@ -12,8 +12,8 @@ use crate::fsutil::{
 };
 use crate::{
     ControlError, ExecOptions, IMAGE_FILE, IdentityOverrides, MANIFEST_FILE, MANIFEST_FORMAT,
-    MAX_MANIFEST_BYTES, NameKind, SANDBOXES_DIR, SNAPSHOTS_DIR, SandboxIdentity, SandboxInfo,
-    validate_name,
+    MAX_MANIFEST_BYTES, MAX_SESSION_SNAPSHOT_BYTES, NameKind, SANDBOXES_DIR, SESSION_FILE,
+    SNAPSHOTS_DIR, SandboxIdentity, SandboxInfo, validate_name,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,6 +420,8 @@ impl SandboxStore {
         options: &ExecOptions,
         overrides: &IdentityOverrides,
     ) -> Result<RunResult, ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.ensure_no_session(name)?;
         let (manifest, image) = self.load_image(name)?;
         let identity = overrides.apply(&manifest.identity)?;
         let credentials = identity.to_credentials()?;
@@ -469,6 +471,7 @@ impl SandboxStore {
     pub fn snap(&self, name: &str, snapshot: &str) -> Result<SandboxInfo, ControlError> {
         validate_name(NameKind::Sandbox, name)?;
         validate_name(NameKind::Snapshot, snapshot)?;
+        self.ensure_no_session(name)?;
         let (manifest, image) = self.load_image(name)?;
         let seed = manifest.seed;
         let bytes = image.encode().map_err(map_core)?;
@@ -523,6 +526,7 @@ impl SandboxStore {
                 (manifest.seed, manifest.identity, image)
             }
             None => {
+                self.ensure_no_session(source)?;
                 let (manifest, image) = self.load_image(source)?;
                 (manifest.seed, manifest.identity, image)
             }
@@ -604,6 +608,255 @@ impl SandboxStore {
             });
         }
         Ok(infos)
+    }
+
+    fn session_path(&self, name: &str) -> Result<PathBuf, ControlError> {
+        Ok(self.sandbox_dir(name)?.join(SESSION_FILE))
+    }
+
+    /// Reject operations that would race or diverge from a detached live
+    /// session snapshot.
+    fn ensure_no_session(&self, name: &str) -> Result<(), ControlError> {
+        if !real_dir_state(&self.sandboxes_dir(), "sandboxes directory")? {
+            return Ok(());
+        }
+        let path = self.session_path(name)?;
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() => Err(ControlError::SessionActive(name.to_string())),
+            Ok(_) => Err(ControlError::CorruptStore(format!(
+                "session snapshot for sandbox {name:?} is not a regular file"
+            ))),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(ControlError::StoreIo { path, source }),
+        }
+    }
+
+    /// Resume a detached live session snapshot, if present. The snapshot is
+    /// bounded, must be a regular file and is validated by
+    /// [`Sandbox::restore`] plus the PTY attachment invariant.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing sandbox/manifest, corruption or store I/O errors.
+    pub fn resume_session(&self, name: &str) -> Result<Option<Sandbox>, ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.read_manifest(name)?;
+        let path = self.session_path(name)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(source) => return Err(ControlError::StoreIo { path, source }),
+        };
+        if !meta.is_file() {
+            return Err(ControlError::CorruptStore(format!(
+                "session snapshot for sandbox {name:?} is not a regular file"
+            )));
+        }
+        let bytes = match read_bounded(&path, MAX_SESSION_SNAPSHOT_BYTES) {
+            Ok(bytes) => bytes,
+            Err(BoundedReadError::NotFound) => return Ok(None),
+            Err(BoundedReadError::NotRegular) => {
+                return Err(ControlError::CorruptStore(format!(
+                    "session snapshot for sandbox {name:?} is not a regular file"
+                )));
+            }
+            Err(BoundedReadError::TooLarge) => {
+                return Err(ControlError::CorruptStore(format!(
+                    "session snapshot for sandbox {name:?} exceeds {MAX_SESSION_SNAPSHOT_BYTES} bytes"
+                )));
+            }
+            Err(BoundedReadError::Io(source)) => {
+                return Err(ControlError::StoreIo { path, source });
+            }
+        };
+        let sandbox = Sandbox::restore(&bytes).map_err(|err| {
+            ControlError::CorruptStore(format!(
+                "invalid session snapshot for sandbox {name:?}: {err}"
+            ))
+        })?;
+        if !sandbox.has_tty() {
+            return Err(ControlError::CorruptStore(format!(
+                "session snapshot for sandbox {name:?} has no host-attached terminal"
+            )));
+        }
+        Ok(Some(sandbox))
+    }
+
+    /// Build a fresh host-attached terminal session from the sandbox's
+    /// persisted filesystem and manifest identity.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing sandbox/program, identity, limit or engine errors.
+    pub fn build_session(
+        &self,
+        name: &str,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        rows: u16,
+        cols: u16,
+    ) -> Result<Sandbox, ControlError> {
+        self.build_session_with_identity(
+            name,
+            program,
+            args,
+            env,
+            rows,
+            cols,
+            &IdentityOverrides::default(),
+            None,
+        )
+    }
+
+    /// Build a host-attached terminal session with optional per-run identity
+    /// and seed overrides (never persisted). Rejects detached sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing sandbox/program, identity, active-session, limit or
+    /// engine errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_session_with_identity(
+        &self,
+        name: &str,
+        program: &str,
+        args: &[String],
+        env: &[(String, String)],
+        rows: u16,
+        cols: u16,
+        overrides: &IdentityOverrides,
+        seed: Option<u64>,
+    ) -> Result<Sandbox, ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.ensure_no_session(name)?;
+        let (manifest, image) = self.load_image(name)?;
+        let identity = overrides.apply(&manifest.identity)?;
+        let credentials = identity.to_credentials()?;
+        let bytes = image
+            .read_file(program)
+            .ok_or_else(|| ControlError::ProgramNotFound {
+                sandbox: name.to_string(),
+                path: program.to_string(),
+            })?;
+        let mut builder = Sandbox::builder()
+            .program(bytes)
+            .program_name(program)
+            .seed(seed.unwrap_or(manifest.seed))
+            .limits(Limits::default())
+            .max_steps(dinoe_core::DEFAULT_STEP_LIMIT)
+            .filesystem_image(image)
+            .credentials(credentials)
+            .attach_tty(rows, cols);
+        for arg in args {
+            builder = builder.arg(arg.clone());
+        }
+        for (key, value) in env {
+            builder = builder.env(key.clone(), value.clone());
+        }
+        builder.build().map_err(map_core)
+    }
+
+    /// Atomically persist a detached live session snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns snapshot serialization, bound, corruption or store I/O errors.
+    pub fn save_session(&self, name: &str, sandbox: &Sandbox) -> Result<(), ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.read_manifest(name)?;
+        let path = self.session_path(name)?;
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if !meta.is_file() {
+                return Err(ControlError::CorruptStore(format!(
+                    "session snapshot for sandbox {name:?} is not a regular file"
+                )));
+            }
+        }
+        let bytes = sandbox.snapshot().map_err(map_core)?;
+        if bytes.len() > MAX_SESSION_SNAPSHOT_BYTES {
+            return Err(ControlError::LimitExceeded(format!(
+                "session snapshot for sandbox {name:?} exceeds {MAX_SESSION_SNAPSHOT_BYTES} bytes"
+            )));
+        }
+        atomic_write_replace(&path, &bytes).map_err(|source| ControlError::StoreIo { path, source })
+    }
+
+    /// Finish a session: validate/encode its final guest filesystem into
+    /// `fs.dinoefs`, then remove the detached session snapshot.
+    ///
+    /// # Errors
+    ///
+    /// Returns serialization/validation/limit or store I/O errors.
+    pub fn finish_session(&self, name: &str, sandbox: &Sandbox) -> Result<(), ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.read_manifest(name)?;
+        let updated = sandbox.filesystem_image();
+        updated.validate(&Limits::default()).map_err(map_core)?;
+        let bytes = updated.encode().map_err(map_core)?;
+        let image_path = self.image_path(name)?;
+        atomic_write_replace(&image_path, &bytes).map_err(|source| ControlError::StoreIo {
+            path: image_path,
+            source,
+        })?;
+        let session_path = self.session_path(name)?;
+        match fs::remove_file(&session_path) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(source) => Err(ControlError::StoreIo {
+                path: session_path,
+                source,
+            }),
+        }
+    }
+
+    /// Count detached session snapshots in the store. Read-only and
+    /// deterministic; malformed session entries are reported as corruption.
+    ///
+    /// # Errors
+    ///
+    /// Returns store/manifest errors.
+    pub fn session_count(&self) -> Result<usize, ControlError> {
+        let dir = self.sandboxes_dir();
+        if !real_dir_state(&dir, "sandboxes directory")? {
+            return Ok(0);
+        }
+        let entries = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(source) => return Err(ControlError::StoreIo { path: dir, source }),
+        };
+        let mut count = 0usize;
+        for entry in entries {
+            let entry = entry.map_err(|source| ControlError::StoreIo {
+                path: dir.clone(),
+                source,
+            })?;
+            let name = entry.file_name().into_string().map_err(|_| {
+                ControlError::CorruptStore(format!("non-UTF-8 entry in {}", dir.display()))
+            })?;
+            if name.starts_with('.') {
+                continue;
+            }
+            validate_name(NameKind::Sandbox, &name).map_err(|_| {
+                ControlError::CorruptStore(format!(
+                    "invalid sandbox entry {name:?} in {}",
+                    dir.display()
+                ))
+            })?;
+            let path = dir.join(&name).join(SESSION_FILE);
+            match fs::symlink_metadata(&path) {
+                Ok(meta) if meta.is_file() => count += 1,
+                Ok(_) => {
+                    return Err(ControlError::CorruptStore(format!(
+                        "session snapshot for sandbox {name:?} is not a regular file"
+                    )));
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(ControlError::StoreIo { path, source }),
+            }
+        }
+        Ok(count)
     }
 
     /// Remove a sandbox and all its snapshots.

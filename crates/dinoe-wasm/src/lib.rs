@@ -35,7 +35,7 @@ use dinoe_core::{
 };
 
 /// C ABI version implemented by this module.
-pub const DINOE_WASM_ABI_VERSION: u32 = 9;
+pub const DINOE_WASM_ABI_VERSION: u32 = 10;
 
 const OK: i32 = 0;
 const ERR_INVALID_HANDLE: i32 = -1;
@@ -43,12 +43,14 @@ const ERR_WRONG_PHASE: i32 = -2;
 const ERR_INVALID_ARGUMENT: i32 = -3;
 const ERR_NULL_POINTER: i32 = -4;
 const ERR_NETWORK: i32 = -5;
+const ERR_TTY: i32 = -6;
 
 const STATUS_EXITED: i32 = 0;
 const STATUS_STEP_LIMIT: i32 = 1;
 const STATUS_FAULT: i32 = 2;
 const STATUS_DEADLOCK: i32 = 3;
 const STATUS_NETWORK_WAIT: i32 = 4;
+const STATUS_PTY_WAIT: i32 = 5;
 
 #[derive(Default)]
 struct BuildSpec {
@@ -67,6 +69,7 @@ struct BuildSpec {
     max_steps: Option<u32>,
     max_output_bytes: Option<usize>,
     network_policy: NetworkPolicy,
+    tty: Option<(u16, u16)>,
 }
 
 enum Phase {
@@ -216,7 +219,7 @@ pub unsafe extern "C" fn dinoe_free(ptr: *mut u8, len: u32) {
     drop(unsafe { Vec::from_raw_parts(ptr, len as usize, len as usize) });
 }
 
-/// ABI version of this module (currently 9).
+/// ABI version of this module (currently 10).
 #[unsafe(no_mangle)]
 pub extern "C" fn dinoe_abi_version() -> u32 {
     DINOE_WASM_ABI_VERSION
@@ -1097,6 +1100,157 @@ pub unsafe extern "C" fn dinoe_sandbox_network_complete(
     })
 }
 
+/// Attach a host-controlled pseudo-terminal to the initial process while
+/// building a sandbox. Returns 0 on success.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_attach_tty(handle: u32, rows: u32, cols: u32) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
+    let (Ok(rows), Ok(cols)) = (u16::try_from(rows), u16::try_from(cols)) else {
+        return ERR_INVALID_ARGUMENT;
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Building(spec) => {
+                spec.tty = Some((rows, cols));
+                slot.error = None;
+                OK
+            }
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Feed bytes into the host-attached terminal input. Returns the number of
+/// bytes accepted (a bounded prefix; `0` means the input buffer is full) or a
+/// negative error code.
+///
+/// # Safety
+///
+/// `ptr..ptr+len` must be a readable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_tty_write(handle: u32, ptr: *const u8, len: u32) -> i32 {
+    let precheck = sandbox_built_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
+    // SAFETY: caller upholds the pointer contract.
+    let bytes = match unsafe { bytes_from_raw(ptr, len) } {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => match sandbox.write_tty(bytes) {
+                Ok(accepted) => {
+                    slot.error = None;
+                    i32::try_from(accepted).unwrap_or(i32::MAX)
+                }
+                Err(err) => {
+                    slot.error = Some(err.to_string());
+                    ERR_TTY
+                }
+            },
+            Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Drain up to `cap` bytes of host-attached terminal output into `dst`.
+/// Returns the byte count drained (`0` when empty) or a negative error code.
+///
+/// # Safety
+///
+/// `dst..dst+cap` must be a writable region of this module's linear memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn dinoe_sandbox_tty_read(handle: u32, dst: *mut u8, cap: u32) -> i32 {
+    let precheck = sandbox_built_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
+    if cap == 0 {
+        return 0;
+    }
+    if dst.is_null() {
+        return ERR_NULL_POINTER;
+    }
+    let bytes = with_state(|state| match state.get_mut(handle) {
+        None => Err(ERR_INVALID_HANDLE),
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => {
+                slot.error = None;
+                Ok(sandbox.read_tty_output(cap as usize))
+            }
+            Phase::Building(_) | Phase::Image(_) => Err(ERR_WRONG_PHASE),
+        },
+    });
+    let bytes = match bytes {
+        Ok(bytes) => bytes,
+        Err(code) => return code,
+    };
+    // SAFETY: caller upholds the writable buffer contract.
+    unsafe { copy_bytes_out(dst, cap, &bytes) }
+}
+
+/// Close the host-attached terminal input (stdin EOF). Returns 0 on success
+/// or a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_tty_close_input(handle: u32) -> i32 {
+    let precheck = sandbox_built_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => match sandbox.close_tty_input() {
+                Ok(()) => {
+                    slot.error = None;
+                    OK
+                }
+                Err(err) => {
+                    slot.error = Some(err.to_string());
+                    ERR_TTY
+                }
+            },
+            Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+/// Resize the host-attached terminal and raise SIGWINCH when dimensions
+/// change. Returns 0 on success or a negative error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn dinoe_sandbox_tty_resize(handle: u32, rows: u32, cols: u32) -> i32 {
+    let precheck = sandbox_built_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
+    let (Ok(rows), Ok(cols)) = (u16::try_from(rows), u16::try_from(cols)) else {
+        return ERR_INVALID_ARGUMENT;
+    };
+    with_state(|state| match state.get_mut(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match &mut slot.phase {
+            Phase::Built(sandbox) => match sandbox.resize_tty(rows, cols) {
+                Ok(()) => {
+                    slot.error = None;
+                    OK
+                }
+                Err(err) => {
+                    slot.error = Some(err.to_string());
+                    ERR_TTY
+                }
+            },
+            Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
 /// Run a built sandbox for at most `max_steps` guest instructions. Returns
 /// `0` exited, `1` step limit, `2` fault, `3` deadlock, `4` network wait, or
 /// a negative error code.
@@ -1123,6 +1277,7 @@ pub extern "C" fn dinoe_sandbox_run_steps(handle: u32, max_steps: u32) -> i32 {
             RunStatus::Fault(_) => STATUS_FAULT,
             RunStatus::Deadlock => STATUS_DEADLOCK,
             RunStatus::NetworkWait => STATUS_NETWORK_WAIT,
+            RunStatus::PtyWait => STATUS_PTY_WAIT,
         }
     })
 }
@@ -1236,6 +1391,9 @@ fn build_from_spec(spec: BuildSpec) -> Result<Sandbox, String> {
     if let Some(steps) = spec.max_steps {
         builder = builder.max_steps(u64::from(steps));
     }
+    if let Some((rows, cols)) = spec.tty {
+        builder = builder.attach_tty(rows, cols);
+    }
     builder = builder.network_policy(spec.network_policy);
     builder.build().map_err(|err| err.to_string())
 }
@@ -1265,6 +1423,7 @@ pub extern "C" fn dinoe_sandbox_run(handle: u32) -> i32 {
             RunStatus::Fault(_) => STATUS_FAULT,
             RunStatus::Deadlock => STATUS_DEADLOCK,
             RunStatus::NetworkWait => STATUS_NETWORK_WAIT,
+            RunStatus::PtyWait => STATUS_PTY_WAIT,
         }
     })
 }
@@ -2104,7 +2263,8 @@ mod tests {
 
     #[test]
     fn abi_credential_mode_and_device_exports_validate_errors_and_phases() {
-        assert_eq!(dinoe_abi_version(), 9);
+        assert_eq!(dinoe_abi_version(), DINOE_WASM_ABI_VERSION);
+        assert_eq!(DINOE_WASM_ABI_VERSION, 10);
 
         let builder = dinoe_sandbox_new();
         assert_ne!(builder, 0);

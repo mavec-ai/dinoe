@@ -6,8 +6,8 @@ new coverage units are written to the gitignored `fuzz/corpus/<target>/`.
 
 | Target | Seeds | Provenance |
 |---|---|---|
-| `elf` | `hello.elf`, `m2a.elf`, `flockfs.elf` | Committed guest fixtures (`guest/fixtures/`) exercising static execution, PIE/thread paths, and the `flock`/`statfs`/`fstatfs` syscalls |
-| `sandbox` | `hello.elf`, `m2a.elf`, `flockfs.elf` | Same fixtures through full sandbox build/execute |
+| `elf` | `hello.elf`, `m2a.elf`, `flockfs.elf`, `ptytool.elf` | Committed guest fixtures (`guest/fixtures/`) exercising static execution, PIE/thread paths, the `flock`/`statfs`/`fstatfs` syscalls, and PTY/devpts/termios ioctls |
+| `sandbox` | `hello.elf`, `m2a.elf`, `flockfs.elf`, `ptytool.elf` | Same fixtures through full sandbox build/execute |
 | `cpu` | `arith.bin`, `branch.bin`, `memory.bin`, `exclusive.bin`, `system.bin`, `fp_simd.bin` | Little-endian AArch64 instruction words from the audit corpus (integer/FP/SIMD/system/LL-SC) |
 | `network` | `request.bin`, `completion.bin`, `garbage.bin` | Valid minimal Connect request/completion encodings from the deterministic audit corpus plus oversized-count garbage |
 | `snapshot` | `hello.snapshot`, `wrapped_payload`, `live_pages.snapshot` | Valid v15 snapshot of `hello.elf` via `Sandbox::snapshot`; wrapped seed is byte `1` + the payload so the target rebuilds a valid header/checksum; `live_pages.snapshot` is a 1,059,959-byte live snapshot after 5 deterministic steps of `hello.elf` (guest stack/pages mapped) |

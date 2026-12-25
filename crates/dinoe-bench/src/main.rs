@@ -94,6 +94,7 @@ fn status_name(status: &RunStatus) -> String {
         RunStatus::Fault(fault) => format!("fault:{fault:?}"),
         RunStatus::Deadlock => "deadlock".to_string(),
         RunStatus::NetworkWait => "network_wait".to_string(),
+        RunStatus::PtyWait => "pty_wait".to_string(),
     }
 }
 

@@ -858,6 +858,8 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     expect(DEFAULT_LIMITS.maxSockets).toBe(64);
     expect(DEFAULT_LIMITS.maxTimerfds).toBe(64);
     expect(DEFAULT_LIMITS.maxPosixTimers).toBe(64);
+    expect(DEFAULT_LIMITS.maxPtys).toBe(16);
+    expect(DEFAULT_LIMITS.maxFsBytes).toBe(128 * 1024 * 1024);
   });
 
   test("closed sandboxes reject further use", async () => {
@@ -896,6 +898,80 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
         expect(out).toContain(expected);
       }
       expect(out).not.toContain("=0\n");
+    } finally {
+      sandbox.close();
+    }
+  });
+
+  test("PTY host-attached session over WASM: pty_wait, input, resize and signal", async () => {
+    const tool = await guest("ptytool");
+    const sandbox = await Sandbox.builder()
+      .program(tool)
+      .programName("/bin/ptytool")
+      .arg("host")
+      .attachTty(24, 80)
+      .create();
+    const runUntilWait = (out: number[]) => {
+      for (;;) {
+        const result = sandbox.runSteps(100_000);
+        out.push(...sandbox.ttyRead());
+        if (result.status !== "step_limit") return result;
+      }
+    };
+    try {
+      let out: number[] = [];
+      let result = runUntilWait(out);
+      expect(result.status).toBe("pty_wait");
+      expect(decoder.decode(new Uint8Array(out))).toBe(
+        "ready tty=1 rows=24 cols=80\r\n> ",
+      );
+
+      expect(sandbox.ttyWrite("hello\n")).toBe(6);
+      out = [];
+      result = runUntilWait(out);
+      expect(result.status).toBe("pty_wait");
+      expect(decoder.decode(new Uint8Array(out))).toBe(
+        "hello\r\nline:hello\r\n> ",
+      );
+
+      sandbox.ttyResize(40, 100);
+      out = [];
+      result = runUntilWait(out);
+      expect(result.status).toBe("pty_wait");
+      const resized = decoder.decode(new Uint8Array(out));
+      expect(resized).toContain("winch rows=40 cols=100\r\n");
+      expect(resized.endsWith("> ")).toBe(true);
+
+      expect(sandbox.ttyWrite("\x03")).toBe(1);
+      out = [];
+      result = runUntilWait(out);
+      expect(result.status).toBe("pty_wait");
+      const interrupted = decoder.decode(new Uint8Array(out));
+      expect(interrupted).toContain("^C\r\n");
+      expect(interrupted).toContain("sigint\r\n");
+      expect(interrupted).not.toContain("line:\x03");
+
+      expect(sandbox.ttyWrite("exit\n")).toBe(5);
+      out = [];
+      result = runUntilWait(out);
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(decoder.decode(new Uint8Array(out))).toBe("exit\r\n");
+      expect(sandbox.ttyRead().length).toBe(0);
+      expect(sandbox.ttyRead(0).length).toBe(0);
+    } finally {
+      sandbox.close();
+    }
+  });
+
+  test("tty methods reject sandboxes without a terminal", async () => {
+    const hello = await guest("hello");
+    const sandbox = await Sandbox.builder().program(hello).create();
+    try {
+      expect(() => sandbox.ttyWrite("x")).toThrow(/terminal/);
+      expect(() => sandbox.ttyCloseInput()).toThrow(/terminal/);
+      expect(() => sandbox.ttyResize(10, 10)).toThrow(/terminal/);
+      expect(sandbox.ttyRead().length).toBe(0);
     } finally {
       sandbox.close();
     }

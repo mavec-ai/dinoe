@@ -22,6 +22,7 @@ mod net_udp;
 pub mod pipe;
 pub mod process;
 pub mod procfs;
+pub mod pty;
 mod socket;
 pub mod sys;
 mod sys_event;
@@ -48,6 +49,7 @@ use crate::pipe::Pipe;
 use crate::process::{
     FutexKey, NSIG, Process, SIG_IGN, Thread, clear_ignored_bits, default_ignored, ignored_mask,
 };
+use crate::pty::Pty;
 use crate::timer::TimerFd;
 use crate::vfs::MemFs;
 pub use net::{
@@ -62,6 +64,10 @@ pub use process::{
     BlockReason, CloneOutcome, DEFAULT_MEMFD_EXE, ExecMetadata, ExecRequest, ExitStatus,
     ProcessInit, ProcessStatus, SignalAction, SignalDelivery, SignalState, SyscallOutcome,
     VmRegion,
+};
+pub use pty::{
+    PTY_BUFFER_BYTES, PTY_EOF_PENDING_MAX, PTY_MAX_ID, PTY_PTMX_MAJOR, PTY_PTMX_MINOR,
+    PTY_PTS_MAJOR, PtyRead, PtyReadPlan, PtySide, Termios, Winsize,
 };
 pub use socket::{
     Datagram, DgramPeer, Packet, PeerCred, Socket, SocketKind, SocketState, UnixAddress,
@@ -126,16 +132,18 @@ pub struct Limits {
     pub max_sockets: usize,
     /// Maximum number of POSIX timers per process.
     pub max_posix_timers: usize,
+    /// Maximum number of live pseudo-terminal pairs.
+    pub max_ptys: usize,
 }
 
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            max_guest_pages: 16_384,           // 64 MiB
+            max_guest_pages: 32_768,           // 128 MiB
             max_output_bytes: 4 * 1024 * 1024, // 4 MiB
-            max_fs_bytes: 16 * 1024 * 1024,    // 16 MiB
-            max_file_bytes: 8 * 1024 * 1024,   // 8 MiB
-            max_files: 4096,
+            max_fs_bytes: 128 * 1024 * 1024,   // 128 MiB
+            max_file_bytes: 32 * 1024 * 1024,  // 32 MiB
+            max_files: 16_384,
             max_processes: 64,
             max_pipes: 64,
             max_threads: 256,
@@ -144,6 +152,7 @@ impl Default for Limits {
             max_timerfds: 64,
             max_sockets: 64,
             max_posix_timers: 64,
+            max_ptys: 16,
         }
     }
 }
@@ -258,6 +267,17 @@ pub enum FdEntry {
     },
     /// Character device descriptor.
     CharDevice(OpenDevice),
+    /// Pseudo-terminal master or slave descriptor.
+    Pty {
+        /// PTY pair id (`/dev/pts/<id>`).
+        id: u64,
+        /// Which end of the pair was opened.
+        side: PtySide,
+        /// Access mode requested at open.
+        access: Access,
+        /// `O_NONBLOCK` state for this descriptor.
+        nonblock: bool,
+    },
     /// Read-only synthetic proc file descriptor.
     ProcFile(OpenProcFile),
     /// AF_UNIX socket descriptor.
@@ -307,6 +327,8 @@ pub struct Kernel {
     pub(crate) next_epoll_id: u64,
     pub(crate) timerfds: BTreeMap<u64, TimerFd>,
     pub(crate) next_timerfd_id: u64,
+    pub(crate) ptys: BTreeMap<u64, Pty>,
+    pub(crate) next_pty_id: u64,
     pub(crate) sockets: BTreeMap<u64, Socket>,
     pub(crate) next_socket_id: u64,
     pub(crate) next_autobind_id: u64,
@@ -401,6 +423,8 @@ impl Kernel {
             next_epoll_id: 1,
             timerfds: BTreeMap::new(),
             next_timerfd_id: 1,
+            ptys: BTreeMap::new(),
+            next_pty_id: 0,
             sockets: BTreeMap::new(),
             next_socket_id: 1,
             next_autobind_id: 1,
@@ -465,6 +489,21 @@ impl Kernel {
     #[must_use]
     pub fn fs(&self) -> &MemFs {
         &self.fs
+    }
+
+    /// Low-level filesystem access for snapshot/restore validation tests and
+    /// embedders that construct kernel state directly. Callers must preserve
+    /// filesystem invariants.
+    #[doc(hidden)]
+    pub fn fs_mut(&mut self) -> &mut MemFs {
+        &mut self.fs
+    }
+
+    /// Low-level mutable view of the live PTY table. Callers must preserve
+    /// reference-count and devpts node invariants.
+    #[doc(hidden)]
+    pub fn ptys_mut(&mut self) -> &mut BTreeMap<u64, Pty> {
+        &mut self.ptys
     }
 
     /// Next deterministic anonymous shared-mapping backing id.
@@ -534,6 +573,18 @@ impl Kernel {
     #[must_use]
     pub fn timerfds(&self) -> &BTreeMap<u64, TimerFd> {
         &self.timerfds
+    }
+
+    /// Read-only view of the live PTY table (used by snapshot validation).
+    #[must_use]
+    pub fn ptys(&self) -> &BTreeMap<u64, Pty> {
+        &self.ptys
+    }
+
+    /// Next deterministic PTY id candidate.
+    #[must_use]
+    pub fn next_pty_id(&self) -> u64 {
+        self.next_pty_id
     }
 
     /// Read-only view of a process/thread group, if it exists (live or zombie).
@@ -772,6 +823,7 @@ impl Kernel {
             }
             FdEntry::Socket { id } => self.release_socket_ref(*id),
             FdEntry::NetSocket { id } => self.release_net_socket_ref(*id),
+            FdEntry::Pty { id, side, .. } => self.pty_decrement_ref(*id, *side),
             FdEntry::Stdin
             | FdEntry::Stdout
             | FdEntry::Stderr
@@ -829,6 +881,16 @@ impl Kernel {
                     socket.refs = socket.refs.saturating_add(1);
                 }
             }
+            BlockReason::PtyRead { pty, side } | BlockReason::PtyWrite { pty, side, .. } => {
+                if let Some(object) = self.ptys.get_mut(pty) {
+                    match side {
+                        PtySide::Master => {
+                            object.master_refs = object.master_refs.saturating_add(1)
+                        }
+                        PtySide::Slave => object.slave_refs = object.slave_refs.saturating_add(1),
+                    }
+                }
+            }
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
             | BlockReason::FutexWait { .. }
@@ -874,6 +936,9 @@ impl Kernel {
             | BlockReason::NetListen { sock }
             | BlockReason::NetAccept { sock, .. } => {
                 self.release_fd_entry(&FdEntry::NetSocket { id: *sock });
+            }
+            BlockReason::PtyRead { pty, side } | BlockReason::PtyWrite { pty, side, .. } => {
+                self.pty_decrement_ref(*pty, *side);
             }
             BlockReason::Wait4 { .. }
             | BlockReason::Poll { .. }
@@ -954,6 +1019,27 @@ impl Kernel {
             FdEntry::NetSocket { id } => {
                 self.clone_net_socket_ref(*id);
                 FdEntry::NetSocket { id: *id }
+            }
+            FdEntry::Pty {
+                id,
+                side,
+                access,
+                nonblock,
+            } => {
+                if let Some(object) = self.ptys.get_mut(id) {
+                    match side {
+                        PtySide::Master => {
+                            object.master_refs = object.master_refs.saturating_add(1)
+                        }
+                        PtySide::Slave => object.slave_refs = object.slave_refs.saturating_add(1),
+                    }
+                }
+                FdEntry::Pty {
+                    id: *id,
+                    side: *side,
+                    access: *access,
+                    nonblock: *nonblock,
+                }
             }
             other => other.clone(),
         }
@@ -1042,6 +1128,10 @@ impl Kernel {
                 BlockReason::Wait4 { target, .. } => self.has_matching_zombie(tgid, *target),
                 BlockReason::PipeRead { pipe } => self.pipe_read_ready(*pipe),
                 BlockReason::PipeWrite { pipe, needed } => self.pipe_write_ready(*pipe, *needed),
+                BlockReason::PtyRead { pty, side } => self.pty_read_wake_ready(*pty, *side),
+                BlockReason::PtyWrite { pty, side, needed } => {
+                    self.pty_write_wake_ready(*pty, *side, *needed)
+                }
                 BlockReason::EventFdRead { eventfd } => self
                     .eventfds
                     .get(eventfd)
