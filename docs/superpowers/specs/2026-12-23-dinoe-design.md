@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1 and M4a2 implemented and verified (0.19.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), and §30 the authoritative M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v16), which supersedes the M4a2 gaps while preserving the clean-room/default-deny/determinism boundaries.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1 and M4a2 implemented and verified (0.19.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), and §30 the authoritative M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), which supersedes the M4a2 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -3822,9 +3822,10 @@ is added, preserving snapshot v15.
 
 ## 30. M4a2 addendum — offline pinned templates, deterministic PTY and sessions (authoritative; implemented in 0.19.0)
 
-**Version matrix:** workspace/SDK **0.19.0**; snapshot **v16** (adds PTY table,
-`Process.ctty`, `Limits.max_ptys`, PTY block reasons/fd entries/`PtyWait`;
-v15 and earlier rejected); WASM ABI **10** (**0 imports, 78 exports** = 75 C
+**Version matrix:** workspace/SDK **0.19.0**; snapshot **v17** (v16 added PTY
+table, `Process.ctty`, `Limits.max_ptys`, PTY block reasons/fd entries/
+`PtyWait`; v17 adds persistent canonical `input_line_lens` metadata; v16 and
+earlier rejected); WASM ABI **10** (**0 imports, 78 exports** = 75 C
 functions + memory + `__data_end`/`__heap_base`); `DINOEFS` **v3**, sandbox
 manifest **2** and image manifest/index **1** unchanged; implemented AArch64
 syscalls **131** unchanged (existing `ioctl`/`read`/`write`/`poll`/`epoll`
@@ -3907,22 +3908,29 @@ MSRV 1.87 unchanged. Research/evidence:
 - `ppoll`/`epoll` readiness and wakeups cover PTY input/output/hangup (queued
   canonical VEOF reports `POLLIN`, not `POLLHUP`; hangup is peer closure).
   Blocked `PtyWrite` carries the exact byte need of its first pending byte
-  (2 for a newline under `OPOST|ONLCR`) and a `PTY_EOF_SLOT_NEEDED` sentinel
-  when all 1024 canonical EOF slots are full; wake predicates check the need
-  so retries cannot spin. An all-blocked state with a host-attached waiter
-  (PTY read/write, indefinite `ppoll` directly or via an epoll fd watching
-  the host tty, or `epoll_pwait`) yields resumable `RunStatus::PtyWait`; the
-  scheduler advances pending virtual deadlines/timers before returning it, so
-  timers still fire while a shell waits for host input. Without host
-  attachment the same blocked state remains `Deadlock`.
-- Snapshot v16 adds PTY table/next id and validates buffers/termios/refs
-  (`slave_refs>0 => slave_opened`, raw mode has no edit line/EOF markers),
-  fd/wait/epoll refcounts, `ctty` against a live pty whose session equals the
-  process `sid`, live pty session/foreground-group owners, blocked
-  `PtyWrite.needed`/EOF-slot requirements, single host-attached terminal and
-  exact bidirectional `/dev/pts/<id>` node correspondence (no orphan or
-  unexpected entries). `Sandbox::filesystem_image()` strips synthetic devpts
-  char nodes (major 136) before export.
+  (2 for a newline under `OPOST|ONLCR`) and an EOF-slot sentinel encoding the
+  blocked first byte when all 1024 canonical EOF slots are full; wake
+  predicates re-evaluate changed termios (`OPOST`/`ONLCR`, `cc[VEOF]`) and
+  check the need so retries cannot spin or miss a termios-change wake. An
+  all-blocked state with a host-attached waiter (PTY read/write, indefinite
+  `ppoll` directly or via an armed epoll interest watching the host tty, or
+  `epoll_pwait`) yields resumable `RunStatus::PtyWait`; disarmed one-shot and
+  already-recorded edge-triggered epoll interests do not count, and the
+  scheduler advances pending virtual deadlines/timers before returning
+  `PtyWait`, so timers still fire while a shell waits for host input. Without
+  host attachment the same blocked state remains `Deadlock`. `setpgid` prunes
+  an emptied foreground group; snapshots with `fg_pgrp=None` remain valid.
+- Snapshot v17 adds PTY table/next id and persistent canonical line lengths
+  (`input_line_lens`, summing to buffered input in canonical mode/empty in raw
+  mode) and validates buffers/termios/refs (`slave_refs>0 => slave_opened`,
+  raw mode has no edit line/EOF markers), fd/wait/epoll refcounts, `ctty`
+  against a live pty whose session equals the process `sid`, live pty
+  session/foreground-group owners, blocked `PtyWrite.needed` (master exactly
+  1 or a valid encoded VEOF sentinel matching current termios/state; slave
+  1|2), single host-attached terminal and exact bidirectional `/dev/pts/<id>`
+  node correspondence (no orphan or unexpected entries).
+  `Sandbox::filesystem_image()` strips synthetic devpts char nodes (major 136)
+  before export.
 
 ### 30.3 Host-attached session API and CLI
 
@@ -3972,7 +3980,7 @@ MSRV 1.87 unchanged. Research/evidence:
   deterministic PTY subset: ..."}`, `store.sessions` count, and validates each
   detached snapshot through `SandboxStore::resume_session` (corrupt sessions
   become deterministic `corrupt_store` issues). `wasmAbi` reports 10,
-  `snapshotVersion` 16, `limits.maxPtys` 16.
+  `snapshotVersion` 17, `limits.maxPtys` 16.
 
 ### 30.4 WASM ABI 10, TypeScript SDK and MCP session tools
 
@@ -4052,23 +4060,23 @@ MSRV 1.87 unchanged. Research/evidence:
   OCI runtime config still ignored; live `.dinoesnap` CLI/MCP artifacts remain
   M4a3; x86-64 remains M4b.
 - Verification: `bench/results/raw/m4a2_templates.json` (clean-tree
-  `git_head a9701e3` after the review hardening commit) records pinned Python
-  template pull 399.47 ms, cached offline `python3 -S` 5-run median 1283.9975
+  `git_head 7f7da54` after review-hardening commits `a9701e3`/`7f7da54`) records pinned Python
+  template pull 338.72 ms, cached offline `python3 -S` 5-run median 1282.3631
   ms (55,781,537 steps, `unsupportedSyscalls:[]`), 50-line scripted PTY median
-  2.8667 ms and shell detach/attach 1,076,121-byte session roundtrip; binary
-  metadata records CLI 6,553,216 bytes sha256 `3812a1d6…bb5323` and WASM
-  1,644,613 bytes sha256 `901a528b…a8aa2` (ABI 10, 0 imports/78 exports/75
+  2.886 ms and shell detach/attach 1,076,122-byte session roundtrip; binary
+  metadata records CLI 6,569,824 bytes sha256 `8da60df7…e38212` and WASM
+  1,652,199 bytes sha256 `86dafa87…f1977` (ABI 10, 0 imports/78 exports/75
   functions), with runner/harness hashes and derived checks. The raw scripted
   PTY entry contains no fabricated step/status/unsupported fields. An
   additional local check on the same release ran full Python `import sys,json`,
-  exiting 0 in 409,816,291 steps. Local gates on `a9701e3`: fmt, unsafe policy,
+  exiting 0 in 409,816,291 steps. Local gates on `7f7da54`: fmt, unsafe policy,
   sha2-soft check, native/wasm/fuzz clippy `-D warnings`, cargo-deny root+fuzz,
-  MSRV 1.87, workspace **615 tests / 78 suites** (583 prior + 32 new M4a2
-  tests), Miri **9/9** (79.59 s), fuzz smoke **8/8 targets / 3,473 inputs**
-  (v16 snapshot seeds, `ptytool` arg `ptmx` sandbox execution, MCP session
-  seed), release WASM **1,644,613 bytes** sha256
-  `901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2` (0/78),
-  release CLI `0.19.0` **6,553,216 bytes** sha256
-  `3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323`, Bun
+  MSRV 1.87, workspace **619 tests / 78 suites** (583 prior + 36 new M4a2
+  tests), Miri **9/9** (79.57 s), fuzz smoke **8/8 targets / 3,473 inputs**
+  (v17 snapshot seeds, `ptytool` arg `ptmx` sandbox execution, MCP session
+  seed), release WASM **1,652,199 bytes** sha256
+  `86dafa87b13e7605f94f81c6e3b44553a1ce20c7d11d3ff85a2ace2b01ff1977` (0/78),
+  release CLI `0.19.0` **6,569,824 bytes** sha256
+  `8da60df735b0d43513d32133b0f067ad3ad14781a96c35712b87520074e38212`, Bun
   **106 tests / 5 files**, Python **40 tests**. Review/CI delivery links are
   recorded in the plan ledger and research note.

@@ -551,7 +551,7 @@ The original 0.17.0 matrix above remains the historical pre-M4a1 baseline; the
 ## 10. Post-M4a2 update (0.19.0, 2026-12-26)
 
 M4a2 (`docs/research/2026-12-26-m4a2-templates-pty-sessions.md`,
-`bench/results/raw/m4a2_templates.json` on clean tree `a9701e3`, after review
+`bench/results/raw/m4a2_templates.json` on clean tree `7f7da54`, after review
 hardening on top of `1cc3261`) closes the two agent blockers this study
 identified while preserving the clean-room, default-deny and deterministic
 boundaries:
@@ -563,7 +563,7 @@ boundaries:
   persistable) accept real prepared toolchains via the existing host-side
   verified `pull --rootfs/--oci/--registry-allow` paths. The pinned
   `python:3.11-alpine3.22` image (58,319,759 file bytes, 4,074 entries) runs
-  offline (`python3 -S -c ...`: 55,781,537 steps, median 1283.9975 ms, zero
+  offline (`python3 -S -c ...`: 55,781,537 steps, median 1282.3631 ms, zero
   unsupported syscalls). Required AdvSIMD compatibility instructions were
   implemented and regression-tested (including trapping unallocated Q=0 INS
   forms). No guest network/DNS/proxy or in-guest package installation was
@@ -581,7 +581,7 @@ boundaries:
   `LocalSandboxStore` guards detached sessions), and four bounded in-memory
   pull-polled MCP session tools (10 tools total; 1 MiB per-send/pending input,
   256 args, 16 MiB output/call with resumable `output_limit`, overlong
-  canonical input recovery). Snapshot wire format is v16 (v15 and earlier
+  canonical input recovery). Snapshot wire format is v17 (v16 and earlier
   rejected).
 - **Honest remaining gaps:** online guest `apk add` still lacks
   `mount`/`umount2` and a DNS/TLS gateway; PTY support is a subset (no

@@ -103,7 +103,7 @@ Every feature that touches a trust boundary or input surface must include:
    `scripts/check-unsafe-policy.sh`); pointer/handle/phase precedence and
    stale-error behavior are tested; Miri on both x86_64 and aarch64 runners
    must stay green.
-6. **Compatibility:** snapshot v16/ABI 10/WASM export count (0 imports, 78
+6. **Compatibility:** snapshot v17/ABI 10/WASM export count (0 imports, 78
    exports) and cross-language fixtures remain verified when touched; new
    host-only fields are `serde(skip)` or versioned.
 7. **Dependencies:** new crate/license/version goes through `cargo-deny`;

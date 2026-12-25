@@ -56,8 +56,9 @@
   with echo/erase/kill/EOF, `ISIG` `SIGINT/SIGQUIT/SIGTSTP` to foreground pgrp,
   `OPOST|ONLCR`, bounded 64 KiB buffers, `PtyRead`/`PtyWrite` waits,
   poll/epoll readiness, `/dev/tty` via controlling tty. `RunStatus::PtyWait`
-  (JSON `"pty_wait"`, CLI exit 127, WASM code 5) is resumable. Snapshot **v16**
-  serializes and validates all PTY state; v15 and earlier are rejected.
+  (JSON `"pty_wait"`, CLI exit 127, WASM code 5) is resumable. Snapshot **v17**
+  serializes and validates all PTY state and persistent canonical line
+  boundaries; v16 and earlier are rejected.
   Exported/filesystem images strip ephemeral devpts nodes.
 - `dinoe doctor [--json]` is read-only and reports version, snapshot version
   (16), WASM ABI (10), implemented syscall count (131), default limits, default

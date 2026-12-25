@@ -74,9 +74,10 @@ license, content-addressed `manifestDigest` (SHA-256 over the manifest) and
 `rootfsDigest` (SHA-256 over canonical `DINOEFS` v3 blob bytes). No third-party
 rootfs or binary is committed. The original M4a2 fixture is our own 7,552-byte
 `ptytool.elf` compiled from `guest/programs/ptytool.c`; post-review hardening
-adds deterministic `ttytimer.elf` (2,248 bytes) and `ttyout.elf` (1,608 bytes)
-regression fixtures compiled from our `guest/programs/ttytimer.c` and
-`ttyout.c` (no third-party binaries).
+adds deterministic `ttytimer.elf` (2,248 bytes), `ttyout.elf` (1,608 bytes)
+and `ttypgid.elf` (1,800 bytes) regression fixtures compiled from our
+`guest/programs/ttytimer.c`, `ttyout.c` and `ttypgid.c` (no third-party
+binaries).
 
 ### 2.2 CPU compatibility fixes required by real Python
 
@@ -157,7 +158,10 @@ bounded serializable PTY model:
   host input (`ttytimer.elf` regression: a 1 s `ITIMER_REAL` SIGALRM
   interrupts a blocked host-tty read).
 - **Snapshots:** kernel PTY state/`Process.ctty`/limits/block reasons bump the
-  snapshot wire format **v15 → v16**; `restore` rejects v15 and earlier.
+  snapshot wire format **v15 → v16 → v17** (v16 added PTY state; v17 adds
+  persistent canonical line-length metadata so later VEOL changes cannot
+  retroactively split already-committed lines); `restore` rejects v16 and
+  earlier.
   Validation checks bounded PTY buffers/termios/refcounts, `slave_refs > 0 =>
   slave_opened`, raw mode has no edit line/EOF markers, `ctty` matches a live
   pty whose session equals the process `sid`, pty session/foreground group
@@ -167,6 +171,15 @@ bounded serializable PTY model:
   orphan/unexpected `/dev/pts` entries exist). `Sandbox::filesystem_image()`
   strips ephemeral devpts nodes so persisted store images never include live
   session devices.
+- **Round-2 hardening invariants:** committed canonical lines carry persistent
+  length metadata (`input_line_lens`); `setpgid`/`setsid` prune a foreground
+  group that no longer has live members and snapshots with `fg_pgrp = None`
+  validate/restore; blocked-write wakeups re-evaluate changed `termios`
+  (`OPOST`/`ONLCR` and `cc[VEOF]`, with the sentinel encoding the blocked
+  first byte); host-waiter epoll detection requires `armed` interests and
+  excludes already-recorded `EPOLLET` edges; snapshot validation accepts only
+  master `needed == 1`/valid VEOF sentinel or slave `needed == 1|2` and
+  validates line-length metadata sums.
 
 ### 3.1 Host-attached session API (`dinoe-core`)
 
@@ -340,8 +353,8 @@ waiter).
 ## 7. Measured evidence
 
 Raw clean-tree evidence: `bench/results/raw/m4a2_templates.json`
-(`git_head a9701e3d3a4ead8acc3067ab1a3c1cb2b71d64cc`, `git_dirty:false`,
-timestamp `2026-12-25T22:25:05Z`). The raw JSON records template pull/cache
+(`git_head 7f7da54f00a6312ffb6a6b99e8a03b44e3595eed`, `git_dirty:false`,
+timestamp `2026-12-25T22:45:59Z`). The raw JSON records template pull/cache
 verification, the 5-run cached `-S` Python benchmark, the scripted PTY session,
 the durable shell detach/resume, `doctor --json`, measured metadata
 (CLI/WASM/fixture/script/harness SHA-256 and bytes, WASM ABI/import/export/
@@ -354,38 +367,38 @@ stored in that raw JSON:
   `python@sha256:a4fc589b…275a489`, rootfs tree sha256
   `4f18b572ab6ac49d95742bd7a7718527bdda60106b14dd599b12491c8718f6b0`,
   4,074 entries, 58,319,759 bytes):
-  - host-side `dinoe pull py:3.11 --rootfs …`: **399.474 ms**,
+  - host-side `dinoe pull py:3.11 --rootfs …`: **338.7225 ms**,
     cached manifest `sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747`,
     rootfs blob `sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9`
     (58,782,471 bytes; SHA-256 of manifest/blob files verified).
   - cached offline `dinoe run --json py:3.11 -- python3 -S -c 'import sys; print("py-ok", sys.version_info[:2])'`:
     **55,781,537 steps**, stdout `py-ok (3, 11)\n`, `unsupportedSyscalls: []`,
-    5-run median **1283.9975 ms** (min 1275.2085, max 1295.3409; durations
-    `1283.9464, 1283.9975, 1295.3409, 1293.2694, 1275.2085`).
+    5-run median **1282.3631 ms** (min 1279.68, max 1291.1269; durations
+    `1283.9464, 1282.3631, 1291.1269, 1293.2694, 1279.68`).
   - local check on this release build (not in raw JSON): full default
     `python3 -c 'import sys,json; print("py-ok", sys.version_info[:2], json.dumps({"a":1}))'`
     with default CLI 500M budget exited 0 in **409,816,291 steps** (~7.9 s
     local), stdout `py-ok (3, 11) {"a": 1}\n`, recording `mremap(216)` as
     unsupported and still succeeding.
-  - `doctor --json` healthy: version 0.19.0, `wasmAbi:10`, `snapshotVersion:16`,
+  - `doctor --json` healthy: version 0.19.0, `wasmAbi:10`, `snapshotVersion:17`,
     `syscalls:131`, `pty.supported:true`, `limits.maxPtys:16`, images 1,
     sessions 0.
 - Host-attached PTY scripted 50-line session (`dinoe run --tty --stdin …`):
   all 50 `line:xN` outputs, echo/prompt present, 867 bytes, 3-run median
-  **2.8667 ms** (min 2.7722, max 3.7474; durations
-  `3.7474, 2.8667, 2.7722`), exit 0.
+  **2.886 ms** (min 2.838, max 4.2988; durations
+  `4.2988, 2.886, 2.838`), exit 0.
 - CLI durable session: `dinoe shell box` scripted detach wrote
-  `session.dinoesnap` **1,076,121 bytes**; resume produced `line:again` and
+  `session.dinoesnap` **1,076,122 bytes**; resume produced `line:again` and
   exited 0, removing the snapshot.
-- Binary metadata in raw JSON: CLI `dinoe 0.19.0` **6,553,216 bytes** sha256
-  `3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323`; WASM
-  **1,644,613 bytes** sha256
-  `901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2` (ABI 10,
+- Binary metadata in raw JSON: CLI `dinoe 0.19.0` **6,569,824 bytes** sha256
+  `8da60df735b0d43513d32133b0f067ad3ad14781a96c35712b87520074e38212`; WASM
+  **1,652,199 bytes** sha256
+  `86dafa87b13e7605f94f81c6e3b44553a1ce20c7d11d3ff85a2ace2b01ff1977` (ABI 10,
   0 imports, 78 exports = 75 functions + memory + 2 globals); `ptytool.elf`
   7,552 bytes sha256 `9f7ef711…8562a48`; runner
   `27a2fc4dd0bdd3821d22dd7db74e194d2d44be026067b8d301cbe1aece97cd8f`
   (19,066 bytes); harness
-  `e05116b5e7e1b7f6bc0bf9aeffa3fd8ca4323a1e0ee7b28c9c00e906126de474`
+  `b23234a6ed6b2d16dffc7a8eab2613296f7ae19bc8bd7f9aac7b68d706b0ea25`
   (9,382 bytes).
 - Local scripted Alpine BusyBox 3.22.8 `sh -i` with `--tty --rootfs` also
   works on the 0.19.0 release CLI (interactive prompt/echo/exit); earlier
@@ -403,8 +416,8 @@ stored in that raw JSON:
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`,
   `cargo clippy --locked -p dinoe-wasm --target wasm32-unknown-unknown -- -D warnings`,
   and fuzz workspace clippy `-D warnings` clean.
-- `cargo test --workspace --locked` (on `a9701e3`): **615 tests pass / 78
-  test suites**, 0 failed, 0 ignored (583 prior + 32 new M4a2 tests across CPU
+- `cargo test --workspace --locked` (on `7f7da54`): **619 tests pass / 78
+  test suites**, 0 failed, 0 ignored (583 prior + 36 new M4a2 tests across CPU
   SIMD, PTY kernel/VFS/poll/blocking/ctty/validation contracts, core
   host-session API/timer deadline, CLI `--tty`/`shell`/session recovery,
   template limits/encoded headroom, WASM ABI 10 and MCP session/input/output/
@@ -414,17 +427,17 @@ stored in that raw JSON:
   (rustix 1.1.7/bitflags 2.13.2/errno 0.3.15/linux-raw-sys 0.12.1 admissible;
   no new duplicate versions).
 - Miri `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`:
-  **9/9 pass** in 79.59 s (new TTY ABI roundtrip included).
+  **9/9 pass** in 79.57 s (new TTY ABI roundtrip included).
 - cargo-fuzz smoke (`FUZZ_RUNS=16 ./fuzz/run.sh smoke`): **8/8 targets**,
-  **3,473 executed inputs** (v16 snapshot seeds, `ptytool.elf` executed by the
+  **3,473 executed inputs** (v17 snapshot seeds, `ptytool.elf` executed by the
   sandbox target with arg `ptmx` through `/dev/ptmx`/devpts/termios, plus
   `fuzz/seeds/mcp/session_pty.jsonl` covering a full session lifecycle).
-- Release WASM: **1,644,613 bytes**, sha256
-  `901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2`, **0
+- Release WASM: **1,652,199 bytes**, sha256
+  `86dafa87b13e7605f94f81c6e3b44553a1ce20c7d11d3ff85a2ace2b01ff1977`, **0
   imports / 78 exports** (75 functions + memory + 2 globals; ABI 10;
   `scripts/check-wasm-abi.py` pass).
-- Release CLI `dinoe 0.19.0`: **6,553,216 bytes**, sha256
-  `3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323`; smoke
+- Release CLI `dinoe 0.19.0`: **6,569,824 bytes**, sha256
+  `8da60df735b0d43513d32133b0f067ad3ad14781a96c35712b87520074e38212`; smoke
   `hello from dinoe`.
 - Bun 1.3.14: SDK WASM embed (`--skip-cargo` of the release hash), `bun run
   typecheck` clean, **106 tests / 5 files pass** (new PTY no-tty/clamp/async
@@ -433,10 +446,36 @@ stored in that raw JSON:
   **40 tests pass**; `bench/aggregate.py` validates existing canonical/agent
   raw; `bench/results/raw/m4a2_templates.json` validates via
   `m4a2_harness.validate_payload`.
-- Review-fix delta (`a9701e3`, 2026-12-26) verified above and reran all gates;
-  raw evidence regenerated on the clean `a9701e3` tree.
+- Review-fix delta (`7f7da54`, 2026-12-26) verified above and reran all gates;
+  raw evidence regenerated on the clean `7f7da54` tree.
 
 ## 9. Fresh review and delivery
 
-Pending fresh read-only review rounds and CI delivery links (filled after
-review/commits).
+- **Round 1 (two fresh read-only reviewers over `1cc3261`):** reported one
+  blocker (ONLCR newline spin), two highs (1024-VEOF slot spin; async TS
+  `pty_wait` infinite loop), several mediums (MCP unbounded pending input/
+  canonical wedge, encoded-cap zero headroom, `TIOCSCTTY` session ownership,
+  timer starvation behind host-tty wait, epoll PTY DEL/MOD, TS session guard,
+  IUTF8 erase, pty removal dangling ctty, stale v15 fuzz seeds, raw evidence
+  hardcoding, failure ordering) and lows. All code/evidence findings fixed in
+  `a9701e3` with regression tests (see §3/§5 and plan hardening details).
+- **Round 2 (two fresh read-only reviewers over `a9701e3`):** verified the
+  fixes and found one medium regression (`setpgid` could empty the foreground
+  group without pruning `fg_pgrp`, producing a snapshot that failed restore)
+  plus lows: blocked-write wake predicates froze termios assumptions, epoll
+  host-waiter detection ignored `armed`/EPOLLET state, committed canonical
+  lines rescanned mutable `VEOL`, master blocked-write validation was too
+  loose, MCP save/rm failure-path and validation branch test gaps, MCP fuzz
+  seed double-escaped newlines/stale ELF, stale `fuzz/README.md` numbers, a
+  wrong `test_m4a2.py` fixture byte count and a stale TS `run()` JSDoc. All
+  were fixed in `7f7da54` with regression tests (`ttypgid.elf`, termios-change
+  wake, disarmed-epoll waiter, VEOL boundary preservation, strict blocked-write
+  validation, MCP close/rm rollback, corrected fuzz seed/docs); snapshot bumped
+  to **v17** for persistent canonical line length metadata and all gates/raw
+  evidence were regenerated cleanly on `7f7da54`.
+- **Accepted documented limitation:** the host store remains single-writer per
+  sandbox without a cross-process lock/ownership claim; concurrent writers can
+  race/lose updates and must be serialized externally (explicit in §6,
+  spec §30.5 and README).
+- **Delivery:** commit/push `main`, GitHub Actions CI and docs follow-up links
+  are recorded in the plan ledger/README after delivery.

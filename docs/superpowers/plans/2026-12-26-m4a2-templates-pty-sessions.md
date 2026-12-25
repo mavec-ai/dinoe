@@ -23,7 +23,7 @@ Dinoe's clean-room, default-deny, deterministic, no-host-I/O engine contract:
    and tty ioctls, canonical/raw line discipline, echo, ISIG signals, window
    size, foreground process group), host-attached terminal sessions in core,
    scripted/raw-terminal CLI (`dinoe run --tty`, `dinoe exec --tty`,
-   `dinoe shell`), durable detach/attach shell via snapshot v16, TypeScript
+   `dinoe shell`), durable detach/attach shell via snapshot v17, TypeScript
    WASM engine primitives (ABI 10), and deterministic MCP session tools.
 
 Non-goals (documented in §30 and README): online guest `apk add`/DNS/TLS
@@ -119,8 +119,9 @@ Add `crates/dinoe-kernel/src/pty.rs`:
     `Deadlock`.
 - Kernel snapshot validation checks pty object/ref consistency, fd and wait
   references, `ctty` references, line/buffer caps, termios/winsize sanity,
-  and `/dev/pts/<id>` node correspondence. Snapshot version bumps **15 → 16**;
-  v15 and earlier are rejected.
+  and `/dev/pts/<id>` node correspondence. Snapshot version bumps **15 → 16**
+  (final **v17** adds persistent canonical line-length metadata); v16 and
+  earlier are rejected.
 - `HarnessError`/`error.rs` mapping unchanged; `ioctl` is not recorded as
   unsupported.
 
@@ -280,7 +281,7 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
   indefinite `ppoll`/`epoll_pwait` on the host-attached tty all yield resumable
   `PtyWait` (needed for real BusyBox `sh -i` job control).
 - **Session snapshot bound and semantics:** `MAX_SESSION_SNAPSHOT_BYTES` is
-  **384 MiB** (measured detached session 1,076,121 bytes); step-limit saves a
+  **384 MiB** (measured detached session 1,076,122 bytes); step-limit saves a
   resumable snapshot (exit 124); faults/deadlocks leave prior persisted state
   untouched; a driver I/O error best-effort saves the current snapshot.
   `doctor --json` reports `store.sessions` and validates each detached snapshot
@@ -302,9 +303,9 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
 - **Doctor/limits:** `Limits::default()` also adds `max_ptys=16` to serialized
   limits (`maxPtys` in JSON/TS); `MAX_ENCODED_FILESYSTEM_BYTES=384 MiB`;
   `DINOEFS` v3, sandbox manifest 2 and image manifest/index 1 remain
-  byte-compatible. Snapshot **v16** adds PTY table/`ctty`/limits and validates
-  refs, buffers, ctty, single host terminal and exact devpts node
-  correspondence; v15/v14 rejected.
+  byte-compatible. Snapshot **v17** adds PTY table/`ctty`/limits/canonical
+  line-length metadata and validates refs, buffers, ctty, single host terminal
+  and exact devpts node correspondence; v16 and earlier rejected.
 
 ## Tasks (TDD; each step ends with focused tests green)
 
@@ -335,8 +336,8 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
    ioctl termios/tty; /dev/tty ctty; mutation guards on `/dev/pts`.
 4. Block reasons/wakeups/poll/epoll + host-wait; `Setsid` clears ctty;
    `TIOCSPGRP` etc; signal-to-fg-pgrp; new fixture ptytool.
-5. Snapshot v16: bump version, validation, tests for roundtrip, corrupted pty
-   snapshots rejected, v15 rejected; keep fuzz seeds? Add ptytool seed to fuzz
+5. Snapshot v17: bump version, validation, tests for roundtrip, corrupted pty
+   snapshots rejected, v16 rejected; keep fuzz seeds? Add ptytool seed to fuzz
    seeds (elf + sandbox? sandbox seeds are snapshot blobs? check).
 6. Kernel contract tests (TDD red→green): open ptmx/pts, termios get/set,
    winsize + SIGWINCH, canonical echo/line editing/EOF, raw read, blocking
@@ -400,7 +401,7 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
 2. Ensure `sandbox_exec` remains non-tty/default-deny; no network.
 
 ### Task 7 — Docs, benchmarks, gap probes, hardening review, delivery (docs/evidence done; review/CI tracked below)
-1. Spec §30 authoritative M4a2 addendum (version matrix 0.19.0, snapshot v16,
+1. Spec §30 authoritative M4a2 addendum (version matrix 0.19.0, snapshot v17,
    ABI 10/78 exports, 131 syscalls, limits table, PTY subset, CLI sessions,
    threat model/limits, MCP/TS surfaces, verification).
 2. New research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`
@@ -420,11 +421,12 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
 6. Two fresh read-only reviews; fix all blocker/high/medium/low; regressions.
 7. Commit/push `main`, green CI, docs follow-up recording CI links, clean tree.
 
-## Post-review hardening (commit `a9701e3`)
+## Post-review hardening (commits `a9701e3`, `7f7da54`)
 
-Two fresh read-only review rounds over `1cc3261` found real defects; all
-code/doc/evidence findings were fixed with regression tests in `a9701e3`
-(cross-process single-writer locking remains the documented limitation):
+Two fresh read-only review rounds (round 1 over `1cc3261`; round 2 closure over
+`a9701e3`) found real defects; all actionable code/doc/evidence findings were
+fixed with regression tests across `a9701e3` and `7f7da54` (cross-process
+single-writer locking remains the documented limitation):
 
 - **Kernel PTY correctness/security:** exact `PtyWrite.needed` (2 for
   ONLCR newline) and `PTY_EOF_SLOT_NEEDED` sentinel + wake predicates eliminate
@@ -452,66 +454,80 @@ code/doc/evidence findings were fixed with regression tests in `a9701e3`
   unallocated Q=0 INS encodings and table-driven tests cover all widening/
   permute paths; `finish_session` prepares temp image then removes session
   marker before commit rename (best-effort restore on rename failure).
+- **Round 2 (`7f7da54`):** `setpgid` prunes emptied foreground groups and
+  `ttypgid.elf` snapshots/restores; committed canonical lines store persistent
+  length metadata (`input_line_lens`, snapshot **v17**) preventing retroactive
+  VEOL splits; blocked-write wakeups re-evaluate changed `OPOST`/`ONLCR` and
+  `cc[VEOF]` (sentinel carries blocked first byte); host-waiter epoll detection
+  requires armed interests and excludes recorded EPOLLET edges; blocked-write
+  snapshot validation accepts master only `needed=1`/valid VEOF sentinel and
+  slave `1|2` with unit tests; MCP close-save/rm failure rollback tests added;
+  MCP fuzz seed newline/ELF fixed; `fuzz/README.md` updated; `test_m4a2.py`
+  fixture bytes fixed; TS `run()` JSDoc documents `pty_wait`.
 - **Evidence/fuzz/docs:** raw runner parses real WASM ABI/import/export/function
   counts via `check-wasm-abi.py`, derives checks, removes fabricated `--tty`
   step/status/unsupported fields, expands host-path scans and test coverage;
-  snapshot fuzz seeds regenerated v16, sandbox fuzz executes `ptytool.elf` with
-  `ptmx`, new `fuzz/seeds/mcp/session_pty.jsonl` lifecycle seed; docs updated
-  to measured clean-tree `a9701e3` evidence (`bench/results/raw/m4a2_templates.json`).
+  snapshot fuzz seeds regenerated v17, sandbox fuzz executes `ptytool.elf` with
+  `ptmx`, new `fuzz/seeds/mcp/session_pty.jsonl` lifecycle seed (real newlines,
+  current 7,552-byte fixture); docs updated to measured clean-tree `7f7da54`
+  evidence (`bench/results/raw/m4a2_templates.json`).
 
 ## Verification and delivery ledger
 
 **Commits/evidence:** implementation `1cc3261` (`feat: add M4a2 templates, PTY
 sessions, TS/MCP transport and v0.19.0`); initial docs/evidence `9cab782`;
-review-hardening fix commit `a9701e3` (`fix: harden M4a2 PTY sessions, limits
-and evidence`). Clean-tree raw evidence `bench/results/raw/m4a2_templates.json`
-was regenerated on `a9701e3` (`git_head
-a9701e3d3a4ead8acc3067ab1a3c1cb2b71d64cc`, `git_dirty:false`, timestamp
-`2026-12-25T22:25:05Z`) and is committed with the docs update on top of
-`a9701e3`. A final docs follow-up records round-2 review closure and CI links.
+round-1 hardening `a9701e3` (`fix: harden M4a2 PTY sessions, limits and
+evidence`); docs/evidence `281b728`; round-2 hardening `7f7da54` (`fix: close
+round-two PTY, snapshot and test gaps`). Clean-tree raw evidence
+`bench/results/raw/m4a2_templates.json` was regenerated on `7f7da54`
+(`git_head 7f7da54f00a6312ffb6a6b99e8a03b44e3595eed`, `git_dirty:false`,
+timestamp `2026-12-25T22:45:59Z`) and is committed with the docs update on top
+of `7f7da54`. A final docs follow-up records CI links.
 
-**Local gates on `a9701e3` (2026-12-26):**
+**Local gates on `7f7da54` (2026-12-26):**
 
 - `cargo fmt --all --check` and fuzz workspace fmt clean;
   `scripts/check-unsafe-policy.sh` and `scripts/check-fuzz-sha2-soft.py` clean.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`, wasm32
   clippy `-D warnings`, and fuzz clippy `-D warnings` clean.
-- `cargo test --workspace --locked`: **615 passed, 0 failed, 0 ignored, 78 test
-  suites** (583 prior + 32 new M4a2 tests).
+- `cargo test --workspace --locked`: **619 passed, 0 failed, 0 ignored, 78 test
+  suites** (583 prior + 36 new M4a2 tests).
 - `cargo +1.87.0 check --workspace --all-targets --locked`: clean (MSRV 1.87).
 - `cargo deny --locked check -D warnings` root + fuzz: clean.
 - Miri `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`:
-  **9/9 pass** in 79.59 s.
+  **9/9 pass** in 79.57 s.
 - `FUZZ_RUNS=16 ./fuzz/run.sh smoke`: **8/8 targets, 3,473 executed inputs**
-  (v16 snapshot seeds, sandbox `ptytool.elf` arg `ptmx`, MCP session seed).
+  (v17 snapshot seeds, sandbox `ptytool.elf` arg `ptmx`, MCP session seed).
 - `python3 scripts/check-wasm-abi.py` release WASM: **0 imports / 78 exports
-  (75 functions)** (1,644,613 bytes, sha256
-  `901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2`, ABI 10).
-- Release CLI `dinoe 0.19.0`: 6,553,216 bytes, sha256
-  `3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323`; smoke
+  (75 functions)** (1,652,199 bytes, sha256
+  `86dafa87b13e7605f94f81c6e3b44553a1ce20c7d11d3ff85a2ace2b01ff1977`, ABI 10).
+- Release CLI `dinoe 0.19.0`: 6,569,824 bytes, sha256
+  `8da60df735b0d43513d32133b0f067ad3ad14781a96c35712b87520074e38212`; smoke
   `hello from dinoe` and scripted Alpine BusyBox `sh -i` `--tty` check.
 - Bun 1.3.14 SDK embed/typecheck: **106 tests / 5 files pass**.
 - Python: `test_m4a2.py` + `test_gap_probes.py` + `test_m4a1_dx.py`:
   **40 tests pass**; `bench/aggregate.py` clean;
   `bench/results/raw/m4a2_templates.json` validates via
   `m4a2_harness.validate_payload`.
-- Real template evidence (`a9701e3`): `python:3.11-alpine3.22` pinned Docker
+- Real template evidence (`7f7da54`): `python:3.11-alpine3.22` pinned Docker
   repo digest, rootfs tree `4f18b572…8f6b0` (4,074 entries, 58,319,759 bytes);
-  pull 399.474 ms; cached offline `python3 -S` 55,781,537 steps,
-  `unsupportedSyscalls: []`, 5-run median 1283.9975 ms (min 1275.2085/max
-  1295.3409); local full `python3 -c 'import sys,json;...'` on the same release
+  pull 338.7225 ms; cached offline `python3 -S` 55,781,537 steps,
+  `unsupportedSyscalls: []`, 5-run median 1282.3631 ms (min 1279.68/max
+  1291.1269); local full `python3 -c 'import sys,json;...'` on the same release
   exits 0 in 409,816,291 steps (records unsupported `mremap(216)`); 50-line
-  scripted PTY 3-run median 2.8667 ms (867 bytes, exit 0); `dinoe shell` detach
-  1,076,121-byte session, resume/exit removes session. Raw runner records real
+  scripted PTY 3-run median 2.886 ms (867 bytes, exit 0); `dinoe shell` detach
+  1,076,122-byte session, resume/exit removes session. Raw runner records real
   WASM counts, derived checks, no fabricated `--tty` fields and script/harness
-  hashes (`27a2fc4d…` / `e05116b5…`).
+  hashes (`27a2fc4d…` / `b23234a6…`).
 
-**Review round 1 (fresh read-only over `1cc3261`):** two reviewers reported
-blocker/high/medium/low findings; all actionable code/evidence findings fixed in
-`a9701e3` with regression tests (see Post-review hardening above). Remaining
+**Fresh read-only reviews (two rounds):** round 1 over `1cc3261` and round 2
+over `a9701e3` (two fresh reviewers each) reported blocker/high/medium/low
+findings; all actionable findings were fixed with regression tests in `a9701e3`
+and `7f7da54` (see Post-review hardening above and research §9). Remaining
 accepted limitation: cross-process single-writer store concurrency is not locked
 and is documented in spec §30/README/research §6 (store/cache callers must
-serialize writes). Round 2 read-only closure in progress.
+serialize writes). No unresolved blocker/high/medium/low code findings remain
+after round 2.
 
 **Delivery:** pending commit/push `main`, green GitHub Actions CI, docs
 follow-up recording run links, and clean tree (`HEAD == origin/main`).

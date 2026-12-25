@@ -247,12 +247,12 @@ Container images pinned in raw JSON metadata:
   observations, host paths are scanned with expanded patterns, and the
   scripted `--tty` entry contains only measured fields (no fabricated
   step/status/unsupported-syscall markers because CLI `--tty` has no JSON
-  report). Measured 2026-12-25 22:25 UTC on clean tree `a9701e3` (review-hardened
-  0.19.0 release CLI `3812a1d6…` 6,553,216 bytes, ABI 10 WASM `901a528b…`
-  1,644,613 bytes): pull 399.47 ms; cached offline `python3 -S` 5-run median
-  1283.9975 ms (55,781,537 steps, no unsupported syscalls, stdout
-  `py-ok (3, 11)`); 50-line scripted PTY 3-run median 2.8667 ms (867 bytes,
-  all lines present, exit 0); `dinoe shell` detach wrote a 1,076,121-byte
+  report). Measured 2026-12-25 22:25 UTC on clean tree `7f7da54` (review-hardened
+  0.19.0 release CLI `8da60df7…` 6,569,824 bytes, ABI 10 WASM `86dafa87…`
+  1,652,199 bytes): pull 338.72 ms; cached offline `python3 -S` 5-run median
+  1282.3631 ms (55,781,537 steps, no unsupported syscalls, stdout
+  `py-ok (3, 11)`); 50-line scripted PTY 3-run median 2.886 ms (867 bytes,
+  all lines present, exit 0); `dinoe shell` detach wrote a 1,076,122-byte
   snapshot and resume exited 0 removing it. Raw evidence:
   `results/raw/m4a2_templates.json`; analysis:
   `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`.

@@ -19,7 +19,7 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > a deterministic bounded PTY subset: `/dev/ptmx`, `/dev/pts/N`, arm64 termios
 > and tty ioctls, canonical/raw line discipline with echo and ISIG signals,
 > winsize/`SIGWINCH`, foreground pgrp/controlling tty, blocking/poll/epoll
-> wakeups and snapshot validation (**snapshot v16**; v15 and earlier rejected).
+> wakeups and snapshot validation (**snapshot v17**; v16 and earlier rejected).
 > Host-attached sessions are available in core (`attach_tty`, `write_tty`,
 > `read_tty_output`, `close_tty_input`, `resize_tty`, resumable `PtyWait`),
 > CLI (`run --tty`, `exec --tty`, durable daemonless `shell` with Ctrl-]
@@ -30,10 +30,10 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > AArch64 syscalls** (`ioctl`/I/O/poll/epoll extended for PTYs), `DINOEFS` v3,
 > sandbox manifest format 2 and image manifest/index format 1 unchanged;
 > workspace/SDK **0.19.0**. Measured clean-tree evidence:
-> `bench/results/raw/m4a2_templates.json` (Python template pull 399.47 ms,
-> offline `python3 -S` median 1283.9975 ms at 55,781,537 steps with no
-> unsupported syscalls, 50-line scripted PTY median 2.8667 ms, shell detach/
-> resume 1,076,121-byte session; clean-tree `a9701e3` including review
+> `bench/results/raw/m4a2_templates.json` (Python template pull 338.72 ms,
+> offline `python3 -S` median 1282.3631 ms at 55,781,537 steps with no
+> unsupported syscalls, 50-line scripted PTY median 2.886 ms, shell detach/
+> resume 1,076,122-byte session; clean-tree `7f7da54` including review
 > hardening) and
 > `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`.
 >
@@ -226,7 +226,7 @@ bun test
   `ISIG` `SIGINT`/`SIGQUIT`/`SIGTSTP` to foreground pgrp, `OPOST|ONLCR`, bounded 64 KiB
   input/edit/output buffers, blocking `PtyRead`/`PtyWrite` waits, poll/epoll readiness and
   EOF/EIO peer-close semantics. `/dev/pts` mutations are denied; `/dev/tty` opens the
-  controlling slave. Snapshot v16 validates PTY refcounts, buffers, ctty, host-terminal
+  controlling slave. Snapshot v17 validates PTY refcounts, buffers, ctty, host-terminal
   uniqueness and devpts node correspondence; exported filesystem images strip ephemeral
   devpts nodes.
 - **Host-attached sessions and streaming** — core `attach_tty` + host methods and
@@ -489,10 +489,10 @@ bun test
   sources/replies; TS adds `UdpBind` codec, optional `DatagramTransport.bind?`, and
   `UdpTransport.allowedInbound`/bind/learned handling; WASM ABI 10 includes the
   M3h2d `dinoe_sandbox_add_net_allow_udp_inbound` plus M4a2 tty exports (0 imports, 78
-  exports); snapshot v16 rejects all live UDP/TCP server state, and snapshot v16 adds
+  exports); snapshot v17 rejects all live UDP/TCP server state, and snapshot v17 adds
   deterministic PTY state. See "Intentional M3h2d UDP server deviations and limits" below
   and spec §§24, 30.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 16),
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 17),
   checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
   address spaces, process/thread tables, per-process exec/cmdline/environ/comm metadata,
   `ctty` and tracked VM regions (protected exactly against the address space including
@@ -504,11 +504,11 @@ bun test
   read/write hosts waits, AF_UNIX socket endpoints/queues/addresses/peer credentials/
   bindings, network sockets/options/policy/counters/request validation including full
   four-kind TCP/UDP policy, UDP queues/open errors/bind-pending/bound/learned-peer state
-  and TCP listener/accepted/pending state (v16 rejects any live network state; v15 and
+  and TCP listener/accepted/pending state (v17 rejects any live network state; v16 and
   earlier are rejected), inode/metadata/link-count/device/socket-node filesystem state,
   char-device/PTY/proc-file/socket descriptors and all fd/object refcounts; resumable step
   budgets (`StepLimit`, `PtyWait`). `Sandbox::fork()` returns `Result<Sandbox, Error>`;
-  snapshot v16 rejects v15 and earlier.
+  snapshot v17 rejects v16 and earlier.
 - **Resource limits** — total guest pages across all address spaces, processes (64 default,
   zombies included until reaped), threads (256 default), live pipes (64 default, 64 KiB
   buffer each), eventfds (64 default), epolls (64 default, 1024 interests each), timerfd
@@ -603,7 +603,7 @@ bun test
   `--net-connect-timeout-ms MS` (1..=300000, default 10000), pumping host TCP+UDP through
   `dinoe-net::HostTransport`; named-store `exec` and MCP expose no network policy or
   transport and remain default-deny/network-free.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.57 MiB (1,644,613 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.57 MiB (1,652,199 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v10, 78 exports: 75 functions + memory + 2 globals);
   typed `Sandbox.builder()` with
   `program`/`programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/
@@ -634,28 +634,28 @@ bun test
 
 ### Verified locally
 
-- **M4a2 (0.19.0) local verification (review-hardened commit `a9701e3`):**
+- **M4a2 (0.19.0) local verification (review-hardened commit `7f7da54`):**
   `cargo fmt --all --check` and fuzz-workspace fmt clean; `scripts/check-unsafe-policy.sh`,
   `scripts/check-fuzz-sha2-soft.py`, native/wasm/fuzz clippy `-D warnings`, and
-  `cargo-deny` root+fuzz policies clean. `cargo test --workspace --locked` — **615 tests
-  pass / 78 test suites, 0 failed, 0 ignored** (583 prior + 32 new M4a2 CPU-SIMD, PTY
+  `cargo-deny` root+fuzz policies clean. `cargo test --workspace --locked` — **619 tests
+  pass / 78 test suites, 0 failed, 0 ignored** (583 prior + 36 new M4a2 CPU-SIMD, PTY
   kernel/VFS/poll/blocking/ctty/validation, core host-session/timer, CLI
   `--tty`/`shell`/session recovery, template limits/encoded headroom, WASM ABI 10 and
   MCP session/input/output/bounds tests); `cargo +1.87.0 check --workspace --all-targets
-  --locked` clean (MSRV 1.87). Release WASM: **1,644,613 bytes**, sha256
-  `901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2`, **0 imports / 78
+  --locked` clean (MSRV 1.87). Release WASM: **1,652,199 bytes**, sha256
+  `86dafa87b13e7605f94f81c6e3b44553a1ce20c7d11d3ff85a2ace2b01ff1977`, **0 imports / 78
   exports** (75 functions + memory + 2 globals; ABI 10). Release CLI `dinoe 0.19.0`
-  (6,553,216 bytes, sha256
-  `3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323`), smoke
-  `hello from dinoe`. Miri `dinoe-wasm --lib` **9/9** (79.59 s); cargo-fuzz smoke **8/8
-  targets** (3,473 executed inputs: v16 snapshot seeds, `ptytool.elf` through the sandbox
+  (6,569,824 bytes, sha256
+  `8da60df735b0d43513d32133b0f067ad3ad14781a96c35712b87520074e38212`), smoke
+  `hello from dinoe`. Miri `dinoe-wasm --lib` **9/9** (79.57 s); cargo-fuzz smoke **8/8
+  targets** (3,473 executed inputs: v17 snapshot seeds, `ptytool.elf` through the sandbox
   target's `/dev/ptmx` mode, and an MCP PTY-session seed). Bun 1.3.14 SDK WASM embed,
   `typecheck` clean, **106 tests / 5 files pass**; Python `test_m4a2.py` +
   `test_gap_probes.py` + `test_m4a1_dx.py` **40 tests pass**; `bench/aggregate.py`
   validates existing raw. Clean-tree `bench/results/raw/m4a2_templates.json`
-  (`git_head a9701e3`, `git_dirty:false`) records offline Python template pull 399.47 ms /
-  cached 5-run median 1283.9975 ms (55,781,537 steps, `unsupportedSyscalls: []`) /
-  50-line scripted PTY median 2.8667 ms / shell detach-resume 1,076,121-byte session;
+  (`git_head 7f7da54`, `git_dirty:false`) records offline Python template pull 338.72 ms /
+  cached 5-run median 1282.3631 ms (55,781,537 steps, `unsupportedSyscalls: []`) /
+  50-line scripted PTY median 2.886 ms / shell detach-resume 1,076,122-byte session;
   an additional local check (not in raw JSON) ran a full default `python3` script with
   `import sys,json`, exiting 0 (409,816,291 steps; records `mremap(216)` unsupported).
   Full details: `docs/research/2026-12-26-m4a2-templates-pty-sessions.md` and
@@ -1018,7 +1018,7 @@ no host requests. Example server run:
 | `dinoe pull REFERENCE [--oci DIR [--oci-ref REF] \| --rootfs DIR] [--license TEXT] [--registry-allow HOST[:PORT]]... [--registry-allow-insecure-loopback-http] [--registry-loopback-http-endpoint] [--registry-require-digest] [--json]` | Cache a `linux/arm64` filesystem image. With no local source flag the source is an allowlisted registry pull using the same explicit policy flags as `create --oci-image`; `--oci` imports a local layout (provenance stores only the logical `--oci-ref`, never the host path); `--rootfs` builds from a bounded host rootfs directory. References canonicalize as OCI names. Digest-pinned refs are registry-only and immutable; local imports reject them. `--license` records bounded operator metadata (not verified legal information). Human mutating success is silent; `--json` emits `ImageInfo`. |
 | `dinoe image ls [--json]` | List cached references sorted in human mode, or `[{reference, manifestDigest, rootfsDigest, architecture, provenance}]` in `--json`. |
 | `dinoe image rm REFERENCE [--json]` | Remove a cached ref atomically (even if its manifest/blob is corrupt or missing), best-effort prune unreferenced regular-file manifests/blobs after the ref commit, and emit `{"reference":"<canonical>","removed":true}` with `--json`. |
-| `dinoe doctor [--json]` | Read-only deterministic diagnostics: version, `wasmAbi: 10`, `snapshotVersion: 16`, `syscalls: 131`, default limits (including `maxPtys: 16`), default-deny network policy, PTY/session status (`supported/guestPty/devPts/termios/persistentSessions: true` with bounded-subset reason), store/cache counts plus `store.sessions` (each detached `session.dinoesnap` validated via restore and corrupt sessions reported as issues), per-reference `{reference, manifestDigest, rootfsDigest?/architecture?/provenance?, hasShell, ok}` (corrupt refs reported per ref without hiding healthy ones), and deterministic `issues[]`. Exits 0 when healthy, 1 when issues are reported. Never creates or repairs state. |
+| `dinoe doctor [--json]` | Read-only deterministic diagnostics: version, `wasmAbi: 10`, `snapshotVersion: 17`, `syscalls: 131`, default limits (including `maxPtys: 16`), default-deny network policy, PTY/session status (`supported/guestPty/devPts/termios/persistentSessions: true` with bounded-subset reason), store/cache counts plus `store.sessions` (each detached `session.dinoesnap` validated via restore and corrupt sessions reported as issues), per-reference `{reference, manifestDigest, rootfsDigest?/architecture?/provenance?, hasShell, ok}` (corrupt refs reported per ref without hiding healthy ones), and deterministic `issues[]`. Exits 0 when healthy, 1 when issues are reported. Never creates or repairs state. |
 
 Image cache layout: `<store>/images/refs.json` plus
 `manifests/sha256/<hex>.json` and `blobs/sha256/<hex>`. Reads are bounded, check
@@ -1305,14 +1305,14 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   all tasks/address spaces, process table, signals, timerfd/POSIX/interval timers, CPU
   counters and blocked sleeps, pipe buffers/refcounts, outputs, clock, RNG and limits. A
   machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version **16** (`u16` LE) · FNV-1a 64 checksum LE ·
+- Snapshot format: `DINOESNP` magic · version **17** (`u16` LE) · FNV-1a 64 checksum LE ·
   postcard payload `{ step_limit, state }` where state includes tasks, shared address
   spaces with per-page shared backing/offset/dirty metadata, scheduler state, kernel
   processes/threads/signals/pending timer `siginfo`/per-thread
   credentials/CPU time, per-process exec/cmdline/environ/comm/start-time, `ctty` and VM
   regions (including shared flags and backing file inode), kernel `next_anon_shared_id`/
   `fs_generation`/`next_pty_id`, bounded PTY table (termios/winsize/sessions/foreground
-  pgrps/input-edit-output buffers/EOF markers/refcounts),
+  pgrps/input-edit-output buffers/canonical line lengths/EOF markers/refcounts),
   timerfd objects and POSIX/interval timers, pipes, eventfds, epoll instances/interests/
   cursors, AF_UNIX socket table/next ids/autobind counter/endpoints/queues/bindings,
   AF_INET TCP+UDP network socket kinds/options/queues/policy/counters/validated pending
@@ -1417,7 +1417,7 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   close/dispose cleanup). WASM ABI 10 remains **zero-import**: no socket/network or
   host-terminal imports exist; host JS explicitly supplies promises/transports and
   explicit `dinoe_sandbox_tty_*` byte buffers. `snapshot()`/`restore()`/host
-  `Sandbox::fork()` reject live network state (v16 rejects all UDP server/TCP server/
+  `Sandbox::fork()` reject live network state (v17 rejects all UDP server/TCP server/
   client/listener pending or accepted state; host-attached PTY state is snapshot-safe),
   and guest `fork(2)` shares descriptors/queues only within the deterministic kernel.
   Named-store `exec` and MCP remain network-free/default deny (no network policy/transport
@@ -1482,7 +1482,7 @@ with content-digest integrity (FNV/SHA-256 integrity only, not authentication); 
 symlinks/non-regular/oversized/unknown entries and never stores host paths.
 M4a2 (0.19.0) adds the bounded template profile (128 MiB fs, 32 MiB file, 16,384 files,
 16 PTYs), deterministic PTY/devpts/termios subset, host-attached sessions, WASM ABI 10
-TS tty API and bounded MCP session tools; snapshot v16 adds PTY/ctty/max_ptys state.
+TS tty API and bounded MCP session tools; snapshot v17 adds PTY/ctty/max_ptys state.
 Session snapshots are trusted local state (FNV-1a-64 corruption check, single-writer per
 sandbox, max 384 MiB), not authentication; there is no cross-process store lock, so
 overlapping `shell`/`exec`/`snap`/`fork` or control-plane writers on one store can race
@@ -2211,7 +2211,7 @@ Intentional M3b OCI-import deviations and limits:
   `0.14.0` (snapshot v12/ABI 6); M3h2b to `0.15.0` (snapshot v13/ABI 7); M3h2c to
   `0.16.0` (snapshot v14/ABI 8); M3h2d moved to `0.17.0` (snapshot v15, WASM ABI 9);
   M4a1 moved to workspace/SDK `0.18.0` (snapshot v15, WASM ABI 9) and current M4a2 is
-  workspace/SDK `0.19.0`, snapshot v16, WASM ABI 10 (78 exports), 131 syscalls,
+  workspace/SDK `0.19.0`, snapshot v17, WASM ABI 10 (78 exports), 131 syscalls,
   `DINOEFS` v3 (v1/v2 decode, v3 write) and manifest format 2 (v1 still readable);
   sandbox store layout stays unchanged, adds `images/` for the cache and optional
   `session.dinoesnap` for detached live sessions.
@@ -2220,7 +2220,7 @@ Intentional M3b OCI-import deviations and limits:
 
 M4a2 (0.19.0) is implemented: template-capable bounded defaults/full offline Python
 templates, deterministic PTY/devpts/termios, host-attached sessions, CLI `--tty`/
-durable `shell`, WASM ABI 10/TS tty API and MCP session tools (snapshot v16). M4a1
+durable `shell`, WASM ABI 10/TS tty API and MCP session tools (snapshot v17). M4a1
 (0.18.0) content-addressed host image cache, `pull`/`image ls|rm`, cached-image `run`,
 `doctor`, typed JSON errors/hints, agent docs and deterministic `flock`/`statfs`/
 `fstatfs` (131 syscalls) also remain implemented. M3h2d host-mediated UDP server `bind` sockets with

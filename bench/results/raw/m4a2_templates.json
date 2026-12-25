@@ -1,21 +1,21 @@
 {
   "metadata": {
-    "timestamp_utc": "2026-12-25T22:25:05Z",
+    "timestamp_utc": "2026-12-25T22:45:59Z",
     "host": {
       "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
       "machine": "arm64",
       "cpu_brand": "Apple M3"
     },
-    "git_head": "a9701e3d3a4ead8acc3067ab1a3c1cb2b71d64cc",
+    "git_head": "7f7da54f00a6312ffb6a6b99e8a03b44e3595eed",
     "git_dirty": false,
     "dinoe": {
       "version": "dinoe 0.19.0",
-      "sha256": "3812a1d6105c53b5547f2d9c0357b708c6112475b4616abc8ebd83d4febb5323",
-      "bytes": 6553216
+      "sha256": "8da60df735b0d43513d32133b0f067ad3ad14781a96c35712b87520074e38212",
+      "bytes": 6569824
     },
     "wasm": {
-      "sha256": "901a528b232ab248e6434086601194ffdc019132833ff36695b146bd54aa8aa2",
-      "bytes": 1644613,
+      "sha256": "86dafa87b13e7605f94f81c6e3b44553a1ce20c7d11d3ff85a2ace2b01ff1977",
+      "bytes": 1652199,
       "abi": 10,
       "imports": 0,
       "exports": 78,
@@ -40,7 +40,7 @@
     },
     "harness": {
       "path": "bench/m4a2_harness.py",
-      "sha256": "e05116b5e7e1b7f6bc0bf9aeffa3fd8ca4323a1e0ee7b28c9c00e906126de474",
+      "sha256": "b23234a6ed6b2d16dffc7a8eab2613296f7ae19bc8bd7f9aac7b68d706b0ea25",
       "bytes": 9382
     }
   },
@@ -50,14 +50,14 @@
       "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
       "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
       "blobBytes": 58782471,
-      "durationMs": 399.474,
+      "durationMs": 338.7225,
       "cacheVerified": true
     },
     "doctor": {
       "ok": true,
       "version": "0.19.0",
       "wasmAbi": 10,
-      "snapshotVersion": 16,
+      "snapshotVersion": 17,
       "syscalls": 131,
       "ptySupported": true,
       "imagesCount": 1,
@@ -71,17 +71,17 @@
       "guestPath": "/usr/local/bin/python3",
       "networkFlags": [],
       "durationsMs": [
-        1283.9464,
-        1283.9975,
-        1295.3409,
-        1293.2694,
-        1275.2085
+        1282.3631,
+        1279.68,
+        1285.5005,
+        1282.2695,
+        1291.1269
       ],
       "summary": {
         "runs": 5,
-        "minMs": 1275.2085,
-        "medianMs": 1283.9975,
-        "maxMs": 1295.3409
+        "minMs": 1279.68,
+        "medianMs": 1282.3631,
+        "maxMs": 1291.1269
       },
       "status": "exited",
       "exitCode": 0,
@@ -98,22 +98,22 @@
       "missingLines": [],
       "outputBytes": 867,
       "durationsMs": [
-        3.7474,
-        2.8667,
-        2.7722
+        4.2988,
+        2.838,
+        2.886
       ],
       "summary": {
         "runs": 3,
-        "minMs": 2.7722,
-        "medianMs": 2.8667,
-        "maxMs": 3.7474
+        "minMs": 2.838,
+        "medianMs": 2.886,
+        "maxMs": 4.2988
       },
       "exitCode": 0,
       "stderr": ""
     },
     "shellSession": {
       "detached": true,
-      "sessionBytes": 1076121,
+      "sessionBytes": 1076122,
       "resumedExit": 0,
       "resumedLineObserved": true,
       "sessionRemoved": true

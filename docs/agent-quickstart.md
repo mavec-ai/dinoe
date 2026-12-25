@@ -16,7 +16,7 @@ cargo build --release -p dinoe-cli
 ```
 
 `doctor` is read-only. Its JSON reports `version` (0.19.0), `wasmAbi` (10),
-`snapshotVersion` (16), `syscalls` (131), default `limits` (template profile:
+`snapshotVersion` (17), `syscalls` (131), default `limits` (template profile:
 128 MiB guest pages/filesystem, 32 MiB max file, 16,384 files, maxPtys 16),
 default-deny `network` policy, `pty` capability (`supported/guestPty/devPts/
 termios/persistentSessions: true` with bounded-subset reason), store counts

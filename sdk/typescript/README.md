@@ -5,7 +5,7 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 10, 0 imp
 embedded into the package at build time; the same code path is tested in Bun against
 real AArch64 Linux ELF fixtures.
 
-> M4a2 scope (SDK/engine 0.19.0, WASM ABI v10, **78 exports**, snapshot v16): adds
+> M4a2 scope (SDK/engine 0.19.0, WASM ABI v10, **78 exports**, snapshot v17): adds
 > `SandboxBuilder.attachTty(rows?, cols?)` (24×80 default, u16 bounds),
 > `Sandbox.ttyWrite(input)`, `ttyRead(maxBytes?)`, `ttyCloseInput()`, `ttyResize(rows,
 > cols)`, resumable `"pty_wait"` run status, `DEFAULT_LIMITS.maxPtys=16`/template limits
@@ -48,9 +48,9 @@ real AArch64 Linux ELF fixtures.
 > and bounded learned replies. Custom transports remain compatible because
 > `NetworkTransport.listen?/accept?` and `DatagramTransport.bind?` are optional. The
 > kernel never opens host sockets, performs DNS, or reads host paths; the main WASM module
-> stays **no-import** with snapshot v16, WASM ABI 10, **78 exports** and **131 syscalls**
+> stays **no-import** with snapshot v17, WASM ABI 10, **78 exports** and **131 syscalls**
 > at M4a2 (M4a1 added `flock`/`statfs`/`fstatfs` plus the host-side image cache/doctor CLI;
-> M4a2 adds the five tty exports, `PtyWait` status, snapshot v16 PTY state and template
+> M4a2 adds the five tty exports, `PtyWait` status, snapshot v17 PTY state and template
 > limits); `DINOEFS` stays v3 (canonical v3 writes/reads), manifest format 2. `snapshot()`/host `fork()` reject live network
 > state including UDP bind-pending/bound/learned state (unconnected
 > policy/options roundtrip). Named-store `LocalSandboxStore` and MCP remain
@@ -646,8 +646,8 @@ M3h2d snapshot v15 adds UDP bind-pending/bound/learned-peer/bind-error validatio
 all live UDP server/TCP server/client/pending state on snapshot/restore/fork, rejects v14
 and earlier, and roundtrips unconnected sockets plus full four-kind TCP/UDP policy, with
 128 syscalls unchanged at M3h2d (M4a1 later adds `flock`/`statfs`/`fstatfs` for 131).
-M4a2 snapshot v16 adds bounded PTY table/`ctty`/`max_ptys`/host-attached terminal state
-and rejects v15 and earlier; `DINOEFS` v3 (v1/v2 decode), manifest format 2 remain
+M4a2 snapshot v17 adds bounded PTY table/`ctty`/`max_ptys`/host-attached terminal state
+and rejects v16 and earlier; `DINOEFS` v3 (v1/v2 decode), manifest format 2 remain
 unchanged.
 `DEFAULT_LIMITS` has `maxSockets: 64` shared by AF_UNIX and network sockets (plus stream
 64 KiB/packet 32 KiB/queue bounds; TCP send/recv 64 KiB each; UDP 32 datagrams/64 KiB per
@@ -726,7 +726,7 @@ Neither layout nor registry import applies OCI runtime config or xattrs (layer m
 are enforced by M3c DAC; OCI character-device entries are accepted with zero size and
 12/20-bit bounds; `/tmp` baseline and other deviations are documented in repository README
 and design doc §14–§21). Runtime socket nodes are never encoded in `DINOEFS` (export fails
-explicitly), and snapshot v16 rejects v15 and earlier. `TcpTransport` requires an explicit
+explicitly), and snapshot v17 rejects v16 and earlier. `TcpTransport` requires an explicit
 literal-IP allowlist (default deny) for outbound connections and an explicit
 `allowedInbound` literal-IP allowlist (default deny) for listeners, never resolves DNS or
 uses proxies/env, bounds `connectTimeoutMs` to 1..=300000 ms, keeps at most one host socket
