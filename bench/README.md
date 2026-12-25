@@ -55,12 +55,24 @@ engines.
   into a temporary store with `dinoe pull`, verifies cache digests and
   `doctor --json`, and times noop host / cached-image / manual-rootfs commands
   (10 sequential runs each), writing `results/raw/m4a1_dx.json`.
+- `m4a2_harness.py` — pure validation helpers for M4a2 template/PTY evidence
+  (run-report decoding, 50-line PTY output checks, shell detach/resume checks,
+  payload leak/schema validation); unit tests in `test_m4a2.py`.
+- `run_m4a2_templates.py` — M4a2 evidence runner: requires a clean git tree,
+  release `dinoe` 0.19.0, release WASM ABI 10 and the pinned
+  `python:3.11-alpine3.22` arm64 image; exports the image rootfs host-side,
+  pulls it into a temporary cache with `dinoe pull --rootfs`, verifies
+  manifest/blob SHA-256 digests and `doctor --json`, times 5 cached offline
+  `python3 -S -c ...` runs (asserting `unsupportedSyscalls: []`), drives a
+  50-line scripted `dinoe run --tty` session (3 runs), and verifies durable
+  `dinoe shell` detach/resume (session snapshot roundtrip and removal on exit),
+  writing `results/raw/m4a2_templates.json`.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
   engines (including agent workloads), writes `results/summary.json` and
   `results/summary.md`.
 - `results/raw/` — raw per-iteration/evidence JSON (including
-  `agent_workloads.json`, `gap_probes.json` and `m4a1_dx.json`);
-  `results/summary.*` — aggregated benchmark tables.
+  `agent_workloads.json`, `gap_probes.json`, `m4a1_dx.json` and
+  `m4a2_templates.json`); `results/summary.*` — aggregated benchmark tables.
 
 ## Reproduce
 
@@ -103,6 +115,11 @@ python3 bench/run_gap_probes.py
 # pinned target/phase1/alpine-rootfs; no Docker/engine binaries needed)
 python3 -m unittest bench/test_m4a1_dx.py -v
 python3 bench/run_m4a1_dx.py
+
+# M4a2 offline pinned template + PTY/session evidence (needs clean tree,
+# release CLI/WASM, Docker arm64 python:3.11-alpine3.22 at the pinned digest)
+python3 -m unittest bench/test_m4a2.py -v
+python3 bench/run_m4a2_templates.py
 ```
 
 Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
@@ -217,6 +234,22 @@ Container images pinned in raw JSON metadata:
   pays fail-closed blob SHA-256 verification (pure-Rust soft backend pinned for
   MSRV/Miri), `FilesystemImage` decode/validation and canonical v3 re-encode
   comparison; no JIT is involved. Raw evidence: `results/raw/m4a1_dx.json`.
+- M4a2 template/PTY evidence (`run_m4a2_templates.py`/`m4a2_harness.py`):
+  the Python template (`python:3.11-alpine3.22`,
+  `python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`)
+  is exported from the pinned Docker arm64 image on the host, imported with
+  `dinoe pull py:3.11 --rootfs`, and executed fully offline from the
+  content-addressed cache. Raw metadata records git head/dirty state (runner
+  rejects a dirty tree), CLI/WASM/fixture/script/rootfs digests, the cached
+  manifest/rootfs blob digests and the measured template/PTY/session results.
+  Measured 2026-12-25 21:31 UTC on clean tree `1cc3261` (0.19.0 release CLI
+  `560de8ad…`, ABI 10 WASM `d9c20878…`): pull 353.01 ms; cached offline
+  `python3 -S` 5-run median 1284.03 ms (55,781,537 steps, no unsupported
+  syscalls, stdout `py-ok (3, 11)`); 50-line scripted PTY 3-run median
+  3.06 ms (867 bytes, all lines present); `dinoe shell` detach wrote a
+  1,076,121-byte snapshot and resume exited 0 removing it. Raw evidence:
+  `results/raw/m4a2_templates.json`; analysis:
+  `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

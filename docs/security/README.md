@@ -16,7 +16,13 @@ back into ad-hoc patching.
 - **Snapshots, store, and rootfs are trusted local artifacts.** FNV-1a is
   corruption detection, not authentication; do not restore untrusted blobs.
   Rootfs/store paths are trusted local paths; symlinked roots are rejected.
+  Detached shell snapshots (`session.dinoesnap`, max 384 MiB) follow the same
+  trusted-local rule and are fully validated on restore; the store remains
+  single-writer per sandbox.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
+- **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal
+  I/O is explicit bytes/API calls in the CLI/embedder; no host terminal fd
+  enters the engine and `/dev/pts` node mutations are denied.
 - **Network policy is default deny** with exact literal IP+port+protocol rules;
   no DNS/wildcards/ambient proxies. TS registry pulls use raw
   `node:net`/`node:tls` HTTP/1.1 (never `fetch`/`node:http`, which can honor
@@ -36,7 +42,7 @@ back into ad-hoc patching.
 | Miri | `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib` on x86_64 and aarch64 Linux runners | UB in the only `unsafe` (WASM FFI) boundary; aarch64 run verifies the forced soft sha2 backend builds/runs and would catch removal of the override (hardware path disabled until MSRV allows sha2 fix) |
 | Dependency policy | `cargo-deny --locked check -D warnings` + `cargo-deny --locked --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check -D warnings` | vulnerable/unsound/unmaintained/yanked crates, duplicate versions, wildcards, non-permissive licenses, foreign registries/git |
 | Unsafe boundary | `./scripts/check-unsafe-policy.sh` | missing `forbid(unsafe_code)`, `unsafe` syntax outside `dinoe-wasm`, relaxed `unsafe_op_in_unsafe_fn` |
-| WASM ABI surface | `python3 scripts/check-wasm-abi.py target/.../dinoe_wasm.wasm` | import/export drift (explicit 0-import, 73-export allowlist; update deliberately on ABI bump) |
+| WASM ABI surface | `python3 scripts/check-wasm-abi.py target/.../dinoe_wasm.wasm` | import/export drift (explicit 0-import, 78-export allowlist; update deliberately on ABI bump) |
 | Pinning | 40-character commit-SHA pins on every `uses:` (`owner/action@<sha> # tag`), released tool archives verified by SHA-256, committed `Cargo.lock`/`fuzz/Cargo.lock`, pinned `sha2 = "=0.11.0"` | supply-chain drift |
 
 `cargo-deny` policy lives in root `deny.toml` (workspace) and `fuzz/deny.toml`
@@ -90,7 +96,7 @@ Every feature that touches a trust boundary or input surface must include:
    `scripts/check-unsafe-policy.sh`); pointer/handle/phase precedence and
    stale-error behavior are tested; Miri on both x86_64 and aarch64 runners
    must stay green.
-6. **Compatibility:** snapshot v15/ABI 9/WASM export count (0 imports, 73
+6. **Compatibility:** snapshot v16/ABI 10/WASM export count (0 imports, 78
    exports) and cross-language fixtures remain verified when touched; new
    host-only fields are `serde(skip)` or versioned.
 7. **Dependencies:** new crate/license/version goes through `cargo-deny`;

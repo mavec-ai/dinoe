@@ -1,0 +1,133 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-12-25T21:31:57Z",
+    "host": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "cpu_brand": "Apple M3"
+    },
+    "git_head": "1cc32618fd10d7cb8a6be349e7738cbcc4e6bb05",
+    "git_dirty": false,
+    "dinoe": {
+      "version": "dinoe 0.19.0",
+      "sha256": "560de8ad6a428b09499040d351606257bd0db2a7d6d32a15cff4a5c3d727b45e",
+      "bytes": 6553088
+    },
+    "wasm": {
+      "sha256": "d9c2087816e6f777c5045fa36aee90d515e30833a1c105b829d1a2762ad0ecc9",
+      "bytes": 1635216,
+      "abi": 10,
+      "imports": 0,
+      "exports": 78
+    },
+    "template": {
+      "source": "python:3.11-alpine3.22",
+      "repo_digest": "python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+      "tree_sha256": "4f18b572ab6ac49d95742bd7a7718527bdda60106b14dd599b12491c8718f6b0",
+      "entries": 4074,
+      "file_bytes": 58319759
+    },
+    "pty_fixture": {
+      "path": "guest/fixtures/ptytool.elf",
+      "sha256": "9f7ef7115b8eeb7cccb2015c6adab61c88893cf2b9c4cc01e30d1a10a8562a48",
+      "bytes": 7552
+    },
+    "script": {
+      "path": "bench/run_m4a2_templates.py",
+      "sha256": "64c221993dc2b7e69350e68262e419f510fa77ef7e02d66bada03c52e6004675",
+      "bytes": 16687
+    },
+    "harness": {
+      "path": "bench/m4a2_harness.py",
+      "sha256": "2c13d3deb0d1378cb25ebb1f11a549eb7fde1661db1e38852d8ebfe17a57e6fa",
+      "bytes": 8283
+    }
+  },
+  "template": {
+    "pull": {
+      "reference": "docker.io/library/py:3.11",
+      "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+      "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+      "blobBytes": 58782471,
+      "durationMs": 353.0077,
+      "cacheVerified": true
+    },
+    "doctor": {
+      "ok": true,
+      "version": "0.19.0",
+      "wasmAbi": 10,
+      "snapshotVersion": 16,
+      "syscalls": 131,
+      "ptySupported": true,
+      "imagesCount": 1,
+      "sessions": 0,
+      "limits": {
+        "maxPtys": 16
+      }
+    },
+    "pythonRun": {
+      "command": "dinoe --store <store> run --json py:3.11 -- python3 -S -c '<python-stdlib-probe>'",
+      "guestPath": "/usr/local/bin/python3",
+      "networkFlags": [],
+      "durationsMs": [
+        1282.036,
+        1281.8524,
+        1290.8107,
+        1284.0308,
+        1286.2266
+      ],
+      "summary": {
+        "runs": 5,
+        "minMs": 1281.8524,
+        "medianMs": 1284.0308,
+        "maxMs": 1290.8107
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "steps": 55781537,
+      "stdout": "py-ok (3, 11)\n",
+      "stderr": "",
+      "unsupportedSyscalls": []
+    }
+  },
+  "pty": {
+    "scripted": {
+      "command": "dinoe run --tty --stdin '<50 lines + exit>' --rows 24 --cols 80 guest/fixtures/ptytool.elf -- host",
+      "lines": 50,
+      "missingLines": [],
+      "outputBytes": 867,
+      "durationsMs": [
+        4.0065,
+        2.9095,
+        3.0629
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 2.9095,
+        "medianMs": 3.0629,
+        "maxMs": 4.0065
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "steps": 1,
+      "stderr": "",
+      "unsupportedSyscalls": [],
+      "stepsNote": "scripted CLI --tty has no JSON step counter; 1 is a schema marker"
+    },
+    "shellSession": {
+      "detached": true,
+      "sessionBytes": 1076121,
+      "resumedExit": 0,
+      "resumedLineObserved": true,
+      "sessionRemoved": true
+    }
+  },
+  "checks": {
+    "offlineTemplate": true,
+    "cacheDigestsVerified": true,
+    "ptyLinesComplete": true,
+    "shellDetachResume": true,
+    "noUnsupportedSyscalls": true,
+    "noHostPaths": true
+  }
+}

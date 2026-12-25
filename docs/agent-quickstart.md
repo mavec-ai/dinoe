@@ -2,8 +2,10 @@
 
 Dinoe runs commands from a locally cached Linux/arm64 filesystem image with a
 deterministic user-space kernel and no daemon. This guide covers the verified
-M4a1 workflow: cache an image, run a command, inspect diagnostics, and handle
-errors without exposing host files or relaxed network defaults.
+M4a2 workflow (0.19.0): cache a pinned image or prepared template, run commands
+or a host-attached terminal, keep a durable interactive shell, inspect
+diagnostics, and handle errors without exposing host files or relaxed network
+defaults.
 
 ## 1. Build and check capabilities
 
@@ -13,11 +15,14 @@ cargo build --release -p dinoe-cli
 ./target/release/dinoe doctor --json
 ```
 
-`doctor` is read-only. Its JSON reports `version`, `wasmAbi` (9),
-`snapshotVersion` (15), `syscalls` (131), default `limits`, default-deny
-`network` policy, `pty` prerequisites (`supported: false` until PTY/sessions
-land), store/cache counts and any `issues`. Exit code is 0 when healthy and 1
-when issues are reported.
+`doctor` is read-only. Its JSON reports `version` (0.19.0), `wasmAbi` (10),
+`snapshotVersion` (16), `syscalls` (131), default `limits` (template profile:
+128 MiB guest pages/filesystem, 32 MiB max file, 16,384 files, maxPtys 16),
+default-deny `network` policy, `pty` capability (`supported/guestPty/devPts/
+termios/persistentSessions: true` with bounded-subset reason), store counts
+including `store.sessions`, image cache health, whether each detached session
+snapshot restores, and any `issues`. Exit code is 0 when healthy and 1 when
+issues are reported.
 
 Pick an explicit store directory for repeatable local work:
 
@@ -79,6 +84,8 @@ all sizes. Digest-pinned references cannot be remapped to different content.
 ```
 
 - With no command after `--`, Dinoe runs `/bin/sh`.
+- CLI runs default `--max-steps` to 500,000,000 (the embeddable engine/SDK
+  default remains 10,000,000).
 - Bare commands such as `sh` or `echo` resolve inside the cached image using a
   fixed guest `PATH` (`/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`)
   or an explicit `--env PATH=...`. The host `PATH` is never consulted.
@@ -89,10 +96,50 @@ all sizes. Digest-pinned references cannot be remapped to different content.
   sandboxes still use `create`/`exec`/`snap`/`fork`/`ls`/`rm`.
 - The existing host modes remain unchanged: `dinoe run <host-ELF>` and
   `dinoe run --rootfs <DIR> <PROGRAM>`.
+- Offline pinned templates (for example `python:3.11-alpine3.22` imported from
+  a host rootfs) are ordinary immutable cached images once pulled; run them
+  with no network flags:
+  `./target/release/dinoe run --json py:3.11 -- python3 -S -c 'import sys; print(sys.version_info[:2])'`.
 
 JSON run reports use `status` values `exited`, `step_limit`, `deadlock`,
-`network_wait` or `fault`; `stdout`/`stderr` are base64. Step-limit reports
-include `hint: "rerun with a larger --max-steps"`.
+`network_wait`, `pty_wait` or `fault`; `stdout`/`stderr` are base64. Step-limit
+and `pty_wait` reports include an actionable `hint`.
+
+## 3b. Terminal sessions
+
+Host-attached PTY sessions (`--tty`) stream terminal bytes; they never expose
+host descriptors to the guest. `--tty` cannot be combined with `--json`,
+`--max-output-bytes` or host network allowlist flags.
+
+```sh
+# Scripted or interactive terminal run (PTY on fds 0/1/2)
+printf 'hello\nexit\n' | ./target/release/dinoe run --tty guest/fixtures/ptytool.elf -- host
+./target/release/dinoe run --tty --rows 40 --cols 100 alpine:3.22.8
+
+# Fresh named sandbox with a durable interactive shell
+./target/release/dinoe create box --rootfs /path/to/alpine-rootfs
+./target/release/dinoe shell box          # Ctrl-] detaches; rerun to resume
+```
+
+- Non-TTY stdin (pipe or `--stdin`/`--stdin-file`) is staged one canonical line
+  or one control byte per host turn; interactive stdin uses raw mode with RAII
+  restore, polls for input, detects window-size changes and flushes output
+  immediately. EOF closes guest terminal input.
+- Ctrl-] (`0x1d`) detaches only in `dinoe shell`: it atomically writes the
+  complete live snapshot to `<store>/sandboxes/<name>/session.dinoesnap`
+  (max 384 MiB). Rerun `dinoe shell <name>` to resume exact processes, fds,
+  clock, RNG and PTY state; new-session options are rejected while resuming.
+  Guest exit validates/writes `fs.dinoefs`, removes the session snapshot and
+  returns the guest exit code. Step limit (124) saves a resumable snapshot;
+  faults/deadlocks leave prior persisted state.
+- While a detached session exists, `exec`, `snap` and `fork` from the current
+  filesystem reject with a typed `conflict` hint; use `dinoe rm` to discard the
+  session or resume with `dinoe shell`.
+- MCP clients can use in-memory pull-polled `sandbox_session_start/send/resize/
+  close` tools for interactive sessions over stdio (bounded 4 sessions, 1 MiB
+  input/send, 16 MiB output/call, 10M steps/call; non-durable across server
+  restarts). The TS SDK exposes `attachTty` and `ttyWrite/ttyRead/ttyCloseInput/
+  ttyResize`.
 
 ## 4. Handle errors
 
@@ -108,12 +155,13 @@ Stable error kinds: `invalid_input`, `not_found`, `conflict`, `corrupt_store`,
 Human mode writes `dinoe: <message>` followed by `dinoe: hint: <hint>` when a
 hint is available. Clap usage errors remain plain text with exit code 2. Guest
 outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
-`126` network wait, `128+signal` fault).
+`126` network wait, `127` PTY wait without a driver, `128+signal` fault).
 
 ## 5. Limits, network and security
 
-- Default limits: 64 MiB guest pages, 4 MiB captured output, 16 MiB total
-  filesystem bytes (8 MiB max file), 4096 files, 64 processes, and bounded
+- Default limits (template profile): 128 MiB guest pages, 4 MiB captured
+  output, 128 MiB total filesystem bytes (32 MiB max file), 16,384 files, 16 PTY
+  pairs (64 KiB input/edit/output buffers each), 64 processes, and bounded
   pipes/threads/event objects/sockets; see `doctor --json` for the exact table.
 - Network is default-deny. Only explicit literal `IP:PORT` allowlists work
   through host-mediated transports; there is no guest DNS/hostname resolution,
@@ -127,10 +175,15 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
   (ref-index read-modify-write and best-effort pruning are not cross-process
   locked). Use one CLI/agent process per store for cache mutations.
 - Do not place secrets in image layers or command arguments. There is no
-  authentication envelope on caches/images in M4a1.
-- PTY/devpts/termios, persistent interactive sessions, streaming MCP exec and
-  live `.dinoesnap` CLI/MCP artifacts are not implemented yet. OCI runtime
-  config fields (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`) are not applied.
+  authentication envelope on caches/images/session snapshots in M4a1/M4a2.
+- PTY support is a bounded deterministic subset (no job-control stop/continue,
+  packet mode, non-N_TTY line disciplines, baud/flow-control/`VMIN`/`VTIME`
+  timing or SIGHUP-on-hangup). There is still no online guest package install
+  (`apk add`/`mount`/DNS/TLS gateway), no live `.dinoesnap` CLI/TS/WASM/MCP
+  artifact API beyond CLI `shell`, and OCI runtime config fields
+  (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`) are not applied. Session
+  snapshots are trusted local artifacts (corruption detection, not
+  authentication); the store/cache remains single-writer per sandbox/store.
 
 ## 6. Troubleshooting
 
@@ -140,4 +193,6 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
 | `policy` / `OCI registry policy` | Add every registry/token/redirect host with `--registry-allow HOST[:PORT]`; loopback HTTP requires explicit loopback flags. |
 | Guest command not found | Pass an absolute guest path or set `--env PATH=/guest/dir`. |
 | Step limit (exit 124) | Rerun with a larger `--max-steps` or simplify the command. |
-| `doctor --json` exit 1 | Read `issues[]`; remove/repull affected image refs (`dinoe image rm <ref>` works even when the ref's manifest/blob is corrupt/missing) or inspect/remove the corrupt sandbox, then rerun `doctor`. |
+| `doctor --json` exit 1 | Read `issues[]`; remove/repull affected image refs (`dinoe image rm <ref>` works even when the ref's manifest/blob is corrupt/missing) or inspect/remove the corrupt sandbox/session (`dinoe rm <name>`), then rerun `doctor`. |
+| `conflict` / session active | A detached shell session exists; resume with `dinoe shell <name>` or remove with `dinoe rm <name>`. |
+| `pty_wait` / terminal errors | Use `--tty` with a host terminal driver (`run --tty`, `exec --tty`, `shell`, TS `attachTty`, MCP session tools); `--tty` conflicts with `--json`, `--max-output-bytes` and network allowlist flags. |

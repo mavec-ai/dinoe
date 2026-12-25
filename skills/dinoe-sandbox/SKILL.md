@@ -1,6 +1,6 @@
 ---
 name: dinoe-sandbox
-description: Run a shell command inside a locally cached Linux/arm64 image with the Dinoe CLI, inspect deterministic diagnostics with doctor, and respect default-deny network and isolation boundaries. Use for isolated AArch64 Linux command execution or Dinoe image-cache workflows.
+description: Run shell commands, offline templates, host-attached terminals and durable interactive shell sessions inside locally cached Linux/arm64 images with the Dinoe CLI, inspect deterministic diagnostics with doctor, and respect default-deny network and isolation boundaries. Use for isolated AArch64 Linux command execution, template runs, PTY sessions or Dinoe image-cache workflows.
 ---
 
 # Dinoe sandbox workflow
@@ -46,12 +46,29 @@ runner with a host-side image cache and no daemon or account.
   needed. Cached-image runs are ephemeral and do not mutate the image cache.
 - Existing host modes (`dinoe run <host-ELF>` and `dinoe run --rootfs <DIR>
   <PROGRAM>`) remain available; named persistent sandboxes use
-  `create`/`exec`/`snap`/`fork`/`ls`/`rm`.
+  `create`/`exec`/`shell`/`snap`/`fork`/`ls`/`rm`.
+- Offline pinned templates such as `python:3.11-alpine3.22` (58 MB, 4,074
+  entries) fit the bounded template defaults and run with no network flags;
+  CLI `--max-steps` defaults to 500M. Do not try online `apk add` (unsupported
+  `mount`/`umount2`, no guest DNS/TLS).
+- Host-attached terminals: `dinoe run --tty` / `dinoe exec --tty` (optional
+  `--rows/--cols`) stream PTY I/O. Scripted stdin is staged line/control-byte at
+  a time; interactive stdin uses raw mode + resize handling. `--tty` conflicts
+  with `--json`, `--max-output-bytes` and network allowlist flags.
+- Durable interactive session:
+  `dinoe shell NAME [--program GUEST] [--rows N --cols N]` (default `/bin/sh -i`;
+  `HOME=/tmp` and fixed guest PATH defaults). Ctrl-] (`0x1d`) detaches and
+  atomically saves the full live machine to
+  `<store>/sandboxes/<name>/session.dinoesnap` (max 384 MiB); rerun
+  `dinoe shell NAME` to resume. Guest exit writes `fs.dinoefs`, removes the
+  session and returns the guest code; step limit saves a resumable snapshot
+  (124). While detached, `exec`/`snap`/`fork` reject with a `conflict` hint;
+  resume or use `dinoe rm NAME`.
 
 ## Interpret results and errors
 
 - `--json` run output is one object with `status` (`exited`, `step_limit`,
-  `deadlock`, `network_wait`, `fault`), `exitCode`, `steps`, base64
+  `deadlock`, `network_wait`, `pty_wait`, `fault`), `exitCode`, `steps`, base64
   `stdout`/`stderr`, `unsupportedSyscalls`, `fault`, and an optional `hint`.
 - Host/configuration failures with `--json` are one stdout object:
   `{"status":"error","error":{"kind":"...","message":"...","hint":"..."}}`
@@ -71,11 +88,21 @@ runner with a host-side image cache and no daemon or account.
 - The guest receives no host descriptors or host paths; do not copy secrets
   into image layers, files, command arguments or environment variables. Images
   and caches are not authenticated artifacts.
-- Do not claim or rely on PTY/devpts, persistent interactive sessions,
-  streaming exec, live `.dinoesnap` CLI/MCP snapshots, x86-64 guests, or OCI
-  runtime config application (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`):
-  `doctor --json` reports PTY as unsupported, and cached runs default to
-  `/bin/sh` plus an explicit command.
+- PTY support is a bounded deterministic subset: no job-control stop/continue,
+  packet mode, non-N_TTY line disciplines, baud/flow-control/`VMIN`/`VTIME`
+  timing or SIGHUP-on-hangup; `/dev/pts` nodes are synthetic and cannot be
+  guest-mutated. Host terminal bytes cross only as explicit API calls.
+- Do not claim or rely on online guest package installation (`apk add` still
+  fails on unsupported `mount`/`umount2`; no guest DNS/TLS gateway), live
+  `.dinoesnap` CLI/TS/WASM/MCP artifact APIs beyond CLI `shell`, MCP session
+  durability across server restarts (MCP sessions are bounded in memory),
+  x86-64 guests, or OCI runtime config application
+  (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`; cached runs default to
+  `/bin/sh` plus an explicit command).
+- Session snapshots (`session.dinoesnap`) are trusted local artifacts with
+  FNV-1a corruption detection, not authentication; caches/stores are
+  single-writer per store/sandbox. Never treat them as secure transport or
+  multi-writer locks.
 - `flock` is advisory and does not exclude other guest processes; `statfs`/
   `fstatfs` report deterministic synthetic statistics derived from sandbox
   limits, not host filesystem capacity.

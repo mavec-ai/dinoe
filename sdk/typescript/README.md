@@ -1,12 +1,18 @@
 # `@mavec/dinoe` — TypeScript SDK
 
-Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 9). The engine is
-compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
-time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
+Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 10, 0 imports,
+78 exports). The engine is compiled to `wasm32-unknown-unknown` with no imports and
+embedded into the package at build time; the same code path is tested in Bun against
+real AArch64 Linux ELF fixtures.
 
-> M4a1 scope (SDK/engine 0.18.0, WASM ABI v9): the WASM/TypeScript engine surface is
-> unchanged from M3h2d below; 0.18.0 is the host-side M4a1 image-cache/doctor/CLI/syscall
-> release plus a control test aligned with typed JSON errors. **Previously — M3h2d
+> M4a2 scope (SDK/engine 0.19.0, WASM ABI v10, **78 exports**, snapshot v16): adds
+> `SandboxBuilder.attachTty(rows?, cols?)` (24×80 default, u16 bounds),
+> `Sandbox.ttyWrite(input)`, `ttyRead(maxBytes?)`, `ttyCloseInput()`, `ttyResize(rows,
+> cols)`, resumable `"pty_wait"` run status, `DEFAULT_LIMITS.maxPtys=16`/template limits
+> (128 MiB fs, 32 MiB file, 16,384 files, 128 MiB guest pages) and matching control-plane
+> bounds; the wasm module stays **zero-import**. Input/output cross only as explicit byte
+> buffers; host terminal raw mode belongs to the CLI/MCP host, never the engine.
+> **Previously — M4a1 host-side image cache/doctor/CLI/syscall release and M3h2d
 > host-mediated UDP server sockets with explicit default-deny inbound UDP policy**, plus
 > M3h2c TCP servers/listeners and host-mediated TCP/UDP clients, on top of M3h1 deterministic
 > `AF_UNIX` local IPC. Guests
@@ -36,10 +42,10 @@ time; the same code path is tested in Bun against real AArch64 Linux ELF fixture
 > and bounded learned replies. Custom transports remain compatible because
 > `NetworkTransport.listen?/accept?` and `DatagramTransport.bind?` are optional. The
 > kernel never opens host sockets, performs DNS, or reads host paths; the main WASM module
-> stays **no-import** with snapshot v15, WASM ABI 9, **73 exports** and **131 syscalls**
-> at M4a1 (the SDK engine/WASM surface itself is unchanged from M3h2d; host-side M4a1 adds
-> `flock`/`statfs`/`fstatfs` plus the image cache/doctor CLI); `DINOEFS` stays v3 (canonical
-> v3 writes/reads), manifest format 2. `snapshot()`/host `fork()` reject live network
+> stays **no-import** with snapshot v16, WASM ABI 10, **78 exports** and **131 syscalls**
+> at M4a2 (M4a1 added `flock`/`statfs`/`fstatfs` plus the host-side image cache/doctor CLI;
+> M4a2 adds the five tty exports, `PtyWait` status, snapshot v16 PTY state and template
+> limits); `DINOEFS` stays v3 (canonical v3 writes/reads), manifest format 2. `snapshot()`/host `fork()` reject live network
 > state including UDP bind-pending/bound/learned state (unconnected
 > policy/options roundtrip). Named-store `LocalSandboxStore` and MCP remain
 > network-free/default-deny (no policy/transport exposed). M3g's host-side, policy-gated
@@ -337,7 +343,8 @@ const result = await sandbox.run({ datagramTransport: udp });
 - UDP requests (`udp_open`/`udp_send`/`udp_recv`/`udp_bind`/`udp_close`) and completions
   (`udp_open_ok`/`udp_open_error`/`udp_send_ok`/`udp_send_error`/`udp_recv_data`/
   `udp_recv_error`/`udp_bind_ok`/`udp_bind_error`, with `close_ok` acknowledging
-  `udp_close`) follow WASM ABI 9 and are exported from `@mavec/dinoe` and
+  `udp_close`) follow the UDP codec introduced in WASM ABI 9 (unchanged in ABI 10)
+  and are exported from `@mavec/dinoe` and
   `@mavec/dinoe/network`. Zero-length datagrams are
   valid; payload max is 65507 (IPv4)/65527 (IPv6), excess maps to error code 12
   (`EMSGSIZE`). The protocol/codec maximum is enforced before sending, and a lower
@@ -542,9 +549,39 @@ IPs only, no DNS). `@mavec/dinoe/control` is a separate Bun/Node export using `n
 `node:path` and `node:crypto` (SHA-256); neither Node export runs in a browser. The build
 script, tests, and examples use Bun.
 
+## Host-attached PTY sessions
+
+```ts
+const tool = new Uint8Array(await Bun.file("guest/fixtures/ptytool.elf").arrayBuffer());
+const sandbox = await Sandbox.builder()
+  .program(tool)
+  .programName("/bin/ptytool")
+  .arg("host")
+  .attachTty(24, 80)
+  .create();
+
+let result = sandbox.runSteps(100_000); // status "pty_wait"
+const output: number[] = [...sandbox.ttyRead()];
+sandbox.ttyWrite("hello\n");             // returns accepted bytes (0 = full)
+result = sandbox.runSteps(100_000);       // run until "pty_wait" / "exited" / ...
+sandbox.ttyResize(40, 100);               // raises SIGWINCH when changed
+sandbox.ttyWrite("\x03");                // canonical ISIG -> SIGINT
+sandbox.ttyWrite("exit\n");
+sandbox.ttyCloseInput();                  // stdin EOF (idempotent)
+sandbox.close();
+```
+
+`ttyWrite`/`ttyRead` exchange raw terminal bytes only (never host descriptors);
+`ttyRead(maxBytes)` drains at most the requested bytes (default 64 KiB);
+`run`/`runSteps` return `"pty_wait"` when all tasks wait for host terminal
+progress (write more input, drain output, resize or close input). Calling tty
+methods without `attachTty` throws `DinoeError` (`terminal session error`).
+`attachTty` uses fds 0/1/2 plus a controlling terminal and takes precedence over
+captured `stdin`; scripted/interactive host drivers live in the CLI and MCP.
+
 ## Engine ABI
 
-The SDK targets `DINOE_WASM_ABI_VERSION = 9`. The raw exports in `crates/dinoe-wasm` are
+The SDK targets `DINOE_WASM_ABI_VERSION = 10` (**0 imports, 78 exports**). The raw exports in `crates/dinoe-wasm` are
 documented at the top of `crates/dinoe-wasm/src/lib.rs`; the TS wrapper is the supported
 interface. Handle lifecycle: `create()`/`FilesystemImage.create()` allocate handles;
 `close()` is idempotent; using a closed sandbox/image throws `DinoeError`. `replaceStdin`,
@@ -569,7 +606,14 @@ reuses the existing pump/codec/deadline exports, with all symbols preserved and 
 imports (72 exports); ABI v9 adds `dinoe_sandbox_add_net_allow_udp_inbound` (exact
 concrete literal inbound UDP rules sharing the 64-rule policy, builder-phase/UTF-8/NULL/
 error-slot semantics), reuses the pump/codec/deadline exports, keeps all symbols and zero
-imports (73 exports total). Builder/import paths create an empty
+imports (73 exports total); ABI v10 adds
+`dinoe_sandbox_attach_tty(handle, rows, cols)`,
+`dinoe_sandbox_tty_write(handle, ptr, len)`,
+`dinoe_sandbox_tty_read(handle, dst, cap)`,
+`dinoe_sandbox_tty_close_input(handle)`,
+`dinoe_sandbox_tty_resize(handle, rows, cols)`, and `run`/`run_steps` status code 5
+(`pty_wait`), preserving all earlier symbols and zero imports (**78 exports total** =
+75 functions + memory + `__data_end`/`__heap_base`). Builder/import paths create an empty
 image, add rootfs/OCI/extras first, then call `addDefaultDevices()` so explicit entries
 (including rootfs `/dev/fd`-style symlinks or a preloaded `/dev/null`) win over defaults;
 `FilesystemImage.create()` includes defaults, while `FilesystemImage.createEmpty()` omits
@@ -591,7 +635,9 @@ M3h2d snapshot v15 adds UDP bind-pending/bound/learned-peer/bind-error validatio
 all live UDP server/TCP server/client/pending state on snapshot/restore/fork, rejects v14
 and earlier, and roundtrips unconnected sockets plus full four-kind TCP/UDP policy, with
 128 syscalls unchanged at M3h2d (M4a1 later adds `flock`/`statfs`/`fstatfs` for 131).
-`DINOEFS` v3 (v1/v2 decode), manifest format 2 remain unchanged.
+M4a2 snapshot v16 adds bounded PTY table/`ctty`/`max_ptys`/host-attached terminal state
+and rejects v15 and earlier; `DINOEFS` v3 (v1/v2 decode), manifest format 2 remain
+unchanged.
 `DEFAULT_LIMITS` has `maxSockets: 64` shared by AF_UNIX and network sockets (plus stream
 64 KiB/packet 32 KiB/queue bounds; TCP send/recv 64 KiB each; UDP 32 datagrams/64 KiB per
 direction with 65507/65527-byte payload limits; one in-flight request per operation,
@@ -603,7 +649,8 @@ guest instruction; wall timers do not fire during guest busy-loops. `/proc` is s
 read-only (no persisted mutable files; hidden preloaded content is shadowed and never
 executable through `execve`/shebang paths); device nodes
 are virtual with verified null/zero/full/random/urandom/tty behavior, ENXIO for unknown/tty
-opens, private-only and shared `/dev/zero` mmap and `ENOTTY` ioctl. Shared file/anonymous
+opens, private-only and shared `/dev/zero` mmap and `ENOTTY` ioctl except the bounded
+PTY/termios/winsize/foreground-pgrp subset on `/dev/ptmx`, `/dev/pts/N` and `/dev/tty`. Shared file/anonymous
 mappings are deterministic plain data reconciled at instruction/syscall boundaries;
 write-back clamps to current EOF (never extends files) and pages past EOF remain zero-filled
 instead of `SIGBUS`; origins on unlink-last-link detach and remain snapshot-valid. VMAs merge
@@ -634,9 +681,10 @@ deviations.
 ## Limits
 
 See the repository README (`Security model`, `Known gaps and deviations`) and
-`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§24. Defaults: 64 MiB guest pages
-across all address spaces, 4 MiB captured stdout+stderr, 16 MiB filesystem, 8 MiB per file,
-4,096 filesystem entries, 64 guest processes, 256 live threads, 64 live pipes (64 KiB
+`docs/superpowers/specs/2026-12-23-dinoe-design.md` §17–§24 and §30. Defaults: 128 MiB
+guest pages across all address spaces, 4 MiB captured stdout+stderr, 128 MiB filesystem,
+32 MiB per file, 16,384 filesystem entries, 16 live PTY pairs (64 KiB input/edit/output
+buffers each), 64 guest processes, 256 live threads, 64 live pipes (64 KiB
 buffer each), 64 eventfd objects, 64 epoll instances (1024 interests each), 64 timerfd
 objects, 64 POSIX timers per process, 16,384 tracked VM regions per process, 64 live
 sockets shared by AF_UNIX (64 KiB stream buffers, 32 KiB max packet, 32-packet/64 KiB packet
@@ -646,7 +694,7 @@ accept with pre-allocated child id; UDP 32-datagram/64 KiB queues per
 direction with 65507/65527-byte payload bounds; one in-flight request per operation, max 64
 combined TCP+UDP exact-endpoint policy rules, 4096-request codec cap),
 and 10,000,000 steps per `run()` call.
-`FilesystemImage` blobs are capped at 64 MiB and validated with the
+`FilesystemImage` blobs are capped at 128 MiB and validated with the
 same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
 regular-file/dir/symlink/char-device entries (block/FIFO/socket nodes rejected), a 256-level depth
 cap, and 4096-byte guest path/target lengths.
@@ -667,7 +715,7 @@ Neither layout nor registry import applies OCI runtime config or xattrs (layer m
 are enforced by M3c DAC; OCI character-device entries are accepted with zero size and
 12/20-bit bounds; `/tmp` baseline and other deviations are documented in repository README
 and design doc §14–§21). Runtime socket nodes are never encoded in `DINOEFS` (export fails
-explicitly), and snapshot v15 rejects v14 and earlier. `TcpTransport` requires an explicit
+explicitly), and snapshot v16 rejects v15 and earlier. `TcpTransport` requires an explicit
 literal-IP allowlist (default deny) for outbound connections and an explicit
 `allowedInbound` literal-IP allowlist (default deny) for listeners, never resolves DNS or
 uses proxies/env, bounds `connectTimeoutMs` to 1..=300000 ms, keeps at most one host socket
@@ -684,7 +732,11 @@ after local `end()`, so the fixture sequence receives the peer response before g
 `shutdown(SHUT_WR)`; kernel shutdown semantics remain verified natively and on Linux.
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.
 SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
-model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB. `seed` accepts `bigint`, safe integer
+model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB, and its four
+pull-polled in-memory session tools cap 4 live sessions, 1 MiB input/send, 16 MiB
+output/call and 10M steps/call (non-durable across server restarts; `close {save:true}`
+persists the guest filesystem). `seed` accepts `bigint`, safe integer
 `number`, or decimal/`0x` string within u64. The MCP server CLI (`dinoe mcp`) supports
 legacy MCP `2025-11-25`/`2025-06-18` and modern `2026-07-28` over newline-delimited stdio
-with a 32 MiB message cap and no host-path tools.
+with a 32 MiB message cap and no host-path tools (10 tools including
+`sandbox_session_start/send/resize/close`).

@@ -1,6 +1,7 @@
 # M4a2 — Offline pinned templates and PTY/session streaming
 
-**Status:** in progress (target workspace/SDK `0.19.0`)
+**Status:** implemented and locally verified (workspace/SDK `0.19.0`); fresh
+read-only review and CI delivery tracked in the ledger below.
 **Spec:** `docs/superpowers/specs/2026-12-23-dinoe-design.md` §29 + §30 (new
 M4a2 addendum)
 **Research basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md`
@@ -174,12 +175,12 @@ Add `crates/dinoe-kernel/src/pty.rs`:
     boundary. Runtime remains deterministic for a fixed input sequence.
 - `dinoe shell <NAME> [--rows N --cols N] [--program GUEST] [-- ARGS...]`:
   - default program `/bin/sh`, args `-i`; guest env gets `PATH` default and
-    `HOME=/root` unless provided? (explicit fixed defaults only; no host env).
+    `HOME=/tmp` (explicit fixed defaults only; no host env; see deltas).
   - Reloads `<store>/sandboxes/<name>` manifest+image; starts a host-attached
     tty sandbox and runs until guest exit, Ctrl-] detach, or fault.
   - Detach writes full `Sandbox::snapshot()` atomically to
     `sandboxes/<name>/session.dinoesnap` (bounded max
-    `MAX_SESSION_SNAPSHOT_BYTES` = 192 MiB) and exits 0; next `dinoe shell
+    `MAX_SESSION_SNAPSHOT_BYTES` = 384 MiB; see deltas) and exits 0; next `dinoe shell
     <name>` resumes it (program/args reject while a session exists).
   - Guest exit: validate FS against new templated defaults, atomically replace
     `fs.dinoefs`, remove `session.dinoesnap`, exit with guest status. Fault/
@@ -252,9 +253,61 @@ Add `crates/dinoe-kernel/src/pty.rs`:
   sandbox store like `exec` would (only if no other error/step-limit?). If
   live session discarded on close, sandbox FS untouched. Document.
 
+## Implementation deltas recorded during execution
+
+The implemented 0.19.0 slice follows the architecture above with these
+deliberate, documented deltas (authoritative behavior is spec §30 and the
+research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
+
+- **CPU compatibility additions:** proving the real Python template required
+  ordinary AdvSIMD instructions absent from the interpreter (`SMLAL/UMLAL`,
+  `SADDL/UADDL/SSUBL/USUBL`, `SADDW/UADDW/SSUBW/USUBW`, `TBL/TBX`, `INS`
+  element-to-element, scalar element `DUP`) and fixing permute dispatch that
+  accidentally masked `Rm` (`UZP1/2`, `ZIP1/2`, `TRN1/2`). Covered by pinned
+  `isa_contract` regression tests; no trust-boundary change.
+- **CLI default step budget:** CLI `--max-steps` defaults to **500,000,000**
+  (`CLI_DEFAULT_STEP_LIMIT`) so real Python templates work without manual
+  flags; the embeddable `dinoe_core::DEFAULT_STEP_LIMIT` remains 10,000,000 and
+  MCP calls stay capped at 10,000,000.
+- **Terminal driver details:** `dinoe shell` new-session defaults are
+  `/bin/sh -i`, fixed guest `PATH` and `HOME=/tmp` (explicit `--env` overrides).
+  `--tty` conflicts with `--json`, `--max-output-bytes` and host network
+  allowlist flags; scripted `--stdin`/`--stdin-file`/pipes are accepted on
+  `run --tty` and `exec --tty` and staged one canonical line or control byte per
+  turn (the plan's earlier `exec --tty` stdin prohibition was dropped because
+  shared driver staging is safe and tested). `PtyRead`/`PtyWrite` host waits and
+  indefinite `ppoll`/`epoll_pwait` on the host-attached tty all yield resumable
+  `PtyWait` (needed for real BusyBox `sh -i` job control).
+- **Session snapshot bound and semantics:** `MAX_SESSION_SNAPSHOT_BYTES` is
+  **384 MiB** (measured detached session 1,076,121 bytes); step-limit saves a
+  resumable snapshot (exit 124); faults/deadlocks leave prior persisted state
+  untouched; a driver I/O error best-effort saves the current snapshot.
+  `doctor --json` reports `store.sessions` and validates each detached snapshot
+  through `resume_session` (no `SandboxInfo` schema expansion for session
+  active).
+- **MCP session close:** `sandbox_session_close {save:true}` persists the
+  current guest filesystem even for a live session (processes discarded);
+  `save:false`/omitted discards. Guest terminal outcomes (exit/fault/deadlock)
+  commit the filesystem and retire the session. Sessions are in-memory only
+  (bounded 4, 1 MiB decoded input/send, 16 MiB output/call, 10M steps/call),
+  non-durable across server restarts; tool order appends the four session tools
+  after the existing six.
+- **Architecture/API spelling:** core exposes `has_tty`, `write_tty`,
+  `read_tty_output`, `drain_tty_output`, `tty_output_pending`, `close_tty_input`,
+  `resize_tty` and `Error::Terminal`; TS exposes `attachTty`, `ttyWrite`,
+  `ttyRead`, `ttyCloseInput`, `ttyResize` (no separate `hasTty` wrapper was
+  added beyond the engine). WASM ABI 10 has **78** exports (75 functions +
+  memory + `__data_end`/`__heap_base`), **0 imports**.
+- **Doctor/limits:** `Limits::default()` also adds `max_ptys=16` to serialized
+  limits (`maxPtys` in JSON/TS); `MAX_ENCODED_FILESYSTEM_BYTES=128 MiB`;
+  `DINOEFS` v3, sandbox manifest 2 and image manifest/index 1 remain
+  byte-compatible. Snapshot **v16** adds PTY table/`ctty`/limits and validates
+  refs, buffers, ctty, single host terminal and exact devpts node
+  correspondence; v15/v14 rejected.
+
 ## Tasks (TDD; each step ends with focused tests green)
 
-### Task 1 — Template limits + compatibility mirrors
+### Task 1 — Template limits + compatibility mirrors ✅ done
 1. Tests first: `dinoe-kernel` contract asserts `Limits::default()` values and
    `max_ptys`; `dinoe-core` fsimage test encodes image > old limit up to new
    cap and rejects > new cap; control `rootfs` test builds a tree with >16 MiB
@@ -270,7 +323,7 @@ Add `crates/dinoe-kernel/src/pty.rs`:
    allowlisted registry digest? At least local rootfs + registry tag; run
    `python3 -c` offline; record in benchmark raw later.
 
-### Task 2 — PTY kernel module + VFS/devices/termios
+### Task 2 — PTY kernel module + VFS/devices/termios ✅ done
 1. ABI constants module `dinoe-abi/src/termios.rs` (ioctl numbers, flags,
    indices, default termios layout helpers) with unit tests pinning arm64
    values.
@@ -291,7 +344,7 @@ Add `crates/dinoe-kernel/src/pty.rs`:
    node cleanup, permissions, snapshot roundtrip, fork/dup refcounts,
    /dev/tty with/without ctty.
 
-### Task 3 — Core host-attached PTY session API
+### Task 3 — Core host-attached PTY session API ✅ done
 1. Builder `attach_tty(rows, cols)`, Sandbox methods, RunStatus::PtyWait and
    scheduler host-wait detection; tests using `ptytool.elf` hosttty mode:
    build attach tty, run until PtyWait, write input, drain output echo,
@@ -306,7 +359,7 @@ Add `crates/dinoe-kernel/src/pty.rs`:
 3. Unit/integration tests for deterministic slice boundaries and snapshot
    bytes version.
 
-### Task 4 — CLI `--tty` + `dinoe shell` durable detach/attach
+### Task 4 — CLI `--tty` + `dinoe shell` durable detach/attach ✅ done
 1. Add `rustix` dep (CLI only), update deny lock; policy check scripts? (No
    new unsafe).
 2. `src/tty.rs` host driver loop + raw mode guard + scripted pipe mode + unit
@@ -325,7 +378,7 @@ Add `crates/dinoe-kernel/src/pty.rs`:
 5. Doctor `pty` fields, `store.sessions`, session issue detection; update
    diagnostics tests.
 
-### Task 5 — WASM ABI 10 + TS SDK
+### Task 5 — WASM ABI 10 + TS SDK ✅ done
 1. Core/WASM tests first: exports compile, attach/tty methods; status code 5;
    error codes.
 2. Implement exports + update `scripts/check-wasm-abi.py` expected list (78
@@ -338,14 +391,14 @@ Add `crates/dinoe-kernel/src/pty.rs`:
    build scripts embed new WASM; typecheck/tests.
 5. Update bench wasm module checks if export counts/hashes referenced.
 
-### Task 6 — MCP session tools
+### Task 6 — MCP session tools ✅ done
 1. Extend `McpServer` with in-memory sessions map + tools schemas/handlers;
    tests for start/send/resize/close, output chunks, errors (unknown id, limit,
    live disk session conflict, sandbox busy, non-tty unchanged), invalid base64,
    tool listing count 10, modern/legacy fields, no host paths.
 2. Ensure `sandbox_exec` remains non-tty/default-deny; no network.
 
-### Task 7 — Docs, benchmarks, gap probes, hardening review, delivery
+### Task 7 — Docs, benchmarks, gap probes, hardening review, delivery (docs/evidence done; review/CI tracked below)
 1. Spec §30 authoritative M4a2 addendum (version matrix 0.19.0, snapshot v16,
    ABI 10/78 exports, 131 syscalls, limits table, PTY subset, CLI sessions,
    threat model/limits, MCP/TS surfaces, verification).
@@ -365,3 +418,47 @@ Add `crates/dinoe-kernel/src/pty.rs`:
    release binary/WASM hashes, CLI smoke.
 6. Two fresh read-only reviews; fix all blocker/high/medium/low; regressions.
 7. Commit/push `main`, green CI, docs follow-up recording CI links, clean tree.
+
+## Verification and delivery ledger
+
+**Commits/evidence:** implementation `1cc3261` (`feat: add M4a2 templates, PTY
+sessions, TS/MCP transport and v0.19.0`); clean-tree raw evidence
+`bench/results/raw/m4a2_templates.json` (`git_head 1cc3261`, `git_dirty:false`;
+metadata above) is committed in the docs/evidence commit on top of `1cc3261`.
+A final docs follow-up records review closure and CI links.
+
+**Local gates on `1cc3261` (2026-12-26):**
+
+- `cargo fmt --all --check` and fuzz workspace fmt clean;
+  `scripts/check-unsafe-policy.sh` and `scripts/check-fuzz-sha2-soft.py` clean.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`,
+  wasm32 clippy `-D warnings`, and fuzz clippy `-D warnings` clean.
+- `cargo test --workspace --locked`: **605 passed, 0 failed, 0 ignored, 78 test
+  suites** (583 prior + 22 new M4a2 tests).
+- `cargo +1.87.0 check --workspace --all-targets --locked`: clean (MSRV 1.87).
+- `cargo deny --locked check -D warnings` root + fuzz: clean.
+- Miri `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`:
+  **9/9 pass** in 79.53 s.
+- `FUZZ_RUNS=16 ./fuzz/run.sh smoke`: **8/8 targets, 3,472 executed inputs**.
+- `python3 scripts/check-wasm-abi.py` release WASM: **0 imports / 78 exports**
+  (1,635,216 bytes, sha256 `d9c20878…d0ecc9`, ABI 10).
+- Release CLI `dinoe 0.19.0`: 6,553,088 bytes, sha256 `560de8ad…d27b45e`;
+  `hello from dinoe` smoke and real BusyBox `sh -i`/job-control host-PTY test.
+- Bun 1.3.14 SDK embed/typecheck: **103 tests / 5 files pass**.
+- Python: `test_m4a2.py` + `test_gap_probes.py` + `test_m4a1_dx.py`:
+  **39 tests pass**; `bench/aggregate.py` clean;
+  `bench/results/raw/m4a2_templates.json` validates via
+  `m4a2_harness.validate_payload`.
+- Real template evidence: `python:3.11-alpine3.22` pinned Docker repo digest,
+  rootfs tree `4f18b572…8f6b0` (4,074 entries, 58,319,759 bytes); pull
+  353.0077 ms; cached offline `python3 -S` 55,781,537 steps, `unsupportedSyscalls: []`,
+  5-run median 1284.0308 ms; full `python3 -c 'import sys,json;...'` exits 0 in
+  409,816,291 steps (records unsupported `mremap(216)`); 50-line scripted PTY
+  3-run median 3.0629 ms (867 bytes); `dinoe shell` detach 1,076,121-byte
+  session, resume/exit removes session.
+
+**Fresh read-only review:** pending (two fresh reviewers launched over
+`1cc3261`; findings/closure recorded after responses).
+
+**Delivery:** pending commit/push `main`, green GitHub Actions CI, docs
+follow-up recording run links, and clean tree (`HEAD == origin/main`).

@@ -8,15 +8,22 @@
 > `bench/gap_harness.py`, `bench/gap_probes/`; Phase 1 performance evidence:
 > `docs/research/2026-12-25-phase1-performance-optimization.md`.
 >
-> **Post-M4a1 update (2026-12-26, Dinoe 0.18.0):** the M4a1 vertical slice is
-> implemented and verified; see §9 and
-> `docs/research/2026-12-25-m4a1-image-cache-compat.md`. The executive verdict
-> and matrix below describe the original 0.17.0 study and are preserved as
-> historical evidence. `bench/results/raw/gap_probes.json` now contains the
-> refreshed 0.18.0 run (`apk` no longer hits unsupported 32/44 and instead
-> reaches unsupported 39/40 `umount2`/`mount`; one-command cached-image
-> run/doctor/errors/agent docs are delivered; package/network provisioning,
-> PTY/sessions and live snapshot artifacts remain future work).
+> **Post-M4a2 update (2026-12-26, Dinoe 0.19.0):** the M4a2 vertical slice is
+> implemented and verified; see §10 and
+> `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`. The executive
+> verdict and matrix below describe the original 0.17.0 study and are
+> preserved as historical evidence. Offline pinned templates now run real
+> Python (`python:3.11-alpine3.22`) with bounded template defaults, and a
+> deterministic PTY/devpts/termios subset plus host-attached sessions,
+> durable CLI `shell` detach/attach, TS/WASM ABI 10 transport and bounded MCP
+> session tools are delivered. Online guest `apk add` (no `mount`/`umount2`,
+> DNS/TLS gateway or hostname allowlist), live `.dinoesnap` artifact APIs
+> beyond CLI `shell`, and x86-64 remain future work.
+>
+> **Post-M4a1 update (2026-12-26, Dinoe 0.18.0):** see §9 and
+> `docs/research/2026-12-25-m4a1-image-cache-compat.md` for the cached-image
+> run/doctor/typed-error slice (`apk` reached unsupported 39/40; package
+> provisioning and PTY/sessions were then future work).
 
 ## 1. Executive verdict
 
@@ -538,5 +545,40 @@ Refreshed evidence (`bench/results/raw/gap_probes.json`, 0.18.0 release CLI):
   `sh -c 'echo ok'` median 49.82 ms (10 runs, digest-verified canonical-v3 cache).
 
 The original 0.17.0 matrix above remains the historical pre-M4a1 baseline; the
-current status and remaining M4a2/M4a3 gaps are reflected in that research note
-and the design spec §29.
+0.18.0 status is reflected in that research note and spec §29, and the current
+0.19.0 status is in §10 below and spec §30.
+
+## 10. Post-M4a2 update (0.19.0, 2026-12-26)
+
+M4a2 (`docs/research/2026-12-26-m4a2-templates-pty-sessions.md`,
+`bench/results/raw/m4a2_templates.json` on clean tree `1cc3261`) closes the
+two agent blockers this study identified while preserving the clean-room,
+default-deny and deterministic boundaries:
+
+- **Offline pinned templates:** bounded template-profile defaults
+  (`max_guest_pages=32768`/128 MiB, `max_fs_bytes=128 MiB`,
+  `max_file_bytes=32 MiB`, `max_files=16384`, `max_ptys=16`, encoded image cap
+  128 MiB) accept real prepared toolchains via the existing host-side verified
+  `pull --rootfs/--oci/--registry-allow` paths. The pinned
+  `python:3.11-alpine3.22` image (58,319,759 file bytes, 4,074 entries) runs
+  offline (`python3 -S -c ...`: 55,781,537 steps, median 1284.03 ms, zero
+  unsupported syscalls). Required AdvSIMD compatibility instructions were
+  implemented and regression-tested. No guest network/DNS/proxy or in-guest
+  package installation was added; host-side pull remains the provisioning
+  boundary.
+- **PTY/sessions/streaming:** a bounded deterministic PTY/devpts/termios kernel
+  subset (`/dev/ptmx`, synthetic `/dev/pts/N`, termios/tty ioctls, canonical/
+  raw line discipline, echo, ISIG signals, winsize/`SIGWINCH`, foreground pgrp/
+  ctty, poll/epoll/blocking waits) backs host-attached sessions in core, CLI
+  `run --tty`/`exec --tty` and durable daemonless `shell` detach/attach
+  (`session.dinoesnap`), TS SDK `attachTty`/`tty*` over WASM ABI 10 (0 imports,
+  78 exports), and four bounded in-memory pull-polled MCP session tools (10
+  tools total). Snapshot wire format is v16 (v15 and earlier rejected).
+- **Honest remaining gaps:** online guest `apk add` still lacks
+  `mount`/`umount2` and a DNS/TLS gateway; PTY support is a subset (no
+  job-control stop/continue, packet mode, non-N_TTY disciplines, baud/flow
+  control or `VMIN`/`VTIME` timing); MCP sessions are non-durable across server
+  restarts; CLI one-shot `--tty` has no JSON report; live `.dinoesnap`
+  CLI/TS/WASM/MCP artifact APIs other than CLI `shell` remain M4a3; x86-64 and
+  private registry auth remain future work. `flock` still has no
+  cross-process exclusion and `statfs` stays synthetic.

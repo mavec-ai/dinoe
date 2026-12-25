@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d and M4a1 implemented and verified (0.18.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, and §29 the authoritative M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), which supersedes earlier image/control/ABI gaps for M4a1 while preserving snapshot v15/ABI 9 and updating the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1 and M4a2 implemented and verified (0.19.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), and §30 the authoritative M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v16), which supersedes the M4a2 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -3819,3 +3819,199 @@ is added, preserving snapshot v15.
   gap harness (28), refreshed `bench/results/raw/{m4a1_dx,gap_probes}.json`;
   full workspace/MSRV/clippy/deny/Miri/fuzz/WASM ABI/Bun gates and CI run
   records are in the plan ledger and research note.
+
+## 30. M4a2 addendum — offline pinned templates, deterministic PTY and sessions (authoritative; implemented in 0.19.0)
+
+**Version matrix:** workspace/SDK **0.19.0**; snapshot **v16** (adds PTY table,
+`Process.ctty`, `Limits.max_ptys`, PTY block reasons/fd entries/`PtyWait`;
+v15 and earlier rejected); WASM ABI **10** (**0 imports, 78 exports** = 75 C
+functions + memory + `__data_end`/`__heap_base`); `DINOEFS` **v3**, sandbox
+manifest **2** and image manifest/index **1** unchanged; implemented AArch64
+syscalls **131** unchanged (existing `ioctl`/`read`/`write`/`poll`/`epoll`
+surface extended for PTYs); `#![forbid(unsafe_code)]` outside `dinoe-wasm` and
+MSRV 1.87 unchanged. Research/evidence:
+`docs/research/2026-12-26-m4a2-templates-pty-sessions.md`; plan/ledger:
+`docs/superpowers/plans/2026-12-26-m4a2-templates-pty-sessions.md`.
+
+### 30.1 Template-capable bounded defaults and offline templates
+
+- `Limits::default()`: `max_guest_pages=32768` (128 MiB),
+  `max_output_bytes=4 MiB`, `max_fs_bytes=128 MiB`, `max_file_bytes=32 MiB`,
+  `max_files=16384`, `max_processes=64`, `max_pipes=64`, `max_threads=256`,
+  `max_eventfds=64`, `max_epolls=64`, `max_timerfds=64`, `max_sockets=64`,
+  `max_posix_timers=64`, **`max_ptys=16`**. `MAX_ENCODED_FILESYSTEM_BYTES=128
+  MiB`; structural image entry cap remains 65,536. TS `DEFAULT_LIMITS` and
+  control `MAX_ENCODED_FILESYSTEM_BYTES` mirror these values.
+- Template preparation remains host-side and verified: `dinoe pull <ref>
+  --rootfs DIR`, `--oci DIR [--oci-ref REF]`, or allowlisted registry pull
+  (`--registry-allow`, `--registry-require-digest`). Provenance stays
+  host-path-free and records source/reference/optional license plus
+  content-addressed manifest/rootfs SHA-256 digests. No guest network, DNS,
+  proxy, `apk` online installation, `mount`/`umount2` or third-party binaries
+  are added; no rootfs/binary is committed.
+- CPU compatibility additions (ordinary AArch64 AdvSIMD): `SMLAL/UMLAL`,
+  `SADDL/UADDL/SSUBL/USUBL`, `SADDW/UADDW/SSUBW/USUBW`, `TBL/TBX`, `INS`
+  element-to-element, scalar `DUP` (element), and correct `UZP1/2`, `ZIP1/2`,
+  `TRN1/2` dispatch (previously the mask included `Rm`); regression coverage
+  in `dinoe-cpu/tests/isa_contract.rs`. This enables real Python 3.11 Alpine
+  templates to run offline (see §30.5).
+
+### 30.2 Deterministic PTY subset (`dinoe-kernel` / `dinoe-abi`)
+
+- `dinoe-abi::termios` defines arm64 asm-generic `termios` (36 bytes,
+  `NCCS=19`), `winsize` (8 bytes), flags/cc indices and ioctl request numbers.
+- `dinoe-kernel::pty` adds bounded serializable `Pty` objects with
+  `master_refs`, `slave_refs`, `host_attached`, `input_open`, `slave_opened`,
+  `locked`, `termios`, `winsize`, `fg_pgrp`, `session`, 64 KiB input/edit-line/
+  output buffers and 1024 queued canonical EOF markers (`PTY_BUFFER_BYTES=64 KiB`,
+  `PTY_EOF_PENDING_MAX=1024`).
+- New images seed `/dev/ptmx` (5:2) and `/dev/pts/` (0755). `open("/dev/ptmx")`
+  allocates the lowest free id `< max_ptys`, creates `/dev/pts/<id>` (136:`id`,
+  mode 0620, owner = opener fsuid/fsgid), and returns a master descriptor;
+  `TIOCSPTLCK(0)` unlocks the slave; locked/missing-master slave opens return
+  `EIO`; `/dev/pts` mutations are denied (`EACCES`/`EXDEV`); the last close
+  removes the node; `/dev/tty` opens the controlling slave or `ENXIO`.
+- `FdEntry::Pty { id, side: Master|Slave, access, nonblock }` participates in
+  `dup`/`fork`/`exec`/`close` refcounts, epoll interests and blocked-wait pins.
+  `read`/`write`/`readv`/`writev` honor PTY buffers (`BlockReason::PtyRead/
+  PtyWrite`), `O_NONBLOCK` (`EAGAIN`), `ESPIPE` for `lseek`, `EIO` on closed
+  peers, EOF semantics, and `fstat`/`/proc/self/fd` char-device metadata.
+- `ioctl` on PTY descriptors supports `TCGETS`, `TCSETS/W/F` (`TCSETSF` flushes
+  pending input; line discipline must be N_TTY=0), `TIOCGWINSZ/SWINSZ`
+  (changed size raises `SIGWINCH` to fg pgrp), `TIOCGPGRP/SPGRP` (same-session
+  pgrp), `TIOCGSID`, `TIOCSCTTY/NOTTY` (session-leader/steal rules; `setsid`
+  clears ctty), `TIOCGPTN`, `TIOCSPTLCK`, `FIONREAD`; non-tty/unknown requests
+  remain `ENOTTY`.
+- Line discipline (deterministic): canonical line buffering with `ICRNL`,
+  echo (`ECHO/ECHOE/ECHOK/ECHONL/ECHOCTL`), `VERASE` (UTF-8-aware with `IUTF8`),
+  `VKILL`, `VEOF` (partial-line delivery or zero-length read), `VEOL/VEOL2`;
+  raw mode delivers immediately; `ISIG` `VINTR/VQUIT/VSUSP` deliver
+  `SIGINT/SIGQUIT/SIGTSTP` to the foreground pgrp, flush input unless `NOFLSH`
+  and echo control chars; slave output applies `OPOST|ONLCR`. Echo is bounded
+  by the output cap; master writes may return partial acceptance.
+- `ppoll`/`epoll` readiness and wakeups cover PTY input/output/hangup. An
+  all-blocked state with a host-attached waiter (PTY read/write or indefinite
+  poll/epoll on the host tty) yields resumable `RunStatus::PtyWait`; without
+  host attachment it remains `Deadlock`. Timed polls advance virtual deadlines
+  normally.
+- Snapshot v16 adds PTY table/next id and validates buffers/termios/session,
+  fd/wait/epoll refcounts, `ctty` liveness, single host-attached terminal and
+  exact `/dev/pts/<id>` node correspondence. `Sandbox::filesystem_image()`
+  strips synthetic devpts char nodes (major 136) before export.
+
+### 30.3 Host-attached session API and CLI
+
+- `SandboxBuilder::attach_tty(rows, cols)` allocates host-attached PTY 0,
+  materializes `/dev/pts/0`, wires initial fds 0/1/2 to the slave, sets
+  `ctty=Some(0)`, `session=Some(1)`, `fg_pgrp=Some(1)`.
+- `Sandbox` adds `has_tty`, `write_tty(bytes) -> Result<usize, Error>`
+  (accepted prefix; 0 = full), `close_tty_input` (stdin EOF, pending canonical
+  line flushed, idempotent), `read_tty_output(max)`/`drain_tty_output`/
+  `tty_output_pending`, `resize_tty(rows, cols)` (SIGWINCH on change), and
+  `Error::Terminal`. `RunStatus::PtyWait` is resumable and preserved by
+  snapshot/restore/fork; host methods work after restore/fork.
+- CLI driver `dinoe-cli/src/tty.rs`: interactive stdin uses safe `rustix`
+  termios raw-mode RAII + `poll` slices + host window-size detection; non-TTY
+  stdin/`--stdin` scripts are staged one line or one control byte per host turn;
+  output streams immediately; host stdin EOF calls `close_tty_input`; total
+  `--max-steps` enforced (CLI default **500,000,000**; engine/SDK default stays
+  10,000,000; MCP cap 10,000,000).
+- `dinoe run --tty` (host ELF/rootfs/cached image; cached image default `/bin/sh`)
+  and `dinoe exec --tty NAME PROGRAM ...` attach a PTY; `--rows/--cols` default
+  to host window size or 24×80; `--tty` rejects `--json`, `--max-output-bytes`
+  and host network allowlist flags with typed hints. `exec --tty` persists the
+  resulting guest filesystem on completion.
+- `dinoe shell NAME` starts/resumes a durable daemonless interactive session
+  (`/bin/sh -i` default; new-session `--program/--env/args/--rows/--cols`
+  rejected while resuming). Ctrl-] (`0x1d`) detaches: `Sandbox::snapshot()` is
+  written atomically to `<store>/sandboxes/<name>/session.dinoesnap` (max
+  384 MiB, regular-file/no-symlink validation, full restore + host-tty check)
+  and printed to stderr. Resume restores exact live process/fd/clock/RNG/PTY
+  state. Guest exit validates/encodes the filesystem to `fs.dinoefs`, removes
+  the session file and returns the guest code; `step_limit` saves a resumable
+  snapshot (exit 124); faults/deadlocks leave prior persisted state unchanged
+  (new sessions create no session file); driver I/O errors best-effort save a
+  resumed/current session snapshot. While a detached session exists,
+  `exec`/`snap`/`fork` (current filesystem) return `ControlError::SessionActive`
+  -> typed `conflict` with `dinoe shell`/`dinoe rm` hint; `ls`/`rm` still work.
+- `dinoe doctor --json` reports `pty: {supported:true, guestPty:true,
+  devPts:true, termios:true, persistentSessions:true, reason:"bounded
+  deterministic PTY subset: ..."}`, `store.sessions` count, and validates each
+  detached snapshot through `SandboxStore::resume_session` (corrupt sessions
+  become deterministic `corrupt_store` issues). `wasmAbi` reports 10,
+  `snapshotVersion` 16, `limits.maxPtys` 16.
+
+### 30.4 WASM ABI 10, TypeScript SDK and MCP session tools
+
+- WASM ABI 10 is zero-import with **78 exports** (75 C functions). New exports:
+  `dinoe_sandbox_attach_tty(handle, rows, cols)`,
+  `dinoe_sandbox_tty_write(handle, ptr, len)`,
+  `dinoe_sandbox_tty_read(handle, dst, cap)`,
+  `dinoe_sandbox_tty_close_input(handle)`,
+  `dinoe_sandbox_tty_resize(handle, rows, cols)`. `run`/`run_steps` return
+  status code 5 for `PtyWait`; `ERR_TTY=-6` reports terminal misuse, invalid
+  rows/cols return `ERR_INVALID_ARGUMENT`, phase violations
+  `ERR_WRONG_PHASE`, null read destination `ERR_NULL_POINTER`.
+  `scripts/check-wasm-abi.py` pins the exact names/kinds/counts and 0 imports.
+- TS SDK: `SandboxBuilder.attachTty(rows=24, cols=80)` (u16 validation);
+  `Sandbox.ttyWrite(input) -> number`, `ttyRead(maxBytes=65536) -> Uint8Array`,
+  `ttyCloseInput()`, `ttyResize(rows, cols)`; `RunStatus` adds `"pty_wait"`;
+  `DEFAULT_LIMITS` adds `maxPtys:16` and new defaults; control
+  `MAX_ENCODED_FILESYSTEM_BYTES=128 MiB`. `ttyRead` drains at most the
+  requested bytes; `ttyWrite` returns accepted prefix (0 = full).
+- MCP (`dinoe-mcp`) tool count 6 -> **10**, adding `sandbox_session_start`,
+  `sandbox_session_send`, `sandbox_session_resize`, `sandbox_session_close`.
+  In-memory bounded sessions (`MAX_TOOL_SESSIONS=4`) are pull-polled: start
+  builds a host-attached PTY session for a named sandbox and returns
+  `{sessionId, sandbox, status, exitCode, steps, output(base64),
+  outputTruncated, pendingInputBytes, fault}`; `send` accepts UTF-8 or strict
+  base64 input (max 1 MiB decoded), stages one line/control byte per guest
+  wait, runs up to `steps` (<=10M, default 10M) and returns drained output
+  (max 16 MiB per call; status may be `pty_wait`, `step_limit` or
+  `output_limit` to resume); `resize` updates rows/cols/SIGWINCH; `close`
+  discards or (`save:true`) validates/writes the current guest filesystem to
+  `fs.dinoefs`. Guest exit/fault/deadlock writes the filesystem and retires the
+  id; live sessions reject conflicting `exec`/`snap`/`fork`/duplicate start;
+  `sandbox_rm` drops live sessions first. MCP sessions are non-durable in
+  memory; CLI `shell` is the durable detach/attach path. No network or host
+  paths are exposed; `sandbox_exec` remains network-free/default-deny.
+
+### 30.5 Threat model, known limits and verification
+
+- New host boundary is bytes on stdin/stdout plus window-size queries; the
+  guest engine remains host-I/O-free and receives no host fd/path/network. Host
+  terminal input is external input; snapshots capture exact kernel/PTY state.
+  Synthetic devpts nodes cannot be created/linked/renamed/metadata-mutated;
+  all PTY/session objects and buffers are bounded and snapshot-validated.
+  Templates remain bounded (128 MiB filesystem, 32 MiB file, 16,384 entries,
+  OCI limits unchanged) and host-side verified; no guest DNS/proxy/network or
+  third-party artifacts are added. Session snapshots are FNV/SHA-integrity
+  trusted local state, single-writer per sandbox, not authentication.
+- Not modeled/known limits: job-control stopped/continued state, packet-mode/
+  injection/console ioctls, non-N_TTY line disciplines, baud/flow-control/
+  `VMIN`/`VTIME` timing, `SIGHUP` on hangup (`TIOCNOTTY` detaches without
+  SIGHUP), PTY master/slave beyond `/dev/ptmx` + `/dev/pts/N`; `/dev/tty`
+  synthetic; old cached images without `/dev/ptmx` still work for host `--tty`
+  but need a new image for nested guest PTY allocation. Online guest `apk add`
+  / `mount`/`umount2`/DNS/TLS gateway remains unimplemented. MCP sessions are
+  in-memory/non-durable and output/input/step bounded; CLI one-shot `--tty`
+  has no JSON report and rejects network flags. `mremap(216)` remains
+  unsupported (Python records it but completes). No MCP/TS image-cache API;
+  OCI runtime config still ignored; live `.dinoesnap` CLI/MCP artifacts remain
+  M4a3; x86-64 remains M4b.
+- Verification: `bench/results/raw/m4a2_templates.json` (clean-tree
+  `git_head 1cc3261`) records pinned Python template pull 353.01 ms, cached
+  offline `python3 -S` 5-run median 1284.03 ms (55,781,537 steps,
+  `unsupportedSyscalls:[]`), 50-line scripted PTY median 3.06 ms and shell
+  detach/attach 1,076,121-byte session roundtrip. An additional local check
+  (not in raw JSON) ran full Python `import sys,json`, exiting 0 in
+  409,816,291 steps. Local gates: fmt,
+  unsafe policy, sha2-soft check, native/wasm/fuzz clippy `-D warnings`,
+  cargo-deny root+fuzz, MSRV 1.87, workspace **605 tests / 78 suites** (583
+  prior + 22 new), Miri **9/9** (79.53 s), fuzz smoke **8/8 targets / 3,472
+  inputs**, release WASM **1,635,216 bytes** sha256
+  `d9c2087816e6f777c5045fa36aee90d515e30833a1c105b829d1a2762ad0ecc9` (0/78),
+  release CLI `0.19.0` **6,553,088 bytes** sha256
+  `560de8ad6a428b09499040d351606257bd0db2a7d6d32a15cff4a5c3d727b45e`, Bun
+  **103 tests / 5 files**, Python **39 tests**. Review/CI delivery links are
+  recorded in the plan ledger and research note.
