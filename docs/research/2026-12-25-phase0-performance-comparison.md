@@ -1,9 +1,10 @@
 # Dinoe Phase 0 — performance and comparator baseline (2026-12-25)
 
 > Scope: reproducible release measurements for Dinoe 0.17.0 engine state on the
-> final Phase 0 audit-fix tree (measured before the Phase 0 commit; base commit
-> `cc675fc` with the Phase 0 fixes applied in the working tree), feasible
-> comparator engines, and an architecture/feature comparison.
+> final Phase 0.5 guardrail tree (measured before the Phase 0.5 commit; base
+> commit `2dad553` with the Phase 0.5 dependency/guardrail changes applied in
+> the working tree), feasible comparator engines, and an architecture/feature
+> comparison.
 > Raw evidence: `bench/results/raw/*.json`; generated tables:
 > `bench/results/summary.md` / `.json`; harness and pins: `bench/README.md`.
 
@@ -12,7 +13,7 @@
 - **Host:** Apple M3 (arm64), macOS 27.3.1, 8 logical CPUs reported.
 - **Dinoe binaries:** release profile, `dinoe 0.17.0`; WASM module
   `1,575,478 bytes`, SHA-256
-  `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`, 0 imports,
+  `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`, 0 imports,
   73 exports, ABI 9. Native/CLI/Bun ran directly on the macOS host.
 - **Linux container baseline:** Docker Desktop Linux VM (aarch64 kernel
   `6.8.0-117-generic`), container `python:3.11-alpine3.22` (Alpine 3.22.4).
@@ -57,11 +58,11 @@
 
 | Path | Result |
 |---|---:|
-| Dinoe native in-process noop | 0.017 ms |
-| Dinoe release CLI noop (process start + load + run) | 2.667 ms |
-| Dinoe WASM/Bun in-process noop | 0.046 ms |
-| Dinoe WASM cold Bun process (import + engine instantiate + noop) | 24.512 ms |
-| Dinoe WASM module compile / instantiate (1.50 MiB) | 2.769 ms / 0.206 ms |
+| Dinoe native in-process noop | 0.015 ms |
+| Dinoe release CLI noop (process start + load + run) | 2.527 ms |
+| Dinoe WASM/Bun in-process noop | 0.051 ms |
+| Dinoe WASM cold Bun process (import + engine instantiate + noop) | 24.591 ms |
+| Dinoe WASM module compile / instantiate (1.50 MiB) | 2.769 ms / 0.198 ms |
 | Linux arm64 process noop | 0.225 ms |
 | nixvm `run-elf` noop | 3.123 ms |
 | gVisor `runsc do` noop (sandbox setup + exit) | 14.617 ms |
@@ -75,9 +76,9 @@
 | Process | Peak RSS / memory |
 |---|---:|
 | `dinoe-bench` noop | 3.33 MB |
-| `dinoe` CLI noop | 4.36 MB |
-| Bun baseline (`bun -e ""` / import fs) | 3.18 MB / 26.57 MB |
-| Dinoe WASM/Bun noop / CPU run | 68.24 MB / 97.89 MB |
+| `dinoe` CLI noop | 4.31 MB |
+| Bun baseline (`bun -e ""` / import fs) | 3.16 MB / 26.56 MB |
+| Dinoe WASM/Bun noop / CPU run | 68.42 MB / 101.48 MB |
 | microsandbox guest (metrics, 512 MiB cap) | 54.8 MiB |
 | Linux / gVisor / nixvm child max RSS (monotonic; directional only) | 15.0 / 31.1 / 14.9 MB |
 
@@ -90,9 +91,9 @@ peak, not guest-only memory.
 
 | Engine | noop | cpu | mem | sys | fork | fs |
 |---|---:|---:|---:|---:|---:|---:|
-| Dinoe native in-process | 0.017 | 1,540.74 | 921.61 | 111.21 | 8.24 | 246.37 |
-| Dinoe release CLI e2e | 2.667 | 1,548.39 | 926.42 | 114.32 | 11.05 | 247.25 |
-| Dinoe WASM/Bun in-process | 0.046 | 1,063.48 | 653.88 | 76.03 | 7.37 | 171.93 |
+| Dinoe native in-process | 0.015 | 1,537.14 | 920.94 | 110.94 | 8.53 | 244.60 |
+| Dinoe release CLI e2e | 2.527 | 1,549.62 | 923.12 | 114.37 | 11.04 | 248.64 |
+| Dinoe WASM/Bun in-process | 0.051 | 1,057.89 | 654.63 | 75.96 | 7.51 | 172.41 |
 | Linux arm64 (Docker) process | 0.225 | 3.01 | 0.62 | 7.96 | 7.93 | 1.15 |
 | gVisor `runsc do` | 14.617 | 16.17 | 11.71 | 117.56 | 40.13 | 14.61 |
 | nixvm `run-elf` (rsemu) | 3.123 | 173.34 | 137.25 | 39.10 | 18.61 | 28.74 |
@@ -106,17 +107,17 @@ in-process engine runs.
 
 ### Normalized interpretation (measured, not model estimates)
 
-- **Guest CPU steps:** Dinoe native ~**5.19 M guest instructions/s**
-  (`8,000,264` steps in 1.5407 s); Dinoe WASM/Bun ~**7.52 M steps/s**
-  (`1.0635 s`). WASM/JSC executes the interpreter loop ~1.45× faster than the
+- **Guest CPU steps:** Dinoe native ~**5.20 M guest instructions/s**
+  (`8,000,264` steps in 1.5371 s); Dinoe WASM/Bun ~**7.56 M steps/s**
+  (`1.0579 s`). WASM/JSC executes the interpreter loop ~1.45× faster than the
   native Rust build on this host; the exact codegen reason was not profiled in
   Phase 0 and should be profiled before optimizing either backend.
 - **Software interpreter peer:** nixvm `rsemu` runs the same 1M-iteration CPU
   workload in 173.3 ms (adjusted ~170.2 ms after noop), i.e. ~**5.9×10^6
   loops/s** and ~**47 M guest instructions/s**, roughly **9× faster than
   Dinoe native** (and ~6× Dinoe WASM). On `bench_mem` nixvm is ~6.7× faster
-  than Dinoe native (137 ms vs 922 ms); on `bench_sys` ~2.8×; on `bench_fs`
-  ~8.6×. On `bench_fork` Dinoe native (8.24 ms) is comparable to or faster
+  than Dinoe native (137 ms vs 921 ms); on `bench_sys` ~2.8×; on `bench_fs`
+  ~8.5×. On `bench_fork` Dinoe native (8.53 ms) is comparable to or faster
   than nixvm's 18.6 ms (startup-adjusted ~15.5 ms) because fork is a cheap
   plain-data kernel clone.
 - **JIT/WASM peer:** unkernel's AArch64 user-code JIT runs the CPU loop in
@@ -137,10 +138,10 @@ in-process engine runs.
   CPU ~**302M loops/s** (large-adjusted). Cold boot is ~0.35–0.41 s, and
   `msb fork` measured 424 ms median.
 - **Dinoe syscall/FS loop caveat:** Dinoe's `bench_sys` 60k-syscall workload
-  takes 111.2 ms, but those loops also retire ~580k guest instructions; at
+  takes 110.9 ms, but those loops also retire ~580k guest instructions; at
   Dinoe's ~5.2 M steps/s, guest instruction dispatch dominates that wall time.
   The raw number must not be read as a 1.85 µs pure host-syscall cost. Likewise
-  `bench_fs` (246 ms/20 rounds) is dominated by interpreting guest file
+  `bench_fs` (245 ms/20 rounds) is dominated by interpreting guest file
   syscalls and memory copies, not host syscalls (Dinoe performs no host file
   I/O for the guest).
 
@@ -152,8 +153,8 @@ in-process engine runs.
 | gVisor `runsc do` | 2.69 | 44,561 (≈22.4k passes/s) | 1,739 | 105.0 |
 | unkernel Node SDK | 2.99 | 283,638 (≈3.5k passes/s) | 28.3 | 12.2 |
 | microsandbox | 3.31 | 51,515 (≈19.4k passes/s) | 110 | 22.3 |
-| Dinoe native (canonical, no adjustment) | 1,540.7 | 460,805,350 ns/pass | 111.2 ms/60k loop | 41.2 |
-| Dinoe WASM/Bun (canonical) | 1,063.5 | 326,937,950 ns/pass | 76.0 ms/60k loop | 36.8 |
+| Dinoe native (canonical, no adjustment) | 1,537.1 | 460,470,350 ns/pass | 110.9 ms/60k loop | 42.6 |
+| Dinoe WASM/Bun (canonical) | 1,057.9 | 327,316,300 ns/pass | 76.0 ms/60k loop | 37.5 |
 | nixvm rsemu (canonical, noop-adjusted) | 170.2 | 67,064,500 ns/pass | 600 | 77.5 |
 
 The Dinoe and nixvm rows are in-process/interpreter workloads whose units are
@@ -165,8 +166,8 @@ The full raw/large values are in `bench/results/summary.json`.
 
 - Dinoe native: snapshot after **50,000** partial steps of `bench_cpu` with a
   200k-iteration final argument produced a **1,060,004-byte** blob; median
-  **1.63 ms** snapshot, **1.63 ms** restore, **0.033 ms** in-process
-  `Sandbox::fork`, and **296.84 ms** to resume/run the remaining workload.
+  **1.58 ms** snapshot, **1.64 ms** restore, **0.038 ms** in-process
+  `Sandbox::fork`, and **298.82 ms** to resume/run the remaining workload.
   Snapshot/restore/fork are plain-data operations; blob size here is dominated
   by guest address-space pages and machine state.
 - microsandbox: `msb fork` into a new named sandbox measured **424 ms** median;
@@ -176,8 +177,8 @@ The full raw/large values are in `bench/results/summary.json`.
   exposes its own save/restore API in its SDK (not measured here). These are
   capability differences, not apples-to-apples snapshot numbers.
 - WASM module: **1,575,478 bytes**, **0 imports**, **73 exports**, compile
-  **2.769 ms**, instantiate **0.206 ms** in Bun/JSC. Cold Bun process to noop
-  run is **24.51 ms**.
+  **2.769 ms**, instantiate **0.198 ms** in Bun/JSC. Cold Bun process to noop
+  run is **24.59 ms**.
 
 ## 6. Why the interpreter gap matters (and JIT/native options)
 
@@ -189,8 +190,8 @@ The measured CPU gap is the largest performance finding:
 | unkernel WASM + guest JIT | ~3.4 ms canonical (JIT warm) | ~0.8× |
 | gVisor native | ~2.7 ns/iteration large | ~1× |
 | nixvm rsemu software interpreter | ~170 ms | ~55× slower |
-| Dinoe WASM/Bun interpreter | 1,063 ms | ~380× slower (loop canonical) |
-| Dinoe native Rust interpreter | 1,541 ms | ~550× slower (loop canonical) |
+| Dinoe WASM/Bun interpreter | 1,058 ms | ~380× slower (loop canonical) |
+| Dinoe native Rust interpreter | 1,537 ms | ~550× slower (loop canonical) |
 
 Those ratios mix startup/measurement granularity; use the large-adjusted
 native rows in §4 for the clean native-class comparison. The direction is
@@ -238,7 +239,7 @@ JIT/native backend tradeoffs for Dinoe's product constraints:
 | Portability | Native macOS/Linux + no-import WASM (Bun/Node/browser) | Linux only (needs host kernel) | Linux binary in this measurement; Rust code/WASM browser demo | WASM in Node/browser; Node SDK in this measurement | macOS Apple Silicon, Linux KVM, Windows WHP | Linux host | Remote cloud service |
 | Linux compatibility | 128 syscalls, static + dynamic musl AArch64 subset; no x86-64; deliberately simplified proc/DAC; live network snapshots rejected | Broad Linux compatibility (unsupported syscalls/proc entries documented) | Static/dynamic Alpine AArch64 (and x86 via other harness); software interpreter | Full Linux kernel ABI (Alpine/Debian, apt/apk, networking, /proc, cgroups, systemd) | Standard OCI Linux arm64 images; full kernel | Full Linux | Full cloud containers/VMs/macOS/GPU |
 | Guest networking/DNS | Exact literal IP:port TCP/UDP allowlists via host transports; no DNS/hostnames; default deny; no open internet from guest | Full Netstack networking/DNS in sandbox; policy via container runtime | Host-mediated networking with allow-host controls (README); our run-elf measurement did not exercise it | Real Linux TCP/IP/DHCP/DNS through direct or custom backends (Wisp/fetchRoutes) | Standard VM/container networking | Full Linux networking/DNS | Full networking, previews, SSH, secrets |
-| Snapshot / fork | Core Rust: exact in-process snapshot/restore/fork (1.06 MB, 1.63/1.65/0.04 ms); CLI `snap`/`fork` are filesystem-image snapshots; WASM ABI 9 has fork but no snapshot exports | Experimental checkpoint/restore; rootfs/fs snapshots | CLI snapshot/restore/control socket; HVF/KVM paths | JS SDK save/restore machine + snapshot chunks | Full snapshots and live `msb fork` (424 ms measured); `.msb` archives | Image commit/export; no live process snapshot | Pause/resume (memory+FS), snapshots, forks (capability varies by class) |
+| Snapshot / fork | Core Rust: exact in-process snapshot/restore/fork (1.06 MB, 1.58/1.64/0.04 ms); CLI `snap`/`fork` are filesystem-image snapshots; WASM ABI 9 has fork but no snapshot exports | Experimental checkpoint/restore; rootfs/fs snapshots | CLI snapshot/restore/control socket; HVF/KVM paths | JS SDK save/restore machine + snapshot chunks | Full snapshots and live `msb fork` (424 ms measured); `.msb` archives | Image commit/export; no live process snapshot | Pause/resume (memory+FS), snapshots, forks (capability varies by class) |
 | Isolation boundary | Guest never receives host fd; kernel has no host I/O; host transport only opt-in; WASM 0 imports | User-space Sentry + Gofer + seccomp/ptrace | User-space kernel; host sockets/files mediated by host | Real kernel in WASM; host calls via explicit WASM imports/SDK | Hardware virtualization (HVF/KVM/WHP) | Host kernel namespaces (shared kernel attack surface) | Cloud isolation (vendor-dependent) |
 | License / clean-room | Apache-2.0 | Apache-2.0 | MIT | GPL-2.0 kernel + MIT SDK (clean-room boundary respected; black-box measurements only) | Apache-2.0 | Apache-2.0 | Proprietary SaaS |
 | Measured first-exec/startup | 1.6 µs in-process; 2.5 ms CLI; 24.4 ms cold Bun | ~14.6 ms `runsc do` | ~3.1 ms `run-elf` | ~205 ms Node boot→first exec | ~353 ms cold run; 14.4 ms warm exec | 0.23 ms process | N/A (cloud) |
@@ -256,9 +257,9 @@ JIT/native backend tradeoffs for Dinoe's product constraints:
   measurements; only the capabilities were compared.
 - Dinoe has no x86-64 or hypervisor backend; all Dinoe numbers are AArch64
   interpreted guests. WASM vs Node differences (JSC vs V8) are not isolated.
-- The Dinoe benchmark reflects the Phase 0 audit-fixed working tree at base
-  `cc675fc` (metadata records `git_dirty: true`); the WASM hash and harness
-  above identify the exact artifact used.
+- The Dinoe benchmark reflects the Phase 0.5 guardrail working tree at base
+  `2dad553` (metadata records `git_dirty: true`, measured before the Phase 0.5
+  commit); the WASM hash and harness above identify the exact artifact used.
 
 ## 9. Phase 0 conclusions
 

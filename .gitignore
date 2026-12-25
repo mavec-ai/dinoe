@@ -7,3 +7,4 @@ node_modules/
 /sdk/typescript/dist/
 /sdk/typescript/coverage/
 *.nxs
+__pycache__/

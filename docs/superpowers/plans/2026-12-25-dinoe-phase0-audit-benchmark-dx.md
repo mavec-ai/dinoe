@@ -179,7 +179,7 @@ changes.
   static fixtures, `crates/dinoe-bench` native runner,
   `bench/run_dinoe.py` + `run_dinoe_wasm.ts` + `wasm_module.ts`, raw results
   and `bench/results/summary.{md,json}`. Final release WASM: 1,575,478 bytes,
-  sha256 `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`,
+  sha256 `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`,
   0 imports, 73 exports, ABI 9; Dinoe suite rerun on the final build and
   aggregated with the pinned comparator results.
 - **Real Linux + comparator feasibility (Task 3):** Linux arm64 Alpine 3.22.4
@@ -214,7 +214,7 @@ changes.
   --all-targets --locked`; release CLI/bench and wasm32 release builds; Bun
   `tsc --noEmit` and `bun test` (101 passed / 5 files after the registry
   transport follow-up). Final WASM: 1,575,478
-  bytes, sha256 `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`,
+  bytes, sha256 `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`,
   0 imports, 73 exports, ABI 9.
 - Final Dinoe benchmark rerun on that build (`bench/results/raw/dinoe.json`
   sanitized of developer absolute paths; `summary.{md,json}` regenerated; all
@@ -227,3 +227,16 @@ changes.
   builds, CLI smoke, Bun typecheck, 101 SDK tests). First run `51713572603`
   failed only the 7 TS registry tests before the transport fix. Docs follow-up
   records this run; its docs-only CI is verified green and working tree clean.
+
+## Phase 0.5 follow-up (2026-12-25)
+
+The Step 0.5 guardrail package recommended at the end of Phase 0 was approved
+and implemented in a follow-up increment: `cargo-deny` dependency policy,
+Miri over `dinoe-wasm`, a standalone `cargo-fuzz` workspace with eight bounded
+targets/seeds, PR fuzz-smoke and scheduled campaign workflows, and the
+new-feature security Definition of Done. It also fixed three dependency/tooling
+findings (Miri sha2 0.11.0 aarch64 UB, postcard→heapless unsound advisories /
+atomic-polyfill unmaintained, Windows duplicate skip hygiene). See
+`docs/research/2026-12-25-phase0.5-security-guardrails.md`,
+`docs/security/README.md`, and
+`docs/superpowers/plans/2026-12-25-security-guardrails.md`.

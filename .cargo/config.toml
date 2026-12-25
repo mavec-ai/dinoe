@@ -1,0 +1,7 @@
+# Security hardening (Phase 0.5): sha2 0.11.0's aarch64 hardware-SHA2 backend
+# loads `&K32[i]` (a single u32 reference) through `vld1q_u32`, which reads 16
+# bytes and violates Rust pointer provenance (caught by Miri; fixed upstream in
+# sha2 >=0.11.1, which requires Rust 1.88 and would break the declared 1.87
+# MSRV). Force sha2's documented pure-Rust soft backend until MSRV is raised.
+[build]
+rustflags = ["--cfg", 'sha2_backend="soft"']

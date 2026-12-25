@@ -87,9 +87,12 @@ pub const GUEST_UID: u64 = 1000;
 /// Guest group id.
 pub const GUEST_GID: u64 = 1000;
 
-const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-const SNAPSHOT_VERSION: u16 = 15;
-const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
+/// Snapshot blob magic bytes (`DINOESNP`).
+pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
+/// Snapshot wire-format version (v15).
+pub const SNAPSHOT_VERSION: u16 = 15;
+/// Snapshot header length: magic (8) + version (2) + payload FNV-1a checksum (8).
+pub const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
 const AT_NULL: u64 = 0;
 const AT_UID: u64 = 11;

@@ -30,6 +30,9 @@ jobs:
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
+      - name: Unsafe-code boundary policy
+        run: ./scripts/check-unsafe-policy.sh
+
       - name: Install pinned Rust toolchain
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master pin
         with:
@@ -51,6 +54,9 @@ jobs:
 
       - name: Build WASM engine (release)
         run: cargo build --locked -p dinoe-wasm --target wasm32-unknown-unknown --release
+
+      - name: Verify WASM ABI surface (0 imports, 73 exact exports)
+        run: python3 scripts/check-wasm-abi.py target/wasm32-unknown-unknown/release/dinoe_wasm.wasm
 
       - name: Build CLI (release)
         run: cargo build --locked --release -p dinoe-cli
@@ -79,3 +85,89 @@ jobs:
       - name: SDK tests over the real WASM engine
         working-directory: sdk/typescript
         run: bun test
+
+  dependency-policy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install pinned Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master pin
+        with:
+          toolchain: "1.96.1"
+
+      - name: Install pinned cargo-deny
+        run: |
+          set -euo pipefail
+          url="https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz"
+          archive="$RUNNER_TEMP/cargo-deny.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$url"
+          echo "f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c  $archive" | sha256sum -c -
+          tar -xzf "$archive" -C "$RUNNER_TEMP"
+          mkdir -p "$RUNNER_TEMP/bin"
+          install -m 0755 "$RUNNER_TEMP/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny" "$RUNNER_TEMP/bin/cargo-deny"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Dependency policy (root workspace)
+        run: cargo-deny --locked check -D warnings
+
+      - name: Dependency policy (fuzz workspace)
+        run: cargo-deny --locked --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check -D warnings
+
+  miri:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install pinned nightly toolchain with Miri
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master pin
+        with:
+          toolchain: nightly-2026-07-02
+          components: miri, rust-src
+
+      - name: Prepare Miri sysroot
+        run: cargo +nightly-2026-07-02 miri setup
+
+      - name: Miri (WASM FFI/unsafe boundary tests)
+        run: cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib
+
+  fuzz-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Install pinned nightly toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master pin
+        with:
+          toolchain: nightly-2026-07-02
+          components: clippy, rustfmt
+
+      - name: Install pinned cargo-fuzz
+        run: |
+          set -euo pipefail
+          url="https://github.com/rust-fuzz/cargo-fuzz/releases/download/0.13.2/cargo-fuzz-0.13.2-x86_64-unknown-linux-musl.tar.gz"
+          archive="$RUNNER_TEMP/cargo-fuzz.tar.gz"
+          curl --proto '=https' --tlsv1.2 -fsSL -o "$archive" "$url"
+          echo "b5b704018b63e0f151c17a057ac53b5111e1db545d1b9f72fee79f08a545931c  $archive" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$archive" -C "$RUNNER_TEMP/bin" cargo-fuzz
+          chmod +x "$RUNNER_TEMP/bin/cargo-fuzz"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Check fuzz workspace formatting and clippy
+        run: |
+          cargo +nightly-2026-07-02 fmt --manifest-path fuzz/Cargo.toml --all -- --check
+          cargo +nightly-2026-07-02 clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
+
+      - name: Fuzz target smoke (all targets compile and execute)
+        run: FUZZ_TOOLCHAIN=nightly-2026-07-02 FUZZ_RUNS=16 ./fuzz/run.sh smoke
+
+      - name: Verify fuzz build uses sha2 soft backend
+        run: python3 scripts/check-fuzz-sha2-soft.py

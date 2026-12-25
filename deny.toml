@@ -1,0 +1,62 @@
+# Dinoe dependency policy (Phase 0.5 security guardrails).
+#
+# Enforced in CI by `cargo deny check`:
+# - advisories: fail on vulnerabilities, yanked releases, unsound code, and
+#   unmaintained crates anywhere in the graph;
+# - bans: no wildcard requirements and no new duplicate crate versions unless
+#   explicitly skipped below with a reason;
+# - licenses: permissive licenses compatible with Apache-2.0 distribution only;
+# - sources: crates.io only, no unknown registries or git dependencies.
+#
+# Skip lists are exact: cargo-deny warns on unmatched entries and CI runs with
+# `-D warnings`. Every skip is reviewed at each release/security audit and
+# removed once upstream dependency ranges converge.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+ignore = []
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+allow = []
+deny = []
+skip = [
+    { crate = "base64@0.22.1", reason = "dinoe-cli/dinoe-mcp use 0.22 directly; ureq 3.6 requires 0.23" },
+    { crate = "windows-link@0.2.1", reason = "Windows-only transitive from socket2; clap/anstream use windows-link 0.101" },
+    { crate = "windows-sys@0.61.2", reason = "Windows-only transitive from socket2; clap/anstream use windows-sys 0.101" },
+]
+skip-tree = []
+
+[licenses]
+version = 2
+confidence-threshold = 0.93
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "BSD-3-Clause",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+]
+exceptions = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

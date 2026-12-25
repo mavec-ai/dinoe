@@ -3324,7 +3324,7 @@ tests pass** across 70 binaries/doc-test suites, 0 failed/ignored);
 wasm32 release builds; Bun 1.3.14 `tsc --noEmit` and `bun test` (**101 tests
 pass** across 5 files after the registry transport follow-up). Final release
 WASM: **1,575,478 bytes**, sha256
-`23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`, **0
+`16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`, **0
 imports**, **73 exports**, ABI 9. The Dinoe benchmark suite was rerun on this
 final build (`bench/results/summary.{md,json}`, all stdout checksums matched).
 §24.3's 518-test/92-test/hash figures are the historical M3h2d milestone
@@ -3333,3 +3333,88 @@ record; current verification is in README and this section. Delivery commits
 `51715090696` for `c957bde` completed success at 2026-12-25T03:16:52Z (`msrv`
 and `rust-and-sdk`, including 101 Bun tests). The docs follow-up records the
 green run and its docs-only CI is verified green before final delivery.
+
+
+## 26. Phase 0.5 security guardrails (2026-12-25)
+
+Phase 0.5 turns the one-time audit into continuous, executable guardrails so
+M4a features cannot regress into ad-hoc patching:
+
+- **Coverage-guided fuzzing:** standalone `fuzz/` Cargo workspace (cargo-fuzz
+  0.13.2 / libfuzzer-sys 0.4.13 on pinned nightly-2026-07-02) with eight thin
+  targets backed by reusable bounded harnesses in `fuzz/src/lib.rs`: `elf`,
+  `cpu`, `network`, `snapshot`, `fsimage`, `oci_layer`, `mcp`, `sandbox`.
+  Committed deterministic seeds live in `fuzz/seeds/`; mutations/crashes stay
+  gitignored. CI `fuzz-smoke` builds/checks all targets and runs a bounded
+  smoke pass on push/PR; `.github/workflows/fuzz.yml` runs a daily/manual timed
+  campaign with corpus cache and crash-artifact upload.
+- **Miri:** pinned nightly-2026-07-02 matrix job (`ubuntu-latest` + `ubuntu-24.04-arm`) runs
+  `cargo miri test --locked -p dinoe-wasm --lib` over the only `unsafe` crate
+  (WASM FFI boundary; 8 tests including deterministic hostile-call corpus) on
+  both x86_64 (`ubuntu-latest`) and aarch64 (`ubuntu-24.04-arm`) Linux runners;
+  the aarch64 job validates the forced soft sha2 backend builds/runs there and
+  would catch removal of the override (hardware path disabled until MSRV allows
+  sha2 >=0.11.1).
+- **Dependency policy:** cargo-deny 0.22.3 runs on root (`deny.toml`) and fuzz
+  (`fuzz/deny.toml`) workspaces with `yanked = "deny"`,
+  `unmaintained = "all"`, `unsound = "all"`, `multiple-versions = "deny"`,
+  `wildcards = "deny"`, crates.io-only sources, and a permissive-only SPDX
+  allowlist. New Phase 0.5 findings fixed:
+  - `postcard` default `heapless-cas` pulled `heapless 0.7.17` (nine RustSec
+    unsound advisories RUSTSEC-2026-0574..0582) and unmaintained
+    `atomic-polyfill 1.0.3` (RUSTSEC-2023-0089); disabling postcard defaults
+    (`use-std` only) removes that dead tree and `cargo-deny` advisories pass.
+  - Miri found `sha2 0.11.0` aarch64 hardware SHA-256 UB (4-byte `&K32[i]`
+    provenance passed to 16-byte `vld1q_u32`). Upstream fixed it in releases
+    requiring Rust 1.88; to preserve MSRV 1.87, `.cargo/config.toml` forces
+    sha2's documented `sha2_backend="soft"` backend and the workspace pins
+    `sha2 = "=0.11.0"`. Because cargo-fuzz always sets its own `RUSTFLAGS`
+    (overriding Cargo config), `fuzz/run.sh` propagates the soft cfg via
+    `RUSTFLAGS` and `scripts/check-fuzz-sha2-soft.py` verifies the release
+    fingerprint in CI. Digests and snapshot v15/ABI 9 are unchanged.
+  - Explicit documented `skip` entries cover older Windows-only duplicate
+    transitive crates (`windows-sys`/`windows-link`) and the license allowlist
+    is exact (no unused allowances/warnings).
+- **Feature security Definition of Done & triage:** `docs/security/README.md`
+  documents trust model, commands, per-feature requirements (threat-model
+  delta, fail-closed bounds, tests first, fuzz target/seed for new parsers,
+  FFI/Miri, snapshot/ABI checks, dependency review, docs truth), and triage
+  workflow. New parsers/codecs/state decoders must add or extend a fuzz target
+  and seed; semantic authorization bugs require invariant regression tests.
+  CI also runs `scripts/check-unsafe-policy.sh` (forbid unsafe outside
+  `dinoe-wasm`, require `unsafe_op_in_unsafe_fn`) and
+  `scripts/check-wasm-abi.py` (0 imports + exact 73-export allowlist).
+
+Full research/comparison (why cargo-fuzz/libFuzzer over AFL++/honggfuzz,
+cargo-deny over cargo-audit, Miri vs sanitizers/Loom/Kani), findings, measured
+fuzz results and residual limits:
+`docs/research/2026-12-25-phase0.5-security-guardrails.md`; plan/evidence ledger:
+`docs/superpowers/plans/2026-12-25-security-guardrails.md`.
+
+### 26.1 Phase 0.5 local verification (2026-12-25)
+
+- fmt root+fuzz clean; clippy workspace + wasm32 + fuzz `-D warnings` clean;
+  `cargo test --workspace --locked` **552 tests / 70 suites** (0 failed/ignored);
+  `cargo +1.87.0 check --workspace --all-targets --locked` clean; release
+  CLI/bench/WASM builds succeed. Final WASM **1,575,478 bytes**, sha256
+  `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`,
+  **0 imports**, **73 exports**, ABI 9 (same size/exports as Phase 0; rebuilt
+  after dependency changes); Bun typecheck + **101 tests / 5 files** pass;
+  Dinoe benchmarks rerun/aggregated.
+- `cargo-deny --locked check -D warnings` (root) and on `fuzz/Cargo.toml` with
+  `fuzz/deny.toml`: advisories/bans/licenses/sources all ok.
+- Miri pinned `nightly-2026-07-02`: `cargo miri test --locked -p dinoe-wasm
+  --lib` **8/8** pass on macOS arm64 and in an Ubuntu 24.04 arm64 container;
+  CI matrix covers x86_64 + aarch64 Linux (x86_64 via `ubuntu-latest` jobs).
+- `scripts/check-unsafe-policy.sh` and `scripts/check-wasm-abi.py` pass on the
+  final tree (0 imports, 73 exact exports = 70 functions + memory + 2 globals).
+- Fuzz workspace fmt/clippy clean; 8 targets pass fresh smoke on macOS and in
+  an Ubuntu 24.04 arm64 container (`FUZZ_RUNS=16`, fingerprint check verified);
+  a 10s/target campaign
+  on macOS arm64 executed **909,752 inputs, 0 crashes/timeouts** (including a
+  live 1 MiB snapshot seed, decompressed OCI tar paths, and multi-line MCP
+  legacy/modern tool sequences). Benchmark
+  evidence was refreshed on the Phase 0.5 working tree (`raw/dinoe.json`
+  records base `2dad553`, `git_dirty=true`); final WASM sha matches. Details in
+  the Phase 0.5 research note. GitHub Actions run/commit evidence is recorded
+  in README/plan after push.

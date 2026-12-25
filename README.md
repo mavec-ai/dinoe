@@ -44,6 +44,9 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 Requirements: Rust (pinned toolchain in `rust-toolchain.toml`; MSRV 1.87), optionally
 [zig](https://ziglang.org) 0.17 only if you want to rebuild guest fixtures, and
 [Bun](https://bun.sh) 1.3 for the TypeScript SDK tests. Prebuilt guest fixtures are committed.
+Security guardrail tooling is optional for normal development but required for the full gates:
+cargo-deny 0.22.3, cargo-fuzz 0.13.2, and rustup nightly-2026-07-02 with Miri (see
+`docs/security/README.md`).
 
 ```sh
 # Native CLI
@@ -531,7 +534,7 @@ bun test
   egress immunity and raw HTTP/1.1 framing bounds) and 5 Phase 0 deterministic codec/parser
   fuzz tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,575,478` bytes (sha256 `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`),
+  `1,575,478` bytes (sha256 `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`),
   **73 exports** (70 functions + memory + `__data_end`/`__heap_base`), ABI version **9**
   (`dinoe_sandbox_add_net_allow_udp_inbound` plus the existing explicit policy/pump
   exports; no socket/network imports). `dinoe_sandbox_run`/`run_steps` status code 4 is
@@ -594,6 +597,27 @@ bun test
   was fixed in `c957bde` with the raw-socket transport recorded above. This
   docs follow-up records the green run and its docs-only CI is verified green
   before final delivery.
+- Phase 0.5 security guardrails (2026-12-25): `cargo-deny` 0.22.3 passes with
+  `-D warnings` on root `deny.toml` and fuzz `fuzz/deny.toml`
+  (advisories/bans/licenses/sources all ok). `postcard` default features were
+  disabled (removing unsound `heapless 0.7.17` RUSTSEC-2026-0574..0582 and
+  unmaintained `atomic-polyfill`); `sha2` is pinned `=0.11.0` with the documented
+  soft backend override after Miri found aarch64 provenance UB in its hardware
+  path while preserving MSRV 1.87. Miri `cargo +nightly-2026-07-02 miri test
+  --locked -p dinoe-wasm --lib` passes **8/8**; the new standalone `fuzz/`
+  cargo-fuzz workspace checks fmt/clippy clean and its 8 bounded targets pass
+  fresh smoke; a 10s/target local campaign on macOS arm64 executed **909,752
+  inputs, 0 crashes** (live 1 MiB snapshot seed, decompressed OCI tar paths,
+  multi-line MCP tool sequences). Fresh smoke (`FUZZ_RUNS=16`), fingerprint
+  check, and Miri 8/8 were also confirmed in an Ubuntu 24.04 arm64 container;
+  x86_64 Linux is covered by the `ubuntu-latest` CI jobs. CI runs Miri on both
+  x86_64 and aarch64 Linux runners and enforces the unsafe-code boundary plus
+  the exact 0-import/73-export WASM ABI surface via
+  `scripts/check-unsafe-policy.sh` and `scripts/check-wasm-abi.py`; a fingerprint check
+  (`scripts/check-fuzz-sha2-soft.py`) also proves cargo-fuzz builds keep the
+  sha2 soft backend (`RUSTFLAGS` propagation). Details:
+  `docs/research/2026-12-25-phase0.5-security-guardrails.md`,
+  `docs/security/README.md`, `docs/superpowers/plans/2026-12-25-security-guardrails.md`.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the
@@ -923,7 +947,10 @@ dinoe-abi: Linux asm-generic constants pinned by tests
 | `crates/dinoe-cli` | `dinoe` binary (`run` + control verbs + `mcp`) |
 | `crates/dinoe-wasm` | Versioned C ABI (v9) compiled to `wasm32-unknown-unknown` |
 | `crates/dinoe-bench` | Phase 0 release benchmark runner (native in-process) |
-| `crates/dinoe-audit` | Phase 0 deterministic fuzz/property/malformed-input audit harness (test-only) |
+| `crates/dinoe-audit` | Deterministic malformed-input/property audit harness (test-only); coverage-guided targets live in `fuzz/` |
+| `fuzz/` | Standalone cargo-fuzz/libFuzzer workspace (8 bounded targets, committed seeds, `run.sh`) |
+| `scripts/` | CI-checked invariants: unsafe-code boundary and exact WASM ABI surface |
+| `docs/security/` | Trust model, continuous guardrails, new-feature security Definition of Done, triage workflow |
 | `sdk/typescript` | `@mavec/dinoe` engine SDK + `/network` TCP+UDP adapter + `/control` store adapter |
 | `bench/` | Phase 0 benchmark guest sources/fixtures, runners, comparator probes, raw + aggregated results |
 | `guest/` | Our Apache-2.0 AArch64 C test programs + committed ELF fixtures + `build.sh` |
@@ -1077,7 +1104,12 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   use deterministic ownership/timestamps. Open descriptors are path-based (permissions are
   checked at open/create). MCP tools never accept host paths and enforce a 32 MiB
   message-line limit. The interpreter is not constant-time; deterministic RNG is not for
-  secrets. This code has not had an independent production security audit.
+  secrets. Phase 0 (2026-12-25) added three independent read-only code audits plus
+  two independent re-reviews, deterministic fuzz corpora, Miri over the WASM FFI
+  boundary, `cargo-deny` dependency policy, and coverage-guided libFuzzer targets
+  (see `docs/security/README.md` and `docs/research/2026-12-25-phase0-security-audit.md`);
+  this is not a production deployment audit or third-party certification, and
+  residual trust-model limits remain documented.
 
 ## Known gaps and deviations
 
@@ -1820,6 +1852,16 @@ cargo test --workspace
 cargo build -p dinoe-wasm --target wasm32-unknown-unknown --release
 (cd sdk/typescript && bun install --frozen-lockfile && bun run scripts/build.ts --skip-cargo && bun run typecheck && bun test)
 cargo build --release -p dinoe-cli
+
+# Security guardrails (full details + new-feature checklist: docs/security/README.md)
+./scripts/check-unsafe-policy.sh
+cargo-deny --locked check -D warnings
+cargo-deny --locked --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check -D warnings
+cargo +nightly-2026-07-02 miri setup
+cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib
+FUZZ_RUNS=16 ./fuzz/run.sh smoke
+python3 scripts/check-fuzz-sha2-soft.py
+python3 scripts/check-wasm-abi.py target/wasm32-unknown-unknown/release/dinoe_wasm.wasm
 ```
 
 On this macOS host, `/Applications/Xcode.app` has an unaccepted licence, so local cargo/git
@@ -1841,6 +1883,11 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 
 ## Research and design
 
+- [`docs/research/2026-12-25-phase0.5-security-guardrails.md`](docs/research/2026-12-25-phase0.5-security-guardrails.md)
+  — Phase 0.5 guardrail research/comparison (cargo-fuzz/libFuzzer, cargo-deny, Miri),
+  new dependency/Miri findings and fixes, fuzz target design, and limits.
+- [`docs/security/README.md`](docs/security/README.md)
+  — trust model, guardrail commands, new-feature security Definition of Done, and triage workflow.
 - [`docs/research/2026-12-25-phase0-security-audit.md`](docs/research/2026-12-25-phase0-security-audit.md)
   — Phase 0 threat model, three independent read-only audits (27 findings), all
   actionable fixes with regression/fuzz coverage, residual trust-model limits.

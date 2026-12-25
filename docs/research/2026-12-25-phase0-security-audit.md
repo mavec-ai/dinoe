@@ -166,9 +166,10 @@ unresolved audit findings:
   documented in the SDK README; kernel half-close semantics were fixed and
   verified natively.
 - **Supply chain:** CI actions are pinned by commit SHA, Bun exact version,
-  Cargo `--locked`; dependency/license audit confirmed permissive licenses
-  (Apache-2.0 workspace; MIT/Apache-2.0/ISC/CDLA-Permissive-2.0 dependencies
-  as recorded in Cargo.lock), only `dinoe-wasm` has unsafe FFI.
+  and Cargo `--locked`; dependency/license policy is now continuously enforced
+  by `cargo-deny` 0.22.3 (`deny.toml` + `fuzz/deny.toml`; see §8) with a
+  permissive-only allowlist, source restrictions, duplicate/wildcard bans, and
+  advisories deny policy. Only `dinoe-wasm` has unsafe FFI.
 
 ## 6. Independent read-only re-review of fixes
 
@@ -220,9 +221,11 @@ All final gates passed on the post-re-review tree:
 - Bun 1.3.14 in `sdk/typescript`: `bun run typecheck` clean; `bun test` —
   **101 tests pass** across 5 files after re-embedding the final module (the added
   test is the raw HTTP/1.1 framing/header-bound regression described below).
-- Final WASM module: **1,575,478 bytes**, sha256
-  `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`, **0
-  imports**, **73 exports** (70 functions + memory + `__data_end`/`__heap_base`),
+- Final WASM module at Phase 0 delivery: **1,575,478 bytes**, sha256
+  `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78` (the
+  Phase 0.5 dependency rebuild produces the same size/exports with sha256
+  `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`; see §8),
+  **0 imports**, **73 exports** (70 functions + memory + `__data_end`/`__heap_base`),
   ABI 9.
 - `python3 bench/run_dinoe.py && python3 bench/aggregate.py` rerun on the final
   build; all canonical and large stdout checksums matched across engines. Raw
@@ -241,3 +244,48 @@ All final gates passed on the post-re-review tree:
   2026-12-25T03:16:52Z (`msrv` and `rust-and-sdk` jobs, including the full SDK
   suite on Ubuntu with 101 tests). The docs follow-up commit records this run
   and its docs-only CI is verified green; final tree clean.
+
+## 8. Phase 0.5 guardrails follow-up (2026-12-25)
+
+After the Phase 0 delivery, Step 0.5 added permanent automated guardrails and
+surfaced three additional dependency/tooling findings (recorded in
+`docs/research/2026-12-25-phase0.5-security-guardrails.md`):
+
+- **G1 (Medium, dependency UB):** Miri found `sha2 0.11.0`'s aarch64 hardware
+  SHA-256 backend passes `&K32[i]` (4-byte reference) to `vld1q_u32` (16-byte
+  SIMD read), violating pointer provenance when hashing OCI content. Upstream
+  fixed it in releases requiring Rust 1.88; to keep MSRV 1.87 truthful, the
+  workspace pins `sha2 = "=0.11.0"` and `.cargo/config.toml` forces sha2's
+  documented `sha2_backend="soft"` pure-Rust backend. Because cargo-fuzz sets
+  its own `RUSTFLAGS` (overriding Cargo config), `fuzz/run.sh` propagates that
+  cfg and `scripts/check-fuzz-sha2-soft.py` verifies the fuzz build fingerprint
+  in CI; Miri CI covers both x86_64 and aarch64 Linux. Digests are unchanged
+  (OCI/registry tests); Miri passes all 8 `dinoe-wasm` tests.
+- **G2 (Medium, dependency unsoundness; not known reachable through Dinoe’s std-only postcard usage):** `cargo-deny` found `postcard`'s default
+  `heapless-cas` feature pulled `heapless 0.7.17` (nine RustSec unsound
+  advisories RUSTSEC-2026-0574..0582) and unmaintained `atomic-polyfill 1.0.3`
+  (RUSTSEC-2023-0089). Dinoe only uses postcard `use-std`; disabling default
+  features removed the entire heapless/atomic-polyfill tree with no snapshot
+  format change (`Cargo.lock` updated; snapshot v15 tests pass).
+- **G3 (Low, CI hygiene):** target-specific Windows transitive duplicates
+  (`windows-sys`/`windows-link`) and unused license allowlist entries were
+  cleaned up with explicit documented skips/exact allowlist; both root and fuzz
+  `cargo-deny` checks now pass with no warnings.
+
+Permanent guardrails added: standalone `fuzz/` cargo-fuzz/libFuzzer workspace
+with 8 bounded targets (`elf`, `cpu`, `network`, `snapshot`, `fsimage`,
+`oci_layer`, `mcp`, `sandbox`) + committed seeds + PR smoke job + nightly
+campaign workflow; Miri CI job on both x86_64 and aarch64 Linux runners;
+`cargo-deny` CI job; `scripts/check-unsafe-policy.sh` and
+`scripts/check-wasm-abi.py` invariant gates; and `docs/security/README.md`
+with the new-feature security Definition of Done/triage workflow. Residual for
+G1: `.cargo/config.toml` soft-sha override applies only to workspace builds
+invoked from this repository (unless ambient `RUSTFLAGS` overrides it);
+downstream/out-of-repo consumers of the publishable library crates do not
+inherit it and could compile the aarch64 hardware backend until MSRV permits
+sha2 >=0.11.1 or a patched release. These findings
+are in addition to Phase 0's 27 findings; no unresolved critical/high/medium
+finding remains after their fixes and verification (see Phase 0.5 plan/research
+for exact evidence and residual limits). After the Phase 0.5 rebuild the WASM
+module remains **1,575,478 bytes**, **0 imports**, **73 exports**, ABI 9 with
+sha256 `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`.

@@ -18,7 +18,7 @@ stakes, while Dinoe differentiates on:
    that runs in Bun/Node/browsers without a hypervisor or daemon.
 2. **Deterministic exact state:** virtual clock, seeded guest RNG, exact
    in-process `snapshot()`/`restore()`/`fork()` (measured 1.06 MB blob,
-   1.63/1.63/0.033 ms), deterministic multi-process/thread semantics.
+   1.58/1.64/0.038 ms), deterministic multi-process/thread semantics.
 3. **Apache-2.0 clean-room engine** with a narrow host boundary (kernel has no
    host file/socket/process/DNS I/O; default-deny literal network policy;
    WASM 0 imports; MCP/named-store network-free).
@@ -71,11 +71,11 @@ fields skipped from serialization).
 
 ## 3. Performance verdict
 
-- **Keep:** tiny native RSS (~3.3–4.4 MB), cold WASM process ~24 ms, fast
+- **Keep:** tiny native RSS (~3.3–4.3 MB), cold WASM process ~24.6 ms, fast
   in-process snapshot/restore/fork, consistent guest outputs across engines.
 - **Gap:** guest CPU interpretation is **~6–9× slower than nixvm's pure
   software interpreter** and hundreds of times slower than native/JIT
-  execution (CPU loop: Dinoe native 1,541 ms; Dinoe WASM 1,063 ms; nixvm rsemu
+  execution (CPU loop: Dinoe native 1,537 ms; Dinoe WASM 1,058 ms; nixvm rsemu
   173 ms; Linux 3.0 ms; unkernel JIT 4.1 ms). Dinoe WASM is ~1.45× faster than
   Dinoe native on this host and should be profiled before backend work.
 - **Fair comparisons:** gVisor is near-native for CPU/memory but ~1.7 µs per
