@@ -10,6 +10,7 @@ description = "Daemonless named-sandbox store and control plane for Dinoe."
 
 [dependencies]
 dinoe-core = { workspace = true }
+dinoe-oci = { workspace = true, features = ["registry"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

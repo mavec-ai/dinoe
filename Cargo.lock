@@ -286,6 +286,7 @@ name = "dinoe-control"
 version = "0.17.0"
 dependencies = [
  "dinoe-core",
+ "dinoe-oci",
  "serde",
  "serde_json",
  "thiserror",

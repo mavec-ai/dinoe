@@ -1,20 +1,20 @@
 //! Directory-backed sandbox store.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use dinoe_core::{FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES, RunResult, Sandbox};
 use serde::Deserialize;
 
+use crate::fsutil::{
+    self, BoundedReadError, atomic_write_replace, exclusive_write, read_bounded, unique_temp_path,
+    write_new_file,
+};
 use crate::{
     ControlError, ExecOptions, IMAGE_FILE, IdentityOverrides, MANIFEST_FILE, MANIFEST_FORMAT,
     MAX_MANIFEST_BYTES, NameKind, SANDBOXES_DIR, SNAPSHOTS_DIR, SandboxIdentity, SandboxInfo,
     validate_name,
 };
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ManifestData {
@@ -48,34 +48,17 @@ struct ManifestV2 {
     groups: Vec<u32>,
 }
 
-enum BoundedReadError {
-    NotFound,
-    NotRegular,
-    TooLarge,
-    Io(std::io::Error),
-}
-
 /// Return `Ok(true)` when `path` exists as a real directory, `Ok(false)` when
 /// it is missing, and a corrupt-store/IO error when it is a symlink or other
 /// non-directory entry.
 fn real_dir_state(path: &Path, label: &str) -> Result<bool, ControlError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.is_dir() {
-                Ok(true)
-            } else {
-                Err(ControlError::CorruptStore(format!(
-                    "{label} {} is not a real directory",
-                    path.display()
-                )))
-            }
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(source) => Err(ControlError::StoreIo {
-            path: path.to_path_buf(),
-            source,
-        }),
-    }
+    fsutil::dir_state(path, label).map_err(|err| match err {
+        fsutil::DirStateError::NotDirectory { label, path } => ControlError::CorruptStore(format!(
+            "{label} {} is not a real directory",
+            path.display()
+        )),
+        fsutil::DirStateError::Io { path, source } => ControlError::StoreIo { path, source },
+    })
 }
 
 /// A daemonless directory-backed store for named sandboxes.
@@ -736,106 +719,4 @@ fn map_core(err: dinoe_core::Error) -> ControlError {
         dinoe_core::Error::LimitExceeded(message) => ControlError::LimitExceeded(message),
         other => ControlError::Core(other),
     }
-}
-
-fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, BoundedReadError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(BoundedReadError::NotFound);
-        }
-        Err(err) => return Err(BoundedReadError::Io(err)),
-    };
-    if !meta.is_file() {
-        return Err(BoundedReadError::NotRegular);
-    }
-    if meta.len() > max as u64 {
-        return Err(BoundedReadError::TooLarge);
-    }
-    let file = File::open(path).map_err(BoundedReadError::Io)?;
-    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
-    file.take(max as u64 + 1)
-        .read_to_end(&mut data)
-        .map_err(BoundedReadError::Io)?;
-    if data.len() > max {
-        return Err(BoundedReadError::TooLarge);
-    }
-    Ok(data)
-}
-
-fn unique_temp_path(dir: &Path) -> Result<PathBuf, std::io::Error> {
-    for _ in 0..1024 {
-        let counter = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let candidate = dir.join(format!(".tmp-{}-{counter}", std::process::id()));
-        if !candidate.exists() {
-            return Ok(candidate);
-        }
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not allocate a temporary store path",
-    ))
-}
-
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), ControlError> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .map_err(|source| ControlError::StoreIo {
-            path: path.to_path_buf(),
-            source,
-        })?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|source| ControlError::StoreIo {
-            path: path.to_path_buf(),
-            source,
-        })
-}
-
-fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-    })?;
-    let temp = unique_temp_path(parent)?;
-    let result = (|| -> Result<(), std::io::Error> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
-}
-
-/// Atomically create `path` only if it does not exist. Returns `false` when
-/// the target already exists.
-fn exclusive_write(path: &Path, bytes: &[u8]) -> Result<bool, std::io::Error> {
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
-    })?;
-    let temp = unique_temp_path(parent)?;
-    let result = (|| -> Result<bool, std::io::Error> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::hard_link(&temp, path) {
-            Ok(()) => Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-            Err(err) => Err(err),
-        }
-    })();
-    let _ = fs::remove_file(&temp);
-    result
 }

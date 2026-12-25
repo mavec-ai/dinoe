@@ -7,7 +7,9 @@
 
 #![forbid(unsafe_code)]
 
+mod fsutil;
 mod hostfs;
+mod image;
 mod store;
 
 use std::fmt;
@@ -20,6 +22,7 @@ pub use hostfs::{
     HostTree, apply_image_extras, apply_image_extras_with_devices, apply_image_extras_with_modes,
     build_image, build_image_with_modes, build_image_with_modes_and_devices, collect_rootfs,
 };
+pub use image::{CachedImage, ImageInfo, ImageProvenance, ImageSource, ImageStore};
 pub use store::SandboxStore;
 
 /// Maximum size of a sandbox manifest (`meta.json`).
@@ -38,6 +41,28 @@ pub const MANIFEST_FILE: &str = "meta.json";
 pub const IMAGE_FILE: &str = "fs.dinoefs";
 /// Snapshot directory name inside each sandbox directory.
 pub const SNAPSHOTS_DIR: &str = "snapshots";
+/// Directory under the store root holding cached images.
+pub const IMAGES_DIR: &str = "images";
+/// Image reference index file name inside the image store directory.
+pub const IMAGE_REFS_FILE: &str = "refs.json";
+/// Content-addressed manifest directory relative to the image store directory.
+pub const IMAGE_MANIFEST_DIR: &str = "manifests/sha256";
+/// Content-addressed filesystem blob directory relative to the image store directory.
+pub const IMAGE_BLOB_DIR: &str = "blobs/sha256";
+/// Current image manifest/index format version.
+pub const IMAGE_FORMAT: u32 = 1;
+/// Architecture string recorded in image manifests.
+pub const IMAGE_ARCHITECTURE: &str = "linux/arm64";
+/// Maximum number of cached image references in one index.
+pub const MAX_IMAGE_REFS: usize = 1024;
+/// Maximum size of `images/refs.json`.
+pub const MAX_IMAGE_REFS_BYTES: usize = 512 * 1024;
+/// Maximum size of one content-addressed image manifest.
+pub const MAX_IMAGE_MANIFEST_BYTES: usize = 16 * 1024;
+/// Maximum size of operator-supplied image license provenance.
+pub const MAX_IMAGE_LICENSE_BYTES: usize = 256;
+/// Maximum size of an operator-supplied layout provenance reference.
+pub const MAX_IMAGE_PROVENANCE_REFERENCE_BYTES: usize = 1024;
 
 /// Kind of name being validated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +171,35 @@ pub enum ControlError {
         /// Requested guest path.
         path: String,
     },
+    /// Cached image reference was not found.
+    #[error("image {0:?} not found in cache")]
+    ImageNotFound(String),
+    /// Image reference failed OCI validation or local-source pin rules.
+    #[error("invalid image reference {reference:?}: {message}")]
+    InvalidImageReference {
+        /// Rejected reference.
+        reference: String,
+        /// Why the reference is invalid.
+        message: String,
+    },
+    /// Image provenance metadata is invalid.
+    #[error("invalid image metadata: {0}")]
+    InvalidImageMetadata(String),
+    /// A digest-pinned image reference would change its manifest mapping.
+    #[error(
+        "digest-pinned image {reference:?} already resolves to {existing}, refusing to replace with {incoming}"
+    )]
+    ImagePinConflict {
+        /// Canonical digest-pinned reference.
+        reference: String,
+        /// Existing manifest digest.
+        existing: String,
+        /// Incoming manifest digest.
+        incoming: String,
+    },
+    /// Image store files, indexes, manifests or blobs are malformed or unsafe.
+    #[error("corrupt image store: {0}")]
+    CorruptImageStore(String),
     /// Configured sandbox limits were exceeded.
     #[error("limit exceeded: {0}")]
     LimitExceeded(String),
