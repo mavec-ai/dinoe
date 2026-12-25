@@ -1595,3 +1595,43 @@ fn svc_boundary_clears_exclusive_reservation() {
     );
     assert_eq!(h.mem.read_u64(addr).unwrap(), 7);
 }
+
+#[test]
+fn pair_load_second_element_faults_report_base_address_and_leave_registers() {
+    // ldp x0, x1, [x2] at the last 8 bytes of a mapped region: the first
+    // element succeeds, the second crosses into the unmapped next page.
+    let boundary = DATA + 0x4000 - 8;
+    let mut h = host(&[0xa940_0440]);
+    h.cpu.set_reg(2, boundary);
+    h.cpu.set_reg(0, 0x1111_1111_1111_1111);
+    h.cpu.set_reg(1, 0x2222_2222_2222_2222);
+    let err = h.cpu.step(&mut h.mem).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CpuError::Memory { addr, source: MemError::Unmapped(page) }
+                if addr == boundary && page == DATA + 0x4000
+        ),
+        "unexpected ldp fault: {err:?}"
+    );
+    assert_eq!(h.cpu.reg(0), 0x1111_1111_1111_1111);
+    assert_eq!(h.cpu.reg(1), 0x2222_2222_2222_2222);
+
+    // ldxp x0, x4, [x1] crossing the same boundary preserves pair fault
+    // addressing at the base and leaves destination registers untouched.
+    let mut h = host(&[0xc87f_1020]);
+    h.cpu.set_reg(1, boundary);
+    h.cpu.set_reg(0, 0x3333_3333_3333_3333);
+    h.cpu.set_reg(4, 0x4444_4444_4444_4444);
+    let err = h.cpu.step(&mut h.mem).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CpuError::Memory { addr, source: MemError::Unmapped(page) }
+                if addr == boundary && page == DATA + 0x4000
+        ),
+        "unexpected ldxp fault: {err:?}"
+    );
+    assert_eq!(h.cpu.reg(0), 0x3333_3333_3333_3333);
+    assert_eq!(h.cpu.reg(4), 0x4444_4444_4444_4444);
+}

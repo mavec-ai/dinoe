@@ -79,19 +79,24 @@ fn exec_literal(
     let address = pc.wrapping_add(offset);
     match opc {
         0 => {
-            let bytes = read_mem(mem, address, 4)?;
-            cpu.set_gpr(
-                rt,
-                u64::from(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])),
-            );
+            let v = mem.read_u32(address).map_err(|source| CpuError::Memory {
+                addr: address,
+                source,
+            })?;
+            cpu.set_gpr(rt, u64::from(v));
         }
         1 => {
-            let bytes = read_mem(mem, address, 8)?;
-            cpu.set_gpr(rt, read_chunk(&bytes));
+            let v = mem.read_u64(address).map_err(|source| CpuError::Memory {
+                addr: address,
+                source,
+            })?;
+            cpu.set_gpr(rt, v);
         }
         2 => {
-            let bytes = read_mem(mem, address, 4)?;
-            let v = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            let v = mem.read_u32(address).map_err(|source| CpuError::Memory {
+                addr: address,
+                source,
+            })?;
             cpu.set_gpr(rt, (v as i32 as i64) as u64);
         }
         _ => {}
@@ -135,25 +140,38 @@ fn exec_pair(
     };
     let total = (element_size * 2) as usize;
     if is_load {
-        let bytes = read_mem(mem, address, total)?;
-        let low = read_chunk(&bytes[..element_size as usize]);
-        let high = read_chunk(&bytes[element_size as usize..]);
+        let low_raw = load_scalar(mem, address, element_size as usize)?;
+        // Preserve the original pair-access fault address: a fault on the
+        // second element is reported at the instruction's base address.
+        let high_raw = load_scalar(
+            mem,
+            address.wrapping_add(element_size),
+            element_size as usize,
+        )
+        .map_err(|err| match err {
+            CpuError::Memory { source, .. } => CpuError::Memory {
+                addr: address,
+                source,
+            },
+            other => other,
+        })?;
         let (low, high) = match (element_size, signed_load) {
             (4, true) => (
-                (low as u32 as i32 as i64) as u64,
-                (high as u32 as i32 as i64) as u64,
+                (low_raw as u32 as i32 as i64) as u64,
+                (high_raw as u32 as i32 as i64) as u64,
             ),
-            _ => (low, high),
+            _ => (low_raw, high_raw),
         };
         cpu.set_gpr(rt, low);
         cpu.set_gpr(rt2, high);
     } else {
         let low = cpu.gpr(rt);
         let high = cpu.gpr(rt2);
-        let mut bytes = Vec::with_capacity(total);
-        bytes.extend_from_slice(&low.to_le_bytes()[..element_size as usize]);
-        bytes.extend_from_slice(&high.to_le_bytes()[..element_size as usize]);
-        write_mem(mem, address, &bytes)?;
+        let mut bytes = [0u8; 16];
+        bytes[..element_size as usize].copy_from_slice(&low.to_le_bytes()[..element_size as usize]);
+        bytes[element_size as usize..total]
+            .copy_from_slice(&high.to_le_bytes()[..element_size as usize]);
+        write_mem(mem, address, &bytes[..total])?;
     }
     match mode {
         1 => {
@@ -270,16 +288,14 @@ fn exec_register(
     match access {
         Access::Store => {
             let value = cpu.gpr(rt);
-            let bytes = value.to_le_bytes();
-            write_mem(mem, address, &bytes[..width])?;
+            store_scalar(mem, address, width, value)?;
         }
         Access::LoadZeroExtend => {
-            let bytes = read_mem(mem, address, width)?;
-            cpu.set_gpr(rt, read_chunk(&bytes));
+            let value = load_scalar(mem, address, width)?;
+            cpu.set_gpr(rt, value);
         }
         Access::LoadSignExtendTo32 | Access::LoadSignExtendTo64 => {
-            let bytes = read_mem(mem, address, width)?;
-            let raw = read_chunk(&bytes);
+            let raw = load_scalar(mem, address, width)?;
             let extended = if width == 8 {
                 raw
             } else {
@@ -300,14 +316,34 @@ fn exec_register(
     Ok(Some(Step::Continue))
 }
 
-fn read_chunk(bytes: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    buf[..bytes.len()].copy_from_slice(bytes);
-    u64::from_le_bytes(buf)
+fn load_scalar(mem: &GuestMemory, address: u64, width: usize) -> Result<u64, CpuError> {
+    let result = match width {
+        1 => mem.read_u8(address).map(u64::from),
+        2 => mem.read_u16(address).map(u64::from),
+        4 => mem.read_u32(address).map(u64::from),
+        8 => mem.read_u64(address),
+        _ => unreachable!("validated load width is 1, 2, 4 or 8"),
+    };
+    result.map_err(|source| CpuError::Memory {
+        addr: address,
+        source,
+    })
 }
 
-fn read_mem(mem: &GuestMemory, address: u64, len: usize) -> Result<Vec<u8>, CpuError> {
-    mem.read(address, len).map_err(|source| CpuError::Memory {
+fn store_scalar(
+    mem: &mut GuestMemory,
+    address: u64,
+    width: usize,
+    value: u64,
+) -> Result<(), CpuError> {
+    let result = match width {
+        1 => mem.write_u8(address, value as u8),
+        2 => mem.write_u16(address, value as u16),
+        4 => mem.write_u32(address, value as u32),
+        8 => mem.write_u64(address, value),
+        _ => unreachable!("validated store width is 1, 2, 4 or 8"),
+    };
+    result.map_err(|source| CpuError::Memory {
         addr: address,
         source,
     })

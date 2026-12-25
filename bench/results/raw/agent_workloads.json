@@ -1,0 +1,854 @@
+{
+  "metadata": {
+    "host": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "macos": "27.3.1",
+      "cpu_brand": "Apple M3",
+      "kernel": "27.3.0",
+      "cpu_count": 8
+    },
+    "git_head": "633975bca6267fb2de97aabc59c409e9c2f4810c",
+    "git_dirty": true,
+    "dinoe_version": "dinoe 0.17.0",
+    "binaries": {
+      "dinoe": {
+        "path": "target/release/dinoe",
+        "sha256": "a90fb42c83b9bd5b87204694eeb8996f7e4422a3032fc763e272dccb285a6dce",
+        "bytes": 5839264,
+        "version": "dinoe 0.17.0"
+      },
+      "dinoe_bench": {
+        "path": "target/release/dinoe-bench",
+        "sha256": "ce4f546a02125dd230f45e26aa3c5c59aa7d385554e10e7266f2341be0589ceb",
+        "bytes": 1491552
+      }
+    },
+    "rootfs": {
+      "source": "target/phase1/alpine-rootfs",
+      "alpine_release": "3.22.8",
+      "sha256": "53a025b0a3be29e2f15277abcdfb571b83b7a55a4ce7e7e660af25c012aa2a93",
+      "entries": 524,
+      "file_bytes": 8531961
+    },
+    "docker": {
+      "architecture": "aarch64",
+      "info": "Ubuntu 24.04.4 LTS|6.8.0-117-generic",
+      "images": {
+        "alpine:3.22.8": {
+          "image": "alpine:3.22.8",
+          "id": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f",
+          "digest": "sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f"
+        },
+        "python:3.11-alpine3.22": {
+          "image": "python:3.11-alpine3.22",
+          "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+          "digest": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+        },
+        "python:3.11-slim-bookworm": {
+          "image": "python:3.11-slim-bookworm",
+          "id": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254",
+          "digest": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
+        },
+        "node:24-bookworm-slim": {
+          "image": "node:24-bookworm-slim",
+          "id": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+          "digest": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
+        }
+      }
+    },
+    "comparator_artifacts": {
+      "gvisor_runsc": {
+        "sha256": "53e58ff275c40a44c95f98f1b4a188286c29450642e5191a4e11c1bce7cc6948"
+      },
+      "nixvm_bin": {
+        "sha256": "b9604ba16d4a764ffcab3b38029291a679afc764830a0abbd64351948987a8ed"
+      },
+      "unkernel_package": {
+        "sha256": "33aa2d4e5f2f1ac5c480b1ea90366f151e09a235234c9b0992f10f1a560e145c",
+        "version": "0.3.0-261211-8c60aa6"
+      },
+      "microsandbox_msb": {
+        "sha256": "5f2392c9ff838fb6df111d9c178592b5362c57eb29401ebdb0f04c6d58fed1ac"
+      }
+    },
+    "fixtures": {
+      "archive_manifest.sh": {
+        "bytes": 306,
+        "sha256": "f51c9b748bf4f76fa95e5d75d5a9bc04e68dee9b7e1cbbddd7bc694219a8783d"
+      },
+      "input.log": {
+        "bytes": 49033,
+        "sha256": "d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557"
+      },
+      "input.tar.gz": {
+        "bytes": 5408,
+        "sha256": "d450195cf6cf950e0b5fa6b894d4032aa6cbba61c01c886d0d1ab5b346fb47ca"
+      },
+      "log_analyze.sh": {
+        "bytes": 484,
+        "sha256": "7becad772708a3bb4f3d75508f0fb6cf9ea5351057e923b230253075b0e5c7ac"
+      },
+      "shell_math.sh": {
+        "bytes": 153,
+        "sha256": "80e82e6b076ab72271546409e6f603af201637f04c5c669461a60150c81bd082"
+      }
+    },
+    "expected": {
+      "rootfs_true": "",
+      "shell_math": "shell_math=22783857",
+      "archive_manifest": "archive_files=32\narchive_manifest=3aa45240079ad7f0ec6f4256f38eb1aa66ba3c64094615c25f96684967834680",
+      "log_analyze": "log_errors=143\nlog_summary=143:71200\nlog_top=7 tok22\nlog_digest=d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557"
+    },
+    "workloads": [
+      "shell_math",
+      "archive_manifest",
+      "log_analyze"
+    ],
+    "cases": [
+      "rootfs_true",
+      "shell_math",
+      "archive_manifest",
+      "log_analyze"
+    ],
+    "warmup": 2,
+    "iters": 5,
+    "methodology": "Fresh CLI/process per measured invocation for Dinoe CLI, Linux chroot, gVisor runsc do, nixvm run, and microsandbox exec; unkernel times warm vm.exec calls inside one booted VM. Every workload stdout must equal the committed expected output after stripping trailing whitespace; all times are wall clock."
+  },
+  "engines": {
+    "dinoe_cli": {
+      "metadata": {
+        "version": "dinoe 0.17.0"
+      },
+      "cases": {
+        "rootfs_true": {
+          "raw_ms": [
+            12.5367,
+            11.8788,
+            11.7903,
+            11.599,
+            12.5438
+          ],
+          "median_ms": 11.8788,
+          "mean_ms": 12.0697,
+          "p95_ms": 12.5438,
+          "min_ms": 11.599,
+          "max_ms": 12.5438,
+          "n": 5,
+          "stdout": "",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/release/dinoe",
+            "run",
+            "--rootfs",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs",
+            "--max-steps",
+            "500000000",
+            "--env",
+            "PATH=/usr/bin:/bin",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs/bin/busybox",
+            "--",
+            "true"
+          ],
+          "steps": 151660,
+          "status": "exited",
+          "exit_code": 0,
+          "unsupported_syscalls": []
+        },
+        "shell_math": {
+          "raw_ms": [
+            524.1636,
+            515.225,
+            519.0855,
+            518.0231,
+            518.3873
+          ],
+          "median_ms": 518.3873,
+          "mean_ms": 518.9769,
+          "p95_ms": 524.1636,
+          "min_ms": 515.225,
+          "max_ms": 524.1636,
+          "n": 5,
+          "stdout": "shell_math=22783857",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/release/dinoe",
+            "run",
+            "--rootfs",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs",
+            "--max-steps",
+            "500000000",
+            "--env",
+            "PATH=/usr/bin:/bin",
+            "--file",
+            "/work/shell_math.sh=/Users/deni/Developer/dinoe/target/phase1/agent-work/shell_math.sh",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs/bin/busybox",
+            "--",
+            "sh",
+            "/work/shell_math.sh"
+          ],
+          "steps": 34866796,
+          "status": "exited",
+          "exit_code": 0,
+          "unsupported_syscalls": []
+        },
+        "archive_manifest": {
+          "raw_ms": [
+            83.336,
+            83.6829,
+            84.9486,
+            83.7188,
+            83.1903
+          ],
+          "median_ms": 83.6829,
+          "mean_ms": 83.7753,
+          "p95_ms": 84.9486,
+          "min_ms": 83.1903,
+          "max_ms": 84.9486,
+          "n": 5,
+          "stdout": "archive_files=32\narchive_manifest=3aa45240079ad7f0ec6f4256f38eb1aa66ba3c64094615c25f96684967834680",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/release/dinoe",
+            "run",
+            "--rootfs",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs",
+            "--max-steps",
+            "500000000",
+            "--env",
+            "PATH=/usr/bin:/bin",
+            "--file",
+            "/work/archive_manifest.sh=/Users/deni/Developer/dinoe/target/phase1/agent-work/archive_manifest.sh",
+            "--file",
+            "/work/input.tar.gz=/Users/deni/Developer/dinoe/target/phase1/agent-work/input.tar.gz",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs/bin/busybox",
+            "--",
+            "sh",
+            "/work/archive_manifest.sh"
+          ],
+          "steps": 5282069,
+          "status": "exited",
+          "exit_code": 0,
+          "unsupported_syscalls": []
+        },
+        "log_analyze": {
+          "raw_ms": [
+            606.865,
+            603.1941,
+            603.9065,
+            605.2165,
+            604.2323
+          ],
+          "median_ms": 604.2323,
+          "mean_ms": 604.6829,
+          "p95_ms": 606.865,
+          "min_ms": 603.1941,
+          "max_ms": 606.865,
+          "n": 5,
+          "stdout": "log_errors=143\nlog_summary=143:71200\nlog_top=7 tok22\nlog_digest=d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/release/dinoe",
+            "run",
+            "--rootfs",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs",
+            "--max-steps",
+            "500000000",
+            "--env",
+            "PATH=/usr/bin:/bin",
+            "--file",
+            "/work/log_analyze.sh=/Users/deni/Developer/dinoe/target/phase1/agent-work/log_analyze.sh",
+            "--file",
+            "/work/input.log=/Users/deni/Developer/dinoe/target/phase1/agent-work/input.log",
+            "/Users/deni/Developer/dinoe/target/phase1/alpine-rootfs/bin/busybox",
+            "--",
+            "sh",
+            "/work/log_analyze.sh"
+          ],
+          "steps": 37298912,
+          "status": "exited",
+          "exit_code": 0,
+          "unsupported_syscalls": []
+        }
+      }
+    },
+    "linux": {
+      "metadata": {
+        "guest_alpine_release": "3.22.8",
+        "driver_uname": {
+          "system": "Linux",
+          "node": "d2fe3ab717d2",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "driver_python": "3.11.15 (main, Apr 17 2026, 00:34:48) [GCC 14.2.0]",
+        "rootfs_staged_at": "/tmp/dinoe-agent-rootfs",
+        "command_workdir": "/",
+        "engine_version": null,
+        "container_image": {
+          "image": "python:3.11-alpine3.22",
+          "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+          "digest": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+        }
+      },
+      "cases": {
+        "rootfs_true": {
+          "raw_ms": [
+            0.3195,
+            0.2932,
+            0.3087,
+            0.3335,
+            0.3487
+          ],
+          "median_ms": 0.3195,
+          "mean_ms": 0.3207,
+          "p95_ms": 0.3487,
+          "min_ms": 0.2932,
+          "max_ms": 0.3487,
+          "n": 5,
+          "stdout": "",
+          "command": [
+            "chroot",
+            "/tmp/dinoe-agent-rootfs",
+            "/bin/true"
+          ]
+        },
+        "shell_math": {
+          "raw_ms": [
+            2.7703,
+            2.7665,
+            2.7042,
+            2.7992,
+            2.7829
+          ],
+          "median_ms": 2.7703,
+          "mean_ms": 2.7646,
+          "p95_ms": 2.7992,
+          "min_ms": 2.7042,
+          "max_ms": 2.7992,
+          "n": 5,
+          "stdout": "shell_math=22783857",
+          "command": [
+            "chroot",
+            "/tmp/dinoe-agent-rootfs",
+            "/bin/sh",
+            "/work/shell_math.sh"
+          ]
+        },
+        "archive_manifest": {
+          "raw_ms": [
+            3.0011,
+            2.9397,
+            2.7953,
+            2.9119,
+            2.781
+          ],
+          "median_ms": 2.9119,
+          "mean_ms": 2.8858,
+          "p95_ms": 3.0011,
+          "min_ms": 2.781,
+          "max_ms": 3.0011,
+          "n": 5,
+          "stdout": "archive_files=32\narchive_manifest=3aa45240079ad7f0ec6f4256f38eb1aa66ba3c64094615c25f96684967834680",
+          "command": [
+            "chroot",
+            "/tmp/dinoe-agent-rootfs",
+            "/bin/sh",
+            "/work/archive_manifest.sh"
+          ]
+        },
+        "log_analyze": {
+          "raw_ms": [
+            3.9264,
+            3.5879,
+            3.6082,
+            3.7004,
+            3.6405
+          ],
+          "median_ms": 3.6405,
+          "mean_ms": 3.6927,
+          "p95_ms": 3.9264,
+          "min_ms": 3.5879,
+          "max_ms": 3.9264,
+          "n": 5,
+          "stdout": "log_errors=143\nlog_summary=143:71200\nlog_top=7 tok22\nlog_digest=d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557",
+          "command": [
+            "chroot",
+            "/tmp/dinoe-agent-rootfs",
+            "/bin/sh",
+            "/work/log_analyze.sh"
+          ]
+        }
+      }
+    },
+    "gvisor": {
+      "metadata": {
+        "guest_alpine_release": "3.22.8",
+        "driver_uname": {
+          "system": "Linux",
+          "node": "f3afa879dcfc",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "driver_python": "3.11.18 (main, Dec 19 2026, 03:15:35) [GCC 12.2.0]",
+        "rootfs_staged_at": "/opt/dinoe-agent-rootfs",
+        "command_workdir": "/",
+        "engine_version": "runsc version release-20261224.0\nspec: 1.2.1",
+        "container_image": {
+          "image": "python:3.11-slim-bookworm",
+          "id": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254",
+          "digest": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
+        }
+      },
+      "cases": {
+        "rootfs_true": {
+          "raw_ms": [
+            14.115,
+            15.0335,
+            13.8597,
+            12.9712,
+            14.2905
+          ],
+          "median_ms": 14.115,
+          "mean_ms": 14.054,
+          "p95_ms": 15.0335,
+          "min_ms": 12.9712,
+          "max_ms": 15.0335,
+          "n": 5,
+          "stdout": "",
+          "command": [
+            "/usr/local/bin/runsc",
+            "-ignore-cgroups",
+            "do",
+            "--quiet",
+            "--",
+            "chroot",
+            "/opt/dinoe-agent-rootfs",
+            "/bin/true"
+          ]
+        },
+        "shell_math": {
+          "raw_ms": [
+            16.0344,
+            18.171,
+            15.1366,
+            17.1479,
+            19.8331
+          ],
+          "median_ms": 17.1479,
+          "mean_ms": 17.2646,
+          "p95_ms": 19.8331,
+          "min_ms": 15.1366,
+          "max_ms": 19.8331,
+          "n": 5,
+          "stdout": "shell_math=22783857",
+          "command": [
+            "/usr/local/bin/runsc",
+            "-ignore-cgroups",
+            "do",
+            "--quiet",
+            "--",
+            "chroot",
+            "/opt/dinoe-agent-rootfs",
+            "/bin/sh",
+            "/work/shell_math.sh"
+          ]
+        },
+        "archive_manifest": {
+          "raw_ms": [
+            29.6275,
+            28.9875,
+            27.6568,
+            29.7553,
+            39.0304
+          ],
+          "median_ms": 29.6275,
+          "mean_ms": 31.0115,
+          "p95_ms": 39.0304,
+          "min_ms": 27.6568,
+          "max_ms": 39.0304,
+          "n": 5,
+          "stdout": "archive_files=32\narchive_manifest=3aa45240079ad7f0ec6f4256f38eb1aa66ba3c64094615c25f96684967834680",
+          "command": [
+            "/usr/local/bin/runsc",
+            "-ignore-cgroups",
+            "do",
+            "--quiet",
+            "--",
+            "chroot",
+            "/opt/dinoe-agent-rootfs",
+            "/bin/sh",
+            "/work/archive_manifest.sh"
+          ]
+        },
+        "log_analyze": {
+          "raw_ms": [
+            37.8731,
+            38.8617,
+            30.8096,
+            28.5362,
+            35.5546
+          ],
+          "median_ms": 35.5546,
+          "mean_ms": 34.327,
+          "p95_ms": 38.8617,
+          "min_ms": 28.5362,
+          "max_ms": 38.8617,
+          "n": 5,
+          "stdout": "log_errors=143\nlog_summary=143:71200\nlog_top=7 tok22\nlog_digest=d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557",
+          "command": [
+            "/usr/local/bin/runsc",
+            "-ignore-cgroups",
+            "do",
+            "--quiet",
+            "--",
+            "chroot",
+            "/opt/dinoe-agent-rootfs",
+            "/bin/sh",
+            "/work/log_analyze.sh"
+          ]
+        }
+      }
+    },
+    "nixvm": {
+      "metadata": {
+        "guest_alpine_release": "3.22.8",
+        "driver_uname": {
+          "system": "Linux",
+          "node": "17f799b1220f",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "driver_python": "3.11.15 (main, Apr 17 2026, 00:34:48) [GCC 14.2.0]",
+        "rootfs_staged_at": "/tmp/dinoe-agent-rootfs",
+        "command_workdir": "/agent-work",
+        "engine_version": "nixvm 0.0.18 (linux-aarch64)",
+        "container_image": {
+          "image": "python:3.11-alpine3.22",
+          "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+          "digest": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+        }
+      },
+      "cases": {
+        "rootfs_true": {
+          "raw_ms": [
+            9.4322,
+            9.8898,
+            9.6564,
+            9.47,
+            9.7
+          ],
+          "median_ms": 9.6564,
+          "mean_ms": 9.6297,
+          "p95_ms": 9.8898,
+          "min_ms": 9.4322,
+          "max_ms": 9.8898,
+          "n": 5,
+          "stdout": "",
+          "command": [
+            "/nixvm/bin/nixvm",
+            "run",
+            "--root",
+            "/tmp/dinoe-agent-rootfs",
+            "--",
+            "/bin/true"
+          ]
+        },
+        "shell_math": {
+          "raw_ms": [
+            1080.2616,
+            1075.5903,
+            1083.0957,
+            1105.4155,
+            1074.7746
+          ],
+          "median_ms": 1080.2616,
+          "mean_ms": 1083.8276,
+          "p95_ms": 1105.4155,
+          "min_ms": 1074.7746,
+          "max_ms": 1105.4155,
+          "n": 5,
+          "stdout": "shell_math=22783857",
+          "command": [
+            "/nixvm/bin/nixvm",
+            "run",
+            "--root",
+            "/tmp/dinoe-agent-rootfs",
+            "--",
+            "/bin/sh",
+            "/work/shell_math.sh"
+          ]
+        },
+        "archive_manifest": {
+          "raw_ms": [
+            155.0267,
+            156.4811,
+            155.8637,
+            154.9998,
+            154.6292
+          ],
+          "median_ms": 155.0267,
+          "mean_ms": 155.4001,
+          "p95_ms": 156.4811,
+          "min_ms": 154.6292,
+          "max_ms": 156.4811,
+          "n": 5,
+          "stdout": "archive_files=32\narchive_manifest=3aa45240079ad7f0ec6f4256f38eb1aa66ba3c64094615c25f96684967834680",
+          "command": [
+            "/nixvm/bin/nixvm",
+            "run",
+            "--root",
+            "/tmp/dinoe-agent-rootfs",
+            "--",
+            "/bin/sh",
+            "/work/archive_manifest.sh"
+          ]
+        },
+        "log_analyze": {
+          "raw_ms": [
+            1063.1551,
+            1062.5113,
+            1064.5846,
+            1060.6037,
+            1062.5457
+          ],
+          "median_ms": 1062.5457,
+          "mean_ms": 1062.6801,
+          "p95_ms": 1064.5846,
+          "min_ms": 1060.6037,
+          "max_ms": 1064.5846,
+          "n": 5,
+          "stdout": "log_errors=143\nlog_summary=143:71200\nlog_top=7 tok22\nlog_digest=d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557",
+          "command": [
+            "/nixvm/bin/nixvm",
+            "run",
+            "--root",
+            "/tmp/dinoe-agent-rootfs",
+            "--",
+            "/bin/sh",
+            "/work/log_analyze.sh"
+          ]
+        }
+      }
+    },
+    "unkernel": {
+      "metadata": {
+        "node": "v24.24.0",
+        "platform": "linux",
+        "arch": "arm64",
+        "boot_to_create_ms": 58.727,
+        "guest_rootfs": "unkernel base busybox image (no distro)",
+        "guest_alpine_release": null,
+        "guest_busybox": "BusyBox v1.37.0 (2026-12-01 09:54:04 UTC) multi-call binary.",
+        "container_image": {
+          "image": "node:24-bookworm-slim",
+          "id": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+          "digest": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
+        }
+      },
+      "cases": {
+        "rootfs_true": {
+          "raw_ms": [
+            0.6957,
+            0.6776,
+            0.7125,
+            0.9068,
+            0.706
+          ],
+          "median_ms": 0.706,
+          "mean_ms": 0.7397,
+          "p95_ms": 0.9068,
+          "min_ms": 0.6776,
+          "max_ms": 0.9068,
+          "n": 5,
+          "stdout": "",
+          "command": [
+            "true",
+            []
+          ]
+        },
+        "shell_math": {
+          "raw_ms": [
+            75.4025,
+            75.0204,
+            74.6781,
+            74.9804,
+            72.938
+          ],
+          "median_ms": 74.9804,
+          "mean_ms": 74.6039,
+          "p95_ms": 75.4025,
+          "min_ms": 72.938,
+          "max_ms": 75.4025,
+          "n": 5,
+          "stdout": "shell_math=22783857",
+          "command": [
+            "sh",
+            [
+              "/work/shell_math.sh"
+            ]
+          ]
+        },
+        "archive_manifest": {
+          "raw_ms": [
+            9.0,
+            8.2353,
+            8.375,
+            8.1549,
+            7.8556
+          ],
+          "median_ms": 8.2353,
+          "mean_ms": 8.3242,
+          "p95_ms": 9.0,
+          "min_ms": 7.8556,
+          "max_ms": 9.0,
+          "n": 5,
+          "stdout": "archive_files=32\narchive_manifest=3aa45240079ad7f0ec6f4256f38eb1aa66ba3c64094615c25f96684967834680",
+          "command": [
+            "sh",
+            [
+              "/work/archive_manifest.sh"
+            ]
+          ]
+        },
+        "log_analyze": {
+          "raw_ms": [
+            70.789,
+            64.7847,
+            66.9849,
+            63.7733,
+            59.7109
+          ],
+          "median_ms": 64.7847,
+          "mean_ms": 65.2086,
+          "p95_ms": 70.789,
+          "min_ms": 59.7109,
+          "max_ms": 70.789,
+          "n": 5,
+          "stdout": "log_errors=143\nlog_summary=143:71200\nlog_top=7 tok22\nlog_digest=d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557",
+          "command": [
+            "sh",
+            [
+              "/work/log_analyze.sh"
+            ]
+          ]
+        }
+      }
+    },
+    "microsandbox": {
+      "metadata": {
+        "version": "msb 0.8.7",
+        "image": "alpine",
+        "image_digest": "sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a",
+        "image_list": "REFERENCE                                                                                           DIGEST                 SIZE       CREATED\ndocker.io/library/alpine@sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a    sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:44:46\nalpine                                                                                              sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:39:51",
+        "msb_home": "/tmp/msb-phase0",
+        "create_sandbox_ms": 358.01,
+        "guest_alpine_release": "3.25.1",
+        "guest_busybox": "BusyBox v1.38.0 (2026-12-01 09:52:13 UTC) multi-call binary."
+      },
+      "cases": {
+        "rootfs_true": {
+          "raw_ms": [
+            13.2613,
+            13.4791,
+            13.0972,
+            12.5838,
+            13.3832
+          ],
+          "median_ms": 13.2613,
+          "mean_ms": 13.1609,
+          "p95_ms": 13.4791,
+          "min_ms": 12.5838,
+          "max_ms": 13.4791,
+          "n": 5,
+          "stdout": "",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/phase0/engines/microsandbox/msb",
+            "exec",
+            "dinoe-agent-workloads",
+            "--",
+            "/bin/true"
+          ]
+        },
+        "shell_math": {
+          "raw_ms": [
+            16.3155,
+            15.7494,
+            15.941,
+            16.1976,
+            16.0832
+          ],
+          "median_ms": 16.0832,
+          "mean_ms": 16.0573,
+          "p95_ms": 16.3155,
+          "min_ms": 15.7494,
+          "max_ms": 16.3155,
+          "n": 5,
+          "stdout": "shell_math=22783857",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/phase0/engines/microsandbox/msb",
+            "exec",
+            "dinoe-agent-workloads",
+            "--",
+            "sh",
+            "/work/shell_math.sh"
+          ]
+        },
+        "archive_manifest": {
+          "raw_ms": [
+            15.7242,
+            15.2828,
+            15.5654,
+            15.7546,
+            15.6474
+          ],
+          "median_ms": 15.6474,
+          "mean_ms": 15.5949,
+          "p95_ms": 15.7546,
+          "min_ms": 15.2828,
+          "max_ms": 15.7546,
+          "n": 5,
+          "stdout": "archive_files=32\narchive_manifest=3aa45240079ad7f0ec6f4256f38eb1aa66ba3c64094615c25f96684967834680",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/phase0/engines/microsandbox/msb",
+            "exec",
+            "dinoe-agent-workloads",
+            "--",
+            "sh",
+            "/work/archive_manifest.sh"
+          ]
+        },
+        "log_analyze": {
+          "raw_ms": [
+            18.1323,
+            18.1404,
+            18.5705,
+            17.7621,
+            18.3948
+          ],
+          "median_ms": 18.1404,
+          "mean_ms": 18.2,
+          "p95_ms": 18.5705,
+          "min_ms": 17.7621,
+          "max_ms": 18.5705,
+          "n": 5,
+          "stdout": "log_errors=143\nlog_summary=143:71200\nlog_top=7 tok22\nlog_digest=d333780a7b7e3d9cabcbc6d3603487b5c2b197f8b2450c7f1690d2a127a6a557",
+          "command": [
+            "/Users/deni/Developer/dinoe/target/phase0/engines/microsandbox/msb",
+            "exec",
+            "dinoe-agent-workloads",
+            "--",
+            "sh",
+            "/work/log_analyze.sh"
+          ]
+        }
+      }
+    }
+  },
+  "output_checks": {
+    "all_match": true,
+    "details": []
+  }
+}

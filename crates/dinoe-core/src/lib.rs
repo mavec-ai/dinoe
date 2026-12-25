@@ -1344,11 +1344,26 @@ impl Sandbox {
                 continue;
             }
 
-            let total_pages = total_mapped_pages(&self.state.address_spaces);
-            let (step_result, pc_before) = {
+            // Hot interpreter loop: when the current thread has no pending
+            // CPU timers (the only event source that can become deliverable
+            // during pure instruction execution) and no shared mappings require
+            // per-instruction cross-address-space reconciliation, run a bounded
+            // batch of instructions up to the remaining scheduler
+            // quantum/step budget. Signals, syscall retries, deadlines and task
+            // switches still get checked at every batch boundary, and shared
+            // mappings are reconciled before any boundary/fault/syscall.
+            let batch_allowed = self.state.scheduler.quantum_used < SCHED_QUANTUM
+                && !self.state.kernel.thread_has_active_cpu_timers(tid)
+                && !self
+                    .state
+                    .address_spaces
+                    .values()
+                    .any(GuestMemory::has_shared_pages);
+            let (step_result, pc_before, retired) = {
                 let MachineState {
                     tasks,
                     address_spaces,
+                    scheduler,
                     ..
                 } = &mut self.state;
                 let Some(task) = tasks.get_mut(&tid) else {
@@ -1357,40 +1372,68 @@ impl Sandbox {
                 let Some(mem) = address_spaces.get_mut(&task.asid) else {
                     continue;
                 };
-                let pc_before = task.cpu.pc();
-                (task.cpu.step(mem), pc_before)
+                let limit = if batch_allowed {
+                    (max_steps - executed)
+                        .min(u64::from(
+                            SCHED_QUANTUM.saturating_sub(scheduler.quantum_used),
+                        ))
+                        .max(1)
+                } else {
+                    1
+                };
+                let mut retired = 0u64;
+                'steps: loop {
+                    let pc_before = task.cpu.pc();
+                    match task.cpu.step(mem) {
+                        Ok(Step::Continue) => {
+                            retired += 1;
+                            if retired >= limit {
+                                break 'steps (Ok(Step::Continue), pc_before, retired);
+                            }
+                        }
+                        Ok(Step::Syscall) => {
+                            retired += 1;
+                            break 'steps (Ok(Step::Syscall), pc_before, retired);
+                        }
+                        Err(err) => {
+                            break 'steps (Err(err), pc_before, retired);
+                        }
+                    }
+                }
             };
+            if retired > 0 {
+                executed += retired;
+                let retired_u32 = u32::try_from(retired).unwrap_or(u32::MAX);
+                self.state.scheduler.quantum_used = self
+                    .state
+                    .scheduler
+                    .quantum_used
+                    .saturating_add(retired_u32);
+                self.state.kernel.account_guest_instructions(tid, retired);
+                self.reconcile_shared(Some(tid), true);
+            }
             match step_result {
-                Ok(step) => {
-                    executed += 1;
-                    self.state.scheduler.quantum_used =
-                        self.state.scheduler.quantum_used.saturating_add(1);
-                    self.state.kernel.account_guest_instruction(tid);
-                    self.reconcile_shared(Some(tid), true);
-                    if matches!(step, Step::Syscall) {
-                        let outcome = {
-                            let MachineState {
-                                tasks,
-                                address_spaces,
-                                kernel,
-                                ..
-                            } = &mut self.state;
-                            let Some(task) = tasks.get_mut(&tid) else {
-                                continue;
-                            };
-                            let Some(mem) = address_spaces.get_mut(&task.asid) else {
-                                continue;
-                            };
-                            kernel.service_syscall(tid, &mut task.cpu, mem, total_pages)
+                Ok(Step::Continue) => {}
+                Ok(Step::Syscall) => {
+                    let total_pages = total_mapped_pages(&self.state.address_spaces);
+                    let outcome = {
+                        let MachineState {
+                            tasks,
+                            address_spaces,
+                            kernel,
+                            ..
+                        } = &mut self.state;
+                        let Some(task) = tasks.get_mut(&tid) else {
+                            continue;
                         };
-                        self.reconcile_shared(Some(tid), true);
-                        self.handle_syscall_outcome(tid, outcome);
-                        self.reconcile_shared(Some(tid), true);
-                    }
-                    if let Some(code) = self.state.kernel.exit_code() {
-                        self.state.stop = Some(RunStatus::Exited(code));
-                        break;
-                    }
+                        let Some(mem) = address_spaces.get_mut(&task.asid) else {
+                            continue;
+                        };
+                        kernel.service_syscall(tid, &mut task.cpu, mem, total_pages)
+                    };
+                    self.reconcile_shared(Some(tid), true);
+                    self.handle_syscall_outcome(tid, outcome);
+                    self.reconcile_shared(Some(tid), true);
                 }
                 Err(err) => {
                     self.handle_cpu_fault(tid, pc_before, err);
@@ -1398,7 +1441,12 @@ impl Sandbox {
                     if self.state.stop.is_some() {
                         break;
                     }
+                    continue;
                 }
+            }
+            if let Some(code) = self.state.kernel.exit_code() {
+                self.state.stop = Some(RunStatus::Exited(code));
+                break;
             }
         }
         let status = self.state.stop.clone().unwrap_or(if network_wait {
@@ -1416,33 +1464,38 @@ impl Sandbox {
     }
 
     fn select_task(&mut self) -> SelectOutcome {
-        let tids: Vec<u64> = self.state.tasks.keys().copied().collect();
-        if tids.is_empty() {
-            self.state.stop = Some(
-                self.state
-                    .kernel
-                    .exit_code()
-                    .map_or(RunStatus::Deadlock, RunStatus::Exited),
-            );
-            return SelectOutcome::Stopped;
-        }
-        let current = self.state.scheduler.current_tid;
+        let mut tids: Option<Vec<u64>> = None;
         loop {
             self.state.kernel.poll_wakeups();
+            let current = self.state.scheduler.current_tid;
             if current != 0
-                && is_runnable(&self.state.kernel, &self.state.tasks, current)
                 && self.state.scheduler.quantum_used < SCHED_QUANTUM
+                && is_runnable(&self.state.kernel, &self.state.tasks, current)
             {
                 return SelectOutcome::Runnable;
             }
-            let next = tids
+            if tids.is_none() {
+                let list: Vec<u64> = self.state.tasks.keys().copied().collect();
+                if list.is_empty() {
+                    self.state.stop = Some(
+                        self.state
+                            .kernel
+                            .exit_code()
+                            .map_or(RunStatus::Deadlock, RunStatus::Exited),
+                    );
+                    return SelectOutcome::Stopped;
+                }
+                tids = Some(list);
+            }
+            let list = tids.as_deref().unwrap_or(&[]);
+            let next = list
                 .iter()
                 .copied()
                 .find(|tid| {
                     *tid > current && is_runnable(&self.state.kernel, &self.state.tasks, *tid)
                 })
                 .or_else(|| {
-                    tids.iter()
+                    list.iter()
                         .copied()
                         .find(|tid| is_runnable(&self.state.kernel, &self.state.tasks, *tid))
                 });

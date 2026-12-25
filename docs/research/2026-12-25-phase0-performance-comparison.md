@@ -1,5 +1,21 @@
 # Dinoe Phase 0 — performance and comparator baseline (2026-12-25)
 
+> **Historical baseline — superseded by Phase 1 (2026-12-25).** All numbers in
+> this file are the pre-optimization Phase 0 measurements retained for
+> traceability. Phase 1 profiling, safe-Rust interpreter/memory optimizations,
+> refreshed canonical/comparator results, representative agent workloads and
+> the JIT/gVisor/unkernel assessment are in
+> `docs/research/2026-12-25-phase1-performance-optimization.md` and
+> `bench/results/summary.md` (raw evidence `bench/results/raw/`). Headline
+> Phase 1 medians: native `bench_cpu` 54.788 ms (was 1,537.143), `bench_mem`
+> 50.582 ms (was 920.941), `bench_sys` 6.361 ms (was 110.943), `bench_fork`
+> 6.375 ms (was 8.525), `bench_fs` 10.425 ms (was 244.602); WASM/Bun `bench_cpu`
+> 65.642 ms (was 1,057.886); WASM module 1,585,995 bytes / 0 imports / 73
+> exports; canonical and representative agent stdout checks match (agent compares
+> stripped stdout; unkernel/microsandbox use their base images, not the pinned
+> Alpine 3.22.8 rootfs). Dinoe beats nixvm's software runner on canonical workloads
+> and the three shell tasks; nixvm is 1.23× faster on the `rootfs_true` baseline.
+
 > Scope: reproducible release measurements for Dinoe 0.17.0 engine state on the
 > final Phase 0.5 guardrail tree (measured before the Phase 0.5 commit; base
 > commit `2dad553` with the Phase 0.5 dependency/guardrail changes applied in

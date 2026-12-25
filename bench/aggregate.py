@@ -50,6 +50,15 @@ CANONICAL_UNITS = {
     "bench_fork": (200, "forks"),
     "bench_fs": (20, "rounds"),
 }
+AGENT_CASES = ["rootfs_true", "shell_math", "archive_manifest", "log_analyze"]
+AGENT_LABELS = {
+    "dinoe_cli": "Dinoe release CLI (--rootfs)",
+    "linux": "Linux arm64 chroot (Docker)",
+    "gvisor": "gVisor runsc do + chroot",
+    "nixvm": "nixvm run (full rootfs)",
+    "unkernel": "unkernel Node SDK (warm vm.exec)",
+    "microsandbox": "microsandbox warm msb exec",
+}
 
 
 def load_raw() -> dict:
@@ -60,6 +69,117 @@ def load_raw() -> dict:
             raise SystemExit(f"missing raw benchmark file: {path}")
         raw[name] = json.loads(path.read_text())
     return raw
+
+
+def load_agent() -> dict | None:
+    path = RAW / "agent_workloads.json"
+    if not path.exists():
+        return None
+    return json.loads(path.read_text())
+
+
+def agent_summary(agent: dict | None, checks: dict | None = None) -> dict | None:
+    if agent is None:
+        return None
+    medians = {}
+    p95 = {}
+    steps = {}
+    for engine, data in agent["engines"].items():
+        medians[engine] = {case: data["cases"][case]["median_ms"] for case in AGENT_CASES}
+        p95[engine] = {case: data["cases"][case]["p95_ms"] for case in AGENT_CASES}
+        if engine == "dinoe_cli":
+            steps = {case: data["cases"][case].get("steps") for case in AGENT_CASES}
+    return {
+        "median_ms": medians,
+        "p95_ms": p95,
+        "dinoe_steps": steps,
+        "metadata": agent["metadata"],
+        "engine_metadata": {engine: data["metadata"] for engine, data in agent["engines"].items()},
+        "output_checks": checks if checks is not None else agent["output_checks"],
+    }
+
+
+def validate_stats_row(row: dict, label: str) -> list[str]:
+    """Recompute stored summary statistics from raw_ms (rounded to 4 decimals)."""
+    issues: list[str] = []
+    raw = row.get("raw_ms")
+    if not isinstance(raw, list) or not raw:
+        return [f"{label}: missing raw_ms"]
+    n = len(raw)
+    if row.get("n") != n:
+        issues.append(f"{label}: n={row.get('n')} != len(raw_ms)={n}")
+    values = sorted(float(value) for value in raw)
+    p95_index = min(n - 1, max(0, (95 * n + 99) // 100 - 1))
+    expected = {
+        "median_ms": statistics.median(values),
+        "mean_ms": statistics.fmean(values),
+        "p95_ms": values[p95_index],
+        "min_ms": values[0],
+        "max_ms": values[-1],
+    }
+    for key, expected_value in expected.items():
+        actual = row.get(key)
+        if not isinstance(actual, (int, float)) or abs(float(actual) - expected_value) > 0.001:
+            issues.append(f"{label}: {key}={actual!r} != recomputed {expected_value:.4f}")
+    return issues
+
+
+def validate_canonical_stats(raw: dict) -> list[str]:
+    issues: list[str] = []
+    dinoe = raw["dinoe"]
+    for section in ("native_in_process", "native_cli_end_to_end", "wasm_bun_in_process"):
+        for workload, row in dinoe[section].items():
+            if workload in WORKLOADS:
+                issues.extend(validate_stats_row(row, f"dinoe.{section}.{workload}"))
+    snapshot = dinoe["snapshot_restore_fork"]
+    for key in ("snapshot_ms", "restore_ms", "fork_ms", "resume_ms", "partial_ms"):
+        if key in snapshot and isinstance(snapshot[key], dict):
+            issues.extend(validate_stats_row(snapshot[key], f"dinoe.snapshot.{key}"))
+    wasm = dinoe["wasm_bun_in_process"]
+    for key in ("compile_ms", "instantiate_ms"):
+        issues.extend(validate_stats_row(wasm["module"][key], f"dinoe.wasm.module.{key}"))
+    issues.extend(validate_stats_row(wasm["cold_process_noop"], "dinoe.wasm.cold_process_noop"))
+    for engine in ("linux", "gvisor", "nixvm", "unkernel", "microsandbox"):
+        data = raw[engine]
+        for section in ("canonical", "large"):
+            for workload, row in data.get(section, {}).items():
+                issues.extend(validate_stats_row(row, f"{engine}.{section}.{workload}"))
+        if engine == "microsandbox":
+            for key in ("cold_run_noop", "fork_sandbox_ms"):
+                if key in data:
+                    issues.extend(validate_stats_row(data[key], f"{engine}.{key}"))
+    return issues
+
+
+def validate_agent_outputs(agent: dict) -> dict:
+    expected = agent.get("metadata", {}).get("expected", {})
+    details: list[str] = []
+    outputs_ok = True
+    stats_ok = True
+    for engine, data in agent.get("engines", {}).items():
+        for case in AGENT_CASES:
+            row = data.get("cases", {}).get(case)
+            if not isinstance(row, dict):
+                outputs_ok = False
+                stats_ok = False
+                details.append(f"agent.{engine}.{case}: missing case row")
+                continue
+            actual = row.get("stdout", "").strip()
+            wanted = expected.get(case, "").strip()
+            if actual != wanted:
+                outputs_ok = False
+                details.append(f"agent.{engine}.{case}: stdout mismatch: {actual!r} != {wanted!r}")
+            issues = validate_stats_row(row, f"agent.{engine}.{case}")
+            if issues:
+                stats_ok = False
+                details.extend(issues)
+    stored = agent.get("output_checks", {})
+    if bool(stored.get("all_match")) != outputs_ok:
+        details.append(
+            f"agent stored output_checks.all_match={stored.get('all_match')} != recomputed {outputs_ok}"
+        )
+        outputs_ok = False
+    return {"all_match": outputs_ok, "stats_valid": stats_ok, "details": details}
 
 
 def extract_median(section: dict, workload: str) -> float:
@@ -236,11 +356,11 @@ def markdown(summary: dict) -> str:
     canon = summary["canonical_median_ms"]
     p95 = summary["canonical_p95_ms"]
     lines = []
-    lines.append("# Phase 0 benchmark summary\n")
+    lines.append("# Dinoe benchmark summary (Phase 1)\n")
     lines.append("Generated by `bench/aggregate.py` from `bench/results/raw/*.json`.\n")
     lines.append("## Method\n")
     lines.append("- Host: macOS arm64; release builds. Dinoe native/CLI/Bun ran directly on the host.")
-    lines.append("- Linux/gVisor/nixvm/unkernel ran inside Docker Desktop Linux arm64 containers (kernel `6.8.0-117-generic`, aarch64). gVisor = `runsc` release-20261224.0 with `-ignore-cgroups do --quiet`; nixvm = v0.0.18 `run-elf` (rsemu backend); unkernel = npm `0.3.0-261211-8c60aa6` on Node 24 in Docker; microsandbox = v0.8.7 HVF microVM directly on macOS.")
+    lines.append("- Linux/gVisor/nixvm/unkernel ran inside arm64 Linux Docker containers (kernel `6.8.0-117-generic`). gVisor = `runsc` release-20261224.0 with `-ignore-cgroups do --quiet`; nixvm = v0.0.18 `run-elf` (rsemu backend); unkernel = npm `0.3.0-261211-8c60aa6` on Node 24 in Docker; microsandbox = v0.8.7 HVF microVM directly on macOS.")
     lines.append("- Each canonical workload runs the exact same committed AArch64 ELF with no arguments; all engines produced identical stdout checksums.")
     lines.append("- Canonical medians include each engine's normal invocation overhead (fresh sandbox/exec for gVisor/microsandbox/nixvm/Linux; warm in-process for Dinoe native/WASM). Large native-class workloads use larger guest arguments and adjusted values subtract the engine's noop median; they are labeled approximations.\n")
     lines.append("## Canonical workload medians (ms, lower is better)\n")
@@ -313,19 +433,81 @@ def markdown(summary: dict) -> str:
     for key, value in mod["rss_max_bytes"].items():
         lines.append(f"| rss:{key} | {value} |")
     lines.append("")
+    agent = summary.get("agent_workloads")
+    if agent is not None:
+        lines.append("## Representative agent workloads (BusyBox shell, ms, lower is better)\n")
+        lines.append("| Engine | " + " | ".join(AGENT_CASES) + " |")
+        lines.append("|---|" + "---:|" * len(AGENT_CASES))
+        for engine in AGENT_LABELS:
+            if engine not in agent["median_ms"]:
+                continue
+            row = [fmt(agent["median_ms"][engine][case], 3) for case in AGENT_CASES]
+            lines.append(f"| {AGENT_LABELS[engine]} | " + " | ".join(row) + " |")
+        lines.append("")
+        lines.append("### p95 (ms)\n")
+        lines.append("| Engine | " + " | ".join(AGENT_CASES) + " |")
+        lines.append("|---|" + "---:|" * len(AGENT_CASES))
+        for engine in AGENT_LABELS:
+            if engine not in agent["p95_ms"]:
+                continue
+            row = [fmt(agent["p95_ms"][engine][case], 3) for case in AGENT_CASES]
+            lines.append(f"| {AGENT_LABELS[engine]} | " + " | ".join(row) + " |")
+        lines.append("")
+        lines.append("Dinoe guest steps (CLI `--json` probe): " + ", ".join(
+            f"{case}={agent['dinoe_steps'].get(case)}" for case in AGENT_CASES
+        ))
+        lines.append("")
+        lines.append(
+            "- Workloads: committed `bench/agent/scripts/*.sh` plus a deterministic 32-file "
+            "`input.tar.gz` and 1000-line `input.log`; Dinoe, Linux, gVisor and nixvm execute the "
+            "pinned Alpine 3.22.8 rootfs, while unkernel and microsandbox use their base "
+            "BusyBox/Alpine guest images (guest versions in metadata). Every engine's stdout "
+            "matched expected output after stripping trailing whitespace."
+        )
+        lines.append(
+            "- Fresh CLI/process per measured iteration for Dinoe CLI, Linux chroot, gVisor "
+            "`runsc do` + chroot, nixvm `run --root`, and microsandbox warm `msb exec`; unkernel "
+            "times warm `vm.exec` calls inside one booted VM (boot time is reported separately in "
+            "`agent_workloads.json`). Dinoe, Linux, gVisor and nixvm ran the pinned Alpine 3.22.8 "
+            "rootfs directly/chrooted; unkernel ran its base busybox image and microsandbox its "
+            "cached Alpine image (guest versions recorded in `agent_workloads.json` metadata). "
+            "All engines matched expected stdout after stripping trailing whitespace."
+        )
+        lines.append("")
     lines.append("## Output consistency\n")
     lines.append(f"- Canonical stdout checksums match across all engines: **{summary['output_checks']['canonical']}**")
     lines.append(f"- Large workload stdout checksums match: **{summary['output_checks']['large']}**")
+    if "agent" in summary["output_checks"]:
+        lines.append(
+            f"- Agent workload stdout matches expected output (trimmed): **{summary['output_checks']['agent']}**"
+        )
+    if "stats_valid" in summary["output_checks"]:
+        lines.append(
+            f"- Stored median/p95/mean/raw-sample statistics recomputed consistently: "
+            f"**{summary['output_checks']['stats_valid']}**"
+        )
     if summary["output_checks"]["details"]:
-        lines.append("- Mismatches: " + "; ".join(summary["output_checks"]["details"]))
+        lines.append("- Issues: " + "; ".join(summary["output_checks"]["details"]))
     lines.append("")
     return "\n".join(lines)
 
 
 def main() -> int:
     raw = load_raw()
+    agent = load_agent()
+    checks = check_outputs(raw)
+    stats_issues = validate_canonical_stats(raw)
+    checks["stats_valid"] = not stats_issues
+    checks["details"].extend(stats_issues)
+    agent_checks = validate_agent_outputs(agent) if agent is not None else None
+    if agent_checks is not None:
+        checks["agent"] = agent_checks["all_match"]
+        checks["stats_valid"] = checks["stats_valid"] and agent_checks["stats_valid"]
+        for detail in agent_checks.get("details", []):
+            checks["details"].append(detail)
     summary = {
-        "output_checks": check_outputs(raw),
+        "output_checks": checks,
+        "agent_workloads": agent_summary(agent, agent_checks),
         "canonical_median_ms": canonical_table(raw),
         "canonical_p95_ms": canonical_p95_table(raw),
         "startup": startup_table(raw),
@@ -342,7 +524,12 @@ def main() -> int:
     OUT_JSON.write_text(json.dumps(summary, indent=2) + "\n")
     OUT_MD.write_text(markdown(summary))
     print(f"wrote {OUT_JSON} and {OUT_MD}")
-    if not summary["output_checks"]["canonical"] or not summary["output_checks"]["large"]:
+    if (
+        not summary["output_checks"]["canonical"]
+        or not summary["output_checks"]["large"]
+        or summary["output_checks"].get("agent") is False
+        or not summary["output_checks"].get("stats_valid", True)
+    ):
         print("ERROR: output checksum mismatch")
         return 1
     return 0

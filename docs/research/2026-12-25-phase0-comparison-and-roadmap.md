@@ -71,13 +71,25 @@ fields skipped from serialization).
 
 ## 3. Performance verdict
 
+> **Phase 1 update (2026-12-25):** the profiling + safe-Rust fast-path spike
+> recommended below was executed and measured. Dinoe native now runs
+> `bench_cpu` in 54.788 ms (28.1× faster; 146.0 M guest steps/s), `bench_mem`
+> in 50.582 ms (18.2×), `bench_sys` 6.361 ms (17.4×), `bench_fork` 6.375 ms,
+> `bench_fs` 10.425 ms (23.5×); WASM/Bun `bench_cpu` is 65.642 ms (16.1×).
+> Dinoe now beats nixvm (`rsemu`/`run-elf`) on all canonical workloads and the
+> three representative BusyBox shell tasks (nixvm is 1.23× faster on the
+> `rootfs_true` startup baseline); it remains behind native/JIT engines on
+> CPU/memory and agent shell compute (see Phase 1 research note). The DX
+> blockers and recommended DX-first ordering below are otherwise unchanged.
+
 - **Keep:** tiny native RSS (~3.3–4.3 MB), cold WASM process ~24.6 ms, fast
   in-process snapshot/restore/fork, consistent guest outputs across engines.
-- **Gap:** guest CPU interpretation is **~6–9× slower than nixvm's pure
+- **Gap (Phase 0 baseline):** guest CPU interpretation is **~6–9× slower than nixvm's pure
   software interpreter** and hundreds of times slower than native/JIT
   execution (CPU loop: Dinoe native 1,537 ms; Dinoe WASM 1,058 ms; nixvm rsemu
   173 ms; Linux 3.0 ms; unkernel JIT 4.1 ms). Dinoe WASM is ~1.45× faster than
   Dinoe native on this host and should be profiled before backend work.
+  (Phase 1 closed the nixvm/software-interpreter gap; native/JIT gap remains.)
 - **Fair comparisons:** gVisor is near-native for CPU/memory but ~1.7 µs per
   syscall, ~105 µs/fork, ~14.6 ms sandbox startup; microsandbox is ~14 ms warm
   exec, ~0.35–0.41 s cold, ~424 ms fork, with native guest speed; unkernel's
@@ -88,6 +100,9 @@ fields skipped from serialization).
   fast-path/JIT feasibility spike alongside the DX milestone; do not rewrite
   the CPU blindly before profiling and before establishing which agent workloads
   matter.
+  (Phase 1 delivered the profile/fast paths: 28.1× native CPU, beats nixvm;
+  no deterministic JIT was justified yet — further block-decoder/JIT work is
+  deferred until CPU-heavy workloads justify its audit/portability cost.)
 
 ## 4. DX verdict
 
@@ -110,7 +125,7 @@ workflow gaps.
 
 | Option | Scope | Impact | Effort / risk | Recommendation |
 |---|---|---|---|---|
-| **A. Agent-ready Linux runtime & DX foundation** | Local image/template cache + one-command run; host-mediated package/network provisioning (opt-in, audited); guest PTY/shell and streaming sessions; live `.dinoesnap` artifact end-to-end (CLI/TS/WASM/MCP); `doctor`/agent docs/error hints; interpreter profiling + JIT feasibility spike | Very high: makes Dinoe usable for real agent tasks; unlocks evaluation against Daytona/E2B/microsandbox | High effort; medium risk if policy/trust boundaries are designed and audited per feature | **Recommended next milestone** (proposed M4a below) |
+| **A. Agent-ready Linux runtime & DX foundation** | Local image/template cache + one-command run; host-mediated package/network provisioning (opt-in, audited); guest PTY/shell and streaming sessions; live `.dinoesnap` artifact end-to-end (CLI/TS/WASM/MCP); `doctor`/agent docs/error hints; interpreter profiling + JIT feasibility spike (profiling/fast-path part completed in Phase 1) | Very high: makes Dinoe usable for real agent tasks; unlocks evaluation against Daytona/E2B/microsandbox | High effort; medium risk if policy/trust boundaries are designed and audited per feature | **Recommended next milestone** (proposed M4a below) |
 | **B. JIT/native backend first** | Fast-path interpreter + deterministic WASM JIT/native tier | High for CPU-heavy guests | Very high effort/risk; does not fix package install/shell/sessions/snapshots | Reject as sole next milestone; include profiling/spike in A and schedule real implementation after A (or parallel spike) |
 | **C. Linux/x86-64 compatibility first** | x86-64 guest backend, missing syscalls/glibc/proc completeness, broad userland compatibility | Very high for “any agent workload” | Very high effort/risk; large audit surface; still needs A's provisioning/shell | Strong candidate for M4b after A; scope with real workloads + audit gates |
 | **D. Live snapshot/fork productization only** | `.dinoesnap`, auth/integrity, CLI/TS/MCP, deterministic replay/fork UX | High differentiation, moderate effort | Medium risk (trust model, network snapshot policy) | Fold into A (not standalone; without images/shell/package install its value is under-used) |

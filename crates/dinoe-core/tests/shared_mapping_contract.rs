@@ -142,3 +142,25 @@ fn staged_shared_snapshot_v11_preserves_fork_file_and_anonymous_aliases() {
     old[9] = 0;
     assert!(matches!(Sandbox::restore(&old), Err(Error::Snapshot(_))));
 }
+
+#[test]
+fn shared_fixture_chunked_run_steps_match_full_run_exactly() {
+    let mut full = shared_sandbox(&[]);
+    let expected = full.run();
+    assert_eq!(expected.status, RunStatus::Exited(0));
+    let mut chunked = shared_sandbox(&[]);
+    let mut total_steps = 0u64;
+    let result = loop {
+        let piece = chunked.run_steps(333);
+        total_steps += piece.steps;
+        if piece.status != RunStatus::StepLimit {
+            break piece;
+        }
+        assert!(total_steps < expected.steps, "chunked run overshot steps");
+    };
+    assert_eq!(total_steps, expected.steps);
+    assert_eq!(result.status, expected.status);
+    assert_eq!(result.stdout, expected.stdout);
+    assert_eq!(result.stderr, expected.stderr);
+    assert_eq!(result.unsupported_syscalls, expected.unsupported_syscalls);
+}

@@ -293,12 +293,16 @@ pub fn deliverable_bits(unblocked: u64, actions: &BTreeMap<u8, SignalAction>) ->
 /// Compute pending bits whose disposition is ignore (explicit or default).
 #[must_use]
 pub fn ignored_mask(pending: u64, actions: &BTreeMap<u8, SignalAction>) -> u64 {
+    // Common case: no pending signals (hot path on every guest instruction).
+    if pending == 0 {
+        return 0;
+    }
     let mut out = 0u64;
-    for sig in 1..=NSIG {
-        let bit = 1u64 << (sig - 1);
-        if pending & bit == 0 || sig == SIGKILL {
-            continue;
-        }
+    let mut bits = pending & !(1u64 << (SIGKILL - 1));
+    while bits != 0 {
+        let bit = bits & bits.wrapping_neg();
+        bits ^= bit;
+        let sig = (bit.trailing_zeros() + 1) as u8;
         let act = actions.get(&sig).copied().unwrap_or_default();
         if act.handler == SIG_IGN || (act.handler == SIG_DFL && default_ignored(sig)) {
             out |= bit;

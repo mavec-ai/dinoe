@@ -38,6 +38,18 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > root-capabilities model and per-thread raw credentials; see the deviations section
 > below. Dinoe is not yet a drop-in replacement for gVisor, nixvm, microsandbox, or
 > unkernel; it is a clean-room Apache-2.0 engine built to get there.
+>
+> **Performance (Phase 1, 2026-12-25):** profile-driven safe-Rust interpreter and
+> memory optimizations cut native CPU/memory/syscall/filesystem workloads 17–28×
+> (`bench_cpu` 1,537.143 → 54.788 ms, `bench_mem` 920.941 → 50.582 ms,
+> `bench_sys` 110.943 → 6.361 ms, `bench_fs` 244.602 → 10.425 ms; 146.0 M guest
+> steps/s; `bench_fork` 8.525 → 6.375 ms) and refreshed WASM/Bun to 65.642 ms
+> `bench_cpu`; Dinoe now beats nixvm's software runner on canonical workloads
+> and the three representative BusyBox shell tasks (nixvm is 1.23× faster on the
+> rootfs startup baseline). Native/JIT engines (gVisor/unkernel/Linux) still
+> lead on compute, and Dinoe was not changed to a JIT. Evidence:
+> `docs/research/2026-12-25-phase1-performance-optimization.md` and
+> `bench/results/summary.md`.
 
 ## Quick start
 
@@ -486,7 +498,7 @@ bun test
   `--net-connect-timeout-ms MS` (1..=300000, default 10000), pumping host TCP+UDP through
   `dinoe-net::HostTransport`; named-store `exec` and MCP expose no network policy or
   transport and remain default-deny/network-free.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.56 MiB (1,557,943 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.51 MiB (1,585,995 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v9, 73 exports); typed `Sandbox.builder()` with
   `program`/`programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/
   `filesystemImage`/`seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups`, optional
@@ -515,18 +527,23 @@ bun test
 
 ### Verified locally
 
-- `cargo fmt --all -- --check` — clean.
-- `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
-  clean.
-- `cargo test --workspace --locked` — **552 tests pass** across 70 test binaries/doc-test
+- `cargo fmt --all -- --check` and fuzz workspace fmt — clean.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings`, wasm32 `dinoe-wasm`
+  clippy, and fuzz workspace clippy — clean.
+- `cargo test --workspace --locked` — **560 tests pass** across 70 test binaries/doc-test
   suites (0 failed, 0 ignored): all prior ABI/memory/ELF/CPU/kernel/core/net/OCI/control/
-  MCP/CLI/WASM coverage plus the Phase 0 audit regressions and deterministic fuzz harness
+  MCP/CLI/WASM coverage plus the Phase 0 audit regressions, deterministic fuzz harness
   (`dinoe-audit`: ELF/CPU/network-codec/snapshot/FilesystemImage/OCI/MCP malformed corpora,
-  6 tests), WASM FFI audit tests (null/UTF-8/phase precedence/hostile scalar calls, 2 new),
-  and CPU exclusive-monitor/FP/SIMD/SMOV, kernel symlink/mprotect/half-close/UDP-connect/
-  readv-writev, transport duplicate-ID/pump-binding, TS resume fixture (`netresume.elf`)
-  and CLI/MCP/control regressions. `cargo +1.87.0 check --workspace --all-targets --locked`
-  is clean, proving the declared MSRV 1.87 (let-chains removed).
+  6 tests), Phase 1 regression tests (8 new: 5 in `dinoe-mem/tests/memory_contract.rs`
+  for cross-page/permission atomicity, shared dirty/write-generation and fetch-cache
+  invalidation/page switching/permission loss; pair-load fault-address/register atomicity
+  in `dinoe-cpu/tests/isa_contract.rs`; chunked shared-fixture and CPU-timer exact
+  step/output tests in `dinoe-core/tests/`), WASM FFI audit tests (null/UTF-8/phase
+  precedence/hostile scalar calls, 2 new), and CPU exclusive-monitor/FP/SIMD/SMOV, kernel
+  symlink/mprotect/half-close/UDP-connect/readv-writev, transport duplicate-ID/
+  pump-binding, TS resume fixture (`netresume.elf`) and CLI/MCP/control regressions.
+  `cargo +1.87.0 check --workspace --all-targets --locked` is clean, proving the declared
+  MSRV 1.87 (let-chains removed).
 - `bun run typecheck` clean; `bun test` — **101 tests pass** across 5 files against the
   real WASM ABI 9 module: 52 network/transport tests (including duplicate-socket fail-closed
   and `step_limit` resume with the new `netresume` fixture), 24 SDK engine, 11 control-plane
@@ -534,12 +551,13 @@ bun test
   egress immunity and raw HTTP/1.1 framing bounds) and 5 Phase 0 deterministic codec/parser
   fuzz tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,575,478` bytes (sha256 `16c9e4823b37370cdc713fbbcbd912d9b6056cb0147770b8f37291ddd5666b4b`),
+  `1,585,995` bytes (sha256 `aa324276044ed937c4af5d8ddff709f1304710e2090168ae106a7606d7a1e592`),
   **73 exports** (70 functions + memory + `__data_end`/`__heap_base`), ABI version **9**
   (`dinoe_sandbox_add_net_allow_udp_inbound` plus the existing explicit policy/pump
-  exports; no socket/network imports). `dinoe_sandbox_run`/`run_steps` status code 4 is
-  `network_wait`; TCP+UDP bind/listener/client completion codecs and malformed inputs are
-  covered by WASM/native/TS tests.
+  exports; no socket/network imports); compile 2.85 ms, instantiate 0.17 ms, cold Bun
+  process noop 24.52 ms. `dinoe_sandbox_run`/`run_steps` status code 4 is `network_wait`;
+  TCP+UDP bind/listener/client completion codecs and malformed inputs are covered by
+  WASM/native/TS tests.
 - Release CLI `0.17.0` (`dinoe --version`), 128 syscalls, snapshot v15; UDP server fixtures
   `udpserver.elf` (14 checks including socket/malformed/bind/conflict/source/reply/zero/
   meta/poll/epoll/timeout/connect/rebind/done; 121 bytes, sha256
@@ -630,6 +648,30 @@ bun test
   corpus cache restore/save and the fuzz sha2-soft fingerprint check. This docs
   follow-up records the runs and its docs-only CI is verified green before
   final delivery.
+- Phase 1 interpreter performance optimization (2026-12-25): native canonical medians
+  dropped to `bench_cpu` 54.788 ms (from 1,537.143; 28.1×, 146.0 M guest steps/s),
+  `bench_mem` 50.582 ms (from 920.941), `bench_sys` 6.361 ms (from 110.943),
+  `bench_fork` 6.375 ms (from 8.525), `bench_fs` 10.425 ms (from 244.602); CLI
+  55.516/49.785/8.867/8.894/12.478 ms; WASM/Bun 65.642/59.688/7.735/6.975/12.027 ms.
+  Refreshed pinned comparators (Linux/gVisor/nixvm/unkernel/microsandbox), canonical
+  large normalized workloads, representative BusyBox agent workloads (`shell_math`,
+  `archive_manifest`, `log_analyze`, `rootfs_true`) and snapshot/WASM metrics all
+  produced matching expected stdout (`bench/results/summary.md`/`.json`, raw JSON
+  including `agent_workloads.json`; aggregate recomputes stored statistics from
+  `raw_ms` and re-verifies agent stdout). Dinoe beats nixvm's measured software
+  runner on all canonical workloads and the three representative shell tasks (nixvm
+  is 1.23× faster on the `rootfs_true` startup baseline); gVisor/unkernel/Linux still
+  lead native compute and shell pipelines (we did not add a JIT). Fixed shared-mapping
+  batching by disabling batching whenever shared mappings are present; added 8
+  regression tests (5 memory contract, pair-load fault address, chunked shared-fixture
+  and CPU-timer exact step/output tests). Local gates: workspace tests **560/70
+  suites**, MSRV 1.87 check clean, cargo-deny root+fuzz clean, Miri `dinoe-wasm --lib`
+  **8/8**, fuzz smoke **8/8 targets** + sha2-soft fingerprint clean, unsafe-policy and
+  WASM ABI checks clean (`0 imports`, `73 exports`), Bun typecheck + **101 tests / 5
+  files**, release CLI/bench/WASM + SDK embed builds, and all benchmark stdout checks
+  (`canonical`, `large`, `agent`, recomputed stats) pass. Details:
+  `docs/research/2026-12-25-phase1-performance-optimization.md`,
+  `docs/superpowers/plans/2026-12-25-phase1-performance-optimization.md`.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the

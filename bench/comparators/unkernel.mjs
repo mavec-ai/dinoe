@@ -28,9 +28,10 @@ function statsMs(rows) {
   const n = ms.length;
   const p95 = ms[Math.min(n - 1, Math.max(0, Math.ceil(0.95 * n) - 1))];
   const sum = ms.reduce((a, b) => a + b, 0);
+  const median = n % 2 === 1 ? ms[(n - 1) / 2] : (ms[n / 2 - 1] + ms[n / 2]) / 2;
   return {
     raw_ms: rows.map((r) => Number(r.ms.toFixed(4))),
-    median_ms: Number(ms[Math.floor((n - 1) / 2)].toFixed(4)),
+    median_ms: Number(median.toFixed(4)),
     mean_ms: Number((sum / n).toFixed(4)),
     p95_ms: Number(p95.toFixed(4)),
     min_ms: Number(ms[0].toFixed(4)),

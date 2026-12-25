@@ -43,9 +43,18 @@ pub(crate) fn try_exclusive(
         };
         let total = elem * 2;
         if is_load {
-            let bytes = read_mem(mem, base, total)?;
-            cpu.set_gpr(rt, read_le(&bytes[..elem]));
-            cpu.set_gpr(rt2, read_le(&bytes[elem..]));
+            let first = read_scalar(mem, base, elem)?;
+            // Preserve pair-exclusive fault addressing at the base address
+            // even when the second element faults.
+            let second =
+                read_scalar(mem, base.wrapping_add(elem as u64), elem).map_err(
+                    |err| match err {
+                        CpuError::Memory { source, .. } => CpuError::Memory { addr: base, source },
+                        other => other,
+                    },
+                )?;
+            cpu.set_gpr(rt, first);
+            cpu.set_gpr(rt2, second);
             cpu.set_exclusive_reservation(base, total as u64, mem.write_generation());
         } else {
             let expected = cpu.exclusive_reservation().is_some_and(|reservation| {
@@ -74,8 +83,8 @@ pub(crate) fn try_exclusive(
     }
     let width = size_bytes(size_code);
     if is_load {
-        let bytes = read_mem(mem, base, width)?;
-        cpu.set_gpr(rt, read_le(&bytes));
+        let value = read_scalar(mem, base, width)?;
+        cpu.set_gpr(rt, value);
         cpu.set_exclusive_reservation(base, width as u64, mem.write_generation());
     } else {
         let expected = cpu.exclusive_reservation().is_some_and(|reservation| {
@@ -85,8 +94,7 @@ pub(crate) fn try_exclusive(
         });
         cpu.clear_exclusive();
         if expected {
-            let value = cpu.gpr(rt).to_le_bytes();
-            write_mem(mem, base, &value[..width])?;
+            write_scalar(mem, base, width, cpu.gpr(rt))?;
             cpu.set_gpr(rs, 0);
         } else {
             cpu.set_gpr(rs, 1);
@@ -116,13 +124,12 @@ pub(crate) fn try_acquire_release_or_cas(
     // 22 are acquire/release ordering variants and are no-ops here.
     if (insn >> 21) & 1 == 1 && (insn >> 10) & 0x1f == 0x1f {
         let rs = (insn >> 16) & 0x1f;
-        let old_bytes = read_mem(mem, base, width)?;
-        let old = read_le(&old_bytes);
+        let old = read_scalar(mem, base, width)?;
         let m = mask((width * 8) as u32);
         let expected = cpu.gpr(rs) & m;
         let new_value = cpu.gpr(rt);
         if old == expected {
-            write_mem(mem, base, &new_value.to_le_bytes()[..width])?;
+            write_scalar(mem, base, width, new_value)?;
         }
         cpu.set_gpr(rs, old);
         return Ok(Some(Step::Continue));
@@ -132,11 +139,10 @@ pub(crate) fn try_acquire_release_or_cas(
     if (insn >> 21) & 1 == 0 && (insn >> 10) & 0x3f == 0x3f && (insn >> 16) & 0x1f == 0x1f {
         let is_load = (insn >> 22) & 1 != 0;
         if is_load {
-            let bytes = read_mem(mem, base, width)?;
-            cpu.set_gpr(rt, read_le(&bytes));
+            let value = read_scalar(mem, base, width)?;
+            cpu.set_gpr(rt, value);
         } else {
-            let value = cpu.gpr(rt).to_le_bytes();
-            write_mem(mem, base, &value[..width])?;
+            write_scalar(mem, base, width, cpu.gpr(rt))?;
         }
         return Ok(Some(Step::Continue));
     }
@@ -169,7 +175,7 @@ pub(crate) fn try_atomic_rmw(
     let addr = cpu.gpr(rn);
     let bits = (width * 8) as u32;
     let m = mask(bits);
-    let old = read_le(&read_mem(mem, addr, width)?);
+    let old = read_scalar(mem, addr, width)?;
     let operand = cpu.gpr(rs) & m;
     let new_value = match opc {
         0 => old.wrapping_add(operand),      // LDADD
@@ -183,7 +189,7 @@ pub(crate) fn try_atomic_rmw(
         8 => operand,                        // SWP
         _ => return Ok(None),
     } & m;
-    write_mem(mem, addr, &new_value.to_le_bytes()[..width])?;
+    write_scalar(mem, addr, width, new_value)?;
     if rt != 31 {
         cpu.set_gpr(rt, old);
     }
@@ -216,15 +222,31 @@ fn size_bytes(size_code: u32) -> usize {
     }
 }
 
-fn read_le(bytes: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    buf[..bytes.len()].copy_from_slice(bytes);
-    u64::from_le_bytes(buf)
+fn read_scalar(mem: &GuestMemory, addr: u64, width: usize) -> Result<u64, CpuError> {
+    let result = match width {
+        1 => mem.read_u8(addr).map(u64::from),
+        2 => mem.read_u16(addr).map(u64::from),
+        4 => mem.read_u32(addr).map(u64::from),
+        8 => mem.read_u64(addr),
+        _ => unreachable!("validated atomic width is 1, 2, 4 or 8"),
+    };
+    result.map_err(|source| CpuError::Memory { addr, source })
 }
 
-fn read_mem(mem: &GuestMemory, addr: u64, len: usize) -> Result<Vec<u8>, CpuError> {
-    mem.read(addr, len)
-        .map_err(|source| CpuError::Memory { addr, source })
+fn write_scalar(
+    mem: &mut GuestMemory,
+    addr: u64,
+    width: usize,
+    value: u64,
+) -> Result<(), CpuError> {
+    let result = match width {
+        1 => mem.write_u8(addr, value as u8),
+        2 => mem.write_u16(addr, value as u16),
+        4 => mem.write_u32(addr, value as u32),
+        8 => mem.write_u64(addr, value),
+        _ => unreachable!("validated atomic width is 1, 2, 4 or 8"),
+    };
+    result.map_err(|source| CpuError::Memory { addr, source })
 }
 
 fn write_mem(mem: &mut GuestMemory, addr: u64, data: &[u8]) -> Result<(), CpuError> {

@@ -106,6 +106,14 @@ def capture_metadata() -> dict:
             "bytes": wasm_path.stat().st_size,
             "sha256": hashlib.sha256(wasm_path.read_bytes()).hexdigest(),
         }
+    binaries = {}
+    for label, path in (("dinoe", DINOE), ("dinoe_bench", DINOE_BENCH)):
+        if path.exists():
+            binaries[label] = {
+                "path": str(path.relative_to(ROOT)),
+                "bytes": path.stat().st_size,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+            }
     return {
         "host": {
             "platform": platform.platform(),
@@ -122,6 +130,7 @@ def capture_metadata() -> dict:
         "git_head": optional(["git", "-C", str(ROOT), "rev-parse", "HEAD"]),
         "git_dirty": bool(optional(["git", "-C", str(ROOT), "status", "--porcelain"])),
         "fixtures": fixtures,
+        "binaries": binaries,
         "wasm": wasm_info,
     }
 

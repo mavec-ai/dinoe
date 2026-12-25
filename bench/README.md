@@ -1,10 +1,14 @@
-# Dinoe Phase 0 benchmark harness
+# Dinoe benchmark harness (Phase 0 baseline + Phase 1 refresh)
 
-Reusable release benchmark harness used for the Phase 0 audit/benchmark baseline
-(2026-12-25). It runs the same static AArch64 Linux ELF workloads across Dinoe
-(native in-process, release CLI, and WASM/Bun SDK), real Linux arm64, and
-feasible comparator engines, then aggregates raw iterations into medians/p95
-and normalized throughput.
+Reusable release benchmark harness for Dinoe and pinned comparator engines. It
+runs the same static AArch64 Linux ELF workloads across Dinoe (native
+in-process, release CLI, WASM/Bun SDK), Linux arm64, gVisor, nixvm, unkernel
+and microsandbox, then aggregates raw iterations into medians/p95 and
+normalized throughput. Phase 1 added a representative agent-workload runner
+(`bench/run_agent_workloads.py`) that executes deterministic BusyBox shell
+tasks with a pinned Alpine 3.22.8 rootfs where supported (Dinoe/Linux/gVisor/
+nixvm) and the base guest images for unkernel/microsandbox across the same
+engines.
 
 ## Layout
 
@@ -25,10 +29,20 @@ and normalized throughput.
   cold `msb run` + fork).
 - `run_comparators.py` — orchestrates Dockerized comparators and
   microsandbox with pinned image digests recorded in raw JSON.
+- `agent/scripts/` — committed BusyBox shell workloads (`shell_math.sh`,
+  `archive_manifest.sh`, `log_analyze.sh`) for the Phase 1 representative
+  agent suite.
+- `agent/comparators/unkernel_agent.mjs` — unkernel warm-VM agent runner.
+- `agent_driver.py` — in-container Linux/gVisor/nixvm agent-workload driver.
+- `run_agent_workloads.py` — host orchestrator for Dinoe CLI, Linux, gVisor,
+  nixvm, unkernel and microsandbox agent workloads; generates deterministic
+  `input.tar.gz`/`input.log` fixtures under `target/phase1/agent-work/` and
+  verifies exact stdout on every engine.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
-  engines, writes `results/summary.json` and `results/summary.md`.
-- `results/raw/` — raw per-iteration JSON evidence; `results/summary.*` —
-  aggregated tables.
+  engines (including agent workloads), writes `results/summary.json` and
+  `results/summary.md`.
+- `results/raw/` — raw per-iteration JSON evidence (including
+  `agent_workloads.json`); `results/summary.*` — aggregated tables.
 
 ## Reproduce
 
@@ -43,6 +57,25 @@ python3 bench/run_dinoe.py
 
 # Rebuild fixtures only if you have zig 0.17+
 sh bench/build.sh
+```
+
+Representative agent workloads (Phase 1) need an arm64 Docker context (the
+local setup uses `colima start dh` / `docker context use colima-dh`), the
+pinned images, a rootfs extracted from the pinned Alpine image, comparator
+assets under `target/phase0/engines/`, and microsandbox's cached `alpine`
+image:
+
+```sh
+docker pull --platform linux/arm64 alpine:3.22.8
+docker pull --platform linux/arm64 python:3.11-alpine3.22
+docker pull --platform linux/arm64 python:3.11-slim-bookworm
+docker pull --platform linux/arm64 node:24-bookworm-slim
+mkdir -p target/phase1/alpine-rootfs
+docker create --platform linux/arm64 --name phase1-rootfs alpine:3.22.8
+docker export phase1-rootfs | tar -x -C target/phase1/alpine-rootfs
+docker rm phase1-rootfs
+python3 bench/run_agent_workloads.py
+python3 bench/aggregate.py
 ```
 
 Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
@@ -77,6 +110,14 @@ tar -xzf target/phase0/engines/microsandbox-darwin-aarch64.tar.gz \
   -C target/phase0/engines/microsandbox
 ```
 
+Pinned Docker image digests (verified by `image_info`/runner):
+`alpine:3.22.8` `sha256:49340b346798875b5592e5d420241f2f9cfba5f47e62ebb1446a1b34734e898f`;
+`python:3.11-alpine3.22` `sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`;
+`python:3.11-slim-bookworm` `sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254`;
+`node:24-bookworm-slim` `sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`.
+microsandbox `alpine` image digest `sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a`
+(guest Alpine 3.25.1, BusyBox 1.38.0).
+
 Pinned artifact SHA-256 (observed 2026-12-25):
 
 - `gvisor-aarch64.tar.bz2`: `3df13328996a10d7c1a33ff1c51f42ed27886e24ed1213e1833f95114565332d`
@@ -94,7 +135,7 @@ python3 bench/aggregate.py
 Container images pinned in raw JSON metadata:
 
 - Linux/nixvm: `python:3.11-alpine3.22` digest `python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`
-  (Alpine 3.22.4 inside) on Docker Desktop Linux 6.8.0-117-generic arm64.
+  (Alpine 3.22.4 inside) on arm64 Linux VM kernel 6.8.0-117-generic (Phase 1: Colima `dh`).
 - gVisor: `python:3.11-slim-bookworm` digest `python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254`.
 - unkernel: `node:24-bookworm-slim` digest `node@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`.
 
@@ -108,11 +149,12 @@ Container images pinned in raw JSON metadata:
   Those values are approximations and raw medians are retained in
   `results/summary.json`.
 - Dinoe native/CLI/Bun run directly on macOS arm64 (Apple M3); Linux, gVisor,
-  nixvm and unkernel run inside Docker Desktop's arm64 Linux VM; microsandbox
-  runs an HVF microVM directly on macOS. These environment differences are
-  recorded in raw JSON and must be considered when comparing close numbers.
+  nixvm and unkernel run inside an arm64 Linux Docker VM (Phase 1 used Colima
+  `dh`; raw metadata records the kernel/uname); microsandbox runs an HVF
+  microVM directly on macOS. These environment differences are recorded in raw
+  JSON and must be considered when comparing close numbers.
 - gVisor is run via `runsc -ignore-cgroups do --quiet --` inside a privileged
-  Docker Desktop container (cgroups are delegated inside the outer container).
+  arm64 container (cgroups are delegated inside the outer container).
   Default `systrap` platform executes native code; `runsc do` is gVisor's
   testing entry point (host FS mounted read-only, tmpfs overlay).
 - nixvm `run-elf` uses the software `rsemu` backend and does not forward guest
@@ -124,3 +166,17 @@ Container images pinned in raw JSON metadata:
   (~14 ms); cold `msb run` and `msb fork` include full microVM lifecycle costs.
 - Cloud platforms (Daytona, E2B) are not benchmarked locally; no API keys or
   hosted accounts are used in Phase 0.
+- Phase 1 agent workloads compare expected stdout after stripping trailing
+  whitespace on every engine. Fresh CLI/process per measured iteration for
+  Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,
+  and microsandbox warm `msb exec`; unkernel times warm `vm.exec` inside one
+  booted VM (boot time is recorded separately in `agent_workloads.json`).
+  Dinoe preloads the pinned Alpine 3.22.8 rootfs, Linux/gVisor execute it via
+  chroot, and nixvm runs it directly; unkernel uses its base busybox guest
+  image (BusyBox 1.37.0, no distro) and microsandbox its cached Alpine 3.25.1
+  / BusyBox 1.38.0 image (guest versions recorded in metadata). The runner
+  asserts image digests, the rootfs tree digest/size, comparator artifact
+  hashes and records Dinoe binary hashes; `bench/aggregate.py` re-verifies
+  agent stdout and stored statistics. Shared-mapping guests stay on Dinoe's
+  conservative per-instruction reconciliation path; no `.dinoe` artifacts or
+  GPL rootfs binaries are committed.

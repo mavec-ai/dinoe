@@ -207,3 +207,26 @@ fn timer_cpu_fixture_snapshot_restore_and_fork_mid_loop() {
         }
     }
 }
+
+#[test]
+fn cpu_timer_fixture_chunked_steps_match_full_run_exactly() {
+    let mut full = timer_sandbox(&["cpu"]);
+    let expected = full.run();
+    assert_eq!(expected.status, RunStatus::Exited(0));
+    assert_eq!(text(&expected.stdout), "cpu=1\n");
+    let mut chunked = timer_sandbox(&["cpu"]);
+    let mut total_steps = 0u64;
+    let result = loop {
+        let piece = chunked.run_steps(37);
+        total_steps += piece.steps;
+        if piece.status != RunStatus::StepLimit {
+            break piece;
+        }
+        assert!(total_steps < expected.steps, "chunked timer run overshot");
+    };
+    assert_eq!(total_steps, expected.steps);
+    assert_eq!(result.status, expected.status);
+    assert_eq!(result.stdout, expected.stdout);
+    assert_eq!(result.stderr, expected.stderr);
+    assert_eq!(result.unsupported_syscalls, expected.unsupported_syscalls);
+}

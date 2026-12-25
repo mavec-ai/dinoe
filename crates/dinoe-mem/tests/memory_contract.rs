@@ -430,3 +430,156 @@ fn shared_pages_split_regions_and_validate_metadata() {
     let bad: GuestMemory = serde_json::from_value(value).unwrap();
     assert_eq!(bad.validate(), Err(MemError::CorruptPage(0)));
 }
+
+#[test]
+fn scalar_accesses_cross_page_boundaries_and_fail_atomically() {
+    let mut mem = GuestMemory::new();
+    mem.map(BASE, 2 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    let boundary = BASE + PAGE_SIZE as u64;
+
+    // u64/u32 values straddling the page boundary round-trip correctly.
+    mem.write_u64(boundary - 4, 0x1122_3344_5566_7788).unwrap();
+    assert_eq!(mem.read_u64(boundary - 4).unwrap(), 0x1122_3344_5566_7788);
+    assert_eq!(mem.read_u32(boundary - 4).unwrap(), 0x5566_7788);
+    assert_eq!(mem.read_u32(boundary).unwrap(), 0x1122_3344);
+    assert_eq!(mem.read_u32(boundary - 2).unwrap(), 0x3344_5566);
+    mem.write_u32(boundary - 3, 0xAABB_CCDD).unwrap();
+    assert_eq!(mem.read_u16(boundary - 3).unwrap(), 0xCCDD);
+    assert_eq!(mem.read_u16(boundary - 1).unwrap(), 0xAABB);
+    mem.write_u16(boundary - 1, 0x7788).unwrap();
+    mem.write_u8(boundary, 0x99).unwrap();
+    assert_eq!(mem.read_u64(boundary - 4).unwrap(), 0x1122_3399_88CC_DD88);
+
+    // Scalar writes crossing into a read-only page fail before mutating page 1.
+    mem.protect(boundary, PAGE_SIZE, Prot::READ).unwrap();
+    let before = mem.read_u32(boundary - 4).unwrap();
+    assert_eq!(
+        mem.write_u64(boundary - 4, 0xFFFF_FFFF_FFFF_FFFF),
+        Err(MemError::Permission(boundary))
+    );
+    assert_eq!(mem.read_u32(boundary - 4).unwrap(), before);
+    assert_eq!(
+        mem.write_u32(boundary - 3, 0),
+        Err(MemError::Permission(boundary))
+    );
+    assert_eq!(mem.read_u32(boundary - 4).unwrap(), before);
+
+    // Reads crossing into an unmapped/forbidden page report the second page.
+    let mut partial = GuestMemory::new();
+    partial.map(BASE, PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    partial
+        .write_u32(BASE + PAGE_SIZE as u64 - 4, 0x0102_0304)
+        .unwrap();
+    assert_eq!(
+        partial.read_u64(BASE + PAGE_SIZE as u64 - 4),
+        Err(MemError::Unmapped(BASE + PAGE_SIZE as u64))
+    );
+    partial
+        .map(BASE + PAGE_SIZE as u64, PAGE_SIZE, Prot::READ)
+        .unwrap();
+    assert_eq!(
+        partial.read_u32(BASE + PAGE_SIZE as u64 - 4).unwrap(),
+        0x0102_0304
+    );
+    assert_eq!(
+        partial.read_u32(BASE + PAGE_SIZE as u64 - 2).unwrap(),
+        0x0000_0102
+    );
+    assert_eq!(partial.read_u32(BASE + PAGE_SIZE as u64).unwrap(), 0);
+}
+
+#[test]
+fn fetch_cache_is_invalidated_by_code_and_mapping_changes() {
+    let mut mem = GuestMemory::new();
+    mem.map(BASE, 2 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    mem.write_u32(BASE, 0x1111_2222).unwrap();
+    mem.protect(BASE, PAGE_SIZE, Prot::READ_EXEC).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x1111_2222);
+    // Permissions/mapping changes invalidate cached fetch bytes.
+    assert_eq!(mem.fetch_u32(BASE + 2), Err(MemError::Unaligned(BASE + 2)));
+    mem.protect(BASE, PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    mem.write_u32(BASE, 0x3333_4444).unwrap();
+    mem.protect(BASE, PAGE_SIZE, Prot::READ_EXEC).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x3333_4444);
+    // Direct writes to an executable page also invalidate.
+    mem.protect(BASE, PAGE_SIZE, Prot::READ_WRITE_EXEC).unwrap();
+    mem.write_u32(BASE, 0x5555_6666).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x5555_6666);
+    // Unmap/remap cannot serve stale bytes.
+    mem.unmap(BASE, PAGE_SIZE).unwrap();
+    assert_eq!(mem.fetch_u32(BASE), Err(MemError::Unmapped(BASE)));
+    mem.map(BASE, PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    mem.write_u32(BASE, 0x7777_8888).unwrap();
+    mem.protect(BASE, PAGE_SIZE, Prot::READ_EXEC).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x7777_8888);
+    // A write to a non-executable page does not disturb cached code.
+    mem.map(BASE + 2 * PAGE_SIZE as u64, PAGE_SIZE, Prot::READ_WRITE)
+        .unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x7777_8888);
+    mem.write_u64(BASE + 2 * PAGE_SIZE as u64, 1).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x7777_8888);
+}
+
+#[test]
+fn fetch_cache_is_invalidated_by_shared_code_page_refresh() {
+    let backing = SharedBacking::Anonymous { id: 41 };
+    let mut mem = GuestMemory::new();
+    mem.map_shared(BASE, PAGE_SIZE, Prot::READ_EXEC, backing, 0)
+        .unwrap();
+    let mut first = vec![0u8; PAGE_SIZE];
+    first[..4].copy_from_slice(&0x1111_2222u32.to_le_bytes());
+    mem.refresh_shared_page(BASE, &first, backing).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x1111_2222);
+
+    let mut second = vec![0u8; PAGE_SIZE];
+    second[..4].copy_from_slice(&0x3333_4444u32.to_le_bytes());
+    mem.refresh_shared_page(BASE, &second, backing).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x3333_4444);
+}
+
+#[test]
+fn scalar_writes_mark_shared_dirty_and_respect_write_generation() {
+    let backing = SharedBacking::Anonymous { id: 51 };
+    let mut mem = GuestMemory::new();
+    mem.map_shared(BASE, PAGE_SIZE, Prot::READ_WRITE, backing, 0)
+        .unwrap();
+    let generation_before = mem.write_generation();
+    mem.write_u32(BASE + 8, 0x1122_3344).unwrap();
+    assert_eq!(mem.read_u32(BASE + 8).unwrap(), 0x1122_3344);
+    assert_eq!(mem.dirty_shared_page_count(), 1);
+    let generation_after_first = mem.write_generation();
+    assert_ne!(generation_after_first, generation_before);
+
+    // A second scalar write to the already-dirty page still bumps the
+    // exclusive-monitor generation but does not double-count dirty pages.
+    mem.write_u16(BASE + 12, 0xABCD).unwrap();
+    assert_eq!(mem.read_u16(BASE + 12).unwrap(), 0xABCD);
+    assert_eq!(mem.dirty_shared_page_count(), 1);
+    assert_ne!(mem.write_generation(), generation_after_first);
+
+    // A permission failure must not mutate bytes, dirty state or generation.
+    mem.protect(BASE, PAGE_SIZE, Prot::READ).unwrap();
+    let generation_ro = mem.write_generation();
+    assert_eq!(mem.write_u8(BASE, 0x77), Err(MemError::Permission(BASE)));
+    assert_eq!(mem.write_generation(), generation_ro);
+    assert_eq!(mem.dirty_shared_page_count(), 1);
+    assert_eq!(mem.read_u8(BASE).unwrap(), 0);
+}
+
+#[test]
+fn fetch_cache_switches_pages_and_denies_cached_page_permission_loss() {
+    let mut mem = GuestMemory::new();
+    mem.map(BASE, 2 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    let second = BASE + PAGE_SIZE as u64;
+    mem.write_u32(BASE, 0x1111_2222).unwrap();
+    mem.write_u32(second, 0x3333_4444).unwrap();
+    mem.protect(BASE, 2 * PAGE_SIZE, Prot::READ_EXEC).unwrap();
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x1111_2222);
+    assert_eq!(mem.fetch_u32(second).unwrap(), 0x3333_4444);
+    // Return to the first page (cache replacement path).
+    assert_eq!(mem.fetch_u32(BASE).unwrap(), 0x1111_2222);
+    // Losing execute permission invalidates the cached page entry.
+    mem.protect(BASE, PAGE_SIZE, Prot::READ).unwrap();
+    assert_eq!(mem.fetch_u32(BASE), Err(MemError::Permission(BASE)));
+    assert_eq!(mem.fetch_u32(second).unwrap(), 0x3333_4444);
+}

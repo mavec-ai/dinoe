@@ -975,6 +975,20 @@ impl Kernel {
     /// A blocked thread with a deliverable signal is left blocked so signal
     /// delivery can interrupt the syscall with `EINTR`.
     pub fn poll_wakeups(&mut self) {
+        // Hot path: no pending signals and no blocked threads means there is
+        // nothing to refresh. Avoid tids()/released allocations and the full
+        // signal/block scan on every guest instruction.
+        let idle =
+            self.processes.values().all(|process| {
+                process.shared_pending == 0 && process.shared_signal_info.is_empty()
+            }) && self.threads.values().all(|thread| {
+                thread.signal.pending == 0
+                    && thread.signal.pending_info.is_empty()
+                    && thread.blocked.is_none()
+            });
+        if idle {
+            return;
+        }
         for process in self.processes.values_mut() {
             if process.shared_pending != 0 {
                 process.shared_pending =
@@ -988,6 +1002,15 @@ impl Kernel {
         let tids = self.tids();
         let mut released = Vec::new();
         for tid in tids {
+            let Some(thread) = self.threads.get(&tid) else {
+                continue;
+            };
+            if thread.signal.pending == 0
+                && thread.signal.pending_info.is_empty()
+                && thread.blocked.is_none()
+            {
+                continue;
+            }
             let Some(tgid) = self.threads.get(&tid).map(|thread| thread.tgid) else {
                 continue;
             };

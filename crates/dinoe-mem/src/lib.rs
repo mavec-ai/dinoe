@@ -8,9 +8,10 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use dinoe_abi::PAGE_SIZE_U64;
+use dinoe_abi::{PAGE_SIZE, PAGE_SIZE_U64};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -179,6 +180,22 @@ pub struct GuestMemory {
     /// exclusive reservations; not part of snapshot serialization.
     #[serde(skip)]
     write_generation: u64,
+    /// Monotonic host-side generation bumped when executable code or page
+    /// mappings/permissions may change; not serialized.
+    #[serde(skip)]
+    exec_generation: u64,
+    /// Cached copy of the most recently fetched executable page. Invalidated
+    /// by `exec_generation` (self-modifying writes, maps, protects, unmaps);
+    /// never serialized and cloned with the address space.
+    #[serde(skip)]
+    fetch_cache: RefCell<Option<FetchCache>>,
+}
+
+#[derive(Debug, Clone)]
+struct FetchCache {
+    page: u64,
+    exec_generation: u64,
+    data: Box<[u8; PAGE_SIZE]>,
 }
 
 impl GuestMemory {
@@ -196,6 +213,10 @@ impl GuestMemory {
 
     fn bump_write_generation(&mut self) {
         self.write_generation = self.write_generation.wrapping_add(1);
+    }
+
+    fn bump_exec_generation(&mut self) {
+        self.exec_generation = self.exec_generation.wrapping_add(1);
     }
 
     /// Number of mapped 4 KiB pages.
@@ -316,6 +337,7 @@ impl GuestMemory {
             page += PAGE_SIZE_U64;
         }
         self.bump_write_generation();
+        self.bump_exec_generation();
         Ok(())
     }
 
@@ -362,6 +384,7 @@ impl GuestMemory {
             page_offset = page_offset.saturating_add(PAGE_SIZE_U64);
         }
         self.bump_write_generation();
+        self.bump_exec_generation();
         Ok(())
     }
 
@@ -437,6 +460,7 @@ impl GuestMemory {
             self.dirty_shared_count = self.dirty_shared_count.saturating_sub(1);
         }
         self.bump_write_generation();
+        self.bump_exec_generation();
         Ok(())
     }
 
@@ -474,6 +498,7 @@ impl GuestMemory {
             }
         }
         self.bump_write_generation();
+        self.bump_exec_generation();
         Ok(())
     }
 
@@ -498,6 +523,7 @@ impl GuestMemory {
             page += PAGE_SIZE_U64;
         }
         self.bump_write_generation();
+        self.bump_exec_generation();
         Ok(())
     }
 
@@ -591,6 +617,7 @@ impl GuestMemory {
         let mut done = 0usize;
         let mut cursor = addr;
         let mut newly_dirty = 0usize;
+        let mut touched_exec = false;
         while done < data.len() {
             let page_base = page_base(cursor);
             let offset = (cursor - page_base) as usize;
@@ -599,6 +626,7 @@ impl GuestMemory {
                 .pages
                 .get_mut(&page_base)
                 .ok_or(MemError::Unmapped(page_base))?;
+            touched_exec |= page.prot.contains(Prot::EXEC);
             page.data[offset..offset + take].copy_from_slice(&data[done..done + take]);
             if let Some(meta) = page.shared.as_mut() {
                 if !meta.dirty {
@@ -611,31 +639,50 @@ impl GuestMemory {
         }
         self.dirty_shared_count = self.dirty_shared_count.saturating_add(newly_dirty);
         self.bump_write_generation();
+        if touched_exec {
+            self.bump_exec_generation();
+        }
         Ok(())
     }
 
     /// Read a little-endian `u32`.
     pub fn read_u32(&self, addr: u64) -> Result<u32, MemError> {
-        let bytes = self.read(addr, 4)?;
-        Ok(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+        Ok(u32::from_le_bytes(self.read_fixed::<4>(addr)?))
     }
 
     /// Read a little-endian `u64`.
     pub fn read_u64(&self, addr: u64) -> Result<u64, MemError> {
-        let bytes = self.read(addr, 8)?;
-        Ok(u64::from_le_bytes([
-            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
-        ]))
+        Ok(u64::from_le_bytes(self.read_fixed::<8>(addr)?))
+    }
+
+    /// Read a little-endian `u16`.
+    pub fn read_u16(&self, addr: u64) -> Result<u16, MemError> {
+        Ok(u16::from_le_bytes(self.read_fixed::<2>(addr)?))
+    }
+
+    /// Read a single byte.
+    pub fn read_u8(&self, addr: u64) -> Result<u8, MemError> {
+        Ok(self.read_fixed::<1>(addr)?[0])
     }
 
     /// Write a little-endian `u32`.
     pub fn write_u32(&mut self, addr: u64, value: u32) -> Result<(), MemError> {
-        self.write(addr, &value.to_le_bytes())
+        self.write_fixed(addr, value.to_le_bytes())
     }
 
     /// Write a little-endian `u64`.
     pub fn write_u64(&mut self, addr: u64, value: u64) -> Result<(), MemError> {
-        self.write(addr, &value.to_le_bytes())
+        self.write_fixed(addr, value.to_le_bytes())
+    }
+
+    /// Write a little-endian `u16`.
+    pub fn write_u16(&mut self, addr: u64, value: u16) -> Result<(), MemError> {
+        self.write_fixed(addr, value.to_le_bytes())
+    }
+
+    /// Write a single byte.
+    pub fn write_u8(&mut self, addr: u64, value: u8) -> Result<(), MemError> {
+        self.write_fixed(addr, [value])
     }
 
     /// Fetch a little-endian instruction word. The address must be 4-byte
@@ -644,23 +691,148 @@ impl GuestMemory {
         if !addr.is_multiple_of(4) {
             return Err(MemError::Unaligned(addr));
         }
-        let end = addr.checked_add(4).ok_or(MemError::InvalidRange)?;
-        let first = page_base(addr);
-        let last = page_base(end - 1);
-        for page in [first, last] {
-            let entry = self.pages.get(&page).ok_or(MemError::Unmapped(page))?;
-            if !entry.prot.contains(Prot::EXEC) {
-                return Err(MemError::Permission(page));
+        let _ = addr.checked_add(4).ok_or(MemError::InvalidRange)?;
+        // A 4-byte aligned read can never cross a 4 KiB page boundary.
+        let page = page_base(addr);
+        let offset = (addr - page) as usize;
+        let mut cache = self.fetch_cache.borrow_mut();
+        if let Some(cached) = cache.as_ref() {
+            if cached.page == page && cached.exec_generation == self.exec_generation {
+                return Ok(u32::from_le_bytes([
+                    cached.data[offset],
+                    cached.data[offset + 1],
+                    cached.data[offset + 2],
+                    cached.data[offset + 3],
+                ]));
             }
         }
-        let mut bytes = [0u8; 4];
-        for (i, slot) in bytes.iter_mut().enumerate() {
-            let cursor = addr + i as u64;
-            let page = page_base(cursor);
-            let entry = self.pages.get(&page).ok_or(MemError::Unmapped(page))?;
-            *slot = entry.data[(cursor - page) as usize];
+        let entry = self.pages.get(&page).ok_or(MemError::Unmapped(page))?;
+        if !entry.prot.contains(Prot::EXEC) {
+            return Err(MemError::Permission(page));
         }
-        Ok(u32::from_le_bytes(bytes))
+        if cache.is_none() {
+            *cache = Some(FetchCache {
+                page,
+                exec_generation: self.exec_generation,
+                data: Box::new([0u8; PAGE_SIZE]),
+            });
+        }
+        let cached = cache.as_mut().ok_or(MemError::Unmapped(page))?;
+        cached.page = page;
+        cached.exec_generation = self.exec_generation;
+        cached.data.copy_from_slice(&entry.data);
+        Ok(u32::from_le_bytes([
+            cached.data[offset],
+            cached.data[offset + 1],
+            cached.data[offset + 2],
+            cached.data[offset + 3],
+        ]))
+    }
+
+    fn read_fixed<const N: usize>(&self, addr: u64) -> Result<[u8; N], MemError> {
+        let _ = addr.checked_add(N as u64).ok_or(MemError::InvalidRange)?;
+        let first = page_base(addr);
+        let offset = (addr - first) as usize;
+        let mut out = [0u8; N];
+        if offset + N <= PAGE_SIZE_U64 as usize {
+            let page = self.pages.get(&first).ok_or(MemError::Unmapped(first))?;
+            if !page.prot.contains(Prot::READ) {
+                return Err(MemError::Permission(first));
+            }
+            out.copy_from_slice(&page.data[offset..offset + N]);
+            return Ok(out);
+        }
+        let second = first
+            .checked_add(PAGE_SIZE_U64)
+            .ok_or(MemError::InvalidRange)?;
+        let split = PAGE_SIZE_U64 as usize - offset;
+        let page = self.pages.get(&first).ok_or(MemError::Unmapped(first))?;
+        if !page.prot.contains(Prot::READ) {
+            return Err(MemError::Permission(first));
+        }
+        out[..split].copy_from_slice(&page.data[offset..]);
+        let page = self.pages.get(&second).ok_or(MemError::Unmapped(second))?;
+        if !page.prot.contains(Prot::READ) {
+            return Err(MemError::Permission(second));
+        }
+        out[split..].copy_from_slice(&page.data[..N - split]);
+        Ok(out)
+    }
+
+    fn write_fixed<const N: usize>(&mut self, addr: u64, bytes: [u8; N]) -> Result<(), MemError> {
+        let _ = addr.checked_add(N as u64).ok_or(MemError::InvalidRange)?;
+        let first = page_base(addr);
+        let offset = (addr - first) as usize;
+        if offset + N <= PAGE_SIZE_U64 as usize {
+            let touched_exec;
+            {
+                let page = self
+                    .pages
+                    .get_mut(&first)
+                    .ok_or(MemError::Unmapped(first))?;
+                if !page.prot.contains(Prot::WRITE) {
+                    return Err(MemError::Permission(first));
+                }
+                touched_exec = page.prot.contains(Prot::EXEC);
+                page.data[offset..offset + N].copy_from_slice(&bytes);
+                let newly_dirty = mark_shared_dirty(page);
+                if newly_dirty {
+                    self.dirty_shared_count = self.dirty_shared_count.saturating_add(1);
+                }
+            }
+            self.bump_write_generation();
+            if touched_exec {
+                self.bump_exec_generation();
+            }
+            return Ok(());
+        }
+        let second = first
+            .checked_add(PAGE_SIZE_U64)
+            .ok_or(MemError::InvalidRange)?;
+        // Validate both pages before mutating so a fault leaves memory untouched.
+        {
+            let page = self.pages.get(&first).ok_or(MemError::Unmapped(first))?;
+            if !page.prot.contains(Prot::WRITE) {
+                return Err(MemError::Permission(first));
+            }
+        }
+        {
+            let page = self.pages.get(&second).ok_or(MemError::Unmapped(second))?;
+            if !page.prot.contains(Prot::WRITE) {
+                return Err(MemError::Permission(second));
+            }
+        }
+        let split = PAGE_SIZE_U64 as usize - offset;
+        let mut newly_dirty = 0usize;
+        let mut touched_exec = false;
+        {
+            let page = self
+                .pages
+                .get_mut(&first)
+                .ok_or(MemError::Unmapped(first))?;
+            touched_exec |= page.prot.contains(Prot::EXEC);
+            page.data[offset..].copy_from_slice(&bytes[..split]);
+            if mark_shared_dirty(page) {
+                newly_dirty += 1;
+            }
+        }
+        {
+            let page = self
+                .pages
+                .get_mut(&second)
+                .ok_or(MemError::Unmapped(second))?;
+            touched_exec |= page.prot.contains(Prot::EXEC);
+            page.data[..N - split].copy_from_slice(&bytes[split..]);
+            if mark_shared_dirty(page) {
+                newly_dirty += 1;
+            }
+        }
+        self.dirty_shared_count = self.dirty_shared_count.saturating_add(newly_dirty);
+        self.bump_write_generation();
+        if touched_exec {
+            self.bump_exec_generation();
+        }
+        Ok(())
     }
 
     /// Read a NUL-terminated byte string of at most `max` bytes (excluding the
@@ -705,6 +877,16 @@ impl GuestMemory {
 
 fn page_base(addr: u64) -> u64 {
     addr & !(PAGE_SIZE_U64 - 1)
+}
+
+fn mark_shared_dirty(page: &mut Page) -> bool {
+    if let Some(meta) = page.shared.as_mut() {
+        if !meta.dirty {
+            meta.dirty = true;
+            return true;
+        }
+    }
+    false
 }
 
 fn round_up(len: usize) -> Result<u64, MemError> {

@@ -3420,3 +3420,106 @@ fuzz results and residual limits:
   run `51776398646` succeeded (x86_64+aarch64 Miri, dependency-policy,
   fuzz-smoke, rust-and-sdk, msrv), and manual Fuzz campaign run `51776925117`
   succeeded with corpus cache/fingerprint check.
+
+
+## 27. Phase 1 interpreter performance optimization (2026-12-25)
+
+Phase 1 followed the Phase 0 profiling recommendation with safe-Rust hot-path
+optimizations, no JIT, no new `unsafe`, no new dependencies and no ABI/snapshot
+format change:
+
+- **Scheduler/accounting fast paths:** `Kernel::poll_wakeups` idle fast path and
+  skipped idle threads; `ignored_mask` zero-pending fast path and set-bit
+  iteration; cached timer-active accounting plus batched guest-instruction
+  accounting that falls back to per-instruction expiry whenever CPU timers are
+  active (`thread_has_active_cpu_timers`/`account_guest_instructions`);
+  `Sandbox::select_task` fast path and syscall-only `total_mapped_pages`.
+- **Bounded instruction batching:** `Sandbox::run_steps` executes up to the
+  remaining step budget/quantum when the running thread has no active CPU timers
+  and no address space has shared mappings. Any syscall, fault, quantum/step
+  boundary, pending signal or syscall retry still exits/checks at the exact
+  boundary; batched accounting/reconciliation happen before boundary handling.
+  Shared mappings intentionally disable batching after a regression test caught
+  cross-address-space alias staleness (`map_alias=0`), preserving exact
+  per-instruction reconciliation.
+- **Memory/CPU hot paths:** scalar no-allocation `read_u8/u16/u32/u64` and
+  `write_u8/u16/u32/u64` fast paths with validate-before-mutate cross-page
+  semantics; aligned single-page `fetch_u32` with a serde-skipped,
+  `exec_generation`-invalidated page cache (bumped on map/unmap/protect/refresh
+  and executable-page writes); CPU load/store/exclusive/atomic paths use
+  scalar/pair stack buffers instead of per-access `Vec` allocations.
+  Snapshot v15 wire bytes are unchanged (`#[serde(skip)]` cache/generation
+  fields); WASM ABI 9 remains 0 imports/73 exports. `GuestMemory`'s `RefCell`
+  cache makes it `!Sync` (single-threaded engine state; no repository contract
+  requires `Sync`). Pair loads/exclusives preserve the original base-address
+  fault reporting when the second element faults. New regression tests cover
+  cross-page atomic failures, shared dirty/write-generation, cache invalidation
+  and page switching/permission loss, pair-load faults, and chunked shared/
+  CPU-timer exact step/output equivalence (8 new tests).
+- **Measured results** (host Apple M3 arm64 macOS 27.3.1; comparators in arm64
+  Linux Docker VM kernel 6.8.0-117-generic; full tables in
+  `bench/results/summary.md` and
+  `docs/research/2026-12-25-phase1-performance-optimization.md`):
+  - Native canonical medians: `bench_cpu` 54.788 ms (from 1,537.143; 28.1×),
+    `bench_mem` 50.582 ms (18.2×), `bench_sys` 6.361 ms (17.4×), `bench_fork`
+    6.375 ms, `bench_fs` 10.425 ms (23.5×); 146.0 M guest steps/s on
+    `bench_cpu`. CLI end-to-end: 55.516 / 49.785 / 8.867 / 8.894 / 12.478 ms.
+    WASM/Bun in-process: 65.642 / 59.688 / 7.735 / 6.975 / 12.027 ms.
+  - Snapshot/restore/fork: 1,060,004-byte blob, 1.603/1.635/0.034 ms; resume
+    10.424 ms (from 298.823 ms). WASM module 1,585,995 bytes, sha256
+    `aa324276044ed937c4af5d8ddff709f1304710e2090168ae106a7606d7a1e592`,
+    0 imports/73 exports/ABI 9, compile 2.851 ms, instantiate 0.174 ms, cold
+    Bun process 24.515 ms.
+  - Comparator canonical medians: Linux 2.938/0.549/7.878/7.601/0.576 ms; gVisor
+    12.761/9.977/116.807/39.757/12.863 ms; nixvm 169.901/137.180/41.034/20.123/
+    28.977 ms; unkernel 3.788/1.961/2.415/3.404/1.043 ms (noop 0.654 ms);
+    microsandbox 15.594/12.756/18.557/15.115/12.845 ms. Dinoe beats nixvm on
+    all canonical workloads (excluding noop: native 2.7–6.5×, WASM 2.3–5.3×,
+    CLI 2.3–4.6×; noop also faster in all modes) and on the three representative
+    Alpine BusyBox shell tasks (Dinoe CLI `shell_math` 518.387 vs 1,080.262 ms,
+    `archive_manifest` 83.683 vs 155.027 ms, `log_analyze` 604.232 vs
+    1,062.546 ms; on `rootfs_true` nixvm is faster, 9.656 vs 11.879 ms). It
+    remains behind native/JIT engines for CPU/memory and shell compute (gVisor
+    17.148/29.628/35.555 ms, unkernel warm 74.980/8.235/64.785 ms, Linux
+    2.770/2.912/3.640 ms), while startup/syscall/fork/snapshot properties stay
+    strong. All canonical, large and agent stdout checks match (agent compares
+    stripped stdout; unkernel BusyBox 1.37.0 and microsandbox Alpine 3.25.1/
+    BusyBox 1.38.0 use their base images, recorded in metadata).
+  - Phase 1 added a reproducible agent harness (`bench/run_agent_workloads.py`,
+    `bench/agent/scripts/`, `bench/agent_driver.py`,
+    `bench/agent/comparators/unkernel_agent.mjs`) over a pinned Alpine 3.22.8
+    rootfs with deterministic tar.gz/log fixtures. It asserts Docker image
+    digests, the rootfs tree digest/size, comparator artifact SHA-256 values,
+    and records Dinoe binary SHA-256 values; `bench/aggregate.py` re-verifies
+    agent stdout and stored statistics from `raw_ms`. Evidence lives in
+    `bench/results/raw/agent_workloads.json`.
+  - JIT decision: not implemented in Phase 1; remaining measured gaps are
+    interpreter decode/fetch and native/JIT compute. A deterministic block
+    translator/JIT would need exact AArch64 semantics, W^X/self-modifying-code
+    invalidation, snapshot/fork code-cache identity rules, and a separate
+    audit/unsafe boundary; deferred until CPU-heavy workloads justify it.
+- Research/comparison and detailed limits:
+  `docs/research/2026-12-25-phase1-performance-optimization.md`; plan/evidence
+  ledger: `docs/superpowers/plans/2026-12-25-phase1-performance-optimization.md`.
+
+### 27.1 Phase 1 local verification (2026-12-25)
+
+- fmt (root + fuzz workspace), `scripts/check-unsafe-policy.sh`,
+  `scripts/check-fuzz-sha2-soft.py`, native/wasm/fuzz clippy `-D warnings`:
+  clean.
+- `cargo test --workspace --locked`: **560 passed, 0 failed, 0 ignored** across
+  70 binaries/doc-test suites; MSRV `cargo +1.87.0 check --workspace
+  --all-targets --locked`: clean.
+- `cargo-deny --locked check -D warnings` on root and `fuzz/Cargo.toml`:
+  advisories/bans/licenses/sources all ok.
+- Fuzz smoke `FUZZ_RUNS=16` all 8 targets passed (3,468 executed inputs,
+  fingerprint check passed); Miri `cargo +nightly-2026-07-02 miri test --locked
+  -p dinoe-wasm --lib` **8/8** passed in 63.34 s.
+- Bun 1.3.14 `typecheck` clean; `bun test` **101 pass / 0 fail** across 5 files.
+- Release CLI (`a90fb42c…`), bench (`ce4f546a…`), WASM (1,585,995 bytes, sha256
+  `aa324276044ed937c4af5d8ddff709f1304710e2090168ae106a7606d7a1e592`, 0 imports /
+  73 exports) and SDK embed builds succeeded; WASM ABI check passed; CLI smoke
+  via benchmarks; all canonical/large/agent stdout and recomputed statistics
+  checks matched.
+- Final gate log: `target/phase1_gates_final.log` (all stages exit 0); final CI
+  run and commit recorded in README/plan after push.

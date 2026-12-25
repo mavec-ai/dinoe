@@ -935,6 +935,48 @@ impl Kernel {
         }
     }
 
+    /// True when the thread's process has active CPU-clocked timers that can
+    /// fire while executing guest instructions.
+    #[must_use]
+    pub fn thread_has_active_cpu_timers(&self, tid: u64) -> bool {
+        self.threads
+            .get(&tid)
+            .and_then(|thread| self.processes.get(&thread.tgid))
+            .is_some_and(|process| !process.is_zombie() && process.has_active_cpu_timers)
+    }
+
+    /// Account `count` retired guest instructions for `tid`. Without active
+    /// CPU timers this is a batched counter update; with active CPU timers it
+    /// falls back to per-instruction accounting so expiry/deadline semantics
+    /// stay identical.
+    pub fn account_guest_instructions(&mut self, tid: u64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        let Some(tgid) = self.threads.get(&tid).map(|thread| thread.tgid) else {
+            return;
+        };
+        let (zombie, active_timers) = match self.processes.get(&tgid) {
+            Some(process) => (process.is_zombie(), process.has_active_cpu_timers),
+            None => return,
+        };
+        if zombie {
+            return;
+        }
+        if active_timers {
+            for _ in 0..count {
+                self.account_guest_instruction(tid);
+            }
+            return;
+        }
+        if let Some(process) = self.processes.get_mut(&tgid) {
+            process.cpu_time_ns = process.cpu_time_ns.saturating_add(count);
+        }
+        if let Some(thread) = self.threads.get_mut(&tid) {
+            thread.cpu_time_ns = thread.cpu_time_ns.saturating_add(count);
+        }
+    }
+
     /// Account one retired guest instruction and expire any due CPU timers.
     pub fn account_guest_instruction(&mut self, tid: u64) {
         let Some(tgid) = self.threads.get(&tid).map(|thread| thread.tgid) else {
@@ -947,14 +989,11 @@ impl Kernel {
             return;
         }
         process.cpu_time_ns = process.cpu_time_ns.saturating_add(1);
+        let has_active_cpu_timers = process.has_active_cpu_timers;
         if let Some(thread) = self.threads.get_mut(&tid) {
             thread.cpu_time_ns = thread.cpu_time_ns.saturating_add(1);
         }
-        if !self
-            .processes
-            .get(&tgid)
-            .is_some_and(|process| process.has_active_cpu_timers)
-        {
+        if !has_active_cpu_timers {
             return;
         }
         let process_now = self
