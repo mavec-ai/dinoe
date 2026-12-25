@@ -6,6 +6,9 @@
 //! files under `images/manifests/sha256` and `images/blobs/sha256`. Every read
 //! is bounded and ignores symlinks/non-regular files; writes are atomic and
 //! idempotent so a failed operation never publishes a partial reference.
+//! Mutations are single-writer host state: `refs.json` updates and pruning are
+//! not serialized across processes, so concurrent writers require external
+//! synchronization.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -17,13 +20,13 @@ use dinoe_oci::model::sha256_hex;
 use serde::{Deserialize, Serialize};
 
 use crate::fsutil::{
-    BoundedReadError, DirStateError, atomic_write_replace, dir_state, ensure_dir, exclusive_write,
-    read_bounded,
+    BoundedReadError, DirStateError, atomic_write_replace, check_regular_file, dir_state,
+    exclusive_write, read_bounded,
 };
 use crate::{
-    ControlError, IMAGE_ARCHITECTURE, IMAGE_BLOB_DIR, IMAGE_FORMAT, IMAGE_MANIFEST_DIR,
-    IMAGE_REFS_FILE, IMAGES_DIR, MAX_IMAGE_LICENSE_BYTES, MAX_IMAGE_MANIFEST_BYTES,
-    MAX_IMAGE_PROVENANCE_REFERENCE_BYTES, MAX_IMAGE_REFS, MAX_IMAGE_REFS_BYTES,
+    ControlError, IMAGE_ARCHITECTURE, IMAGE_FORMAT, IMAGE_REFS_FILE, IMAGES_DIR,
+    MAX_IMAGE_LICENSE_BYTES, MAX_IMAGE_MANIFEST_BYTES, MAX_IMAGE_PROVENANCE_REFERENCE_BYTES,
+    MAX_IMAGE_REFS, MAX_IMAGE_REFS_BYTES,
 };
 
 /// A cached image together with its validated metadata.
@@ -124,6 +127,35 @@ impl ImageStore {
         self.root.join(IMAGES_DIR)
     }
 
+    fn image_chain_state(&self, parts: &[&str]) -> Result<bool, ControlError> {
+        let mut path = self.images_dir();
+        if !image_dir_state(&path, "images directory")? {
+            return Ok(false);
+        }
+        for part in parts {
+            path.push(part);
+            if !image_dir_state(&path, "image directory")? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn ensure_image_chain(&self, parts: &[&str]) -> Result<PathBuf, ControlError> {
+        if !self.root.exists() {
+            fs::create_dir_all(&self.root).map_err(|source| ControlError::StoreIo {
+                path: self.root.clone(),
+                source,
+            })?;
+        }
+        let mut path = self.root.clone();
+        for part in ["images"].iter().chain(parts) {
+            path.push(part);
+            ensure_single_image_dir(&path)?;
+        }
+        Ok(path)
+    }
+
     fn read_refs_opt(&self) -> Result<Option<BTreeMap<String, String>>, ControlError> {
         let images = self.images_dir();
         if !image_dir_state(&images, "images directory")? {
@@ -160,14 +192,10 @@ impl ImageStore {
     ) -> Result<(ImageInfo, ManifestFile), ControlError> {
         let hex = digest_hex(manifest_digest)
             .ok_or_else(|| corrupt(format!("invalid manifest digest {manifest_digest:?}")))?;
-        let images = self.images_dir();
-        if !image_dir_state(&images, "images directory")? {
-            return Err(corrupt("images directory is missing"));
-        }
-        let manifests = images.join(IMAGE_MANIFEST_DIR);
-        if !image_dir_state(&manifests, "image manifest directory")? {
+        if !self.image_chain_state(&["manifests", "sha256"])? {
             return Err(corrupt("image manifest directory is missing"));
         }
+        let manifests = self.images_dir().join("manifests").join("sha256");
         let path = manifests.join(format!("{hex}.json"));
         let bytes = read_image_file(&path, MAX_IMAGE_MANIFEST_BYTES, "image manifest")?;
         let actual = sha256_hex(&bytes);
@@ -212,31 +240,22 @@ impl ImageStore {
     fn check_blob_metadata(&self, rootfs_digest: &str) -> Result<PathBuf, ControlError> {
         let hex = digest_hex(rootfs_digest)
             .ok_or_else(|| corrupt(format!("invalid rootfs digest {rootfs_digest:?}")))?;
-        let images = self.images_dir();
-        if !image_dir_state(&images, "images directory")? {
-            return Err(corrupt("images directory is missing"));
-        }
-        let blobs = images.join(IMAGE_BLOB_DIR);
-        if !image_dir_state(&blobs, "image blob directory")? {
+        if !self.image_chain_state(&["blobs", "sha256"])? {
             return Err(corrupt("image blob directory is missing"));
         }
-        let path = blobs.join(hex);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) if meta.is_file() => {
-                if meta.len() > MAX_ENCODED_FILESYSTEM_BYTES as u64 {
-                    return Err(corrupt(format!(
-                        "image blob {rootfs_digest} exceeds {MAX_ENCODED_FILESYSTEM_BYTES} bytes"
-                    )));
-                }
-                Ok(path)
-            }
-            Ok(_) => Err(corrupt(format!(
-                "image blob {rootfs_digest} is not a regular file"
-            ))),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+        let path = self.images_dir().join("blobs").join("sha256").join(hex);
+        match check_regular_file(&path, MAX_ENCODED_FILESYSTEM_BYTES) {
+            Ok(_) => Ok(path),
+            Err(BoundedReadError::NotFound) => {
                 Err(corrupt(format!("image blob {rootfs_digest} is missing")))
             }
-            Err(source) => Err(ControlError::StoreIo { path, source }),
+            Err(BoundedReadError::NotRegular) => Err(corrupt(format!(
+                "image blob {rootfs_digest} is not a regular file"
+            ))),
+            Err(BoundedReadError::TooLarge) => Err(corrupt(format!(
+                "image blob {rootfs_digest} exceeds {MAX_ENCODED_FILESYSTEM_BYTES} bytes"
+            ))),
+            Err(BoundedReadError::Io(source)) => Err(ControlError::StoreIo { path, source }),
         }
     }
 
@@ -270,6 +289,18 @@ impl ImageStore {
                 manifest.rootfs
             ))
         })?;
+        let canonical = image.encode().map_err(|err| {
+            corrupt(format!(
+                "invalid filesystem image {}: {err}",
+                manifest.rootfs
+            ))
+        })?;
+        if canonical != bytes {
+            return Err(corrupt(format!(
+                "image blob {} is not in canonical DINOEFS v3 form",
+                manifest.rootfs
+            )));
+        }
         Ok(CachedImage { info, image })
     }
 
@@ -330,11 +361,8 @@ impl ImageStore {
         }
 
         let images = self.images_dir();
-        ensure_image_dir(&images, "images directory")?;
-        let manifests = images.join(IMAGE_MANIFEST_DIR);
-        ensure_image_dir(&manifests, "image manifest directory")?;
-        let blobs = images.join(IMAGE_BLOB_DIR);
-        ensure_image_dir(&blobs, "image blob directory")?;
+        let manifests = self.ensure_image_chain(&["manifests", "sha256"])?;
+        let blobs = self.ensure_image_chain(&["blobs", "sha256"])?;
         let blob_path = blobs.join(&rootfs_hex);
         let manifest_path = manifests.join(format!("{manifest_hex}.json"));
         let mut created = Vec::new();
@@ -371,7 +399,10 @@ impl ImageStore {
             }
             return Err(err);
         }
-        self.prune_unreferenced(&refs)?;
+        // The reference mapping is already committed atomically; pruning is
+        // best-effort cleanup and must not turn a successful mutation into an
+        // error after the cache state changed.
+        let _ = self.prune_unreferenced(&refs);
         Ok(ImageInfo {
             reference: canonical,
             manifest_digest,
@@ -430,19 +461,35 @@ impl ImageStore {
         Ok(infos)
     }
 
-    /// Remove a cached reference and prune content no longer referenced.
+    /// Return the validated reference index entries in sorted order without
+    /// loading manifests or blobs. Useful for diagnostics over partially
+    /// corrupt caches.
     ///
     /// # Errors
     ///
-    /// Returns [`ControlError::ImageNotFound`] or corruption/store I/O errors.
-    pub fn rm(&self, reference: &str) -> Result<ImageInfo, ControlError> {
+    /// Returns corruption/store I/O errors while reading `refs.json`.
+    pub fn references(&self) -> Result<Vec<(String, String)>, ControlError> {
+        match self.read_refs_opt()? {
+            Some(refs) => Ok(refs.into_iter().collect()),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    /// Remove a cached reference (even if its manifest/blob is corrupt or
+    /// missing) and best-effort prune content no longer referenced.
+    ///
+    /// Returns the canonical reference removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ControlError::ImageNotFound`] when the reference is absent,
+    /// or index/store I/O errors before the ref update.
+    pub fn rm(&self, reference: &str) -> Result<String, ControlError> {
         let (canonical, _) = canonical_reference(reference)?;
         let mut refs = self.refs_or_not_found(&canonical)?;
-        let digest = refs
-            .get(&canonical)
-            .cloned()
-            .ok_or_else(|| ControlError::ImageNotFound(canonical.clone()))?;
-        let (info, _) = self.load_manifest(&canonical, &digest)?;
+        if !refs.contains_key(&canonical) {
+            return Err(ControlError::ImageNotFound(canonical));
+        }
         refs.remove(&canonical);
         let refs_bytes = serialize_refs(&refs)?;
         let refs_path = self.images_dir().join(IMAGE_REFS_FILE);
@@ -450,16 +497,16 @@ impl ImageStore {
             path: refs_path,
             source,
         })?;
-        self.prune_unreferenced(&refs)?;
-        Ok(info)
+        let _ = self.prune_unreferenced(&refs);
+        Ok(canonical)
     }
 
     fn prune_unreferenced(&self, refs: &BTreeMap<String, String>) -> Result<(), ControlError> {
         let images = self.images_dir();
-        let manifests = images.join(IMAGE_MANIFEST_DIR);
-        let blobs = images.join(IMAGE_BLOB_DIR);
-        let manifests_present = image_dir_state(&manifests, "image manifest directory")?;
-        let blobs_present = image_dir_state(&blobs, "image blob directory")?;
+        let manifests = images.join("manifests").join("sha256");
+        let blobs = images.join("blobs").join("sha256");
+        let manifests_present = self.image_chain_state(&["manifests", "sha256"])?;
+        let blobs_present = self.image_chain_state(&["blobs", "sha256"])?;
         if refs.is_empty() && !manifests_present && !blobs_present {
             return Ok(());
         }
@@ -488,32 +535,21 @@ impl ImageStore {
                     path: manifests.clone(),
                     source,
                 })?;
-                let name = entry.file_name().into_string().map_err(|_| {
-                    corrupt(format!(
-                        "non-UTF-8 image manifest entry in {}",
-                        manifests.display()
-                    ))
-                })?;
-                if name.starts_with('.') {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
-                }
-                let Some(hex) = name.strip_suffix(".json") else {
-                    return Err(corrupt(format!("unexpected image manifest entry {name:?}")));
                 };
-                if !is_sha256_hex(hex) {
-                    return Err(corrupt(format!("invalid image manifest entry {name:?}")));
+                let Some(hex) = name.strip_suffix(".json") else {
+                    continue;
+                };
+                if !is_sha256_hex(hex) || live_manifests.contains(hex) {
+                    continue;
                 }
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path).map_err(|source| ControlError::StoreIo {
                     path: path.clone(),
                     source,
                 })?;
-                if !meta.is_file() {
-                    return Err(corrupt(format!(
-                        "image manifest {name:?} is not a regular file"
-                    )));
-                }
-                if !live_manifests.contains(hex) {
+                if meta.is_file() {
                     fs::remove_file(&path)
                         .map_err(|source| ControlError::StoreIo { path, source })?;
                 }
@@ -525,53 +561,27 @@ impl ImageStore {
                 path: blobs.clone(),
                 source,
             })?;
-            let mut present = BTreeSet::new();
-            let mut paths = Vec::new();
             for entry in entries {
                 let entry = entry.map_err(|source| ControlError::StoreIo {
                     path: blobs.clone(),
                     source,
                 })?;
-                let name = entry.file_name().into_string().map_err(|_| {
-                    corrupt(format!("non-UTF-8 image blob entry in {}", blobs.display()))
-                })?;
-                if name.starts_with('.') {
+                let Some(name) = entry.file_name().to_str().map(str::to_string) else {
                     continue;
-                }
-                if !is_sha256_hex(&name) {
-                    return Err(corrupt(format!("invalid image blob entry {name:?}")));
+                };
+                if !is_sha256_hex(&name) || live_blobs.contains(&name) {
+                    continue;
                 }
                 let path = entry.path();
                 let meta = fs::symlink_metadata(&path).map_err(|source| ControlError::StoreIo {
                     path: path.clone(),
                     source,
                 })?;
-                if !meta.is_file() {
-                    return Err(corrupt(format!(
-                        "image blob {name:?} is not a regular file"
-                    )));
-                }
-                present.insert(name);
-                paths.push(path);
-            }
-            for live in &live_blobs {
-                if !present.contains(live.as_str()) {
-                    return Err(corrupt(format!(
-                        "referenced image blob sha256:{live} is missing"
-                    )));
-                }
-            }
-            for path in paths {
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
-                    continue;
-                };
-                if !live_blobs.contains(name) {
+                if meta.is_file() {
                     fs::remove_file(&path)
                         .map_err(|source| ControlError::StoreIo { path, source })?;
                 }
             }
-        } else if !live_blobs.is_empty() {
-            return Err(corrupt("image blob directory is missing"));
         }
         Ok(())
     }
@@ -602,8 +612,27 @@ fn image_dir_state(path: &Path, label: &str) -> Result<bool, ControlError> {
     dir_state(path, label).map_err(map_dir_state)
 }
 
-fn ensure_image_dir(path: &Path, label: &str) -> Result<(), ControlError> {
-    ensure_dir(path, label).map_err(map_dir_state)
+fn ensure_single_image_dir(path: &Path) -> Result<(), ControlError> {
+    if image_dir_state(path, "image directory")? {
+        return Ok(());
+    }
+    match fs::create_dir(path) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(source) => {
+            return Err(ControlError::StoreIo {
+                path: path.to_path_buf(),
+                source,
+            });
+        }
+    }
+    if !image_dir_state(path, "image directory")? {
+        return Err(corrupt(format!(
+            "image directory {} is not a real directory",
+            path.display()
+        )));
+    }
+    Ok(())
 }
 
 fn is_sha256_hex(hex: &str) -> bool {
@@ -652,6 +681,35 @@ fn validate_text_field(value: &str, what: &str, max_bytes: usize) -> Result<(), 
     Ok(())
 }
 
+fn validate_logical_reference(reference: &str) -> Result<(), ControlError> {
+    validate_text_field(
+        reference,
+        "provenance reference",
+        MAX_IMAGE_PROVENANCE_REFERENCE_BYTES,
+    )?;
+    let bytes = reference.as_bytes();
+    let windows_drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if reference.starts_with('.')
+        || reference.contains('/')
+        || reference.contains('\\')
+        || reference.contains("://")
+        || windows_drive
+    {
+        return Err(ControlError::InvalidImageMetadata(
+            "provenance reference must be a logical OCI-style name or digest, not a path"
+                .to_string(),
+        ));
+    }
+    if !bytes.iter().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':' | b'@' | b'+')
+    }) {
+        return Err(ControlError::InvalidImageMetadata(
+            "provenance reference contains unsupported characters".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_provenance(
     provenance: &ImageProvenance,
     canonical: &str,
@@ -680,11 +738,7 @@ fn validate_provenance(
         },
         ImageSource::OciLayout => {
             if let Some(reference) = &provenance.reference {
-                validate_text_field(
-                    reference,
-                    "provenance reference",
-                    MAX_IMAGE_PROVENANCE_REFERENCE_BYTES,
-                )?;
+                validate_logical_reference(reference)?;
             }
         }
         ImageSource::Rootfs => {

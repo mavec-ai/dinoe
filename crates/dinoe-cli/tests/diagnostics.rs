@@ -241,7 +241,9 @@ fn doctor_detects_corrupt_cache_and_store_with_issues() {
     let pull = dinoe_with_store(&store, &["pull", "docimg", "--rootfs", root_str, "--json"]);
     assert!(pull.status.success(), "stderr: {}", stderr(&pull));
     let image = json_stdout(&pull);
-    let create = dinoe_with_store(&store, &["create", "sbx", "--rootfs", root_str]);
+    let create = dinoe_with_store(&store, &["create", "zbx", "--rootfs", root_str]);
+    assert!(create.status.success(), "stderr: {}", stderr(&create));
+    let create = dinoe_with_store(&store, &["create", "sbx-a", "--rootfs", root_str]);
     assert!(create.status.success(), "stderr: {}", stderr(&create));
 
     let blob = store.join("images/blobs/sha256").join(
@@ -253,7 +255,8 @@ fn doctor_detects_corrupt_cache_and_store_with_issues() {
     let mut bytes = fs::read(&blob).unwrap();
     bytes[0] ^= 0xff;
     fs::write(&blob, bytes).unwrap();
-    fs::write(store.join("sandboxes/sbx/meta.json"), b"not json").unwrap();
+    fs::write(store.join("sandboxes/zbx/meta.json"), b"not json").unwrap();
+    fs::write(store.join("sandboxes/sbx-a/meta.json"), b"not json").unwrap();
 
     let out = dinoe_with_store(&store, &["doctor", "--json"]);
     assert_eq!(out.status.code(), Some(1));
@@ -271,6 +274,13 @@ fn doctor_detects_corrupt_cache_and_store_with_issues() {
         })
         .unwrap_or_else(|| panic!("missing sandbox issue in {issues:?}"));
     assert_eq!(sandbox_issue["kind"], "corrupt_store");
+    assert!(
+        sandbox_issue["message"]
+            .as_str()
+            .unwrap()
+            .contains("\"sbx-a\""),
+        "sorted first corrupt sandbox must be deterministic: {sandbox_issue}"
+    );
     assert!(sandbox_issue["hint"].as_str().unwrap().contains("dinoe ls"));
     let image_issue = issues
         .iter()
@@ -289,6 +299,7 @@ fn doctor_detects_corrupt_cache_and_store_with_issues() {
     );
     assert_eq!(report["images"]["count"], 1);
     assert_eq!(report["images"]["references"][0]["hasShell"], false);
+    assert_eq!(report["images"]["references"][0]["ok"], false);
 
     let again = dinoe_with_store(&store, &["doctor", "--json"]);
     assert_eq!(again.status.code(), Some(1));
@@ -347,6 +358,18 @@ fn json_errors_are_single_objects_with_actionable_hints() {
         "not_found",
         "docker.io/library/missing-image:latest",
         "dinoe pull",
+    );
+
+    // Digest-pinned misses are registry-only; the hint must not suggest a
+    // local --rootfs/--oci pull that would be rejected.
+    let pinned = format!("missing@sha256:{}", "a".repeat(64));
+    let out = dinoe_with_store(&store, &["run", "--json", &pinned, "--", "true"]);
+    let value = assert_json_error(&out, "not_found", "not found in cache", "--registry-allow");
+    let hint = value["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("digest-pinned"), "{hint}");
+    assert!(
+        !hint.contains("--rootfs") && !hint.contains("--oci"),
+        "{hint}"
     );
 
     // Missing cached image removal.
@@ -469,4 +492,87 @@ fn json_errors_are_single_objects_with_actionable_hints() {
     let help = dinoe(&["doctor", "--help"]);
     assert!(help.status.success());
     assert!(stdout(&help).contains("--json"));
+}
+
+#[test]
+fn doctor_reports_corrupt_manifest_ref_and_image_rm_recovers() {
+    let temp = TempDir::new("doctor-recover");
+    let store = temp.path.join("store");
+    let root = make_rootfs(&temp);
+    let root_str = root.to_str().unwrap();
+    let one = dinoe_with_store(&store, &["pull", "one", "--rootfs", root_str, "--json"]);
+    assert!(one.status.success(), "stderr: {}", stderr(&one));
+    fs::write(root.join("marker"), b"two\n").unwrap();
+    let two = dinoe_with_store(&store, &["pull", "two", "--rootfs", root_str, "--json"]);
+    assert!(two.status.success(), "stderr: {}", stderr(&two));
+    let two_info = json_stdout(&two);
+    let manifest = store.join("images/manifests/sha256").join(format!(
+        "{}.json",
+        two_info["manifestDigest"]
+            .as_str()
+            .unwrap()
+            .trim_start_matches("sha256:")
+    ));
+    let mut bytes = fs::read(&manifest).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&manifest, bytes).unwrap();
+
+    let out = dinoe_with_store(&store, &["doctor", "--json"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr(&out), "");
+    let report = json_stdout(&out);
+    assert_eq!(report["ok"], false);
+    assert_eq!(report["images"]["count"], 2);
+    let refs = report["images"]["references"].as_array().unwrap();
+    assert_eq!(refs[0]["reference"], "docker.io/library/one:latest");
+    assert_eq!(refs[0]["ok"], true);
+    assert_eq!(refs[0]["hasShell"], true);
+    assert_eq!(refs[1]["reference"], "docker.io/library/two:latest");
+    assert_eq!(refs[1]["ok"], false);
+    assert_eq!(refs[1]["hasShell"], false);
+    let issue = report["issues"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|issue| {
+            issue["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("manifest digest mismatch"))
+        })
+        .unwrap_or_else(|| panic!("missing manifest issue in {}", report["issues"]));
+    assert_eq!(issue["kind"], "corrupt_store");
+    assert!(
+        issue["hint"]
+            .as_str()
+            .unwrap()
+            .contains("dinoe image rm docker.io/library/two:latest")
+    );
+
+    let rm = dinoe_with_store(&store, &["image", "rm", "two", "--json"]);
+    assert!(rm.status.success(), "stderr: {}", stderr(&rm));
+    assert_eq!(
+        json_stdout(&rm),
+        serde_json::json!({"reference": "docker.io/library/two:latest", "removed": true})
+    );
+    let out = dinoe_with_store(&store, &["doctor", "--json"]);
+    assert!(
+        out.status.success(),
+        "stdout: {} / stderr: {}",
+        stdout(&out),
+        stderr(&out)
+    );
+    let report = json_stdout(&out);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["images"]["count"], 1);
+    assert_eq!(
+        report["images"]["references"][0]["reference"],
+        "docker.io/library/one:latest"
+    );
+    assert_eq!(report["images"]["references"][0]["ok"], true);
+    assert_eq!(report["issues"], serde_json::json!([]));
+    let listed = dinoe_with_store(&store, &["image", "ls", "--json"]);
+    assert!(listed.status.success(), "stderr: {}", stderr(&listed));
+    let list = json_stdout(&listed);
+    assert_eq!(list.as_array().unwrap().len(), 1);
+    assert_eq!(list[0]["reference"], "docker.io/library/one:latest");
 }

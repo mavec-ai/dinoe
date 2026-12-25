@@ -66,40 +66,17 @@ pub(crate) fn dir_state(path: &Path, label: &str) -> Result<bool, DirStateError>
     }
 }
 
-/// Create `path` (and parents) if missing, then verify it is a real directory.
-pub(crate) fn ensure_dir(path: &Path, label: &str) -> Result<(), DirStateError> {
-    if dir_state(path, label)? {
-        return Ok(());
-    }
-    fs::create_dir_all(path).map_err(|source| DirStateError::Io {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    if !dir_state(path, label)? {
-        return Err(DirStateError::NotDirectory {
-            label: label.to_string(),
-            path: path.to_path_buf(),
-        });
-    }
-    Ok(())
-}
-
-/// Read a regular file with a hard byte cap using no-follow metadata checks.
+/// Read a regular file with a hard byte cap using a no-follow, non-blocking
+/// open and validating the opened descriptor before reading any bytes.
 pub(crate) fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, BoundedReadError> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Err(BoundedReadError::NotFound);
-        }
-        Err(err) => return Err(BoundedReadError::Io(err)),
-    };
+    let file = open_read_nofollow(path)?;
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
     if !meta.is_file() {
         return Err(BoundedReadError::NotRegular);
     }
     if meta.len() > max as u64 {
         return Err(BoundedReadError::TooLarge);
     }
-    let file = File::open(path).map_err(BoundedReadError::Io)?;
     let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
     file.take(max as u64 + 1)
         .read_to_end(&mut data)
@@ -108,6 +85,47 @@ pub(crate) fn read_bounded(path: &Path, max: usize) -> Result<Vec<u8>, BoundedRe
         return Err(BoundedReadError::TooLarge);
     }
     Ok(data)
+}
+
+/// Validate that `path` is a readable regular file of at most `max` bytes
+/// without following a final symlink or blocking on a FIFO.
+pub(crate) fn check_regular_file(path: &Path, max: usize) -> Result<u64, BoundedReadError> {
+    let file = open_read_nofollow(path)?;
+    let meta = file.metadata().map_err(BoundedReadError::Io)?;
+    if !meta.is_file() {
+        return Err(BoundedReadError::NotRegular);
+    }
+    if meta.len() > max as u64 {
+        return Err(BoundedReadError::TooLarge);
+    }
+    Ok(meta.len())
+}
+
+#[cfg(unix)]
+fn open_read_nofollow(path: &Path) -> Result<File, BoundedReadError> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(map_open_error)
+}
+
+#[cfg(not(unix))]
+fn open_read_nofollow(path: &Path) -> Result<File, BoundedReadError> {
+    File::open(path).map_err(map_open_error)
+}
+
+fn map_open_error(err: std::io::Error) -> BoundedReadError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        return BoundedReadError::NotFound;
+    }
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+        return BoundedReadError::NotRegular;
+    }
+    BoundedReadError::Io(err)
 }
 
 /// Allocate a unique temporary path in `dir` without creating it.

@@ -4,7 +4,7 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use clap::Parser;
-use dinoe_control::{ControlError, ImageInfo, ImageStore, SandboxStore};
+use dinoe_control::{ControlError, ImageProvenance, ImageStore, SandboxStore};
 use dinoe_core::Limits;
 use serde::Serialize;
 
@@ -90,9 +90,16 @@ struct JsonStore {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonDoctorImage {
-    #[serde(flatten)]
-    info: ImageInfo,
+    reference: String,
+    manifest_digest: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rootfs_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    architecture: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    provenance: Option<ImageProvenance>,
     has_shell: bool,
+    ok: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -153,20 +160,24 @@ pub(crate) fn doctor(args: DoctorArgs, cli_store: Option<&Path>) -> Result<u8, C
     let image_store = ImageStore::new(&root);
     let mut references = Vec::new();
     let mut has_shell = false;
-    match image_store.ls() {
-        Ok(infos) => {
-            for info in infos {
-                match image_store.get(&info.reference) {
+    match image_store.references() {
+        Ok(entries) => {
+            for (reference, manifest_digest) in entries {
+                match image_store.get(&reference) {
                     Ok(cached) => {
                         let image_has_shell = cached.image.read_file("/bin/sh").is_some();
                         has_shell |= image_has_shell;
                         references.push(JsonDoctorImage {
-                            info: cached.info,
+                            reference: cached.info.reference,
+                            manifest_digest: cached.info.manifest_digest,
+                            rootfs_digest: Some(cached.info.rootfs_digest),
+                            architecture: Some(cached.info.architecture),
+                            provenance: Some(cached.info.provenance),
                             has_shell: image_has_shell,
+                            ok: true,
                         });
                     }
                     Err(err) => {
-                        let reference = info.reference.clone();
                         issues.push(control_issue(
                             err,
                             format!(
@@ -174,8 +185,13 @@ pub(crate) fn doctor(args: DoctorArgs, cli_store: Option<&Path>) -> Result<u8, C
                             ),
                         ));
                         references.push(JsonDoctorImage {
-                            info,
+                            reference,
+                            manifest_digest,
+                            rootfs_digest: None,
+                            architecture: None,
+                            provenance: None,
                             has_shell: false,
+                            ok: false,
                         });
                     }
                 }
@@ -183,7 +199,7 @@ pub(crate) fn doctor(args: DoctorArgs, cli_store: Option<&Path>) -> Result<u8, C
         }
         Err(err) => issues.push(control_issue(
             err,
-            "inspect or remove the affected image cache entries with `dinoe image ls --json`",
+            "repair or remove the corrupt image cache index/entries; `dinoe image ls --json` works after the index is fixed",
         )),
     }
 
@@ -273,12 +289,18 @@ fn render_human(report: &DoctorReport) -> Result<(), CliError> {
     )
     .map_err(write_err)?;
     for image in &report.images.references {
-        writeln!(
-            out,
-            "  {} {} shell={}",
-            image.info.reference, image.info.rootfs_digest, image.has_shell
-        )
-        .map_err(write_err)?;
+        if image.ok {
+            writeln!(
+                out,
+                "  {} {} shell={}",
+                image.reference,
+                image.rootfs_digest.as_deref().unwrap_or(""),
+                image.has_shell
+            )
+            .map_err(write_err)?;
+        } else {
+            writeln!(out, "  {} corrupt", image.reference).map_err(write_err)?;
+        }
     }
     writeln!(out, "issues: {}", report.issues.len()).map_err(write_err)?;
     for issue in &report.issues {

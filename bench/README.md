@@ -48,12 +48,19 @@ engines.
 - `run_gap_probes.py` — host orchestrator for the comparative gap battery;
   asserts image/rootfs/comparator/binary hashes and writes
   `results/raw/gap_probes.json`.
+- `m4a1_dx_harness.py` — pure validation helpers for the M4a1 time-to-first-task
+  runner (run-report decoding, duration summaries, payload/leak checks); unit
+  tests in `test_m4a1_dx.py`.
+- `run_m4a1_dx.py` — M4a1 DX runner: imports the pinned Alpine 3.22.8 rootfs
+  into a temporary store with `dinoe pull`, verifies cache digests and
+  `doctor --json`, and times noop host / cached-image / manual-rootfs commands
+  (10 sequential runs each), writing `results/raw/m4a1_dx.json`.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
   engines (including agent workloads), writes `results/summary.json` and
   `results/summary.md`.
 - `results/raw/` — raw per-iteration/evidence JSON (including
-  `agent_workloads.json` and `gap_probes.json`); `results/summary.*` —
-  aggregated benchmark tables.
+  `agent_workloads.json`, `gap_probes.json` and `m4a1_dx.json`);
+  `results/summary.*` — aggregated benchmark tables.
 
 ## Reproduce
 
@@ -91,6 +98,11 @@ python3 bench/aggregate.py
 # Phase 2/M4a comparative gap battery (same prerequisites)
 python3 -m unittest bench/test_gap_probes.py -v
 python3 bench/run_gap_probes.py
+
+# M4a1 time-to-first-task from the cached pinned rootfs (needs release CLI +
+# pinned target/phase1/alpine-rootfs; no Docker/engine binaries needed)
+python3 -m unittest bench/test_m4a1_dx.py -v
+python3 bench/run_m4a1_dx.py
 ```
 
 Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
@@ -190,7 +202,21 @@ Container images pinned in raw JSON metadata:
   includes host/git/binary/rootfs/image/artifact/script digests and probe
   commands; `run_gap_probes.py` rejects digest drift, deterministic mismatches
   and missing special-probe behavior. Results and recommendations:
-  `docs/research/2026-12-25-m4a-comparative-gap-study.md`.
+  `docs/research/2026-12-25-m4a-comparative-gap-study.md` (original 0.17 study)
+  and `docs/research/2026-12-25-m4a1-image-cache-compat.md` §4 (refreshed 0.18.0
+  run: Dinoe `apk` no longer hits unsupported 32/44 and reports unsupported
+  `[39 (umount2), 40 (mount)]` with the non-repository package warning).
+- M4a1 DX (`run_m4a1_dx.py`/`m4a1_dx_harness.py`) times `pull --rootfs --json`,
+  the first cached-image command, and 10 sequential runs each of the noop host
+  fixture, cached-image `sh -c 'echo ok'`, and manual `--rootfs` BusyBox; it
+  verifies stdout/stderr/exit, cache SHA-256 digests, `doctor --json`, exact
+  `unsupportedSyscalls: []`, and rejects host/temp path leakage in raw JSON.
+  Measured 2026-12-25 UTC (0.18.0 release CLI `edda48ca…`): pull 101.13 ms;
+  cached-image median 35.49 ms (first run 34.97 ms) vs manual rootfs median
+  11.94 ms and noop host median 2.69 ms. The cached path pays fail-closed blob
+  SHA-256 verification (pure-Rust soft backend pinned for MSRV/Miri) plus
+  `FilesystemImage` decode/validation; no JIT is involved. Raw evidence:
+  `results/raw/m4a1_dx.json`.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

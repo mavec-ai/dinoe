@@ -1,0 +1,86 @@
+# Dinoe
+
+> Portable, Apache-2.0 Linux ABI sandbox engine in Rust/WebAssembly. Dinoe runs
+> AArch64 Linux userlands in a deterministic user-space kernel with no guest
+> Linux kernel, hypervisor, daemon, account, or host file descriptor.
+
+## Start here
+
+- [README](README.md): complete current capabilities, CLI, SDK, architecture,
+  security model and known gaps.
+- [Agent quickstart](docs/agent-quickstart.md): copy-paste local image cache,
+  one-command run, doctor and JSON error workflow.
+- [Agent skill](skills/dinoe-sandbox/SKILL.md): concise operational checklist and
+  guardrails for agents using the Dinoe CLI.
+- [Design specification](docs/superpowers/specs/2026-12-23-dinoe-design.md):
+  authoritative behavior and §29 M4a1 addendum.
+- [M4a comparative gap study](docs/research/2026-12-25-m4a-comparative-gap-study.md):
+  measured comparison against gVisor, nixvm, microsandbox, E2B/Daytona and
+  unkernel (historical 0.17 study plus post-M4a1 update).
+- [M4a1 research record](docs/research/2026-12-25-m4a1-image-cache-compat.md):
+  image-cache design, syscall semantics, threat-model delta and measured results.
+
+## Current capability (0.18.0 / M4a1)
+
+- `dinoe pull <ref>` caches a `linux/arm64` filesystem image from a local host
+  rootfs (`--rootfs DIR`), a local OCI layout (`--oci DIR [--oci-ref REF]`), or
+  an explicitly allowlisted OCI registry (pull-only, default deny). `--license`
+  records bounded operator provenance.
+- `dinoe image ls` and `dinoe image rm` manage a content-addressed host cache at
+  `<store>/images/` (`refs.json`, SHA-256-named manifests and filesystem blobs).
+  Digests are verified on read, blobs must be canonical v3 images, every cache
+  directory component is checked without following symlinks, digest-pinned
+  references are immutable, and `image rm` removes refs even when content is
+  corrupt (pruning is best-effort after the atomic ref commit). The cache is
+  single-writer; concurrent image mutations need external serialization.
+- `dinoe run <cached-image> -- <command> [args...]` runs a command from a cached
+  image with no manual `--rootfs`. With no command it runs `/bin/sh`; bare
+  commands resolve through a fixed guest `PATH` (or explicit `--env PATH=...`),
+  never the host `PATH`. Existing `dinoe run <host-ELF>` and `--rootfs DIR`
+  behavior is preserved.
+- `dinoe doctor [--json]` is read-only and reports version, snapshot version,
+  WASM ABI version, implemented syscall count, default limits, default-deny
+  network policy, honest PTY/session prerequisites, store/cache health and
+  deterministic issue lists.
+- Runtime errors in `--json` commands emit one JSON object (`status: "error"`,
+  `error: {kind, message, hint?}`) to stdout with no stderr and exit 1; human
+  errors keep `dinoe: <message>` and add `dinoe: hint: <hint>`.
+- Implemented AArch64 ABI: 131 syscalls, including deterministic `flock(32)`,
+  `statfs(43)` and `fstatfs(44)`. `flock` is a validated advisory no-op (no
+  inter-process exclusion); `statfs`/`fstatfs` return fixed synthetic `statfs`
+  statistics derived from sandbox limits. Snapshot v15 is unchanged.
+
+## Guarantees and boundaries
+
+- Deterministic guest execution: virtual clock/RNG, exact snapshot/fork, no host
+  time/filesystem/network access from the guest engine.
+- Default-deny network: only exact literal `IP:PORT` allowlists for host-mediated
+  TCP/UDP client/server rules; no guest DNS, hostname allowlist, or ambient
+  proxy/environment configuration.
+- Apache-2.0 clean-room implementation; no gVisor/nixvm/microsandbox/unkernel
+  source copied. `#![forbid(unsafe_code)]` outside the audited WASM FFI crate.
+- WASM ABI 9 remains zero-import with 73 exports; snapshot wire format v15,
+  `DINOEFS` v3 and sandbox manifest format 2 are unchanged.
+
+## Not implemented yet
+
+- Host-mediated package/network provisioning (offline template preparation or
+  an explicit pinned DNS/TLS gateway); `apk` now gets past the database lock but
+  still hits unsupported `mount`/`umount2` (syscalls 39/40) and has no package
+  mirror path.
+- PTY/devpts/termios and persistent shell sessions or streaming exec.
+- Live `.dinoesnap` machine-snapshot CLI/TS/WASM/MCP artifacts (core Rust
+  `snapshot()`/`restore()`/`fork()` exists; CLI `snap`/`fork` are filesystem-only).
+- x86-64 guests, private registry credentials, and live network-state snapshots.
+- OCI runtime config application (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`);
+  cached-image runs default to `/bin/sh` plus an explicit command.
+
+## Reproduce
+
+```sh
+cargo build --release -p dinoe-cli
+./target/release/dinoe doctor --json
+python3 -m unittest bench/test_gap_probes.py bench/test_m4a1_dx.py -v
+python3 bench/run_m4a1_dx.py     # needs pinned target/phase1/alpine-rootfs
+python3 bench/run_gap_probes.py  # needs pinned comparator engines/images
+```

@@ -572,7 +572,7 @@ impl SandboxStore {
                 return Err(ControlError::StoreIo { path: dir, source });
             }
         };
-        let mut infos = Vec::new();
+        let mut names = Vec::new();
         for entry in entries {
             let entry = entry.map_err(|source| ControlError::StoreIo {
                 path: dir.clone(),
@@ -584,6 +584,11 @@ impl SandboxStore {
             if name.starts_with('.') {
                 continue;
             }
+            names.push(name);
+        }
+        names.sort();
+        let mut infos = Vec::with_capacity(names.len());
+        for name in names {
             validate_name(NameKind::Sandbox, &name).map_err(|_| {
                 ControlError::CorruptStore(format!(
                     "invalid sandbox entry {name:?} in {}",
@@ -598,7 +603,6 @@ impl SandboxStore {
                 snapshots,
             });
         }
-        infos.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(infos)
     }
 

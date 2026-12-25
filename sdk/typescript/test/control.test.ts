@@ -573,9 +573,14 @@ describe("LocalSandboxStore control plane", () => {
         "7",
         "--json",
       ]);
-      // override.txt does not exist yet: first run must fail cleanly.
+      // override.txt does not exist yet: first run must fail cleanly with the
+      // typed JSON error object (stdout only, no stderr) before touching state.
       expect(res.status).toBe(1);
-      expect(res.stderr).toContain("cannot read --file");
+      expect(res.stderr).toBe("");
+      const failure = JSON.parse(res.stdout);
+      expect(failure.status).toBe("error");
+      expect(failure.error.kind).toBe("not_found");
+      expect(failure.error.message).toContain("cannot read --file");
       await writeFile(join(temp, "override.txt"), "override");
       const res2 = run(cliStoreDir, [
         "create",

@@ -2,7 +2,7 @@
 
 > **For agentic workers:** follow task-by-task with TDD (write tests first, watch them
 > fail, implement the minimum, watch the full relevant suite pass, commit). Steps use
-> checkbox (`- [ ]`) syntax for tracking. Keep the working tree free of generated
+> checkbox (`- [x]`) syntax for tracking. Keep the working tree free of generated
 > rootfs, binaries outside our own guest fixtures, `target/` and `__pycache__`.
 
 **Goal:** A new user can cache a Linux/arm64 image or rootfs locally, run a command
@@ -118,7 +118,8 @@ regression gates.
   - `pub fn get(&self, reference: &str) -> Result<CachedImage, ControlError>`
   - `pub fn info(&self, reference: &str) -> Result<ImageInfo, ControlError>`
   - `pub fn ls(&self) -> Result<Vec<ImageInfo>, ControlError>`
-  - `pub fn rm(&self, reference: &str) -> Result<ImageInfo, ControlError>`
+  - `pub fn references(&self) -> Result<Vec<(String, String)>, ControlError>` (validated sorted ref/digest index without loading manifests)
+  - `pub fn rm(&self, reference: &str) -> Result<String, ControlError>` (canonical removed reference; works even if content is corrupt/missing)
 - `#[derive(Debug, Clone, PartialEq, Eq)] pub struct CachedImage { pub info: ImageInfo, pub image: FilesystemImage }`
 - `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase")] pub struct ImageInfo { pub reference: String, pub manifest_digest: String, pub rootfs_digest: String, pub architecture: String, pub provenance: ImageProvenance }`
 - `#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] #[serde(rename_all = "camelCase", deny_unknown_fields)] pub struct ImageProvenance { pub source: ImageSource, #[serde(skip_serializing_if = "Option::is_none")] pub reference: Option<String>, #[serde(skip_serializing_if = "Option::is_none")] pub license: Option<String> }`
@@ -141,22 +142,27 @@ regression gates.
   - `images/manifests/sha256/<hex>.json`:
     `{"format":1,"architecture":"linux/arm64","rootfs":"sha256:<64hex>","provenance":{...}}`;
     digest is SHA-256 of the exact manifest bytes and verified on every read.
-  - `images/blobs/sha256/<hex>`: exact `FilesystemImage::encode` bytes; digest is SHA-256
-    of the blob bytes and verified on every `get`; decoded and validated with
-    `Limits::default()`.
+  - `images/blobs/sha256/<hex>`: canonical `FilesystemImage::encode` v3 bytes; digest is
+    SHA-256 of the blob bytes and verified on every `get`; decoded, validated with
+    `Limits::default()`, and rejected unless re-encoding equals the stored bytes.
 - Validation: use `dinoe_oci::model::sha256_hex` (no extra sha2 dep);
   `FilesystemImage::validate(&Limits::default())` before encoding; bounded reads via
-  `fsutil::read_bounded`; no-follow regular-file reads; `images`, `blobs`, `manifests`
-  and their `sha256` children must be real dirs; missing dirs are empty cache for `ls`,
+  `fsutil::read_bounded` (`O_NOFOLLOW|O_NONBLOCK` + opened-descriptor checks on Unix);
+  every directory component of `images`, `manifests`, `blobs` and their `sha256` children
+  is validated/created component-wise as a real dir; missing dirs are empty cache for `ls`,
   not found for `get/info/rm`, created only by `put`. Provenance: registry source
   requires `reference == Some(canonical cache ref)`; rootfs forbids `reference`; layout
-  allows a bounded nonempty printable reference; license is 1..=256 bytes without control
-  characters. `put` validates/prepares everything and checks pin conflicts before writing,
-  writes content objects exclusively/idempotently with digest verification, atomically
-  replaces `refs.json`, then prunes unreferenced manifests/blobs; any failure leaves no new
-  ref mapping and no partial objects left by that call.
+  allows a bounded logical OCI-style name/digest (`[A-Za-z0-9._:@+-]`, no leading `.`, `/`,
+  `\`, URL scheme or drive prefix); license is 1..=256 bytes without control characters.
+  `put` validates/prepares everything and checks pin conflicts before writing, writes
+  content objects exclusively/idempotently with digest verification, atomically replaces
+  `refs.json`, removes objects created by the call if the ref update fails, then
+  best-effort prunes unreferenced regular-file objects (post-commit prune errors never
+  roll back a committed ref). `rm` updates the index even for corrupt/missing content.
+  The image cache is documented single-writer host state; concurrent image mutations need
+  external serialization (no cross-process lock).
 
-- [ ] **Step 1: Write the failing image-cache contract tests** in
+- [x] **Step 1: Write the failing image-cache contract tests** in
   `crates/dinoe-control/tests/image_cache_contract.rs`:
   - `image_cache_put_get_ls_rm_lifecycle_and_canonical_refs`: canonical refs
     (`alpine`, `alpine:3.22`, `alpine@sha256:<64hex>`), exact `ImageInfo` JSON/digest
@@ -180,18 +186,18 @@ regression gates.
   - Run `cargo test -p dinoe-control --test image_cache_contract` → expect compile/API
     failure (`ImageStore` missing).
 
-- [ ] **Step 2: Extract shared store helpers without behavior change.** Move
+- [x] **Step 2: Extract shared store helpers without behavior change.** Move
   `read_bounded`/`unique_temp_path`/`write_new_file`/`atomic_write_replace`/
   `exclusive_write`/`real_dir_state` into `fsutil.rs` as `pub(crate)`, keep error
   messages/order identical, add `ensure_real_dir`. Run existing
   `cargo test -p dinoe-control --test control_contract` → PASS.
 
-- [ ] **Step 3: Implement `image.rs` and exports/error variants** per Interfaces.
-- [ ] **Step 4: Run** `cargo test -p dinoe-control --test image_cache_contract`,
+- [x] **Step 3: Implement `image.rs` and exports/error variants** per Interfaces.
+- [x] **Step 4: Run** `cargo test -p dinoe-control --test image_cache_contract`,
   `cargo test -p dinoe-control --test control_contract`, `cargo test -p dinoe-mcp`,
   `cargo fmt --all --check`, `cargo clippy -p dinoe-control --all-targets --locked -- -D warnings`
   → PASS, zero warnings.
-- [ ] **Step 5: Commit** (`feat: add content-addressed image cache store`).
+- [x] **Step 5: Commit** (`feat: add content-addressed image cache store`).
 
 ### Task 2: CLI `pull`, `image ls|rm`, and cached-image `run`
 
@@ -261,7 +267,7 @@ regression gates.
   - Factor the common tail into `run_built_sandbox(builder: SandboxBuilder, ...) ->
     Result<RunResult, String>` so host and image modes share execution, pump and output
     paths.
-- [ ] **Step 1: Write failing CLI tests** in `tests/images.rs`:
+- [x] **Step 1: Write failing CLI tests** in `tests/images.rs`:
   - `pull_rootfs_image_run_commands_and_rm_lifecycle`: rootfs with `/bin/sh` (copy of
     `argv_dump.elf`), `/bin/echo`, `/opt/tools/probe`; `pull testimg --rootfs ... --json`
     yields canonical `docker.io/library/testimg:latest`, digests, `linux/arm64`,
@@ -291,12 +297,12 @@ regression gates.
     in Task 4); `dinoe pull --help`, `dinoe image --help`, `dinoe image ls --help` succeed.
   - Run `cargo test -p dinoe-cli --test images` → expect failure (unknown command/types).
 
-- [ ] **Step 2: Implement `images.rs`, CLI command wiring and run resolution** per
+- [x] **Step 2: Implement `images.rs`, CLI command wiring and run resolution** per
   Interfaces. Reuse existing helpers (`resolve_store`, `read_regular_file_bounded`,
   `parse_env_entries`, `emit_json_line`) without breaking existing tests.
-- [ ] **Step 3: Run** all CLI test targets (`cargo test -p dinoe-cli`) and
+- [x] **Step 3: Run** all CLI test targets (`cargo test -p dinoe-cli`) and
   `cargo clippy -p dinoe-cli --all-targets --locked -- -D warnings` → PASS.
-- [ ] **Step 4: Commit** (`feat: add image pull/list/remove and cached-image run`).
+- [x] **Step 4: Commit** (`feat: add image pull/list/remove and cached-image run`).
 
 ### Task 3: Deterministic `flock`, `statfs`, `fstatfs` compatibility syscalls
 
@@ -370,7 +376,7 @@ regression gates.
   (seed corpus covers arbitrary ELF/mutated fixture execution through the new syscall
   handlers); update `fuzz/seeds/README.md` provenance rows. No serialized format or
   snapshot seed changes.
-- [ ] **Step 1: Build the fixture and write failing tests first.**
+- [x] **Step 1: Build the fixture and write failing tests first.**
   - Add `guest/programs/flockfs.c`, compile only the new fixture with zig, verify output
     under the still-unpatched engine fails with `ENOSYS`/nonzero (`dinoe run guest/fixtures/flockfs.elf`).
   - Add raw-number kernel tests (`h.sys_raw(32, ...)`, `43`, `44`) in
@@ -391,10 +397,10 @@ regression gates.
   - Add CLI test in `tests/cli.rs` running `flockfs.elf` human and `--json` (exact stdout,
     status exited 0, `unsupportedSyscalls: []`).
   - Run the tests and confirm they fail because syscalls return `ENOSYS`/wrong output.
-- [ ] **Step 2: Implement ABI constants/variants and kernel handlers** per Interfaces.
-- [ ] **Step 3: Re-run** `cargo test -p dinoe-abi -p dinoe-kernel -p dinoe-core -p dinoe-cli`
+- [x] **Step 2: Implement ABI constants/variants and kernel handlers** per Interfaces.
+- [x] **Step 3: Re-run** `cargo test -p dinoe-abi -p dinoe-kernel -p dinoe-core -p dinoe-cli`
   → PASS; run the compiled fixture via release CLI later.
-- [ ] **Step 4: Add fuzz seeds** and update seeds README; commit
+- [x] **Step 4: Add fuzz seeds** and update seeds README; commit
   (`feat: add deterministic flock/statfs/fstatfs compatibility syscalls`).
 
 ### Task 4: Typed errors, JSON error contract, hints and `dinoe doctor`
@@ -476,20 +482,24 @@ regression gates.
               "reason":"PTY/devpts/termios and persistent sessions are planned for M4a2"},
       "store": {"root":"<resolved path>","sandboxes": N},
       "images": {"count": N, "hasShell": bool,
-                 "references": [{"<ImageInfo fields>": "...", "hasShell": bool}]},
+                 "references": [{"reference":"...","manifestDigest":"...",
+                                 "rootfsDigest"/"architecture"/"provenance" (optional),
+                                 "hasShell": bool, "ok": bool}]},
       "issues": [{"kind":"...","message":"...","hint":"..."(optional)}]
     }
     ```
     `syscalls` uses `dinoe_abi::sysno::SYSCALL_COUNT`; `snapshotVersion` uses
     `dinoe_core::SNAPSHOT_VERSION`; limits from `Limits::default()`.
-    Implementation checks `SandboxStore::ls()` for valid sandboxes/count, `ImageStore::ls()`
-    then `ImageStore::get()` for every reference (deep digest/decode verification and
-    `/bin/sh` check via `image.read_file("/bin/sh").is_some()`); errors collected into
-    `issues` in deterministic order (store, image index, each ref sorted). `ok` is
+    Implementation checks `SandboxStore::ls()` (sorted entry names) for valid
+    sandboxes/count, then `ImageStore::references()` and `ImageStore::get()` per
+    reference (deep digest/decode/canonical-v3 verification and `/bin/sh` check via
+    `image.read_file("/bin/sh").is_some()`); a corrupt ref is reported in `issues` with
+    `ok:false` instead of hiding healthy refs or blocking `dinoe image rm <ref>`. Errors
+    are collected deterministically (sorted store, image index, sorted refs). `ok` is
     `issues.is_empty()`. Exit 0 when ok, 1 when issues (report still printed). Human mode
     prints version/syscalls/snapshot, store root, network/PTY lines, image refs + shell
     flag, and issues with hints.
-- [ ] **Step 1: Write failing `tests/diagnostics.rs`**:
+- [x] **Step 1: Write failing `tests/diagnostics.rs`**:
   - `doctor_json_reports_honest_deterministic_capabilities`: fresh store `doctor --json`
     exit 0, stderr empty, exact key/value checks (ok true, version matches `dinoe --version`,
     wasmAbi 9, snapshotVersion 15, syscalls 131, all default limits, network/pty honest,
@@ -513,11 +523,11 @@ regression gates.
     line; step-limit human output includes hint; `doctor --help` succeeds.
   - Check existing CLI/control tests for exact stderr assertions; only additive hint
     lines may change output (message substrings preserved).
-- [ ] **Step 2: Implement `error.rs`, refactor handlers/images, add `doctor.rs`** per
+- [x] **Step 2: Implement `error.rs`, refactor handlers/images, add `doctor.rs`** per
   Interfaces.
-- [ ] **Step 3: Run** `cargo test -p dinoe-cli` (all targets), `cargo test -p dinoe-mcp`,
+- [x] **Step 3: Run** `cargo test -p dinoe-cli` (all targets), `cargo test -p dinoe-mcp`,
   fmt/clippy → PASS, zero warnings.
-- [ ] **Step 4: Commit** (`feat: add typed JSON errors, hints and dinoe doctor`).
+- [x] **Step 4: Commit** (`feat: add typed JSON errors, hints and dinoe doctor`).
 
 ### Task 5: Version bump, time-to-first-task benchmark, gap battery refresh and agent docs
 
@@ -595,15 +605,15 @@ regression gates.
   - Update gap study matrix/§5.1 with a dated post-M4a1 note that 32/44 are implemented
     and gap battery changed accordingly, preserving historical pre-M4a1 measurements as
     historical.
-- [ ] **Step 1: Write harness tests first** (`bench/test_m4a1_dx.py`), run and watch fail
+- [x] **Step 1: Write harness tests first** (`bench/test_m4a1_dx.py`), run and watch fail
   (missing module).
-- [ ] **Step 2: Implement harness/runner**, bump versions, regenerate lockfiles
+- [x] **Step 2: Implement harness/runner**, bump versions, regenerate lockfiles
   (`cargo check --workspace` updates root lock; `cargo check --manifest-path fuzz/Cargo.toml`
   updates fuzz lock; verify Bun lock consistent), build release, run tests/harness.
-- [ ] **Step 3: Run gap battery** and inspect/record exact new package output.
-- [ ] **Step 4: Write docs/agent surfaces/research/spec/README** with measured numbers
+- [x] **Step 3: Run gap battery** and inspect/record exact new package output.
+- [x] **Step 4: Write docs/agent surfaces/research/spec/README** with measured numbers
   only; check no fabricated values.
-- [ ] **Step 5: Commit** (`feat: add M4a1 DX benchmarks, agent docs and 0.18.0 versioning`).
+- [x] **Step 5: Commit** (`feat: add M4a1 DX benchmarks, agent docs and 0.18.0 versioning`).
 
 ### Task 6: Full verification, fresh review, delivery and CI record
 
@@ -613,7 +623,7 @@ regression gates.
 - Update after CI: `docs/research/2026-12-25-m4a1-image-cache-compat.md`, `README.md`,
   `bench/README.md` (CI run links/dates only where appropriate)
 
-- [ ] **Step 1: Local gates (in clean temp logs, no warnings).**
+- [x] **Step 1: Local gates (in clean temp logs, no warnings).**
   - `./scripts/check-unsafe-policy.sh`; `python3 scripts/check-fuzz-sha2-soft.py`; `python3 scripts/check-wasm-abi.py <release-wasm>`
   - `cargo fmt --all --check`; fuzz workspace fmt check
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`
@@ -643,3 +653,56 @@ regression gates.
   URLs/IDs and final test counts/hashes in the plan/research/README verification follow-up.
 - [ ] **Step 4: Docs verification follow-up commit** (CI links, measured final numbers,
   ledger); push; watch docs-only CI green; confirm `git status` clean.
+
+## Verification ledger (in progress)
+
+- Task commits: `c91516d` image cache store, `65527df` CLI image commands/cached run,
+  `793caf5` compatibility syscalls, `5430c54` typed JSON errors/hints + doctor; version
+  bump/docs/benchmark pending commit at first verification pass.
+- Local checks completed so far: `scripts/check-unsafe-policy.sh`,
+  `scripts/check-fuzz-sha2-soft.py`, fmt (root+fuzz), native/wasm/fuzz clippy `-D warnings`
+  clean (captured in `target/m4a1_gates_fast.log`). Target `dinoe-cli`/`dinoe-mcp` version
+  assertions updated for 0.18.0 after the workspace test run caught stale `0.17.0`
+  expectations.
+- `bench/run_m4a1_dx.py` wrote `bench/results/raw/m4a1_dx.json` (validated):
+  pull `101.1328 ms`, first cached run `34.9729 ms`, 10-run cached median `35.4865 ms`,
+  noop host median `2.6867 ms`, manual rootfs median `11.9439 ms`; manifest
+  `sha256:d2d4bef1…`, rootfs `sha256:9b3ded59…`, 8,578,361-byte blob; doctor ok with
+  1 image and `/bin/sh`; JSON run `unsupportedSyscalls: []`.
+- `bench/run_gap_probes.py` refreshed `bench/results/raw/gap_probes.json` (0.18.0 CLI
+  `edda48ca…`): deterministic checks true; literal-IP HTTP ok; hostname blocked; Dinoe
+  `package_offline` now records unsupported `[39, 40]` (`umount2`/`mount`) and apk's
+  non-repository package warning instead of the old `[32, 44]` lock/database failure.
+- `python3 -m unittest bench/test_m4a1_dx.py -v` 8/8; `bench/test_gap_probes.py` 28/28.
+- Full local gates passed 2026-12-26 (logs `target/m4a1_gates_stage1.log`,
+  `target/m4a1_gates_stage2.log`, `target/m4a1_gates_stage3.log`, ignored):
+  - unsafe policy, sha2-soft fingerprint, root+fuzz fmt, native+WASM+fuzz clippy
+    `-D warnings`: clean; `cargo test --workspace --locked`: **583 passed, 0 failed,
+    0 ignored across 74 test binaries/doc-test suites**; MSRV `cargo +1.87.0 check
+    --workspace --all-targets --locked`: clean.
+  - `cargo-deny` root + fuzz (`-D warnings`): clean; release WASM **1,587,888 bytes**
+    sha256 `854a6bf0114d38003e9a5167cb2706a9417ebc510b76dbac2ac96389108109ac`, ABI
+    check **0 imports / 73 exports**; release CLI `dinoe 0.18.0` 6,004,640 bytes sha256
+    `1473c86253e1d3c39d3681c9c513025e784f80685e85091c356c2500b18a37f7`, CLI smoke ok.
+  - Miri `dinoe-wasm --lib` **8/8** (63.34 s); fuzz smoke **8/8 targets**, **3,470**
+    executed inputs including new `flockfs.elf` seeds; Bun frozen install/embed/typecheck
+    clean and **101 tests / 5 files pass** (control JSON-error expectation aligned);
+    Python `py_compile` + **36 tests pass**; `bench/aggregate.py` and raw JSON validation
+    (`m4a1_dx.json`, `gap_probes.json`) pass.
+- Version tests updated for 0.18.0 (`cli.rs`, `mcp_contract.rs`); SDK control test updated
+  for typed JSON errors.
+- Fresh read-only review round 1 found 1 high (intermediate symlinked cache directories
+  bypassed no-follow validation), 4 medium (rm/doctor recovery on corrupt manifests,
+  post-commit prune errors, undocumented concurrent image-cache mutation semantics,
+  path-like layout provenance, leaf TOCTOU/FIFO race) and 4 low (digest-pinned hint,
+  legacy v1/v2 cache blobs, doctor determinism with multiple corrupt sandboxes, stale
+  docs/raw cleanliness/untracked files). All fixed with regression tests:
+  component-wise no-follow directory validation/creation; `O_NOFOLLOW|O_NONBLOCK`
+  opened-descriptor reads; `rm` works on corrupt/missing refs; `references()` + per-ref
+  doctor issues; best-effort post-commit pruning; logical OCI-style provenance grammar;
+  canonical DINOEFS v3 re-encode check; digest-pin registry hint; sorted sandbox entry
+  scanning; explicit single-writer concurrency docs; statfs symlink/relative/loop tests.
+  Round 2 verification/review pending.
+- Pending: clean-tree raw regeneration (`m4a1_dx.json`/`gap_probes.json`) on the delivery
+  commit(s), round 2 read-only confirmation, commit/push, CI runs, docs follow-up with CI
+  links.

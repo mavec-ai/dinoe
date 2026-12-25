@@ -100,6 +100,16 @@ fields skipped from serialization).
 > M4c deterministic JIT remain evidence-gated; clean-room/determinism/WASM ABI/
 > default-deny guardrails remain non-negotiable.
 
+> **M4a1 delivery update (2026-12-26, 0.18.0):** M4a1 is implemented and
+> verified in `docs/research/2026-12-25-m4a1-image-cache-compat.md`:
+> content-addressed image cache + `dinoe pull` / `image ls|rm` / cached-image
+> `run` + `doctor --json` + typed JSON errors/hints + agent docs +
+> `flock`/`statfs`/`fstatfs` (131 syscalls). The refreshed 0.18.0 gap battery
+> no longer hits unsupported 32/44; `apk` now hits unsupported 39/40
+> (`umount2`/`mount`) and reports the non-repository package warning, so M4a2
+> offline provisioning/PTY sessions and M4a3 live snapshot artifacts remain the
+> next milestones.
+
 - **Keep:** tiny native RSS (~3.3–4.3 MB), cold WASM process ~24.6 ms, fast
   in-process snapshot/restore/fork, consistent guest outputs across engines.
 - **Gap (Phase 0 baseline):** guest CPU interpretation is **~6–9× slower than nixvm's pure

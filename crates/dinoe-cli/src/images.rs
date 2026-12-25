@@ -229,7 +229,7 @@ pub(crate) fn image_rm(args: ImageRmArgs, store_root: &Path) -> Result<u8, CliEr
         })?;
     if args.json {
         crate::emit_json_line(&JsonImageRemoved {
-            reference: removed.reference,
+            reference: removed,
             removed: true,
         })?;
     }

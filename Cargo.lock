@@ -235,14 +235,14 @@ dependencies = [
 
 [[package]]
 name = "dinoe-abi"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "dinoe-audit"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-control",
  "dinoe-core",
@@ -258,14 +258,14 @@ dependencies = [
 
 [[package]]
 name = "dinoe-bench"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-core",
 ]
 
 [[package]]
 name = "dinoe-cli"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "base64 0.22.1",
  "clap",
@@ -284,10 +284,11 @@ dependencies = [
 
 [[package]]
 name = "dinoe-control"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-core",
  "dinoe-oci",
+ "libc",
  "serde",
  "serde_json",
  "thiserror",
@@ -295,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-core"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -309,7 +310,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-cpu"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -319,7 +320,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-elf"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -328,7 +329,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-kernel"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -339,7 +340,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-mcp"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "base64 0.22.1",
  "dinoe-control",
@@ -351,7 +352,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-mem"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-abi",
  "serde",
@@ -361,7 +362,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-net"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-core",
  "libc",
@@ -370,7 +371,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-oci"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-core",
  "dinoe-kernel",
@@ -386,7 +387,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-wasm"
-version = "0.17.0"
+version = "0.18.0"
 dependencies = [
  "dinoe-core",
  "dinoe-oci",

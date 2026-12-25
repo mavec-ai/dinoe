@@ -14,3 +14,6 @@ dinoe-oci = { workspace = true, features = ["registry"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }

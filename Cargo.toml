@@ -18,7 +18,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.17.0"
+version = "0.18.0"
 edition = "2024"
 rust-version = "1.87"
 license = "Apache-2.0"
@@ -28,16 +28,16 @@ description = "Portable, Apache-2.0, gVisor-style Linux ABI sandbox engine for W
 
 [workspace.dependencies]
 base64 = "0.22"
-dinoe-abi = { path = "crates/dinoe-abi", version = "0.17.0" }
-dinoe-mem = { path = "crates/dinoe-mem", version = "0.17.0" }
-dinoe-elf = { path = "crates/dinoe-elf", version = "0.17.0" }
-dinoe-cpu = { path = "crates/dinoe-cpu", version = "0.17.0" }
-dinoe-kernel = { path = "crates/dinoe-kernel", version = "0.17.0" }
-dinoe-core = { path = "crates/dinoe-core", version = "0.17.0" }
-dinoe-net = { path = "crates/dinoe-net", version = "0.17.0" }
-dinoe-control = { path = "crates/dinoe-control", version = "0.17.0" }
-dinoe-mcp = { path = "crates/dinoe-mcp", version = "0.17.0" }
-dinoe-oci = { path = "crates/dinoe-oci", version = "0.17.0", default-features = false }
+dinoe-abi = { path = "crates/dinoe-abi", version = "0.18.0" }
+dinoe-mem = { path = "crates/dinoe-mem", version = "0.18.0" }
+dinoe-elf = { path = "crates/dinoe-elf", version = "0.18.0" }
+dinoe-cpu = { path = "crates/dinoe-cpu", version = "0.18.0" }
+dinoe-kernel = { path = "crates/dinoe-kernel", version = "0.18.0" }
+dinoe-core = { path = "crates/dinoe-core", version = "0.18.0" }
+dinoe-net = { path = "crates/dinoe-net", version = "0.18.0" }
+dinoe-control = { path = "crates/dinoe-control", version = "0.18.0" }
+dinoe-mcp = { path = "crates/dinoe-mcp", version = "0.18.0" }
+dinoe-oci = { path = "crates/dinoe-oci", version = "0.18.0", default-features = false }
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 ruzstd = "0.9"
 sha2 = "=0.11.0"

@@ -7,37 +7,43 @@ guest Linux kernel, no hypervisor, no daemon, and no account. The engine is plai
 all the way down, so `fork()` and `snapshot()`/`restore()` are exact, and the whole thing
 compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 
-> **Status: M3h2d (0.17.0) — host-mediated UDP server sockets with explicit default-deny inbound UDP policy.**
-> Dinoe runs real multi-process, multi-threaded AArch64 Linux userlands. M3h2d adds
-> guest-visible `AF_INET`/`AF_INET6` `SOCK_DGRAM` UDP **server** sockets (`bind`) on the
-> same explicit host-mediated seam as M3h2c's TCP servers and M3h2a/M3h2b's clients: one
-> exact canonical literal IP+port+protocol `NetworkPolicy` (outbound TCP/UDP plus inbound
-> TCP/UDP, combined max 64 rules, default deny; no DNS/wildcards/mapped/port-0/proxy/env),
-> blocking `UdpBind` host op with synchronous host bind errors, concrete single-stack
-> IPv6 binds, arbitrary-source receive on inbound-bound sockets, bounded FIFO learned-peer
-> replies (kernel 64, host 128), and no live reuse sharing. Native `UdpTransport`,
-> CLI `--net-allow-udp-inbound`, and TypeScript
-> `allowUdpInbound`/`networkUdpInboundAllows`/`UdpTransport.allowedInbound` plus optional
-> `DatagramTransport.bind?` expose the same policy. WASM ABI 9 stays **0 imports** with
-> 73 exports; snapshot v15 serializes all four policy kinds and unconnected sockets while
-> rejecting live UDP server, TCP server, listener, and client network state on
-> snapshot/fork/restore. It builds on M3h2c TCP servers, M3h2b/M3h2a host-mediated
-> UDP+TCP clients, M3h1 deterministic `AF_UNIX` local IPC, M3g policy-gated registry OCI
-> pull, M3f shared/write-back mappings, M3e synthetic `/proc` and character devices
-> (`DINOEFS` v3), M3d deterministic timers, M3c DAC/credentials/setuid, M3b local OCI
-> layout import and M3a's inode-table filesystem.
-> Implemented ABI: 128 syscalls; snapshot v15; WASM ABI 9; `DINOEFS` v3; manifest
-> format 2; workspace/SDK 0.17.0.
+> **Status: M4a1 (0.18.0) — content-addressed image cache, one-command run, doctor/typed errors and deterministic compatibility syscalls.**
+> Dinoe now caches `linux/arm64` filesystem images locally (`dinoe pull` from a
+> host rootfs, local OCI layout or explicitly allowlisted registry), tracks them
+> in a content-addressed store (`images/refs.json`, SHA-256-named manifests and
+> blobs with verified digests, immutable digest pins, bounded/symlink-free
+> reads), and runs commands with `dinoe run <cached-image> -- <command>`
+> (default `/bin/sh`, fixed guest `PATH` or `--env PATH=...`, existing
+> `run <host-ELF>`/`--rootfs` behavior preserved). `dinoe image ls|rm` manage the
+> cache; `dinoe doctor [--json]` reports deterministic capabilities/limits/
+> network/PTY/rootfs-cache health read-only; runtime errors in `--json` verbs
+> emit one typed JSON object with actionable hints. Implemented ABI grows to
+> **131 AArch64 syscalls** with deterministic `flock(32)`, `statfs(43)` and
+> `fstatfs(44)`: `flock` is a validated advisory no-op without cross-process
+> exclusion and `statfs`/`fstatfs` report limits-derived synthetic statistics
+> (snapshot v15 wire layout unchanged). Agent surfaces: `llms.txt`,
+> `docs/agent-quickstart.md`, `skills/dinoe-sandbox/SKILL.md`; measured
+> time-to-first-task and refreshed gap battery live in
+> `docs/research/2026-12-25-m4a1-image-cache-compat.md` and
+> `docs/research/2026-12-25-m4a-comparative-gap-study.md` §9.
+> Implemented ABI: 131 syscalls; snapshot v15; WASM ABI 9; `DINOEFS` v3; manifest
+> format 2; workspace/SDK 0.18.0.
 >
-> **Not yet implemented (M4/future):** UDP `listen`/`accept`/`accept4` (remain
-> `EOPNOTSUPP`), raw/ICMP sockets, DNS/hostnames, proxy/environment network
-> configuration, live machine snapshots as CLI artifacts, capability sets/user
-> namespaces/ACLs/xattrs, block/FIFO nodes and socket nodes in filesystem images, the
-> full Linux `/proc` schema (including `/proc/net/unix`), private registry credentials/
-> auth, x86-64, KVM/HVF, and hosted/remote backends. Dinoe uses a deliberately simplified
-> root-capabilities model and per-thread raw credentials; see the deviations section
-> below. Dinoe is not yet a drop-in replacement for gVisor, nixvm, microsandbox, or
-> unkernel; it is a clean-room Apache-2.0 engine built to get there.
+> **Not yet implemented (M4a2/M4a3/future):** host-mediated package/network
+> provisioning (no guest DNS/hostnames/ambient proxy; refreshed `apk` probe now
+> reaches unsupported `mount`/`umount2` 39/40 and the non-repository package
+> warning instead of the old `flock`/`fstatfs` lock failure), PTY/devpts/
+> termios and persistent sessions/streaming, live `.dinoesnap` CLI/TS/WASM/MCP
+> artifacts (core Rust `snapshot()`/`restore()`/`fork()` exists; CLI `snap`/
+> `fork` are filesystem-image only), x86-64, raw/ICMP sockets, UDP
+> `listen`/`accept`/`accept4`, proxy/environment network configuration,
+> capability sets/user namespaces/ACLs/xattrs, block/FIFO/socket nodes in
+> filesystem images, the full Linux `/proc` schema, private registry
+> credentials/auth, KVM/HVF, hosted/remote backends, and MCP/TS image-cache
+> APIs (M4a1 cache is host-side Rust/CLI). OCI runtime config
+> (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`) is still ignored. See
+> `docs/superpowers/specs/2026-12-23-dinoe-design.md` §29 and the deviations
+> section below.
 >
 > **Performance (Phase 1, 2026-12-25):** profile-driven safe-Rust interpreter and
 > memory optimizations cut native CPU/memory/syscall/filesystem workloads 17–28×
@@ -117,6 +123,23 @@ keep permission bits while guest `execve` enforces DAC and setuid/setgid rules:
 
 
 ```sh
+# Cached-image workflow (M4a1): cache once, then run commands with no --rootfs
+./target/release/dinoe doctor --json
+./target/release/dinoe --store ./.dinoe pull alpine:3.22.8 \
+  --rootfs /path/to/alpine-rootfs          # or --oci ./layout [--oci-ref REF]
+./target/release/dinoe --store ./.dinoe image ls --json
+./target/release/dinoe --store ./.dinoe run alpine:3.22.8 -- sh -c 'echo ok'
+# ok
+./target/release/dinoe --store ./.dinoe run --json alpine:3.22.8 -- sh -c 'echo ok'
+./target/release/dinoe --store ./.dinoe image rm alpine:3.22.8
+```
+References canonicalize to OCI names (`alpine:3.22.8` →
+`docker.io/library/alpine:3.22.8`); `dinoe doctor --json` is read-only and
+reports version/ABI/limits/network/PTY/cache health; `--json` runtime errors
+emit one typed `{status:"error", error:{kind,message,hint}}` object on stdout
+(exit 1). Registry pulls require explicit `--registry-allow` host flags.
+
+```sh
 # Named persistent sandboxes (daemonless local directory store)
 ./target/release/dinoe --store ./store create demo --file /bin/echo=guest/fixtures/echo.elf
 ./target/release/dinoe --store ./store exec demo /bin/echo --stdin 'hello\n'
@@ -145,7 +168,7 @@ bun test
   `.gid()` and `.groups()` (at most 64 supplementary groups; modes `<= 07777`). A machine owns a
   task table and per-task address spaces, with a deterministic round-robin scheduler
   (`SCHED_QUANTUM=1024`) and explicit `RunStatus::Deadlock` detection.
-- **Linux ABI (128 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
+- **Linux ABI (131 syscalls, AArch64 asm-generic numbers)** — `openat`, `close`, `getcwd`,
   `chdir`, `fchdir`, `mkdirat`, `mknodat` (character/regular nodes), `unlinkat`, `renameat`, `renameat2` (`RENAME_NOREPLACE`),
   `symlinkat`, `readlinkat`, `linkat`, `faccessat`, `faccessat2`, `fstat`, `newfstatat`,
   `stat`-layout metadata, `getdents64` on directory fds, `dup`, `dup3`, `fcntl`
@@ -165,7 +188,9 @@ bun test
   `timer_gettime`, `timer_getoverrun`, `timer_settime`, `timer_delete`, `brk`, `mmap`,
   `munmap`, `mprotect`, `msync`, `mlock`, `mlockall`, `madvise`, `membarrier`, `getrandom`,
   `socket`, `socketpair`, `bind`, `listen`, `accept`, `accept4`, `connect`, `getsockname`,
-  `getpeername`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, `shutdown`.
+  `getpeername`, `sendto`, `recvfrom`, `setsockopt`, `getsockopt`, `shutdown`, `flock`
+  (validated advisory no-op without cross-process exclusion), `statfs` and `fstatfs`
+  (deterministic synthetic arm64 `struct statfs` from limits/current image usage).
   Unknown syscalls and known calls returning `-ENOSYS` (for example thread-clone flags) are
   recorded in the unsupported-syscall set. M3e also corrected the AArch64 `fcntl` flag values
   (`O_DIRECTORY=0o40000`, `O_NOFOLLOW=0o100000`, `O_DIRECT=0o200000`,
@@ -451,6 +476,22 @@ bun test
   in-flight request per operation, at most 4096 pending requests, network policy max 64
   combined TCP+UDP rules).
   W^X and non-mappable page zero.
+- **Content-addressed image cache + `dinoe doctor` (M4a1)** — host-side
+  `ImageStore` under the existing `--store` root: `images/refs.json`,
+  `images/manifests/sha256/<hex>.json`, `images/blobs/sha256/<hex>`. Canonical
+  OCI references point at SHA-256-verified manifest/encoded-`FilesystemImage`
+  blobs with bounded strict JSON, provenance (`oci-registry`/`oci-layout`/
+  `rootfs`, optional logical reference and operator `--license`), no host paths,
+  no symlink following, atomic temp+rename/hard-link writes, tag updates with
+  pruning, immutable digest-pinned refs, and typed corruption errors. `pull`
+  imports local rootfs, local OCI layout, or an explicitly allowlisted registry;
+  `image ls|rm` list/remove; `run <cached-image> -- <cmd>` executes without
+  `--rootfs` (default `/bin/sh`, fixed guest `PATH` or `--env PATH=...`, no host
+  PATH/env leaks, cache never mutated). `doctor [--json]` is read-only and
+  reports version/ABI/limits/network-policy/PTY-prerequisites/cache health and
+  deterministic issues. `--json` runtime errors emit one typed object with
+  kind/message/hint. Agent docs: `llms.txt`, `docs/agent-quickstart.md`,
+  `skills/dinoe-sandbox/SKILL.md`.
 - **Named sandbox control plane (`dinoe-control` + `dinoe-mcp`)** — daemonless local store
   at `--store DIR` / `$DINOE_STORE` (default `$XDG_STATE_HOME/dinoe` or
   `$HOME/.local/state/dinoe`). Layout: `sandboxes/<name>/{meta.json, fs.dinoefs,
@@ -481,11 +522,12 @@ bun test
   without modes stay 0644/0755; explicit `--dir`/`dirs` extras create missing dirs with
   0755 and leave existing directory metadata untouched (CLI/SDK parity).
 - **CLI (`dinoe`)** — `run` (byte-accurate stdio, `--file`/`--rootfs`/`--device` preloading
-  with host/mode/char-device support, env/stdin/seed/limits, base64 JSON reports,
-  shell-style fault exit codes), plus
-  global `--store` and `create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp` control verbs.
-  `create` supports local `--oci [--oci-ref]` layouts and host-side `--oci-image REF` pulls
-  with explicit `--registry-allow HOST[:PORT]` entries (plus
+  with host/mode/char-device support, cached-image target resolution with fixed guest PATH
+  lookup, env/stdin/seed/limits, base64 JSON reports, shell-style fault exit codes), plus
+  global `--store` and `pull`/`image ls|rm`/`doctor`/`create`/`exec`/`snap`/`fork`/`ls`/`rm`/`mcp`
+  verbs with typed human/JSON errors and actionable hints.
+  `create` and `pull` support local `--oci [--oci-ref]` layouts and host-side
+  `--oci-image`/registry pulls with explicit `--registry-allow HOST[:PORT]` entries (plus
   `--registry-allow-insecure-loopback-http`, `--registry-loopback-http-endpoint` and
   `--registry-require-digest`).
   `--uid`/`--gid`/`--group` configure initial identity for `run` and persist it for
@@ -498,7 +540,7 @@ bun test
   `--net-connect-timeout-ms MS` (1..=300000, default 10000), pumping host TCP+UDP through
   `dinoe-net::HostTransport`; named-store `exec` and MCP expose no network policy or
   transport and remain default-deny/network-free.
-- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.51 MiB (1,585,995 bytes) no-import
+- **WASM + TypeScript SDK (`@mavec/dinoe`)** — ~1.51 MiB (1,587,888 bytes) no-import
   `wasm32-unknown-unknown` module (ABI v9, 73 exports); typed `Sandbox.builder()` with
   `program`/`programName`/`arg`/`env`/`stdin`/`file`/`dir`/`charDevice`/`symlink`/
   `filesystemImage`/`seed`/`maxSteps`/`maxOutputBytes` plus `uid`/`gid`/`groups`, optional
@@ -526,6 +568,29 @@ bun test
   MCP server, preserving host rootfs modes.
 
 ### Verified locally
+
+- **M4a1 (0.18.0) local verification:** `cargo fmt --all --check` and fuzz-workspace fmt clean;
+  `scripts/check-unsafe-policy.sh`, `scripts/check-fuzz-sha2-soft.py`, native/wasm/fuzz
+  clippy `-D warnings`, and `cargo-deny` root+fuzz policies clean. `cargo test --workspace
+  --locked` — **583 tests pass / 74 test binaries and doc-test suites, 0 failed, 0 ignored**
+  (560 prior + 23 new/expanded M4a1 image-cache, CLI image/registry/diagnostics,
+  ABI/kernel/core/CLI syscall and hardening regression tests). `cargo +1.87.0 check --workspace --all-targets --locked` clean (MSRV 1.87).
+  Release WASM: **1,587,888 bytes**, sha256
+  `854a6bf0114d38003e9a5167cb2706a9417ebc510b76dbac2ac96389108109ac`, **0 imports / 73
+  exports** (ABI 9). Release CLI `dinoe 0.18.0` (6,004,640 bytes, sha256
+  `1473c86253e1d3c39d3681c9c513025e784f80685e85091c356c2500b18a37f7`), CLI smoke
+  `hello from dinoe`. Miri `dinoe-wasm --lib` **8/8**; cargo-fuzz smoke **8/8 targets**
+  (3,470 executed inputs, including new `flockfs.elf` seeds). Bun 1.3.14 frozen install,
+  SDK WASM embed, `typecheck` clean, **101 tests / 5 files pass** (control test updated for
+  typed JSON errors). Python `test_gap_probes.py` + `test_m4a1_dx.py` **36 tests pass**,
+  `bench/aggregate.py` validates canonical/agent raw, and both refreshed raw JSONs validate
+  (`bench/results/raw/m4a1_dx.json`: pull 101.13 ms, cached-image median 35.49 ms, manual
+  rootfs 11.94 ms, noop 2.69 ms; `gap_probes.json`: deterministic/special checks true,
+  Dinoe offline `apk` now reports unsupported `[39,40]` `umount2`/`mount` and the
+  non-repository package warning instead of the old `[32,44]` lock failure). Full details:
+  `docs/research/2026-12-25-m4a1-image-cache-compat.md` and
+  `docs/superpowers/plans/2026-12-25-m4a1-image-cache-run-doctor.md`. Fresh read-only
+  review/CI links are recorded there after delivery.
 
 - `cargo fmt --all -- --check` and fuzz workspace fmt — clean.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`, wasm32 `dinoe-wasm`
@@ -680,7 +745,8 @@ bun test
   typecheck and 101 SDK tests), `dependency-policy`, `miri` x86_64+aarch64,
   and `fuzz-smoke` all succeeded. This docs follow-up records the run and its
   docs-only CI is verified green before final delivery.
-- M4a comparative gap study (2026-12-25): in-repo reusable task battery
+- M4a comparative gap study (2026-12-25; **pre-M4a1 / 0.17.0 historical, superseded by the
+  M4a1 verification above**): in-repo reusable task battery
   (`bench/run_gap_probes.py`, `bench/gap_probes/`, `bench/gap_harness.py`,
   28 unit tests) ran deterministic shell/file/process probes successfully
   across Dinoe/Linux/gVisor/nixvm/unkernel/microsandbox and recorded capability
@@ -748,7 +814,7 @@ capped at 64 MiB; non-regular files (FIFOs, devices, directories) and oversized 
 rejected before unbounded reads.
 
 ```text
-dinoe run [OPTIONS] <PROGRAM> [ARGS]...
+dinoe run [OPTIONS] <TARGET> [ARGS]...
 
 Options:
   --stdin <TEXT>              supply UTF-8 text as guest stdin (conflicts with --stdin-file)
@@ -772,13 +838,26 @@ Options:
                               the 64-rule limit; default deny)
   --net-connect-timeout-ms <MS>  host TCP connect timeout in ms (1..=300000, default 10000)
   --json                      one JSON object on stdout; stdout/stderr are base64
-  <PROGRAM>                   path to an AArch64 Linux ELF64 executable
-  [ARGS]...                   guest arguments; put `--` before args that begin with `-`
+  <TARGET>                    host AArch64 ELF64 path, or a cached image reference
+  [ARGS]...                   host-mode args, or cached-image command+args after `--`
 ```
 
+Host-target detection is explicit: `--rootfs` present, non-UTF-8 target, an
+absolute path, a path starting with `.`, a path ending with `.elf`, or any
+existing filesystem entry selects host-program mode (existing behavior).
+Otherwise a valid OCI reference selects a cached image; missing cached images
+return a typed not-found error with `dinoe pull`/`dinoe image ls` hints. In
+cached-image mode no command after `--` runs `/bin/sh`; a command containing `/`
+is a guest path; a bare command resolves through the last explicit
+`--env PATH=...` or fixed guest `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`
+(never host PATH). Image mode injects that default guest PATH when no explicit
+PATH is supplied and never mutates the cache. OCI runtime config fields are not
+applied.
+
 Options may appear before `--`. Everything after `--` is passed to the guest, so use it before
-a guest argument that begins with `-` (for example `dinoe run exit_code.elf -- -5` or
-`dinoe run --rootfs ./rootfs ./rootfs/bin/ls -- -la /`).
+a guest argument that begins with `-` (for example `dinoe run exit_code.elf -- -5`,
+`dinoe run --rootfs ./rootfs ./rootfs/bin/ls -- -la /`, or
+`dinoe run alpine:3.22.8 -- sh -c 'echo ok'`).
 
 | Outcome | Human stderr | Exit code |
 |---|---|---|
@@ -787,7 +866,8 @@ a guest argument that begins with `-` (for example `dinoe run exit_code.elf -- -
 | Deadlock | `dinoe: guest deadlocked: every task is blocked with no wakeup` | 125 |
 | Network wait (unpumped) | `dinoe: guest is blocked on host-mediated network I/O without an active transport pump` | 126 |
 | Fault (SIGILL/SIGTRAP/SIGBUS/SIGSEGV) | `dinoe: guest fault: <kind> at pc=… addr=… (signal N)` | 128 + signal (132/133/135/139) |
-| Host/build/IO error | `dinoe: <message>` | 1 |
+| Host/build/IO error (human) | `dinoe: <message>` plus `dinoe: hint: <hint>` when available | 1 |
+| Host/config error (`--json`) | one stdout object `{"status":"error","error":{"kind","message","hint"?}}`; empty stderr | 1 |
 | CLI usage error (clap) | clap usage message | 2 |
 
 JSON mode (`--json`) writes exactly one object to stdout and no diagnostics to stderr:
@@ -805,15 +885,43 @@ JSON mode (`--json`) writes exactly one object to stdout and no diagnostics to s
 ```
 
 `status` is `"exited" | "step_limit" | "fault" | "deadlock" | "network_wait"`. `exitCode`
-is `null` for non-exited outcomes and `fault` is only present for `"fault"`. `stdout`/
-`stderr` are base64 so binary output is never corrupted by lossy text conversion. With
-`--net-allow`/`--net-allow-udp`/`--net-allow-tcp-inbound`/`--net-allow-udp-inbound`
-rules, `dinoe run` drives
+is `null` for non-exited outcomes and `fault` is only present for `"fault"`; `step_limit`
+and `network_wait` reports may include `hint` (`rerun with a larger --max-steps`).
+Host/configuration failures instead emit `{"status":"error","error":{"kind":"...",
+"message":"...","hint":"..."}}` on stdout with empty stderr and exit 1. Kinds are
+`invalid_input`, `not_found`, `conflict`, `corrupt_store`, `limit_exceeded`, `io`,
+`policy`, `invalid_image`, `execution` and `internal`; human mode adds a `dinoe: hint:`
+line. `stdout`/`stderr` are base64 so binary output is never corrupted by lossy text
+conversion. With `--net-allow`/`--net-allow-udp`/`--net-allow-tcp-inbound`/
+`--net-allow-udp-inbound` rules, `dinoe run` drives
 `dinoe-net`'s `HostTransport` pump automatically (TCP+UDP); without any network transport
 configuration, `network_wait` exits 126. Named-store `exec` and MCP expose no network
 policy or transport, so guest `AF_INET` connects/sendto/bind default-deny (`EACCES`) with
 no host requests. Example server run:
 `dinoe run --net-allow 127.0.0.1:8080 --net-allow-tcp-inbound 127.0.0.1:8080 guest/fixtures/netserver.elf -- 8080`.
+
+### Cached image and diagnostics verbs
+
+| Command | Behavior |
+|---|---|
+| `dinoe pull REFERENCE [--oci DIR [--oci-ref REF] \| --rootfs DIR] [--license TEXT] [--registry-allow HOST[:PORT]]... [--registry-allow-insecure-loopback-http] [--registry-loopback-http-endpoint] [--registry-require-digest] [--json]` | Cache a `linux/arm64` filesystem image. With no local source flag the source is an allowlisted registry pull using the same explicit policy flags as `create --oci-image`; `--oci` imports a local layout (provenance stores only the logical `--oci-ref`, never the host path); `--rootfs` builds from a bounded host rootfs directory. References canonicalize as OCI names. Digest-pinned refs are registry-only and immutable; local imports reject them. `--license` records bounded operator metadata (not verified legal information). Human mutating success is silent; `--json` emits `ImageInfo`. |
+| `dinoe image ls [--json]` | List cached references sorted in human mode, or `[{reference, manifestDigest, rootfsDigest, architecture, provenance}]` in `--json`. |
+| `dinoe image rm REFERENCE [--json]` | Remove a cached ref atomically (even if its manifest/blob is corrupt or missing), best-effort prune unreferenced regular-file manifests/blobs after the ref commit, and emit `{"reference":"<canonical>","removed":true}` with `--json`. |
+| `dinoe doctor [--json]` | Read-only deterministic diagnostics: version, `wasmAbi: 9`, `snapshotVersion: 15`, `syscalls: 131`, default limits, default-deny network policy, honest PTY prerequisites (`supported:false` until M4a2), store/cache counts, per-image `hasShell`, and deterministic `issues[]`. Exits 0 when healthy, 1 when issues are reported. Never creates or repairs state. |
+
+Image cache layout: `<store>/images/refs.json` plus
+`manifests/sha256/<hex>.json` and `blobs/sha256/<hex>`. Reads are bounded, check
+every directory component with no-follow metadata (rejecting intermediate/leaf
+symlinks), open files no-follow/non-blocking, validate the opened descriptor,
+reject unknown JSON fields, verify SHA-256 content digests, require canonical
+`DINOEFS` v3 blob encodings, and validate decoded images under default limits.
+Writes use temp+atomic rename/hard-link; `put`/`rm` commit `refs.json`
+atomically then run best-effort pruning of unreferenced content (prune errors
+never roll back a committed ref). The cache is **single-writer** host state:
+concurrent image mutations require external synchronization because
+read-modify-write of `refs.json` and pruning are not serialized across
+processes. Run commands from a cached image with
+`dinoe run <reference> -- <command> [args]`; no command runs `/bin/sh`.
 
 ### Named sandbox control verbs
 
@@ -1197,8 +1305,12 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
 ## Known gaps and deviations
 
 Not yet implemented (see the design doc roadmap): CLI `.dinoesnap` live-machine snapshot
-artifacts (M4), UDP `listen`/`accept`/`accept4` (remain `EOPNOTSUPP`), raw/ICMP sockets,
-DNS/hostnames, proxy/environment network configuration, capability sets/user namespaces,
+artifacts (M4a3), host-mediated package/network provisioning (M4a2; no guest DNS/hostnames
+or ambient proxy — the refreshed 0.18.0 gap battery shows offline `apk` now gets past the
+database lock and instead records unsupported `mount`/`umount2` 39/40 plus the
+non-repository package warning), PTY/devpts/termios and persistent sessions/streaming
+(M4a2), UDP `listen`/`accept`/`accept4` (remain `EOPNOTSUPP`), raw/ICMP sockets,
+proxy/environment network configuration, capability sets/user namespaces,
 `statx`, block/FIFO nodes and socket nodes in filesystem images, the full Linux `/proc`
 schema (including `/proc/net/unix`), xattrs/ACLs, `O_PATH`/`O_TMPFILE`, private registry
 credentials/auth, x86-64, KVM/HVF, wall-clock cancellation, a browser demo page,
@@ -1206,6 +1318,16 @@ daemon/remote backends, and hosted services. Host-mediated TCP and UDP clients a
 server/listeners plus UDP server `bind` sockets are implemented (M3h2c/M3h2d, 0.17.0),
 default-deny with explicit per-endpoint allow rules; named-store/MCP exec remains
 network-free.
+M4a1 (0.18.0) adds a host-side content-addressed image cache (`dinoe pull`/`image ls|rm`/
+`run <cached-image>`), read-only `doctor`, typed JSON errors/hints and agent docs.
+Deviations/limits: the cache is Rust/CLI-only in M4a1 (no MCP/TS cache API); OCI runtime
+config (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`) is not applied (default `/bin/sh`);
+digest-pinned cache refs are registry-only and immutable; `flock` is an advisory no-op
+without cross-process exclusion; `statfs`/`fstatfs` report deterministic synthetic values
+derived from sandbox limits/usage, not host capacity. The cache is trusted local state
+with content-digest integrity (FNV/SHA-256 integrity only, not authentication); it rejects
+symlinks/non-regular/oversized/unknown entries and never stores host paths. `doctor`
+reports PTY/session prerequisites as unsupported.
 M3b OCI import is **local-layout filesystem import**; M3g adds **host-side, policy-gated
 registry pulling** (pull-only OCI Distribution subset, explicit registry/token/redirect
 host allowlist, no guest network) through `create --oci-image` and
@@ -1227,7 +1349,9 @@ Intentional M2b2 deviations and limits:
 - **Control store:** no daemon, streaming exec, PTY, wall-clock timeout, or concurrent
   mutation arbitration. Writes use atomic temp+rename/hard-link and exclusive create, so
   concurrent operations cannot corrupt a store, but concurrent mutations of the same
-  sandbox are last-writer-wins. Store names are lowercase `[a-z0-9][a-z0-9_-]{0,63}`.
+  sandbox are last-writer-wins. The M4a1 image cache is single-writer host state: concurrent
+  image mutations can lose ref updates or race pruning and require external serialization.
+  Store names are lowercase `[a-z0-9][a-z0-9_-]{0,63}`.
   Manifests use canonical JSON format 2
   `{"format":2,"name":"...","seed":"<u64 decimal>","uid":<u32>,"gid":<u32>,"groups":[...]}`
   (format 1 remains readable with default identity 1000/1000/empty); filesystem images are
@@ -1911,19 +2035,24 @@ Intentional M3b OCI-import deviations and limits:
   default, and root metadata uses Dinoe defaults unless a root directory entry sets it.
   At M3b/M3g workspace/SDK version was `0.12.0`; M3h1 moved to `0.13.0`; M3h2a to
   `0.14.0` (snapshot v12/ABI 6); M3h2b to `0.15.0` (snapshot v13/ABI 7); M3h2c to
-  `0.16.0` (snapshot v14/ABI 8); current M3h2d is workspace/SDK `0.17.0`, WASM ABI 9,
-  snapshot v15, 128 syscalls, `DINOEFS` v3 (v1/v2 decode, v3 write) and manifest format 2
-  (v1 still readable); store layout stays unchanged.
+  `0.16.0` (snapshot v14/ABI 8); M3h2d moved to `0.17.0` (snapshot v15, WASM ABI 9);
+  current M4a1 is workspace/SDK `0.18.0`, snapshot v15, WASM ABI 9, 131 syscalls,
+  `DINOEFS` v3 (v1/v2 decode, v3 write) and manifest format 2 (v1 still readable);
+  sandbox store layout stays unchanged and the image cache adds `images/`.
 
 ## M3 and later (not implemented)
 
-M3h2d host-mediated UDP server `bind` sockets with explicit default-deny inbound UDP
-policy are implemented (0.17.0), together with M3h2c TCP servers/listeners and
-M3h2b/M3h2a host-mediated UDP/TCP clients; M3h1 deterministic AF_UNIX local IPC (0.13.0)
-remains available. Remaining M3 work: UDP `listen`/`accept`, raw/ICMP sockets, DNS, and
-further transports (no raw host passthrough). M4: x86-64, KVM/HVF, CLI live-snapshot
-artifacts `.dinoesnap`, daemon/remote backends, browser demo, and differential/fuzz
-hardening.
+M4a1 (0.18.0) is implemented: content-addressed host image cache, `pull`/`image ls|rm`,
+cached-image `run`, `doctor`, typed JSON errors/hints, agent docs and deterministic
+`flock`/`statfs`/`fstatfs` (131 syscalls). M3h2d host-mediated UDP server `bind` sockets
+with explicit default-deny inbound UDP policy are implemented (0.17.0), together with
+M3h2c TCP servers/listeners and M3h2b/M3h2a host-mediated UDP/TCP clients; M3h1
+deterministic AF_UNIX local IPC (0.13.0) remains available. Remaining work: M4a2
+host-mediated package/network provisioning (offline template preparation first; explicit
+pinned DNS/TLS gateway only if needed) and PTY/persistent sessions/streaming; M4a3 live
+`.dinoesnap` CLI/TS/WASM/MCP artifacts; M4b x86-64/KVM/HVF and broader compatibility;
+UDP `listen`/`accept`, raw/ICMP sockets; daemon/remote backends, browser demo and
+differential/fuzz hardening.
 
 ## Development
 
@@ -1956,7 +2085,8 @@ Rebuilding guest fixtures (requires zig 0.17; output is committed). `m1.c` is co
 NEON, and `-mcpu=generic+lse` without `-mgeneral-regs-only`; the other fixtures (including
 `m2a.c`, `m2b1.c`, `thread_exec.c`, `retry_signal.c`, `mmap_budget.c`, `close_blocked.c`,
 `persist.c`, `meta.c`, `deadlock.c`, `futex_deadlock.c`, `epoll_deadlock.c`,
-`eventfd_deadlock.c`, `pid1_exit.c`, `shebang.c`, `argv_dump.c`, `cred.c`) stay general-registers-only:
+`eventfd_deadlock.c`, `pid1_exit.c`, `shebang.c`, `argv_dump.c`, `cred.c`, `flockfs.c`)
+stay general-registers-only:
 
 ```sh
 sh guest/build.sh
@@ -1966,6 +2096,14 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 
 ## Research and design
 
+- [`llms.txt`](llms.txt) and [`docs/agent-quickstart.md`](docs/agent-quickstart.md)
+  — agent-oriented repository map, verified M4a1 workflow and guardrails; operational skill
+  draft at [`skills/dinoe-sandbox/SKILL.md`](skills/dinoe-sandbox/SKILL.md).
+- [`docs/research/2026-12-25-m4a1-image-cache-compat.md`](docs/research/2026-12-25-m4a1-image-cache-compat.md)
+  — M4a1 image cache/run/doctor/error/agent docs and `flock`/`statfs`/`fstatfs` design,
+  threat-model delta, measured time-to-first-task and refreshed gap-battery evidence.
+- [`docs/superpowers/plans/2026-12-25-m4a1-image-cache-run-doctor.md`](docs/superpowers/plans/2026-12-25-m4a1-image-cache-run-doctor.md)
+  — M4a1 task plan and verification ledger.
 - [`docs/research/2026-12-25-phase0.5-security-guardrails.md`](docs/research/2026-12-25-phase0.5-security-guardrails.md)
   — Phase 0.5 guardrail research/comparison (cargo-fuzz/libFuzzer, cargo-deny, Miri),
   new dependency/Miri findings and fixes, fuzz target design, and limits.

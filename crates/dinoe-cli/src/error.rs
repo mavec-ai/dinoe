@@ -73,11 +73,18 @@ impl CliError {
             ControlError::ProgramNotFound { .. } => Self::new("not_found", message).with_hint(
                 "check the guest path inside the sandbox, or run a cached image with `dinoe run <image> -- <command>`",
             ),
-            ControlError::ImageNotFound(reference) => Self::new("not_found", message).with_hint(
-                format!(
-                    "pull the image with `dinoe pull {reference} --rootfs <DIR>` or `--oci <DIR>` (or an allowlisted registry), or list cached images with `dinoe image ls`"
-                ),
-            ),
+            ControlError::ImageNotFound(reference) => {
+                let hint = if reference.contains('@') {
+                    format!(
+                        "pull the digest-pinned image from an allowlisted registry with `dinoe pull {reference} --registry-allow <HOST>` (digest-pinned references are registry-only), or list cached images with `dinoe image ls`"
+                    )
+                } else {
+                    format!(
+                        "pull the image with `dinoe pull {reference} --rootfs <DIR>` or `--oci <DIR>` (or an allowlisted registry), or list cached images with `dinoe image ls`"
+                    )
+                };
+                Self::new("not_found", message).with_hint(hint)
+            }
             ControlError::InvalidImageReference { .. } | ControlError::InvalidImageMetadata(_) => {
                 Self::new("invalid_input", message).with_hint(
                     "image references use registry/repository[:tag][@sha256:...]; provenance must be bounded printable metadata without host paths",

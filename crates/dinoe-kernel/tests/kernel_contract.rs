@@ -2424,3 +2424,71 @@ fn statfs_and_fstatfs_encode_deterministic_arm64_stats() {
     assert_eq!(h.sys_raw(43, [proc_ptr, first_buf, 0, 0, 0, 0]), 0);
     assert!(h.k.unsupported_syscalls().is_empty());
 }
+
+#[test]
+fn statfs_follows_symlinks_relative_paths_and_reports_loop_and_notdir() {
+    let mut h = setup();
+    let fd = h.open("/tmp/target", O_CREAT | O_RDWR);
+    assert!(fd >= 0);
+    let target = h.cstr("/tmp/target");
+    let link = h.cstr("/tmp/link");
+    assert_eq!(
+        h.sys(Sysno::Symlinkat, [target, AT_FDCWD as u64, link, 0, 0, 0]),
+        0
+    );
+    let buf = DATA + 0x3000;
+    let link_ptr = h.cstr("/tmp/link");
+    assert_eq!(h.sys(Sysno::Statfs, [link_ptr, buf, 0, 0, 0, 0]), 0);
+    assert_eq!(h.mem.read_u64(buf).unwrap(), dinoe_abi::statfs::TMPFS_MAGIC);
+
+    let trailing = h.cstr("/tmp/target/");
+    assert_eq!(
+        h.sys(Sysno::Statfs, [trailing, buf, 0, 0, 0, 0]),
+        neg(Errno::NotDir)
+    );
+
+    let chdir = h.cstr("/tmp");
+    assert_eq!(h.sys(Sysno::Chdir, [chdir, 0, 0, 0, 0, 0]), 0);
+    let relative = h.cstr("target");
+    assert_eq!(h.sys(Sysno::Statfs, [relative, buf, 0, 0, 0, 0]), 0);
+
+    let dangling_target = h.cstr("/tmp/missing");
+    let dangling = h.cstr("/tmp/dangling");
+    assert_eq!(
+        h.sys(
+            Sysno::Symlinkat,
+            [dangling_target, AT_FDCWD as u64, dangling, 0, 0, 0]
+        ),
+        0
+    );
+    let dangling_ptr = h.cstr("/tmp/dangling");
+    assert_eq!(
+        h.sys(Sysno::Statfs, [dangling_ptr, buf, 0, 0, 0, 0]),
+        neg(Errno::NoEnt)
+    );
+
+    let loop_a_target = h.cstr("/tmp/loop-b");
+    let loop_a = h.cstr("/tmp/loop-a");
+    let loop_b_target = h.cstr("/tmp/loop-a");
+    let loop_b = h.cstr("/tmp/loop-b");
+    assert_eq!(
+        h.sys(
+            Sysno::Symlinkat,
+            [loop_a_target, AT_FDCWD as u64, loop_a, 0, 0, 0]
+        ),
+        0
+    );
+    assert_eq!(
+        h.sys(
+            Sysno::Symlinkat,
+            [loop_b_target, AT_FDCWD as u64, loop_b, 0, 0, 0]
+        ),
+        0
+    );
+    let loop_ptr = h.cstr("/tmp/loop-a");
+    assert_eq!(
+        h.sys(Sysno::Statfs, [loop_ptr, buf, 0, 0, 0, 0]),
+        neg(Errno::Loop)
+    );
+    assert!(h.k.unsupported_syscalls().is_empty());
+}

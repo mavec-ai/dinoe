@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c and M3h2d implemented and verified (0.17.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), and §24 the authoritative M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d and M4a1 implemented and verified (0.18.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, and §29 the authoritative M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), which supersedes earlier image/control/ABI gaps for M4a1 while preserving snapshot v15/ABI 9 and updating the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -3592,3 +3592,230 @@ evidence-gated. Full evidence, gap matrix and plan:
   (https://github.com/mavec-ai/dinoe/actions/runs/51812357175): `msrv`,
   `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`
   all succeeded. This docs follow-up records the run.
+
+## 29. M4a1 addendum — content-addressed image cache, one-command run, doctor/errors and compatibility syscalls (authoritative; implemented in 0.18.0)
+
+**Version matrix:** workspace/SDK **0.18.0**; snapshot **v15** unchanged (no
+serialized fields added); WASM ABI **9** unchanged (**0 imports, 73 exports**);
+`DINOEFS` **v3** and sandbox manifest format **2** unchanged; implemented
+AArch64 syscalls **128 → 131** (`Flock=32`, `Statfs=43`, `Fstatfs=44`).
+`#![forbid(unsafe_code)]` outside `dinoe-wasm` and MSRV 1.87 are unchanged.
+Research/evidence: `docs/research/2026-12-25-m4a1-image-cache-compat.md`;
+plan/ledger: `docs/superpowers/plans/2026-12-25-m4a1-image-cache-run-doctor.md`.
+
+### 29.1 Host-side content-addressed image cache
+
+`dinoe-control` adds `ImageStore` rooted at the existing store root. The guest
+engine remains host-I/O-free; the cache is host-side persistence only:
+
+```text
+<store>/images/
+  refs.json
+  manifests/sha256/<64 lowercase hex>.json
+  blobs/sha256/<64 lowercase hex>
+```
+
+- `refs.json`: compact canonical JSON
+  `{"format":1,"refs":[{"reference":"<canonical>","digest":"sha256:<64 hex>"}]}`
+  strictly sorted ascending by canonical reference (format 1, max 1024 refs,
+  max 512 KiB). Duplicate/unsorted/non-canonical refs or bad digests are
+  corruption.
+- Manifest bytes: compact canonical JSON
+  `{"format":1,"architecture":"linux/arm64","rootfs":"sha256:<64 hex>","provenance":{...}}`
+  (max 16 KiB, unknown fields rejected); filename/digest is SHA-256 over the
+  exact bytes and is verified on every load.
+- Blob: exact canonical `FilesystemImage::encode` v3 bytes (max
+  `MAX_ENCODED_FILESYSTEM_BYTES`); filename/digest is SHA-256 over the bytes
+  and is verified on every `get`, which rejects legacy v1/v2 or non-canonical
+  encodings by comparing the re-encoded v3 bytes; decoded and validated
+  against `Limits::default()`.
+
+References are parsed/canonicalized with the existing OCI grammar from
+`dinoe-oci` (`alpine` → `docker.io/library/alpine:latest`); methods canonicalize
+input and exact-match canonical keys. References are never used as path
+components. Every cache directory component (`images`, `images/manifests`,
+`images/manifests/sha256`, `images/blobs`, `images/blobs/sha256`) is checked
+with no-follow metadata and created one component at a time; symlinked
+intermediate or leaf directories and symlinked/non-regular/oversized files are
+rejected. File reads use a no-follow, non-blocking open and validate the opened
+descriptor (regular file, length bound) before reading, closing leaf
+TOCTOU/FIFO-block caveats for the final component on Unix hosts; concurrent
+directory swaps are outside the documented single-writer model. Missing cache
+directories mean empty `ls` and not-found `get`/`info`/`rm`; `put` creates them
+only component-wise.
+
+Provenance (`ImageProvenance { source, reference?, license? }`): source is
+`oci-registry`, `oci-layout` or `rootfs`. Registry source requires
+`reference == Some(canonical cache ref)`; rootfs forbids `reference` (host paths
+are never stored); layout allows a bounded logical OCI-style name or digest
+(max 1024 bytes: ASCII alphanumerics and `. _ - : @ +`, no leading `.`, no
+`/` or `\`, no URL scheme or drive prefix). `license` is operator-supplied
+verbatim metadata (1–256 bytes, no control characters), not verified legal
+information. Digest-pinned references (`@sha256:...`) are accepted only for
+`oci-registry`; local `--rootfs`/`--oci` imports reject them. A digest-pinned
+ref mapping to a different manifest digest returns `ImagePinConflict` before
+any write.
+
+`put` validates image limits/provenance/reference first, checks pin conflicts
+and reference count bounds before writing, ensures real directories
+component-wise, writes content objects exclusively/idempotently (synced temp +
+hard link, verifying an existing object's digest), and atomically replaces
+`refs.json` (synced temp + rename); it removes objects created by the call if
+the ref update fails. After the ref commit, pruning unreferenced
+manifests/blobs is **best-effort** and never turns a committed `put`/`rm` into a
+reported failure; close-to-live garbage remains until a later successful prune
+or manual cleanup. Unreferenced regular-file content objects are removed and
+unexpected/symlinked entries are left untouched (never followed). Tag updates
+replace the mapping and attempt pruning. `rm` validates only the reference and
+index, removes the ref atomically even when its manifest/blob is corrupt or
+missing (returning the removed canonical reference string), then attempts
+pruning. `references()` returns the validated sorted ref/digest index without
+loading manifests, so diagnostics can inspect partially corrupt caches. `get`
+returns `CachedImage { info, image }`; `info`/`ls` validate
+index/manifest digests and blob metadata without decoding the blob; `get` fully
+hashes/decodes/validates the blob and checks canonical v3 encoding. New
+`ControlError` variants: `ImageNotFound`, `InvalidImageReference`,
+`InvalidImageMetadata`, `ImagePinConflict`, `CorruptImageStore`.
+
+**Concurrency:** the image cache is single-writer host state. Per-operation
+files/index writes are atomic, but `refs.json` read-modify-write and pruning
+are not serialized across processes; concurrent image mutations require
+external synchronization and otherwise can lose reference updates or race
+pruning (unlike the sandbox store's last-writer-wins same-entry behavior).
+This is documented in README/agent docs and is not claimed as concurrency-safe.
+
+### 29.2 CLI image verbs and cached-image `run`
+
+- `dinoe pull <REFERENCE>` accepts either `--oci DIR [--oci-ref REF]`,
+  `--rootfs DIR`, or (default) an allowlisted registry pull using the same
+  `RegistryPolicy`/`UreqTransport` flags as `create --oci-image`
+  (`--registry-allow`, `--registry-allow-insecure-loopback-http`,
+  `--registry-loopback-http-endpoint`, `--registry-require-digest`; registry
+  flags conflict with local source flags, `--oci` conflicts with `--rootfs`,
+  `--oci-ref` requires `--oci`). Optional `--license TEXT`, `--json` emits
+  `ImageInfo`; human mutating success is silent. Local imports reject
+  digest-pinned refs before reading source state; layout provenance records only
+  the logical `--oci-ref`/digest, never the host layout path; rootfs provenance
+  has no reference. Default `/dev` entries are added and validated for all
+  sources.
+- `dinoe image ls [--json]`: human lists canonical references sorted one per
+  line; JSON emits `[{reference, manifestDigest, rootfsDigest, architecture,
+  provenance:{source, reference?, license?}}]` (camelCase).
+- `dinoe image rm <REFERENCE> [--json]`: human silent; JSON emits
+  `{"reference":"<canonical>","removed":true}`.
+- `dinoe run <TARGET> ...`: host-program mode is used when `--rootfs` is
+  present, the target is non-UTF-8, absolute, starts with `.`, ends with
+  `.elf`, or any filesystem entry exists at the target; this preserves existing
+  `run <host-ELF>` and `run --rootfs DIR PROGRAM` behavior. Otherwise a valid
+  OCI reference selects a cached image (not found → typed error with
+  pull/image-list hint); an invalid reference falls through to the existing
+  host-program error path. In cached-image mode, no command after `--` runs
+  `/bin/sh`; a command containing `/` is a guest path; a bare command searches
+  absolute directories from the last explicit `--env PATH=...` or the fixed
+  guest `PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`,
+  never the host environment. When no explicit `PATH` env is supplied, image
+  mode injects the default guest `PATH`. The executable bytes are read from the
+  cached image, `argv[0]` is the resolved guest path, and the sandbox uses
+  `.filesystem_image(image)`. Existing stdin/env/file/device/identity/seed/
+  limits/network/JSON flags apply. Image runs are ephemeral and never mutate
+  the cache or any named sandbox. OCI runtime config fields are still ignored.
+
+### 29.3 Typed errors, JSON contract and doctor
+
+- `CliError { kind, message, hint? }` with stable kinds: `invalid_input`,
+  `not_found`, `conflict`, `corrupt_store`, `limit_exceeded`, `io`, `policy`,
+  `invalid_image`, `execution`, `internal`.
+- Runtime failures in any command invoked with `--json` write exactly one
+  stdout line `{"status":"error","error":{"kind":"...","message":"...","hint":"..."}}`
+  (`hint` omitted if absent), nothing to stderr, and exit 1. Human mode writes
+  `dinoe: <message>` and optional `dinoe: hint: <hint>` to stderr and exits 1.
+  Clap usage/parse errors remain clap text on stderr with exit 2. Existing
+  host error messages are preserved (hints are additive).
+- Hints cover missing cached images (pull/list), missing host programs/rootfs
+  (cached-image workflow/path checks), missing sandboxes/snapshots/programs
+  (`dinoe ls`/`create`/`snap --list`), corrupt stores/caches
+  (`dinoe doctor --json`), registry policy allowlists/loopback flags, invalid
+  references/inputs and limit reductions.
+- `JsonReport` (run/exec guest outcome) gains optional `hint` for `step_limit`
+  (`rerun with a larger --max-steps`) and `network_wait` (host network pump);
+  human diagnostics print the same hint line. Guest outcomes remain normal
+  reports, never JSON error objects.
+- `dinoe doctor [--json]` is read-only (never creates dirs) and uses global
+  `--store`. Output fields (camelCase JSON): `ok`, `version`, `wasmAbi` (9),
+  `snapshotVersion` (15), `syscalls` (131), `limits` (all default `Limits`
+  fields), `network` (`defaultPolicy:"deny"`, `hostMediated:true`,
+  `literalIpRules:["tcp","udp","tcp-inbound","udp-inbound"]`, `guestDns:false`,
+  `ambientProxy:false`), `pty` (`supported/guestPty/devPts/termios/
+  persistentSessions:false`, reason pointing to M4a2), `store` (`root`,
+  `sandboxes` count), `images` (`count`, `hasShell`, `references` with
+  `reference`, `manifestDigest`, optional `rootfsDigest`/`architecture`/
+  `provenance`, `hasShell` and `ok`), and `issues` (`{kind,message,hint?}`) in
+  deterministic order (sandbox store with sorted entry names, image index,
+  sorted refs). Diagnostics read the validated ref/digest index with
+  `ImageStore::references()` and then fully load each reference individually
+  (`ImageStore::get`), so a corrupt manifest/blob is reported per reference
+  without hiding healthy entries or blocking `dinoe image rm <ref>` recovery;
+  corrupt `refs.json` itself yields one deterministic issue. Exit 0 if `ok`, 1
+  if issues; JSON mode prints one report object and no stderr; human mode prints
+  the summary and issue/hint lines.
+
+### 29.4 Compatibility syscalls (deterministic, stateless)
+
+`dinoe-abi` adds modules `flock` (`LOCK_SH=1`, `LOCK_EX=2`, `LOCK_NB=4`,
+`LOCK_UN=8`) and `statfs` (`STATFS_SIZE=120`, `TMPFS_MAGIC=0x01021994`,
+`STATFS_BSIZE=4096`, `STATFS_NAMELEN=255`); `Sysno` adds `Flock=32`,
+`Statfs=43`, `Fstatfs=44`, with `SYSCALL_COUNT=131`. No serialized kernel state
+is added, preserving snapshot v15.
+
+- `flock(fd, op)`: validate fd first (`EBADF` on missing/overflow fd), then
+  accept `op & !LOCK_NB` in `{LOCK_SH, LOCK_EX, LOCK_UN}` (`EINVAL` otherwise).
+  All valid operations return 0 immediately. This is a documented deterministic
+  advisory **no-op**: no lock table, no blocking, no exclusion between guest
+  processes, no host locking. Single-process offline `apk` lock acquisition
+  works; Linux advisory locks are not a mandatory security boundary.
+- `statfs(path, buf)` / `fstatfs(fd, buf)`: arm64 120-byte little-endian
+  `struct statfs` layout: offset 0 `f_type=TMPFS_MAGIC`, 8 `f_bsize=4096`,
+  16 `f_blocks=ceil(max_fs_bytes/4096)`, 24 `f_bfree=f_bavail=f_blocks -
+  ceil(total_bytes/4096)` clamped at 0, 40 `f_files=max_files+1` (root is one
+  inode), 48 `f_ffree=f_files-(entry_count+1)` clamped at 0, 56 fixed
+  `f_fsid=[0x64696e6f, 1]` (two little-endian i32), 64 `f_namelen=255`,
+  72 `f_frsize=4096`, 80 `f_flags=0`, 88..120 `f_spare[4]` zeros. Counters come
+  from configured limits and the sandbox's current reachable regular-file
+  bytes/entries, never host `statfs`. `statfs` reads the guest path (`EFAULT` on
+  bad path pointer, `ENOENT` on empty/missing, follows symlinks, resolver
+  `ENOTDIR`/`ELOOP`, existing proc nodes allowed), then writes the buffer
+  (`EFAULT` on fault, no state mutation). `fstatfs` validates fd (`EBADF`) then
+  writes. `statfs` on a regular file succeeds. Memory errors do not mutate
+  state.
+- New fixture `guest/fixtures/flockfs.elf` (source `guest/programs/flockfs.c`)
+  checks both syscalls; copies seed `fuzz/seeds/elf` and `fuzz/seeds/sandbox`.
+  ABI/kernel/core/CLI tests pin constants, layout, bounds, error order,
+  snapshot v15 roundtrip, and `unsupportedSyscalls: []`.
+
+### 29.5 Threat model, limits and verification
+
+- **Cache/run threat delta:** the host cache is untrusted local data; Dinoe
+  validates canonical refs, bounded/symlink-free files, SHA-256 content
+  digests, strict JSON/architecture/provenance, decoded image limits,
+  canonical v3 re-encode verification, component-wise no-follow directory
+  checks, no-follow/non-blocking bounded file opens and pin-protected atomic
+  index updates; `rm` works on corrupt/missing content for recovery; pruning is
+  best-effort after ref commit; concurrent image mutations are explicitly
+  single-writer (external synchronization required); `run` never persists
+  cache/sandbox state and never consults host PATH/env/network beyond explicit
+  flags. Registry/local import reuses existing bounded OCI/rootfs/policy gates;
+  no new network or DNS path is introduced. Doctor is read-only,
+  timestamp-free and deterministic, scanning refs individually. Syscalls add no
+  snapshot fields/host exposure/unsafe code.
+- **Known limits:** no MCP/TS image-cache API in M4a1; OCI runtime
+  config/entrypoint not applied (default `/bin/sh`); no multi-process `flock`
+  exclusion; `statfs` is synthetic; PTY/sessions, package/network provisioning
+  and live `.dinoesnap` CLI/MCP artifacts remain M4a2/M4a3; x86-64 remains
+  future. Refreshed gap battery: `apk` now hits unsupported `[39,40]`
+  (`umount2`/`mount`) and reports the non-repository package warning rather
+  than lock failure; no package mirror/network was added.
+- **Verification:** added image-cache/control tests, ABI/kernel/core/CLI
+  syscall tests, CLI image/diagnostics tests, Python DX harness tests (8) and
+  gap harness (28), refreshed `bench/results/raw/{m4a1_dx,gap_probes}.json`;
+  full workspace/MSRV/clippy/deny/Miri/fuzz/WASM ABI/Bun gates and CI run
+  records are in the plan ledger and research note.

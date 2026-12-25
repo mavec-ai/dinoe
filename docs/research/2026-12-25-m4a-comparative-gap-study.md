@@ -7,6 +7,16 @@
 > `bench/results/raw/gap_probes.json`; harness: `bench/run_gap_probes.py`,
 > `bench/gap_harness.py`, `bench/gap_probes/`; Phase 1 performance evidence:
 > `docs/research/2026-12-25-phase1-performance-optimization.md`.
+>
+> **Post-M4a1 update (2026-12-26, Dinoe 0.18.0):** the M4a1 vertical slice is
+> implemented and verified; see §9 and
+> `docs/research/2026-12-25-m4a1-image-cache-compat.md`. The executive verdict
+> and matrix below describe the original 0.17.0 study and are preserved as
+> historical evidence. `bench/results/raw/gap_probes.json` now contains the
+> refreshed 0.18.0 run (`apk` no longer hits unsupported 32/44 and instead
+> reaches unsupported 39/40 `umount2`/`mount`; one-command cached-image
+> run/doctor/errors/agent docs are delivered; package/network provisioning,
+> PTY/sessions and live snapshot artifacts remain future work).
 
 ## 1. Executive verdict
 
@@ -342,7 +352,7 @@ links to battery raw or docs; priority is for M4a unless noted.
 
 ## 5. Recommended M4a execution plan
 
-### 5.1 M4a1 — Image/template cache, one-command run, doctor & compatibility quick wins
+### 5.1 M4a1 — Image/template cache, one-command run, doctor & compatibility quick wins (implemented in 0.18.0, see §9)
 
 **Goal:** a new user can run a real command in an image with one local-first
 command, understand failures, and see what Dinoe supports before provisioning
@@ -504,3 +514,29 @@ failure or payload validation issues.
   `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`
   all green. This docs follow-up records the run; its docs-only CI is verified
   green before final delivery.
+
+## 9. Post-M4a1 update (0.18.0, 2026-12-26)
+
+M4a1 (`docs/research/2026-12-25-m4a1-image-cache-compat.md`) delivers the
+content-addressed host image cache, `dinoe pull` / `image ls|rm` /
+`dinoe run <cached-image> -- <cmd>` (default `/bin/sh`), read-only
+`dinoe doctor --json`, typed JSON errors with actionable hints, `llms.txt` /
+agent quickstart / skill draft, and deterministic `flock(32)`, `statfs(43)`,
+`fstatfs(44)` (131 syscalls total). Snapshot v15, WASM ABI 9 and
+`DINOEFS` v3/manifest 2 are unchanged.
+
+Refreshed evidence (`bench/results/raw/gap_probes.json`, 0.18.0 release CLI):
+
+- The offline `apk` probe no longer records unsupported `[32,44]`; it reaches
+  unsupported `[39 (umount2), 40 (mount)]` after 10,310,130 steps and reports
+  the non-repository package warning instead of `Unable to lock database`.
+  Package/network provisioning and `mount`/`umount2` remain M4a2/future work.
+- Literal-IP HTTP allowlist still succeeds (`gap-http-ok`), hostname HTTP still
+  fails without DNS, and deterministic probes still match across all six
+  engines.
+- `bench/results/raw/m4a1_dx.json` records pull 101.13 ms and cached-image
+  `sh -c 'echo ok'` median 35.49 ms (10 runs, digest-verified cache).
+
+The original 0.17.0 matrix above remains the historical pre-M4a1 baseline; the
+current status and remaining M4a2/M4a3 gaps are reflected in that research note
+and the design spec §29.

@@ -235,7 +235,7 @@ fn image_cache_put_get_ls_rm_lifecycle_and_canonical_refs() {
 
     // Removing one ref keeps shared content and the other ref usable.
     let removed = store.rm("alpine").unwrap();
-    assert_eq!(removed, info);
+    assert_eq!(removed, canonical);
     assert!(matches!(
         store.get("alpine").unwrap_err(),
         ControlError::ImageNotFound(_)
@@ -247,7 +247,7 @@ fn image_cache_put_get_ls_rm_lifecycle_and_canonical_refs() {
     assert_eq!(store.get("alpine:3.22").unwrap().info, info_layout);
 
     let removed = store.rm("alpine:3.22").unwrap();
-    assert_eq!(removed, info_layout);
+    assert_eq!(removed, "docker.io/library/alpine:3.22");
     assert!(store.ls().unwrap().is_empty());
     assert_eq!(
         fs::read_to_string(&refs_path).unwrap(),
@@ -279,7 +279,7 @@ fn image_cache_is_content_addressed_deduplicates_and_gc_updates_tags() {
     assert_eq!(fs::read_dir(&blobs).unwrap().count(), 1);
     assert_eq!(fs::read_dir(&manifests).unwrap().count(), 2);
 
-    assert_eq!(store.rm("app/a:1").unwrap(), a);
+    assert_eq!(store.rm("app/a:1").unwrap(), "docker.io/app/a:1");
     assert!(store.get("app/b:1").unwrap().info == b);
     assert_eq!(fs::read_dir(&blobs).unwrap().count(), 1);
     assert_eq!(fs::read_dir(&manifests).unwrap().count(), 1);
@@ -671,6 +671,14 @@ fn image_cache_rejects_bad_refs_metadata_limits_and_preserves_no_partial_state()
         ("app:1", layout_provenance(Some(""), None)),
         ("app:1", layout_provenance(Some("bad\nref"), None)),
         ("app:1", layout_provenance(Some(&long_ref), None)),
+        ("app:1", layout_provenance(Some("../escape"), None)),
+        ("app:1", layout_provenance(Some("/Users/private"), None)),
+        ("app:1", layout_provenance(Some("C:\\private"), None)),
+        ("app:1", layout_provenance(Some("nested/path"), None)),
+        (
+            "app:1",
+            layout_provenance(Some("https://example.test/x"), None),
+        ),
         (
             "app:1",
             ImageProvenance {
@@ -717,6 +725,18 @@ fn image_cache_rejects_bad_refs_metadata_limits_and_preserves_no_partial_state()
         )
         .unwrap();
     assert_eq!(licensed.provenance.license.as_deref(), Some("Apache-2.0 ©"));
+    let digest_ref = format!("sha256:{}", "c".repeat(64));
+    let layout_digest = store
+        .put(
+            "layout-digest:1",
+            image.clone(),
+            layout_provenance(Some(&digest_ref), None),
+        )
+        .unwrap();
+    assert_eq!(
+        layout_digest.provenance.reference.as_deref(),
+        Some(digest_ref.as_str())
+    );
 
     // Engine limits are enforced before writing any image state.
     let root = temp.path.join("limits");
@@ -732,4 +752,219 @@ fn image_cache_rejects_bad_refs_metadata_limits_and_preserves_no_partial_state()
         "oversized image produced {result:?}"
     );
     assert!(!root.join(IMAGES_DIR).exists());
+}
+
+#[test]
+fn image_cache_rejects_intermediate_directory_symlinks() {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let temp = TempDir::new("symlink-mid");
+        let root = temp.path.join("store");
+        let store = ImageStore::new(&root);
+        let keep = store
+            .put("keep", sample_image("keep"), rootfs_provenance())
+            .unwrap();
+        let info = store
+            .put("tamper", sample_image("tamper"), rootfs_provenance())
+            .unwrap();
+        let refs_path = paths(&root).0;
+        let refs_before = fs::read(&refs_path).unwrap();
+        let manifest = manifest_path(&root, &info);
+        let blob = blob_path(&root, &keep);
+        let _ = blob;
+
+        // images/manifests itself is a symlink to a directory that contains a
+        // real sha256 subdirectory with valid-looking content.
+        let manifests = root.join(IMAGES_DIR).join("manifests");
+        let moved_manifests = temp.path.join("moved-manifests");
+        fs::rename(&manifests, &moved_manifests).unwrap();
+        symlink(&moved_manifests, &manifests).unwrap();
+        for result in [
+            store.ls().map(|_| unreachable!()),
+            store.info("tamper").map(|_| unreachable!()),
+            store.get("tamper").map(|_| unreachable!()),
+            store
+                .put("new", sample_image("new"), rootfs_provenance())
+                .map(|_| unreachable!()),
+        ] {
+            assert!(
+                matches!(result, Err(ControlError::CorruptImageStore(_))),
+                "intermediate manifests symlink produced {result:?}"
+            );
+        }
+        assert_eq!(fs::read(&refs_path).unwrap(), refs_before);
+        assert!(manifest.exists(), "outside cache content was modified");
+        // Removing a ref itself stays possible and never touches the symlink target.
+        assert_eq!(
+            store.rm("tamper").unwrap(),
+            "docker.io/library/tamper:latest"
+        );
+        assert!(manifest.exists());
+        assert_eq!(store.references().unwrap().len(), 1);
+        fs::remove_file(&manifests).unwrap();
+        fs::rename(&moved_manifests, &manifests).unwrap();
+        assert_eq!(store.get("keep").unwrap().info, keep);
+
+        // Same for images/blobs.
+        let blobs = root.join(IMAGES_DIR).join("blobs");
+        let moved_blobs = temp.path.join("moved-blobs");
+        fs::rename(&blobs, &moved_blobs).unwrap();
+        symlink(&moved_blobs, &blobs).unwrap();
+        for result in [
+            store.ls().map(|_| unreachable!()),
+            store.info("keep").map(|_| unreachable!()),
+            store.get("keep").map(|_| unreachable!()),
+            store
+                .put("newblob", sample_image("newblob"), rootfs_provenance())
+                .map(|_| unreachable!()),
+        ] {
+            assert!(
+                matches!(result, Err(ControlError::CorruptImageStore(_))),
+                "intermediate blobs symlink produced {result:?}"
+            );
+        }
+        assert!(blob.exists(), "outside blob content was modified");
+        assert_eq!(store.references().unwrap().len(), 1);
+        fs::remove_file(&blobs).unwrap();
+        fs::rename(&moved_blobs, &blobs).unwrap();
+        assert_eq!(store.get("keep").unwrap().info, keep);
+    }
+}
+
+#[test]
+fn image_cache_rm_removes_corrupt_and_missing_manifest_refs() {
+    let temp = TempDir::new("rm-corrupt");
+    let root = temp.path.join("store");
+    let store = ImageStore::new(&root);
+    let good = store
+        .put("good", sample_image("good"), rootfs_provenance())
+        .unwrap();
+    let bad = store
+        .put("bad", sample_image("bad"), rootfs_provenance())
+        .unwrap();
+    let missing = store
+        .put("missing", sample_image("missing"), rootfs_provenance())
+        .unwrap();
+
+    let bad_manifest = manifest_path(&root, &bad);
+    let mut bytes = fs::read(&bad_manifest).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&bad_manifest, bytes).unwrap();
+    let missing_manifest = manifest_path(&root, &missing);
+    fs::remove_file(&missing_manifest).unwrap();
+    assert!(matches!(
+        store.ls().unwrap_err(),
+        ControlError::CorruptImageStore(_)
+    ));
+
+    let refs = store.references().unwrap();
+    assert_eq!(
+        refs.iter()
+            .map(|(reference, _)| reference.as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            "docker.io/library/bad:latest",
+            "docker.io/library/good:latest",
+            "docker.io/library/missing:latest"
+        ]
+    );
+    assert_eq!(store.rm("bad").unwrap(), "docker.io/library/bad:latest");
+    assert!(store.ls().is_err(), "missing manifest still blocks ls");
+    assert_eq!(
+        store.rm("missing").unwrap(),
+        "docker.io/library/missing:latest"
+    );
+    assert_eq!(store.get("good").unwrap().info, good);
+    assert_eq!(store.ls().unwrap(), vec![good.clone()]);
+    assert!(
+        !bad_manifest.exists(),
+        "unreferenced corrupt manifest pruned"
+    );
+    assert!(!missing_manifest.exists());
+    assert!(matches!(
+        store.rm("bad").unwrap_err(),
+        ControlError::ImageNotFound(_)
+    ));
+}
+
+#[test]
+fn image_cache_committed_ref_survives_best_effort_prune_errors() {
+    let temp = TempDir::new("prune-besteffort");
+    let root = temp.path.join("store");
+    let store = ImageStore::new(&root);
+    let a = store
+        .put("a:1", sample_image("a"), rootfs_provenance())
+        .unwrap();
+    let b = store
+        .put("b:1", sample_image("b"), rootfs_provenance())
+        .unwrap();
+    let bad_manifest = manifest_path(&root, &b);
+    let mut bytes = fs::read(&bad_manifest).unwrap();
+    bytes[0] ^= 0xff;
+    fs::write(&bad_manifest, bytes).unwrap();
+
+    // Prune cannot load the corrupt live manifest b, but publishing c must
+    // remain successful and c's content must stay intact.
+    let c = store
+        .put("c:1", sample_image("c"), rootfs_provenance())
+        .unwrap();
+    assert_eq!(store.get("c:1").unwrap().info, c);
+    assert_eq!(store.references().unwrap().len(), 3);
+    assert!(store.ls().is_err());
+
+    // Removing the corrupt ref commits, after which prune can clean it up and
+    // the remaining refs are healthy.
+    assert_eq!(store.rm("b:1").unwrap(), "docker.io/library/b:1");
+    assert_eq!(store.ls().unwrap(), vec![a, c.clone()]);
+    assert_eq!(store.get("c:1").unwrap().info, c);
+    assert!(!bad_manifest.exists());
+}
+
+fn v1_blob(echo: &[u8]) -> Vec<u8> {
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut hash = 0xcbf2_9ce4_8422_2325u64;
+        for byte in bytes {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        hash
+    }
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&4u32.to_le_bytes());
+    payload.extend_from_slice(b"/bin");
+    payload.extend_from_slice(&1u32.to_le_bytes());
+    payload.extend_from_slice(&(b"/bin/echo".len() as u32).to_le_bytes());
+    payload.extend_from_slice(b"/bin/echo");
+    payload.extend_from_slice(&(echo.len() as u32).to_le_bytes());
+    payload.extend_from_slice(echo);
+    payload.extend_from_slice(&0u32.to_le_bytes());
+    let mut blob = Vec::new();
+    blob.extend_from_slice(b"DINOEFS\0");
+    blob.extend_from_slice(&1u16.to_le_bytes());
+    blob.extend_from_slice(&fnv1a64(&payload).to_le_bytes());
+    blob.extend_from_slice(&payload);
+    blob
+}
+
+#[test]
+fn image_cache_rejects_legacy_noncanonical_blob_encodings() {
+    let temp = TempDir::new("legacy-blob");
+    let echo =
+        fs::read(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../guest/fixtures/echo.elf"))
+            .unwrap();
+    let blob = v1_blob(&echo);
+    let blob_hex = sha256_hex(&blob);
+    let manifest = format!(
+        "{{\"format\":1,\"architecture\":\"{IMAGE_ARCHITECTURE}\",\"rootfs\":\"sha256:{blob_hex}\",\"provenance\":{{\"source\":\"rootfs\"}}}}"
+    );
+    let root = temp.path.join("store");
+    write_raw_cache(&root, manifest.as_bytes(), &blob);
+    let err = ImageStore::new(&root).get("raw").unwrap_err();
+    assert!(
+        matches!(&err, ControlError::CorruptImageStore(message) if message.contains("canonical")),
+        "legacy blob produced {err:?}"
+    );
 }

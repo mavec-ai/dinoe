@@ -4,9 +4,12 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 9). The e
 compiled to `wasm32-unknown-unknown` with no imports and embedded into the package at build
 time; the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M3h2d scope (SDK/engine 0.17.0, WASM ABI v9): **host-mediated UDP server sockets with
-> explicit default-deny inbound UDP policy**, plus M3h2c TCP servers/listeners and
-> host-mediated TCP/UDP clients, on top of M3h1 deterministic `AF_UNIX` local IPC. Guests
+> M4a1 scope (SDK/engine 0.18.0, WASM ABI v9): the WASM/TypeScript engine surface is
+> unchanged from M3h2d below; 0.18.0 is the host-side M4a1 image-cache/doctor/CLI/syscall
+> release plus a control test aligned with typed JSON errors. **Previously — M3h2d
+> host-mediated UDP server sockets with explicit default-deny inbound UDP policy**, plus
+> M3h2c TCP servers/listeners and host-mediated TCP/UDP clients, on top of M3h1 deterministic
+> `AF_UNIX` local IPC. Guests
 > get `AF_INET`/`AF_INET6` TCP stream sockets (client connect/send/recv/shutdown plus server
 > `bind`/`listen`/`accept`/`accept4`) and UDP datagram sockets (client send/recv plus
 > server `bind`) with one shared exact literal IP+port+protocol allowlist
@@ -33,8 +36,10 @@ time; the same code path is tested in Bun against real AArch64 Linux ELF fixture
 > and bounded learned replies. Custom transports remain compatible because
 > `NetworkTransport.listen?/accept?` and `DatagramTransport.bind?` are optional. The
 > kernel never opens host sockets, performs DNS, or reads host paths; the main WASM module
-> stays **no-import** with snapshot v15, WASM ABI 9, **73 exports** and **128 syscalls**;
-> `DINOEFS` stays v3, manifest format 2. `snapshot()`/host `fork()` reject live network
+> stays **no-import** with snapshot v15, WASM ABI 9, **73 exports** and **131 syscalls**
+> at M4a1 (the SDK engine/WASM surface itself is unchanged from M3h2d; host-side M4a1 adds
+> `flock`/`statfs`/`fstatfs` plus the image cache/doctor CLI); `DINOEFS` stays v3 (canonical
+> v3 writes/reads), manifest format 2. `snapshot()`/host `fork()` reject live network
 > state including UDP bind-pending/bound/learned state (unconnected
 > policy/options roundtrip). Named-store `LocalSandboxStore` and MCP remain
 > network-free/default-deny (no policy/transport exposed). M3g's host-side, policy-gated
@@ -585,7 +590,8 @@ earlier, and roundtrips unconnected sockets plus full TCP+UDP policy byte-identi
 M3h2d snapshot v15 adds UDP bind-pending/bound/learned-peer/bind-error validation, rejects
 all live UDP server/TCP server/client/pending state on snapshot/restore/fork, rejects v14
 and earlier, and roundtrips unconnected sockets plus full four-kind TCP/UDP policy, with
-128 syscalls unchanged. `DINOEFS` v3 (v1/v2 decode), manifest format 2 remain unchanged.
+128 syscalls unchanged at M3h2d (M4a1 later adds `flock`/`statfs`/`fstatfs` for 131).
+`DINOEFS` v3 (v1/v2 decode), manifest format 2 remain unchanged.
 `DEFAULT_LIMITS` has `maxSockets: 64` shared by AF_UNIX and network sockets (plus stream
 64 KiB/packet 32 KiB/queue bounds; TCP send/recv 64 KiB each; UDP 32 datagrams/64 KiB per
 direction with 65507/65527-byte payload limits; one in-flight request per operation,
