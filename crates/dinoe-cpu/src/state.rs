@@ -9,6 +9,14 @@ pub(crate) const FLAG_Z: u32 = 1 << 30;
 pub(crate) const FLAG_C: u32 = 1 << 29;
 pub(crate) const FLAG_V: u32 = 1 << 28;
 
+/// Pending local-monitor reservation for load/store-exclusive sequences.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ExclusiveReservation {
+    pub(crate) addr: u64,
+    pub(crate) size: u64,
+    pub(crate) generation: u64,
+}
+
 /// AArch64 architectural state.
 ///
 /// The state is plain data so it can be cloned for `fork()` and serialized in
@@ -26,6 +34,9 @@ pub struct CpuState {
     /// 32 128-bit FP/SIMD vector registers, stored as two 64-bit halves
     /// (`v[i][0]` is bits 63:0, `v[i][1]` is bits 127:64).
     pub(crate) v: [[u64; 2]; 32],
+    /// Local exclusive monitor; excluded from snapshots (restore clears it).
+    #[serde(skip)]
+    pub(crate) exclusive: Option<ExclusiveReservation>,
 }
 
 impl CpuState {
@@ -41,7 +52,25 @@ impl CpuState {
             fpcr: 0,
             fpsr: 0,
             v: [[0; 2]; 32],
+            exclusive: None,
         }
+    }
+
+    /// Clear the architectural local exclusive monitor (`CLREX` semantics).
+    pub fn clear_exclusive(&mut self) {
+        self.exclusive = None;
+    }
+
+    pub(crate) fn exclusive_reservation(&self) -> Option<ExclusiveReservation> {
+        self.exclusive
+    }
+
+    pub(crate) fn set_exclusive_reservation(&mut self, addr: u64, size: u64, generation: u64) {
+        self.exclusive = Some(ExclusiveReservation {
+            addr,
+            size,
+            generation,
+        });
     }
 
     /// Thread-local storage pointer (`TPIDR_EL0`).

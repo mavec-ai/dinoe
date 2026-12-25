@@ -498,3 +498,43 @@ fn shared_file_truncate_rename_unlink_generation_and_privileged_bits() {
     // Verify all pages/data still validate at memory level.
     h.mem.validate().unwrap();
 }
+
+#[test]
+fn shared_file_mprotect_cannot_add_write_without_writable_fd() {
+    // Read-only descriptor mapping is readable shared memory, but mprotect
+    // must not add PROT_WRITE (VM_MAYWRITE false). The rejected syscall must
+    // leave pages read-only and the file unchanged.
+    let mut h = setup();
+    let ro = h.open("/data", O_RDONLY);
+    let a = h.mmap(0, 4096, 1, MAP_SHARED as u32, ro, 0);
+    assert_eq!(a, page(0) as i64);
+    assert_eq!(
+        h.sys(Sysno::Mprotect, [a as u64, 4096, 3, 0, 0, 0]),
+        neg(Errno::Acces)
+    );
+    assert!(h.mem.write(page(0), b"X").is_err());
+    assert_eq!(h.k.fs().read_at("/data", 0, 10), Some(&b"0123456789"[..]));
+    assert_eq!(
+        h.k.process(1).unwrap().vm_regions.last().unwrap().prot,
+        Prot::READ
+    );
+    // Splitting/coalescing regions preserves the VM_MAYWRITE restriction.
+    assert_eq!(h.sys(Sysno::Mprotect, [a as u64, 4096, 1, 0, 0, 0]), 0);
+    assert_eq!(
+        h.sys(Sysno::Mprotect, [a as u64, 4096, 3, 0, 0, 0]),
+        neg(Errno::Acces)
+    );
+    h.close(ro);
+
+    // A writable descriptor mapped PROT_READ may still be upgraded to write,
+    // and the resulting shared writeback updates the file.
+    let mut h = setup();
+    let rw = h.open("/data", O_RDWR);
+    let a = h.mmap(0, 4096, 1, MAP_SHARED as u32, rw, 0);
+    assert_eq!(a, page(0) as i64);
+    assert_eq!(h.sys(Sysno::Mprotect, [a as u64, 4096, 3, 0, 0, 0]), 0);
+    h.mem.write(page(0), b"XY").unwrap();
+    assert_eq!(h.msync(page(0), 4096, MS_SYNC), 0);
+    assert_eq!(h.k.fs().read_at("/data", 0, 10), Some(&b"XY23456789"[..]));
+    h.close(rw);
+}

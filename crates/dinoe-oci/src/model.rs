@@ -205,12 +205,12 @@ impl ImageIndex {
                 self.schema_version
             )));
         }
-        if let Some(media_type) = &self.media_type
-            && media_type != MEDIA_TYPE_INDEX
-        {
-            return Err(OciError::Layout(format!(
-                "{what} has unexpected mediaType {media_type:?}, expected {MEDIA_TYPE_INDEX:?}"
-            )));
+        if let Some(media_type) = &self.media_type {
+            if media_type != MEDIA_TYPE_INDEX {
+                return Err(OciError::Layout(format!(
+                    "{what} has unexpected mediaType {media_type:?}, expected {MEDIA_TYPE_INDEX:?}"
+                )));
+            }
         }
         for descriptor in &self.manifests {
             descriptor

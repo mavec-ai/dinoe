@@ -1536,3 +1536,56 @@ fn udp_transport_bind_learns_128_peers_fifo_without_reorder_on_duplicate() {
     drop(clients);
     drop(transport);
 }
+
+#[test]
+fn udp_transport_rejects_duplicate_live_socket_ids_without_replacing_them() {
+    let mut transport = UdpTransport::new(policy_v4(8080));
+    let mut collect = Collect::new();
+    transport.submit(NetworkRequest::UdpOpen {
+        request_id: 1,
+        socket_id: 10,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    assert!(matches!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpOpen { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpOpen {
+            request_id: 1,
+            result: Ok(_)
+        }
+    ));
+    transport.submit(NetworkRequest::UdpOpen {
+        request_id: 2,
+        socket_id: 10,
+        family: NetDomain::Ipv4,
+        v6only: false,
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::UdpOpen { request_id: 2, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::UdpOpen {
+            request_id: 2,
+            result: Err(NetError::Other)
+        }
+    );
+    // The original socket remains live and closes cleanly.
+    transport.submit(NetworkRequest::UdpClose {
+        request_id: 3,
+        socket_id: 10,
+    });
+    assert_eq!(
+        collect.wait_one(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 3 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 3 }
+    );
+}

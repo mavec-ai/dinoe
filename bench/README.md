@@ -1,0 +1,126 @@
+# Dinoe Phase 0 benchmark harness
+
+Reusable release benchmark harness used for the Phase 0 audit/benchmark baseline
+(2026-12-25). It runs the same static AArch64 Linux ELF workloads across Dinoe
+(native in-process, release CLI, and WASM/Bun SDK), real Linux arm64, and
+feasible comparator engines, then aggregates raw iterations into medians/p95
+and normalized throughput.
+
+## Layout
+
+- `guest/` — freestanding C benchmark guest sources (no libc, raw AArch64 Linux
+  syscalls): `bench_noop`, `bench_cpu`, `bench_mem`, `bench_sys`, `bench_fork`,
+  `bench_fs`.
+- `fixtures/` — committed static AArch64 ELF fixtures built with Zig 0.17.x by
+  `build.sh`; tests/runner do not require Zig.
+- `run_dinoe.py` — host macOS/Linux runner: native in-process (`dinoe-bench`),
+  release CLI end-to-end, WASM/Bun in-process, cold Bun process, snapshot/
+  restore/fork, WASM module compile/instantiate, RSS via `/usr/bin/time -l`.
+- `run_dinoe_wasm.ts` / `wasm_module.ts` — Bun SDK/raw-module runners.
+- `run_linux.py` — canonical + large workloads on Linux arm64 (also used with
+  `BENCH_ENGINE=gvisor`).
+- `run_nixvm.py` — nixvm `run-elf` canonical runner.
+- `comparators/unkernel.mjs` — unkernel Node SDK runner (base busybox image).
+- `run_microsandbox.py` — local HVF microVM runner (persistent `msb exec` +
+  cold `msb run` + fork).
+- `run_comparators.py` — orchestrates Dockerized comparators and
+  microsandbox with pinned image digests recorded in raw JSON.
+- `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
+  engines, writes `results/summary.json` and `results/summary.md`.
+- `results/raw/` — raw per-iteration JSON evidence; `results/summary.*` —
+  aggregated tables.
+
+## Reproduce
+
+```sh
+# Build release Dinoe binaries and the wasm module embedded in the SDK
+cargo build --locked --release -p dinoe-cli -p dinoe-bench
+cargo build --locked -p dinoe-wasm --target wasm32-unknown-unknown --release
+(cd sdk/typescript && bun run scripts/build.ts --skip-cargo)
+
+# Run Dinoe benchmark suite (writes bench/results/raw/dinoe.json)
+python3 bench/run_dinoe.py
+
+# Rebuild fixtures only if you have zig 0.17+
+sh bench/build.sh
+```
+
+Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
+
+```sh
+mkdir -p target/phase0/engines
+# gVisor release-20261224.0, commit 804a321515750e9662378e9983af1a0fd41adf1a,
+# Apache-2.0
+curl -fsSL -o target/phase0/engines/gvisor-aarch64.tar.bz2 \
+  https://github.com/google/gvisor/releases/download/release-20261224.0/gvisor-aarch64.tar.bz2
+mkdir -p target/phase0/engines/gvisor
+tar -xjf target/phase0/engines/gvisor-aarch64.tar.bz2 -C target/phase0/engines/gvisor
+
+# nixvm v0.0.18, commit c7617c47e1a0f5f4949bcffde6f3b2fc3643c07e, MIT
+curl -fsSL -o target/phase0/engines/nixvm.tar.gz \
+  https://github.com/KarpelesLab/nixvm/releases/download/v0.0.18/nixvm-v0.0.18-linux-aarch64.tar.gz
+mkdir -p target/phase0/engines/nixvm
+tar -xzf target/phase0/engines/nixvm.tar.gz -C target/phase0/engines/nixvm
+
+# unkernel npm 0.3.0-261211-8c60aa6, commit 8c60aa603a3e57e385b2abc7217702faf9a6cf81,
+# GPL-2.0 kernel / MIT SDK
+curl -fsSL -o target/phase0/engines/unkernel.tgz \
+  https://registry.npmjs.org/unkernel/-/unkernel-0.3.0-261211-8c60aa6.tgz
+mkdir -p target/phase0/engines/unkernel-pkg
+tar -xzf target/phase0/engines/unkernel.tgz -C target/phase0/engines/unkernel-pkg --strip-components=1
+
+# microsandbox v0.8.7, commit 0d33a45a4f2aaea690da2aeef0d5b8a81317dbd0, Apache-2.0
+curl -fsSL -o target/phase0/engines/microsandbox-darwin-aarch64.tar.gz \
+  https://github.com/superradcompany/microsandbox/releases/download/v0.8.7/microsandbox-darwin-aarch64.tar.gz
+mkdir -p target/phase0/engines/microsandbox
+tar -xzf target/phase0/engines/microsandbox-darwin-aarch64.tar.gz \
+  -C target/phase0/engines/microsandbox
+```
+
+Pinned artifact SHA-256 (observed 2026-12-25):
+
+- `gvisor-aarch64.tar.bz2`: `3df13328996a10d7c1a33ff1c51f42ed27886e24ed1213e1833f95114565332d`
+- `nixvm.tar.gz`: `484c991b9ecb8b019918ac30ba24f52524186768eef93695645bf1115a8a0ba4`
+- `unkernel.tgz`: `8171889657a74a951d824f1bc9ab8b0347b3f124aa313a3cf4f6acd64ec75a74`
+- `microsandbox-darwin-aarch64.tar.gz`: `1956b5435c507b37953a03042d4ef9b82a9874a7016432a893552cd927f8a37f`
+
+Run the comparators and aggregate (sequential to avoid resource contention):
+
+```sh
+python3 bench/run_comparators.py linux gvisor nixvm unkernel microsandbox
+python3 bench/aggregate.py
+```
+
+Container images pinned in raw JSON metadata:
+
+- Linux/nixvm: `python:3.11-alpine3.22` digest `python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`
+  (Alpine 3.22.4 inside) on Docker Desktop Linux 6.8.0-117-generic arm64.
+- gVisor: `python:3.11-slim-bookworm` digest `python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254`.
+- unkernel: `node:24-bookworm-slim` digest `node@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202`.
+
+## Methodology and caveats
+
+- Canonical workloads always use no guest arguments. Every engine's stdout
+  checksum must match (`bench_cpu`, `bench_mem`, `bench_sys`, `bench_fork`,
+  `bench_fs`); `bench_noop` prints nothing.
+- Native-class large workloads pass larger guest arguments and derive normalized
+  per-unit throughput by subtracting each engine's canonical no-arg noop median.
+  Those values are approximations and raw medians are retained in
+  `results/summary.json`.
+- Dinoe native/CLI/Bun run directly on macOS arm64 (Apple M3); Linux, gVisor,
+  nixvm and unkernel run inside Docker Desktop's arm64 Linux VM; microsandbox
+  runs an HVF microVM directly on macOS. These environment differences are
+  recorded in raw JSON and must be considered when comparing close numbers.
+- gVisor is run via `runsc -ignore-cgroups do --quiet --` inside a privileged
+  Docker Desktop container (cgroups are delegated inside the outer container).
+  Default `systrap` platform executes native code; `runsc do` is gVisor's
+  testing entry point (host FS mounted read-only, tmpfs overlay).
+- nixvm `run-elf` uses the software `rsemu` backend and does not forward guest
+  argv; only canonical no-argument workloads are measured.
+- unkernel runs on Node 24 in Docker with the base busybox image; its SDK
+  crashed Bun 1.3.14 with a bus error, so Node was used. Its guest JIT compiled
+  19 blocks/86,999 wasm bytes during the canonical run.
+- microsandbox warm `msb exec` includes the CLI + agentd roundtrip floor
+  (~14 ms); cold `msb run` and `msb fork` include full microVM lifecycle costs.
+- Cloud platforms (Daytona, E2B) are not benchmarked locally; no API keys or
+  hosted accounts are used in Phase 0.

@@ -503,6 +503,11 @@ impl Kernel {
         self.net_udp_ensure_open(id)?;
         if let Some(socket) = self.net_sockets.get_mut(&id) {
             socket.peer = Some(endpoint);
+            // Datagrams queued before connect from other sources must never be
+            // delivered on a connected socket (peer filtering + state invariant).
+            socket
+                .udp_recv_queue
+                .retain(|datagram| datagram.source == endpoint);
             // Connecting narrows reply authorization to the peer/outbound
             // policy; drop stale learned peers except destinations of already
             // queued sends, which are pruned as those sends complete.
@@ -1153,20 +1158,20 @@ impl Kernel {
                 NetworkRequest::UdpOpen { socket_id, .. },
                 NetworkCompletion::UdpOpen { result, .. },
             ) => {
-                if let Some(socket) = self.net_sockets.get_mut(socket_id)
-                    && socket.open_request == Some(request_id)
-                {
-                    socket.open_request = None;
-                    match result {
-                        Ok(local) => {
-                            socket.local = Some(local);
-                            socket.host_attached = true;
-                        }
-                        Err(error) => {
-                            socket.host_attached = false;
-                            socket.local = None;
-                            socket.udp_error = Some(error);
-                            socket.udp_send_queue.clear();
+                if let Some(socket) = self.net_sockets.get_mut(socket_id) {
+                    if socket.open_request == Some(request_id) {
+                        socket.open_request = None;
+                        match result {
+                            Ok(local) => {
+                                socket.local = Some(local);
+                                socket.host_attached = true;
+                            }
+                            Err(error) => {
+                                socket.host_attached = false;
+                                socket.local = None;
+                                socket.udp_error = Some(error);
+                                socket.udp_send_queue.clear();
+                            }
                         }
                     }
                 }
@@ -1181,39 +1186,40 @@ impl Kernel {
                 },
                 NetworkCompletion::UdpBind { result, .. },
             ) => {
-                if let Some(socket) = self.net_sockets.get_mut(socket_id)
-                    && socket.bind_request == Some(request_id)
-                    && socket.local == Some(*endpoint)
-                    && socket.inbound_bound
-                {
-                    socket.bind_request = None;
-                    match result {
-                        Ok(()) => {
-                            if socket.domain == NetDomain::Ipv6 {
-                                socket.v6only = true;
+                if let Some(socket) = self.net_sockets.get_mut(socket_id) {
+                    if socket.bind_request == Some(request_id)
+                        && socket.local == Some(*endpoint)
+                        && socket.inbound_bound
+                    {
+                        socket.bind_request = None;
+                        match result {
+                            Ok(()) => {
+                                if socket.domain == NetDomain::Ipv6 {
+                                    socket.v6only = true;
+                                }
                             }
-                        }
-                        Err(error) => {
-                            socket.host_attached = false;
-                            socket.local = None;
-                            socket.inbound_bound = false;
-                            socket.learned_peers.clear();
-                            socket.queued_learned_peers.clear();
-                            socket.udp_send_queue.clear();
-                            socket.udp_recv_queue.clear();
-                            socket.send_request = None;
-                            socket.recv_request = None;
-                            socket.open_request = None;
-                            socket.shutdown_request = None;
-                            socket.read_shutdown = false;
-                            socket.write_shutdown = false;
-                            socket.write_shutdown_sent = false;
-                            socket.peer_closed = false;
-                            socket.reset = None;
-                            socket.write_error = None;
-                            socket.hup = false;
-                            socket.udp_error = None;
-                            socket.udp_bind_error = Some(error);
+                            Err(error) => {
+                                socket.host_attached = false;
+                                socket.local = None;
+                                socket.inbound_bound = false;
+                                socket.learned_peers.clear();
+                                socket.queued_learned_peers.clear();
+                                socket.udp_send_queue.clear();
+                                socket.udp_recv_queue.clear();
+                                socket.send_request = None;
+                                socket.recv_request = None;
+                                socket.open_request = None;
+                                socket.shutdown_request = None;
+                                socket.read_shutdown = false;
+                                socket.write_shutdown = false;
+                                socket.write_shutdown_sent = false;
+                                socket.peer_closed = false;
+                                socket.reset = None;
+                                socket.write_error = None;
+                                socket.hup = false;
+                                socket.udp_error = None;
+                                socket.udp_bind_error = Some(error);
+                            }
                         }
                     }
                 }
@@ -1224,15 +1230,15 @@ impl Kernel {
                 NetworkRequest::UdpSend { socket_id, .. },
                 NetworkCompletion::UdpSend { result, .. },
             ) => {
-                if let Some(socket) = self.net_sockets.get_mut(socket_id)
-                    && socket.send_request == Some(request_id)
-                {
-                    socket.send_request = None;
-                    socket.udp_send_queue.pop_front();
-                    if let Err(error) = result {
-                        socket.udp_error = Some(error);
+                if let Some(socket) = self.net_sockets.get_mut(socket_id) {
+                    if socket.send_request == Some(request_id) {
+                        socket.send_request = None;
+                        socket.udp_send_queue.pop_front();
+                        if let Err(error) = result {
+                            socket.udp_error = Some(error);
+                        }
+                        udp_prune_queued_learned_peers(socket);
                     }
-                    udp_prune_queued_learned_peers(socket);
                 }
                 self.net_enqueue_due_requests();
                 Ok(true)
@@ -1242,30 +1248,31 @@ impl Kernel {
                 NetworkCompletion::UdpRecv { result, .. },
             ) => {
                 let mut rescan = true;
-                if let Some(socket) = self.net_sockets.get_mut(socket_id)
-                    && socket.recv_request == Some(request_id)
-                {
-                    socket.recv_request = None;
-                    match result {
-                        Ok(datagram) => {
-                            let peer_ok = socket.peer.is_none_or(|peer| peer == datagram.source);
-                            let policy_ok = socket.inbound_bound
-                                || self
-                                    .network_policy
-                                    .allows(datagram.source, NetworkProtocol::Udp);
-                            if peer_ok && socket.inbound_bound {
-                                udp_note_learned_peer(socket, datagram.source);
+                if let Some(socket) = self.net_sockets.get_mut(socket_id) {
+                    if socket.recv_request == Some(request_id) {
+                        socket.recv_request = None;
+                        match result {
+                            Ok(datagram) => {
+                                let peer_ok =
+                                    socket.peer.is_none_or(|peer| peer == datagram.source);
+                                let policy_ok = socket.inbound_bound
+                                    || self
+                                        .network_policy
+                                        .allows(datagram.source, NetworkProtocol::Udp);
+                                if peer_ok && socket.inbound_bound {
+                                    udp_note_learned_peer(socket, datagram.source);
+                                }
+                                let room = socket.udp_recv_queue.len() < NET_UDP_QUEUE_PACKETS
+                                    && socket.udp_recv_bytes().saturating_add(datagram.data.len())
+                                        <= NET_UDP_QUEUE_BYTES;
+                                if peer_ok && policy_ok && room {
+                                    socket.udp_recv_queue.push_back(datagram);
+                                }
                             }
-                            let room = socket.udp_recv_queue.len() < NET_UDP_QUEUE_PACKETS
-                                && socket.udp_recv_bytes().saturating_add(datagram.data.len())
-                                    <= NET_UDP_QUEUE_BYTES;
-                            if peer_ok && policy_ok && room {
-                                socket.udp_recv_queue.push_back(datagram);
+                            Err(error) => {
+                                socket.udp_error = Some(error);
+                                rescan = false;
                             }
-                        }
-                        Err(error) => {
-                            socket.udp_error = Some(error);
-                            rescan = false;
                         }
                     }
                 }

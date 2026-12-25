@@ -1,0 +1,595 @@
+{
+  "output_checks": {
+    "canonical": true,
+    "large": true,
+    "details": []
+  },
+  "canonical_median_ms": {
+    "dinoe_native_in_process": {
+      "bench_noop": 0.0172,
+      "bench_cpu": 1540.7388,
+      "bench_mem": 921.6107,
+      "bench_sys": 111.2138,
+      "bench_fork": 8.2367,
+      "bench_fs": 246.3683
+    },
+    "dinoe_cli": {
+      "bench_noop": 2.667,
+      "bench_cpu": 1548.3903,
+      "bench_mem": 926.4155,
+      "bench_sys": 114.3239,
+      "bench_fork": 11.0534,
+      "bench_fs": 247.2499
+    },
+    "dinoe_wasm_bun": {
+      "bench_noop": 0.0461,
+      "bench_cpu": 1063.475,
+      "bench_mem": 653.8759,
+      "bench_sys": 76.0293,
+      "bench_fork": 7.3682,
+      "bench_fs": 171.9293
+    },
+    "linux": {
+      "bench_noop": 0.2252,
+      "bench_cpu": 3.0062,
+      "bench_mem": 0.6149,
+      "bench_sys": 7.9635,
+      "bench_fork": 7.9285,
+      "bench_fs": 1.1477
+    },
+    "gvisor": {
+      "bench_noop": 14.6172,
+      "bench_cpu": 16.1706,
+      "bench_mem": 11.7138,
+      "bench_sys": 117.5575,
+      "bench_fork": 40.1307,
+      "bench_fs": 14.6114
+    },
+    "nixvm": {
+      "bench_noop": 3.1226,
+      "bench_cpu": 173.3417,
+      "bench_mem": 137.252,
+      "bench_sys": 39.1038,
+      "bench_fork": 18.6127,
+      "bench_fs": 28.7392
+    },
+    "unkernel": {
+      "bench_noop": 0.6615,
+      "bench_cpu": 4.0848,
+      "bench_mem": 2.2242,
+      "bench_sys": 2.385,
+      "bench_fork": 3.6685,
+      "bench_fs": 1.225
+    },
+    "microsandbox": {
+      "bench_noop": 14.3567,
+      "bench_cpu": 17.1242,
+      "bench_mem": 14.1217,
+      "bench_sys": 20.4482,
+      "bench_fork": 16.7587,
+      "bench_fs": 14.9854
+    }
+  },
+  "canonical_p95_ms": {
+    "dinoe_native_in_process": {
+      "bench_noop": 0.0214,
+      "bench_cpu": 1565.0912,
+      "bench_mem": 929.6496,
+      "bench_sys": 111.8242,
+      "bench_fork": 8.2667,
+      "bench_fs": 257.1863
+    },
+    "dinoe_cli": {
+      "bench_noop": 2.9627,
+      "bench_cpu": 1557.2357,
+      "bench_mem": 938.0529,
+      "bench_sys": 114.7688,
+      "bench_fork": 11.4274,
+      "bench_fs": 247.8859
+    },
+    "dinoe_wasm_bun": {
+      "bench_noop": 0.19,
+      "bench_cpu": 1067.0892,
+      "bench_mem": 658.1371,
+      "bench_sys": 76.2873,
+      "bench_fork": 7.9528,
+      "bench_fs": 172.1838
+    },
+    "linux": {
+      "bench_noop": 0.2903,
+      "bench_cpu": 3.4749,
+      "bench_mem": 1.5163,
+      "bench_sys": 8.9754,
+      "bench_fork": 10.2848,
+      "bench_fs": 2.8574
+    },
+    "gvisor": {
+      "bench_noop": 21.4245,
+      "bench_cpu": 17.3759,
+      "bench_mem": 12.3778,
+      "bench_sys": 128.8818,
+      "bench_fork": 42.4697,
+      "bench_fs": 15.5638
+    },
+    "nixvm": {
+      "bench_noop": 4.6424,
+      "bench_cpu": 177.8607,
+      "bench_mem": 198.6338,
+      "bench_sys": 40.2361,
+      "bench_fork": 19.1992,
+      "bench_fs": 55.2448
+    },
+    "unkernel": {
+      "bench_noop": 0.9947,
+      "bench_cpu": 4.2593,
+      "bench_mem": 2.2894,
+      "bench_sys": 2.6774,
+      "bench_fork": 3.8172,
+      "bench_fs": 2.6476
+    },
+    "microsandbox": {
+      "bench_noop": 14.7423,
+      "bench_cpu": 17.4442,
+      "bench_mem": 17.8991,
+      "bench_sys": 21.1485,
+      "bench_fork": 18.86,
+      "bench_fs": 15.6566
+    }
+  },
+  "startup": {
+    "dinoe_native_in_process_noop_ms": 0.0172,
+    "dinoe_cli_noop_ms": 2.667,
+    "dinoe_wasm_in_process_noop_ms": 0.0461,
+    "dinoe_wasm_cold_bun_process_noop_ms": 24.5123,
+    "dinoe_wasm_module_compile_ms": 2.7687,
+    "dinoe_wasm_module_instantiate_ms": 0.2065,
+    "linux_noop_process_ms": 0.2252,
+    "gvisor_runsc_do_noop_ms": 14.6172,
+    "nixvm_run_elf_noop_ms": 3.1226,
+    "unkernel_boot_to_create_ms": 84.61,
+    "unkernel_boot_to_first_exec_ms": 205.549,
+    "microsandbox_create_sandbox_ms": 414.553,
+    "microsandbox_cold_run_noop_ms": 352.7306,
+    "microsandbox_warm_exec_noop_ms": 14.3567
+  },
+  "native_normalized": {
+    "linux": {
+      "bench_cpu": {
+        "raw_ms": 135.1424,
+        "noop_ms": 0.2252,
+        "adjusted_ms": 134.9172,
+        "description": "guest loop iterations",
+        "ns_per_unit_raw": 2.702848,
+        "ns_per_unit_adjusted": 2.698344,
+        "units_per_second_adjusted": 370597670.27480555
+      },
+      "bench_mem": {
+        "raw_ms": 6.1225,
+        "noop_ms": 0.2252,
+        "adjusted_ms": 5.8972999999999995,
+        "description": "1 MiB streaming RMW passes",
+        "ns_per_unit_raw": 61225.0,
+        "ns_per_unit_adjusted": 58973.0,
+        "units_per_second_adjusted": 16956.912485374665
+      },
+      "bench_sys": {
+        "raw_ms": 189.7438,
+        "noop_ms": 0.2252,
+        "adjusted_ms": 189.5186,
+        "description": "getpid/getppid/getuid calls",
+        "ns_per_unit_raw": 126.49586666666667,
+        "ns_per_unit_adjusted": 126.34573333333333,
+        "units_per_second_adjusted": 7914790.421626163
+      },
+      "bench_fork": {
+        "raw_ms": 76.5107,
+        "noop_ms": 0.2252,
+        "adjusted_ms": 76.2855,
+        "description": "fork+exit+wait sequences",
+        "ns_per_unit_raw": 38255.35,
+        "ns_per_unit_adjusted": 38142.75,
+        "units_per_second_adjusted": 26217.302108526525
+      }
+    },
+    "gvisor": {
+      "bench_cpu": {
+        "raw_ms": 148.9483,
+        "noop_ms": 14.6172,
+        "adjusted_ms": 134.3311,
+        "description": "guest loop iterations",
+        "ns_per_unit_raw": 2.978966,
+        "ns_per_unit_adjusted": 2.686622,
+        "units_per_second_adjusted": 372214624.9081561
+      },
+      "bench_mem": {
+        "raw_ms": 19.0733,
+        "noop_ms": 14.6172,
+        "adjusted_ms": 4.456099999999999,
+        "description": "1 MiB streaming RMW passes",
+        "ns_per_unit_raw": 190733.0,
+        "ns_per_unit_adjusted": 44560.99999999999,
+        "units_per_second_adjusted": 22441.148089136244
+      },
+      "bench_sys": {
+        "raw_ms": 2623.1949,
+        "noop_ms": 14.6172,
+        "adjusted_ms": 2608.5777,
+        "description": "getpid/getppid/getuid calls",
+        "ns_per_unit_raw": 1748.7966,
+        "ns_per_unit_adjusted": 1739.0518,
+        "units_per_second_adjusted": 575025.999800581
+      },
+      "bench_fork": {
+        "raw_ms": 224.5582,
+        "noop_ms": 14.6172,
+        "adjusted_ms": 209.941,
+        "description": "fork+exit+wait sequences",
+        "ns_per_unit_raw": 112279.1,
+        "ns_per_unit_adjusted": 104970.5,
+        "units_per_second_adjusted": 9526.486012736912
+      }
+    },
+    "unkernel": {
+      "bench_cpu": {
+        "raw_ms": 150.0588,
+        "noop_ms": 0.6615,
+        "adjusted_ms": 149.3973,
+        "description": "guest loop iterations",
+        "ns_per_unit_raw": 3.001176,
+        "ns_per_unit_adjusted": 2.987946,
+        "units_per_second_adjusted": 334678069.8178615
+      },
+      "bench_mem": {
+        "raw_ms": 29.0253,
+        "noop_ms": 0.6615,
+        "adjusted_ms": 28.3638,
+        "description": "1 MiB streaming RMW passes",
+        "ns_per_unit_raw": 290253.0,
+        "ns_per_unit_adjusted": 283638.0,
+        "units_per_second_adjusted": 3525.620685521686
+      },
+      "bench_sys": {
+        "raw_ms": 43.0537,
+        "noop_ms": 0.6615,
+        "adjusted_ms": 42.3922,
+        "description": "getpid/getppid/getuid calls",
+        "ns_per_unit_raw": 28.702466666666666,
+        "ns_per_unit_adjusted": 28.261466666666667,
+        "units_per_second_adjusted": 35383867.78699855
+      },
+      "bench_fork": {
+        "raw_ms": 25.0936,
+        "noop_ms": 0.6615,
+        "adjusted_ms": 24.4321,
+        "description": "fork+exit+wait sequences",
+        "ns_per_unit_raw": 12546.8,
+        "ns_per_unit_adjusted": 12216.05,
+        "units_per_second_adjusted": 81859.52087622431
+      }
+    },
+    "microsandbox": {
+      "bench_cpu": {
+        "raw_ms": 179.9322,
+        "noop_ms": 14.3567,
+        "adjusted_ms": 165.5755,
+        "description": "guest loop iterations",
+        "ns_per_unit_raw": 3.598644,
+        "ns_per_unit_adjusted": 3.31151,
+        "units_per_second_adjusted": 301977043.7051375
+      },
+      "bench_mem": {
+        "raw_ms": 19.5082,
+        "noop_ms": 14.3567,
+        "adjusted_ms": 5.151499999999999,
+        "description": "1 MiB streaming RMW passes",
+        "ns_per_unit_raw": 195082.0,
+        "ns_per_unit_adjusted": 51514.99999999999,
+        "units_per_second_adjusted": 19411.821799475885
+      },
+      "bench_sys": {
+        "raw_ms": 179.7543,
+        "noop_ms": 14.3567,
+        "adjusted_ms": 165.3976,
+        "description": "getpid/getppid/getuid calls",
+        "ns_per_unit_raw": 119.8362,
+        "ns_per_unit_adjusted": 110.26506666666667,
+        "units_per_second_adjusted": 9069055.415556211
+      },
+      "bench_fork": {
+        "raw_ms": 58.8985,
+        "noop_ms": 14.3567,
+        "adjusted_ms": 44.541799999999995,
+        "description": "fork+exit+wait sequences",
+        "ns_per_unit_raw": 29449.25,
+        "ns_per_unit_adjusted": 22270.899999999998,
+        "units_per_second_adjusted": 44901.64295111559
+      }
+    }
+  },
+  "dinoe_normalized": {
+    "native": {
+      "bench_cpu": {
+        "median_ms": 1540.7388,
+        "units": 1000000,
+        "unit_label": "iterations",
+        "ns_per_unit": 1540.7388,
+        "units_per_second": 649039.2790783226,
+        "steps": 8000264,
+        "guest_steps_per_second": 5192485.578996258
+      },
+      "bench_mem": {
+        "median_ms": 921.6107,
+        "units": 2,
+        "unit_label": "passes",
+        "ns_per_unit": 460805350.0,
+        "units_per_second": 2.170113693341451,
+        "steps": 4587828,
+        "guest_steps_per_second": 4978054.182747661
+      },
+      "bench_sys": {
+        "median_ms": 111.2138,
+        "units": 60000,
+        "unit_label": "syscalls",
+        "ns_per_unit": 1853.5633333333333,
+        "units_per_second": 539501.3928127624,
+        "steps": 580112,
+        "guest_steps_per_second": 5216187.199789954
+      },
+      "bench_fork": {
+        "median_ms": 8.2367,
+        "units": 200,
+        "unit_label": "forks",
+        "ns_per_unit": 41183.50000000001,
+        "units_per_second": 24281.569074993622,
+        "steps": 6888,
+        "guest_steps_per_second": 836257.2389427803
+      },
+      "bench_fs": {
+        "median_ms": 246.3683,
+        "units": 20,
+        "unit_label": "rounds",
+        "ns_per_unit": 12318415.0,
+        "units_per_second": 81.1792750934272,
+        "steps": 1230590,
+        "guest_steps_per_second": 4994920.206861028
+      }
+    },
+    "wasm_bun": {
+      "bench_cpu": {
+        "median_ms": 1063.475,
+        "units": 1000000,
+        "unit_label": "iterations",
+        "ns_per_unit": 1063.475,
+        "units_per_second": 940313.5945837938,
+        "steps": 8000264,
+        "guest_steps_per_second": 7522756.99945932
+      },
+      "bench_mem": {
+        "median_ms": 653.8759,
+        "units": 2,
+        "unit_label": "passes",
+        "ns_per_unit": 326937950.0,
+        "units_per_second": 3.05868437726486,
+        "steps": 4587828,
+        "guest_steps_per_second": 7016358.914589145
+      },
+      "bench_sys": {
+        "median_ms": 76.0293,
+        "units": 60000,
+        "unit_label": "syscalls",
+        "ns_per_unit": 1267.155,
+        "units_per_second": 789169.4386243197,
+        "steps": 580112,
+        "guest_steps_per_second": 7630111.02298719
+      },
+      "bench_fork": {
+        "median_ms": 7.3682,
+        "units": 200,
+        "unit_label": "forks",
+        "ns_per_unit": 36841.0,
+        "units_per_second": 27143.671453000734,
+        "steps": 6888,
+        "guest_steps_per_second": 934828.0448413453
+      },
+      "bench_fs": {
+        "median_ms": 171.9293,
+        "units": 20,
+        "unit_label": "rounds",
+        "ns_per_unit": 8596465.0,
+        "units_per_second": 116.32688552794666,
+        "steps": 1230590,
+        "guest_steps_per_second": 7157535.103091794
+      }
+    },
+    "snapshot": {
+      "snapshot_bytes": 1060004,
+      "snapshot_ms": 1.6329,
+      "restore_ms": 1.6264,
+      "fork_ms": 0.0331,
+      "resume_ms": 296.8447,
+      "partial_steps": 50000
+    }
+  },
+  "modules_and_rss": {
+    "wasm_size_bytes": 1575478,
+    "wasm_imports": 0,
+    "wasm_exports": 73,
+    "wasm_compile_ms": 2.7687,
+    "wasm_instantiate_ms": 0.2065,
+    "rss_max_bytes": {
+      "dinoe_bench_noop": 3325952,
+      "dinoe_cli_noop": 4358144,
+      "dinoe_wasm_bun_noop": 68239360,
+      "dinoe_wasm_bun_cpu": 97894400,
+      "bun_baseline_empty": 3178496,
+      "bun_baseline_import_fs": 26574848
+    },
+    "snapshot": {
+      "snapshot_bytes": 1060004,
+      "snapshot_ms": 1.6329,
+      "restore_ms": 1.6264,
+      "fork_ms": 0.0331,
+      "resume_ms": 296.8447,
+      "partial_steps": 50000
+    }
+  },
+  "metadata": {
+    "dinoe": {
+      "host": {
+        "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+        "machine": "arm64",
+        "macos": "27.3.1",
+        "cpu_brand": "Apple M3",
+        "kernel": "27.3.0"
+      },
+      "tool_versions": {
+        "dinoe": "dinoe 0.17.0",
+        "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+        "bun": "1.3.14"
+      },
+      "git_head": "cc675fcd172974c7c3a6e53d6fedadacdd845255",
+      "git_dirty": true,
+      "fixtures": {
+        "bench_noop.elf": {
+          "bytes": 1280,
+          "sha256": "6c3ae9971931767e588b4443f3fa5afddb55adbaa04abcff8a2c45f8d76981f5"
+        },
+        "bench_cpu.elf": {
+          "bytes": 1768,
+          "sha256": "e7751a0235af81d386bab2c3cfe267db67334d12827705018b83bc761ffe7572"
+        },
+        "bench_mem.elf": {
+          "bytes": 2096,
+          "sha256": "c81c0b5313d2870616ea53c342c165e30e40f21e5d840d93e897c76505fe9cee"
+        },
+        "bench_sys.elf": {
+          "bytes": 1824,
+          "sha256": "f11b7fc0912002b080bc9627b1af93223c5a04d39144ef06033cb2a0f4c6b1bd"
+        },
+        "bench_fork.elf": {
+          "bytes": 1856,
+          "sha256": "3e90a0b9739bd3055659d678cc0ed1de4046cc85946008d95fe2c3201b815d62"
+        },
+        "bench_fs.elf": {
+          "bytes": 3224,
+          "sha256": "28f12cccf4e20b450042015718384ea0160c393ec28ce25d87ec7f003bc7e051"
+        }
+      },
+      "wasm": {
+        "path": "target/wasm32-unknown-unknown/release/dinoe_wasm.wasm",
+        "bytes": 1575478,
+        "sha256": "23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78"
+      }
+    },
+    "engines": {
+      "linux": {
+        "uname": {
+          "system": "Linux",
+          "node": "4a45a0cc26cf",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "os_release": {
+          "NAME": "Alpine Linux",
+          "ID": "alpine",
+          "VERSION_ID": "3.22.4",
+          "PRETTY_NAME": "Alpine Linux v3.22",
+          "HOME_URL": "https://alpinelinux.org/",
+          "BUG_REPORT_URL": "https://gitlab.alpinelinux.org/alpine/aports/-/issues"
+        },
+        "machine": "aarch64",
+        "python": "3.11.15 (main, Apr 17 2026, 00:34:48) [GCC 14.2.0]",
+        "cpu_count": 4,
+        "command_prefix": [],
+        "engine_version": null,
+        "children_max_rss_kb_monotonic": 15032,
+        "container_image": {
+          "image": "python:3.11-alpine3.22",
+          "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+          "digest": "python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+        }
+      },
+      "gvisor": {
+        "uname": {
+          "system": "Linux",
+          "node": "a203417e4dde",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "os_release": {
+          "PRETTY_NAME": "Debian GNU/Linux 12 (bookworm)",
+          "NAME": "Debian GNU/Linux",
+          "VERSION_ID": "12",
+          "VERSION": "12 (bookworm)",
+          "VERSION_CODENAME": "bookworm",
+          "ID": "debian",
+          "HOME_URL": "https://www.debian.org/",
+          "SUPPORT_URL": "https://www.debian.org/support",
+          "BUG_REPORT_URL": "https://bugs.debian.org/"
+        },
+        "machine": "aarch64",
+        "python": "3.11.18 (main, Dec 19 2026, 03:15:35) [GCC 12.2.0]",
+        "cpu_count": 4,
+        "command_prefix": [
+          "runsc",
+          "-ignore-cgroups",
+          "do",
+          "--quiet",
+          "--"
+        ],
+        "engine_version": "runsc version release-20261224.0\nspec: 1.2.1",
+        "children_max_rss_kb_monotonic": 31148,
+        "container_image": {
+          "image": "python:3.11-slim-bookworm",
+          "id": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254",
+          "digest": "python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
+        },
+        "gvisor_release": "release-20261224.0"
+      },
+      "nixvm": {
+        "uname": {
+          "system": "Linux",
+          "node": "dff80afb54d4",
+          "release": "6.8.0-117-generic",
+          "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+          "machine": "aarch64",
+          "processor": ""
+        },
+        "machine": "aarch64",
+        "version": "nixvm 0.0.18 (linux-aarch64)",
+        "runner": "/nixvm/bin/run-elf",
+        "note": "run-elf rsemu backend; guest argv not forwarded; no-argument canonical workloads",
+        "children_max_rss_kb_monotonic": 14864,
+        "container_image": {
+          "image": "python:3.11-alpine3.22",
+          "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+          "digest": "python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+        },
+        "nixvm_release": "v0.0.18"
+      },
+      "unkernel": {
+        "node": "v24.24.0",
+        "platform": "linux",
+        "arch": "arm64",
+        "note": "base busybox image (no distro); guest ELFs copied by prep sh; limits are Node/Docker defaults",
+        "container_image": {
+          "image": "node:24-bookworm-slim",
+          "id": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+          "digest": "node@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
+        },
+        "unkernel_package": "unkernel@0.3.0-261211-8c60aa6"
+      },
+      "microsandbox": {
+        "version": "msb 0.8.7",
+        "image": "alpine",
+        "image_list": "REFERENCE                                                                                           DIGEST                 SIZE       CREATED\ndocker.io/library/alpine@sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a    sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:44:46\nalpine                                                                                              sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:39:51",
+        "msb_home": "/tmp/msb-phase0",
+        "note": "local HVF microVM (libkrun) on macOS arm64; persistent sandbox exec includes msb CLI + agentd IPC"
+      }
+    }
+  }
+}

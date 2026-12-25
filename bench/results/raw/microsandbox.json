@@ -1,0 +1,212 @@
+{
+  "engine": "microsandbox",
+  "metadata": {
+    "version": "msb 0.8.7",
+    "image": "alpine",
+    "image_list": "REFERENCE                                                                                           DIGEST                 SIZE       CREATED\ndocker.io/library/alpine@sha256:b5ac4df5e99669dffdfe70f57cf3002dc86c84de66424814811c8c035428ed4a    sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:44:46\nalpine                                                                                              sha256:b5ac4df5e996    4.0 MiB    2026-12-25 07:39:51",
+    "msb_home": "/tmp/msb-phase0",
+    "note": "local HVF microVM (libkrun) on macOS arm64; persistent sandbox exec includes msb CLI + agentd IPC"
+  },
+  "create_sandbox_ms": 414.553,
+  "canonical": {
+    "bench_noop": {
+      "raw_ms": [
+        14.3049,
+        13.8806,
+        14.5638,
+        14.4086,
+        13.8042,
+        14.7423,
+        14.6231,
+        14.0118,
+        14.0545,
+        14.7213
+      ],
+      "median_ms": 14.3567,
+      "mean_ms": 14.3115,
+      "p95_ms": 14.7423,
+      "min_ms": 13.8042,
+      "max_ms": 14.7423,
+      "n": 10,
+      "stdout": ""
+    },
+    "bench_cpu": {
+      "raw_ms": [
+        17.4442,
+        16.917,
+        17.1242,
+        16.7711,
+        17.183
+      ],
+      "median_ms": 17.1242,
+      "mean_ms": 17.0879,
+      "p95_ms": 17.4442,
+      "min_ms": 16.7711,
+      "max_ms": 17.4442,
+      "n": 5,
+      "stdout": "cpu=92415110974384921"
+    },
+    "bench_mem": {
+      "raw_ms": [
+        14.1217,
+        13.9504,
+        17.8991,
+        14.3028,
+        14.1157
+      ],
+      "median_ms": 14.1217,
+      "mean_ms": 14.8779,
+      "p95_ms": 17.8991,
+      "min_ms": 13.9504,
+      "max_ms": 17.8991,
+      "n": 5,
+      "stdout": "mem=2061808586278699117"
+    },
+    "bench_sys": {
+      "raw_ms": [
+        20.6468,
+        21.1485,
+        19.7157,
+        20.056,
+        20.4482
+      ],
+      "median_ms": 20.4482,
+      "mean_ms": 20.403,
+      "p95_ms": 21.1485,
+      "min_ms": 19.7157,
+      "max_ms": 21.1485,
+      "n": 5,
+      "stdout": "sys=60000"
+    },
+    "bench_fork": {
+      "raw_ms": [
+        16.3327,
+        18.86,
+        16.542,
+        16.8802,
+        16.7587
+      ],
+      "median_ms": 16.7587,
+      "mean_ms": 17.0747,
+      "p95_ms": 18.86,
+      "min_ms": 16.3327,
+      "max_ms": 18.86,
+      "n": 5,
+      "stdout": "fork=200"
+    },
+    "bench_fs": {
+      "raw_ms": [
+        14.9854,
+        15.6566,
+        14.9153,
+        13.3111,
+        15.2685
+      ],
+      "median_ms": 14.9854,
+      "mean_ms": 14.8274,
+      "p95_ms": 15.6566,
+      "min_ms": 13.3111,
+      "max_ms": 15.6566,
+      "n": 5,
+      "stdout": "fs=10883012126414655488"
+    }
+  },
+  "large": {
+    "bench_cpu": {
+      "raw_ms": [
+        180.228,
+        179.8667,
+        179.9322
+      ],
+      "median_ms": 179.9322,
+      "mean_ms": 180.009,
+      "p95_ms": 180.228,
+      "min_ms": 179.8667,
+      "max_ms": 180.228,
+      "n": 3,
+      "stdout": "cpu=189596222737628525",
+      "args": [
+        "50000000"
+      ]
+    },
+    "bench_mem": {
+      "raw_ms": [
+        19.5082,
+        19.481,
+        19.6932
+      ],
+      "median_ms": 19.5082,
+      "mean_ms": 19.5608,
+      "p95_ms": 19.6932,
+      "min_ms": 19.481,
+      "max_ms": 19.6932,
+      "n": 3,
+      "stdout": "mem=5073457634440642758",
+      "args": [
+        "100"
+      ]
+    },
+    "bench_sys": {
+      "raw_ms": [
+        179.3797,
+        180.5567,
+        179.7543
+      ],
+      "median_ms": 179.7543,
+      "mean_ms": 179.8969,
+      "p95_ms": 180.5567,
+      "min_ms": 179.3797,
+      "max_ms": 180.5567,
+      "n": 3,
+      "stdout": "sys=1500000",
+      "args": [
+        "500000"
+      ]
+    },
+    "bench_fork": {
+      "raw_ms": [
+        54.9447,
+        58.8985,
+        68.2189
+      ],
+      "median_ms": 58.8985,
+      "mean_ms": 60.6874,
+      "p95_ms": 68.2189,
+      "min_ms": 54.9447,
+      "max_ms": 68.2189,
+      "n": 3,
+      "stdout": "fork=2000",
+      "args": [
+        "2000"
+      ]
+    }
+  },
+  "cold_run_noop": {
+    "raw_ms": [
+      355.3684,
+      342.1055,
+      352.7306
+    ],
+    "median_ms": 352.7306,
+    "mean_ms": 350.0682,
+    "p95_ms": 355.3684,
+    "min_ms": 342.1055,
+    "max_ms": 355.3684,
+    "n": 3,
+    "stdout": ""
+  },
+  "metrics": "NAME           STATE      CPU          MEM                     DISK R/W /s    NET RX/TX /s    UPTIME\ndinoe-bench    running    0.00 / 1c    54.8 MiB / 512.0 MiB    0 B / 0 B      0 B / 0 B       4.3s",
+  "fork_sandbox_ms": {
+    "raw_ms": [
+      564.4499,
+      386.7001,
+      424.2502
+    ],
+    "median_ms": 424.2502,
+    "mean_ms": 458.4667,
+    "p95_ms": 564.4499,
+    "min_ms": 386.7001,
+    "max_ms": 564.4499,
+    "n": 3
+  }
+}

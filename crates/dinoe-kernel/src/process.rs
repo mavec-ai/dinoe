@@ -655,6 +655,10 @@ pub struct VmRegion {
     /// Stable `MemFs` inode id for guest file-backed mappings (`None` for
     /// anonymous, `/dev/zero`, heap/stack and loader-created regions).
     pub file_inode: Option<u64>,
+    /// Whether a shared file mapping was created from a writable descriptor
+    /// (`VM_MAYWRITE`); restored snapshots conservatively default to false.
+    #[serde(skip)]
+    pub may_write: bool,
 }
 
 impl VmRegion {
@@ -702,6 +706,8 @@ impl VmRegion {
             && self.end.is_multiple_of(dinoe_abi::PAGE_SIZE_U64)
             && self.end <= MAX_VM_ADDRESS
             && self.prot.is_valid()
+            && !(self.prot.contains(dinoe_mem::Prot::WRITE)
+                && self.prot.contains(dinoe_mem::Prot::EXEC))
             && offset_ok
             && name_ok
             && shared_ok
@@ -853,6 +859,7 @@ fn merge_regions(regions: &mut Vec<VmRegion>) {
                 && last.name == region.name
                 && last.shared == region.shared
                 && last.file_inode == region.file_inode
+                && last.may_write == region.may_write
                 && offset_ok
                 && mergeable_shared
             {
@@ -1273,6 +1280,7 @@ mod tests {
             name: "[stack]".to_string(),
             shared: false,
             file_inode: None,
+            may_write: true,
         };
         p.vm_regions = vec![valid.clone()];
         assert!(p.validate_proc_metadata().is_ok());
@@ -1307,6 +1315,7 @@ mod tests {
                 name: "[stack]".to_string(),
                 shared: false,
                 file_inode: None,
+                may_write: true,
             },
         ));
         assert_eq!(regions.len(), 1);
@@ -1338,6 +1347,7 @@ mod tests {
                 name: "new".to_string(),
                 shared: false,
                 file_inode: None,
+                may_write: true,
             },
         ));
         assert_eq!(regions.len(), 2);
@@ -1358,6 +1368,7 @@ mod tests {
                     name: "[heap]".to_string(),
                     shared: false,
                     file_inode: None,
+                    may_write: true,
                 }
             })
             .collect();
@@ -1372,6 +1383,7 @@ mod tests {
                 name: "[heap]".to_string(),
                 shared: false,
                 file_inode: None,
+                may_write: true,
             },
         ));
         assert_eq!(full, snapshot);
@@ -1383,6 +1395,7 @@ mod tests {
             name: "[stack]".to_string(),
             shared: false,
             file_inode: None,
+            may_write: true,
         }];
         assert!(vm_protect_range(
             &mut split,
@@ -1403,6 +1416,7 @@ mod tests {
             name: "/tmp/file".to_string(),
             shared: false,
             file_inode: None,
+            may_write: true,
         }];
         assert!(vm_remove_range(&mut file_region, 0x1000, 0x2000));
         assert_eq!(file_region[0].offset, 0x2000);
@@ -1433,6 +1447,7 @@ mod tests {
             name: String::new(),
             shared: true,
             file_inode: None,
+            may_write: true,
         };
         assert!(shared_anon.is_valid());
         let mut anon_inode = shared_anon.clone();
@@ -1510,6 +1525,7 @@ mod tests {
                     name: "[stack]".to_string(),
                     shared: false,
                     file_inode: None,
+                    may_write: true,
                 }
             })
             .collect();

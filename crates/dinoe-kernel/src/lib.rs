@@ -1752,10 +1752,44 @@ impl Kernel {
             if self.next_tid == 0 || self.next_tid > limit {
                 self.next_tid = 1;
             }
-            if !self.threads.contains_key(&self.next_tid) {
+            if !self.threads.contains_key(&self.next_tid)
+                && !self.processes.contains_key(&self.next_tid)
+            {
                 return self.next_tid;
             }
         }
+    }
+
+    /// Reconstruct host-only `VmRegion::may_write` metadata after snapshot
+    /// deserialization. Shared file regions conservatively remain false unless
+    /// currently mapped writable; private/anonymous/zero-device regions may
+    /// still upgrade to write via `mprotect`.
+    pub fn normalize_restored_vm_regions(&mut self) {
+        for process in self.processes.values_mut() {
+            for region in &mut process.vm_regions {
+                if !region.shared
+                    || region.file_inode.is_none()
+                    || region.prot.contains(dinoe_mem::Prot::WRITE)
+                {
+                    region.may_write = true;
+                }
+            }
+        }
+    }
+
+    /// Validate snapshot-loaded TID allocator state.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `next_tid` is outside `1..=i32::MAX`.
+    pub fn validate_tid_allocator(&self) -> Result<(), String> {
+        if self.next_tid == 0 || self.next_tid > i32::MAX as u64 {
+            return Err(format!(
+                "kernel next_tid {} is outside 1..=i32::MAX",
+                self.next_tid
+            ));
+        }
+        Ok(())
     }
 
     /// Advance the virtual monotonic clock to the earliest pending
@@ -1813,4 +1847,62 @@ pub(crate) fn splitmix_next(state: &mut u64) -> u64 {
     z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     z ^ (z >> 31)
+}
+
+#[cfg(test)]
+mod phase0_tid_tests {
+    use super::*;
+    use crate::vfs::MemFs;
+
+    #[test]
+    fn alloc_tid_skips_zombie_process_ids_and_validator_checks_range() {
+        let mut kernel = Kernel::new(MemFs::new(), Vec::new(), 0x4_0000, Limits::default(), 7);
+        // A pid that has no live thread (for example a zombie) still owns its
+        // process-table entry and must never be reallocated as a new TID.
+        kernel.processes.insert(5, Process::new(5, 1, 0x4_0000));
+        kernel.next_tid = 4;
+        assert_eq!(kernel.alloc_tid(), 6);
+        assert_eq!(kernel.alloc_tid(), 7);
+        assert!(kernel.validate_tid_allocator().is_ok());
+        for bad in [0u64, i32::MAX as u64 + 1, u64::MAX] {
+            kernel.next_tid = bad;
+            assert!(kernel.validate_tid_allocator().is_err(), "bad {bad}");
+        }
+    }
+
+    #[test]
+    fn restored_vm_region_may_write_is_reconstructed_conservatively() {
+        use crate::process::VmRegion;
+        use dinoe_mem::Prot;
+
+        let mut kernel = Kernel::new(MemFs::new(), Vec::new(), 0x4_0000, Limits::default(), 7);
+        let region = |start: u64, prot: Prot, shared: bool, inode: Option<u64>| VmRegion {
+            start,
+            end: start + 0x1000,
+            prot,
+            offset: 0,
+            name: String::new(),
+            shared,
+            file_inode: inode,
+            may_write: false,
+        };
+        kernel.processes.get_mut(&1).unwrap().vm_regions = vec![
+            region(0x1000, Prot::READ, false, None),         // private RO
+            region(0x2000, Prot::READ, true, None),          // shared anon RO
+            region(0x3000, Prot::READ, true, Some(7)),       // shared file RO
+            region(0x4000, Prot::READ_WRITE, true, Some(7)), // shared file RW
+        ];
+        kernel.normalize_restored_vm_regions();
+        let regions = &kernel.process(1).unwrap().vm_regions;
+        assert!(regions[0].may_write, "private region may upgrade");
+        assert!(regions[1].may_write, "shared anonymous region may upgrade");
+        assert!(
+            !regions[2].may_write,
+            "restored shared file RO stays restricted"
+        );
+        assert!(
+            regions[3].may_write,
+            "already-writable shared file region stays writable"
+        );
+    }
 }

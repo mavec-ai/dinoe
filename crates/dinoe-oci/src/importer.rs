@@ -59,13 +59,13 @@ pub(crate) fn apply_image_manifest<S: BlobSource + ?Sized>(
             manifest.schema_version
         )));
     }
-    if let Some(media_type) = &manifest.media_type
-        && media_type != crate::model::MEDIA_TYPE_MANIFEST
-    {
-        return Err(OciError::Manifest(format!(
-            "unexpected mediaType {media_type:?}, expected {:?}",
-            crate::model::MEDIA_TYPE_MANIFEST
-        )));
+    if let Some(media_type) = &manifest.media_type {
+        if media_type != crate::model::MEDIA_TYPE_MANIFEST {
+            return Err(OciError::Manifest(format!(
+                "unexpected mediaType {media_type:?}, expected {:?}",
+                crate::model::MEDIA_TYPE_MANIFEST
+            )));
+        }
     }
     if manifest.config.media_type != crate::model::MEDIA_TYPE_CONFIG {
         return Err(OciError::Manifest(format!(

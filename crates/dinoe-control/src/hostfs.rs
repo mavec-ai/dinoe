@@ -100,14 +100,18 @@ pub struct HostTree {
 /// Returns host I/O or validation errors, or [`ControlError::LimitExceeded`]
 /// when the tree exceeds `limits`.
 pub fn collect_rootfs(root: &Path, limits: &Limits) -> Result<HostTree, ControlError> {
-    let meta = fs::symlink_metadata(root).map_err(|source| ControlError::HostIo {
+    // Lexically normalize before lstat: trailing separators and `/.` would make
+    // symlink_metadata follow a final symlink-to-directory and bypass the
+    // real-directory check.
+    let root: PathBuf = root.components().collect();
+    let meta = fs::symlink_metadata(&root).map_err(|source| ControlError::HostIo {
         action: "inspect rootfs",
-        path: root.to_path_buf(),
+        path: root.clone(),
         source,
     })?;
     if !meta.is_dir() {
         return Err(ControlError::HostEntry {
-            path: root.to_path_buf(),
+            path: root,
             message: "rootfs is not a directory".to_string(),
         });
     }
@@ -116,7 +120,7 @@ pub fn collect_rootfs(root: &Path, limits: &Limits) -> Result<HostTree, ControlE
         ..HostTree::default()
     };
     let mut total_bytes = 0u64;
-    walk_rootfs(root, "", &mut tree, limits, &mut total_bytes, 0)?;
+    walk_rootfs(&root, "", &mut tree, limits, &mut total_bytes, 0)?;
     Ok(tree)
 }
 

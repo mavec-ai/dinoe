@@ -270,10 +270,10 @@ fn parse_pax_mtime(value: &str) -> Result<i64, OciError> {
     if integer.is_empty() || !integer.bytes().all(|b| b.is_ascii_digit()) {
         return Err(OciError::Layer(format!("malformed PAX mtime {value:?}")));
     }
-    if let Some(fraction) = fraction
-        && (fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()))
-    {
-        return Err(OciError::Layer(format!("malformed PAX mtime {value:?}")));
+    if let Some(fraction) = fraction {
+        if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(OciError::Layer(format!("malformed PAX mtime {value:?}")));
+        }
     }
     let magnitude = integer
         .parse::<i64>()
@@ -450,59 +450,59 @@ fn parse_layer_tar(tar: &[u8], limits: &Limits) -> Result<ParsedLayer, OciError>
                 np.path
             )));
         }
-        if let Some(name) = &np.name
-            && name.starts_with(".wh.")
-        {
-            if entry_type != EntryType::Regular {
-                return Err(OciError::Layer(format!(
-                    "whiteout marker {} must be a regular file",
-                    np.path
-                )));
-            }
-            if entry.size() != 0 {
-                return Err(OciError::Layer(format!(
-                    "whiteout marker {} must be empty (size is {})",
-                    np.path,
-                    entry.size()
-                )));
-            }
-            if name == ".wh." {
-                return Err(OciError::Layer(format!(
-                    "invalid whiteout marker {}: empty target name",
-                    np.path
-                )));
-            }
-            // Whiteout marker metadata is not stored, but its header fields
-            // are still validated like any other entry.
-            let _ = entry_meta(entry.header(), pax_mtime, &np.path)?;
-            if name == ".wh..wh..opq" {
-                parsed.whiteouts.push(Whiteout::Opaque(np.parent.clone()));
-            } else {
-                let target_name = &name[4..];
-                if target_name.is_empty()
-                    || target_name == "."
-                    || target_name == ".."
-                    || target_name.starts_with(".wh.")
-                {
+        if let Some(name) = &np.name {
+            if name.starts_with(".wh.") {
+                if entry_type != EntryType::Regular {
                     return Err(OciError::Layer(format!(
-                        "invalid whiteout marker {}",
+                        "whiteout marker {} must be a regular file",
                         np.path
                     )));
                 }
-                let target = if np.parent == "/" {
-                    format!("/{target_name}")
+                if entry.size() != 0 {
+                    return Err(OciError::Layer(format!(
+                        "whiteout marker {} must be empty (size is {})",
+                        np.path,
+                        entry.size()
+                    )));
+                }
+                if name == ".wh." {
+                    return Err(OciError::Layer(format!(
+                        "invalid whiteout marker {}: empty target name",
+                        np.path
+                    )));
+                }
+                // Whiteout marker metadata is not stored, but its header fields
+                // are still validated like any other entry.
+                let _ = entry_meta(entry.header(), pax_mtime, &np.path)?;
+                if name == ".wh..wh..opq" {
+                    parsed.whiteouts.push(Whiteout::Opaque(np.parent.clone()));
                 } else {
-                    format!("{}/{target_name}", np.parent)
-                };
-                if target.len() > PATH_MAX {
-                    return Err(OciError::Layer(format!(
-                        "whiteout target {} exceeds PATH_MAX",
-                        np.path
-                    )));
+                    let target_name = name.strip_prefix(".wh.").unwrap_or("");
+                    if target_name.is_empty()
+                        || target_name == "."
+                        || target_name == ".."
+                        || target_name.starts_with(".wh.")
+                    {
+                        return Err(OciError::Layer(format!(
+                            "invalid whiteout marker {}",
+                            np.path
+                        )));
+                    }
+                    let target = if np.parent == "/" {
+                        format!("/{target_name}")
+                    } else {
+                        format!("{}/{target_name}", np.parent)
+                    };
+                    if target.len() > PATH_MAX {
+                        return Err(OciError::Layer(format!(
+                            "whiteout target {} exceeds PATH_MAX",
+                            np.path
+                        )));
+                    }
+                    parsed.whiteouts.push(Whiteout::Explicit(target));
                 }
-                parsed.whiteouts.push(Whiteout::Explicit(target));
+                continue;
             }
-            continue;
         }
         let meta = entry_meta(entry.header(), pax_mtime, &np.path)?;
         match entry_type {
@@ -609,13 +609,13 @@ fn parse_layer_tar(tar: &[u8], limits: &Limits) -> Result<ParsedLayer, OciError>
                         np.path
                     )));
                 }
-                if let Some(name) = &target.name
-                    && name.starts_with(".wh.")
-                {
-                    return Err(OciError::Layer(format!(
-                        "hardlink {} targets a whiteout marker path",
-                        np.path
-                    )));
+                if let Some(name) = &target.name {
+                    if name.starts_with(".wh.") {
+                        return Err(OciError::Layer(format!(
+                            "hardlink {} targets a whiteout marker path",
+                            np.path
+                        )));
+                    }
                 }
                 parsed.entries.push(LayerEntry {
                     path: np.path,
@@ -780,12 +780,12 @@ fn apply_parsed_layer(
         let existing = image.entry_kind(&entry.path);
         match &entry.body {
             EntryBody::Dir => {
-                if let Some(kind) = existing
-                    && kind != FileKind::Dir
-                {
-                    image
-                        .remove_path(&entry.path)
-                        .map_err(|err| map_fs_error(&entry.path, err))?;
+                if let Some(kind) = existing {
+                    if kind != FileKind::Dir {
+                        image
+                            .remove_path(&entry.path)
+                            .map_err(|err| map_fs_error(&entry.path, err))?;
+                    }
                 }
                 image
                     .add_dir_with_meta(&entry.path, entry.meta)

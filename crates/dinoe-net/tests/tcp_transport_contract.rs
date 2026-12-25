@@ -941,3 +941,144 @@ fn tcp_transport_wrong_protocol_close_releases_live_socket_and_listener() {
         NetworkCompletion::Close { request_id: 7 }
     );
 }
+
+#[test]
+fn tcp_transport_rejects_duplicate_live_socket_ids_without_replacing_them() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4];
+        stream.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"ping");
+        stream.write_all(b"pong").unwrap();
+    });
+    let mut transport = TcpTransport::new(policy_for(port), Duration::from_secs(2));
+    transport.submit(NetworkRequest::Connect {
+        request_id: 1,
+        socket_id: 7,
+        endpoint: localhost(port),
+        nodelay: false,
+        keepalive: false,
+    });
+    assert!(matches!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Connect { request_id: 1, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Connect {
+            request_id: 1,
+            result: Ok(_)
+        }
+    ));
+    // A second connect with the same live socket id fails closed and does not
+    // destroy or replace the existing host connection.
+    transport.submit(NetworkRequest::Connect {
+        request_id: 2,
+        socket_id: 7,
+        endpoint: localhost(port),
+        nodelay: false,
+        keepalive: false,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Connect { request_id: 2, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Connect {
+            request_id: 2,
+            result: Err(NetError::Other)
+        }
+    );
+    transport.submit(NetworkRequest::Send {
+        request_id: 3,
+        socket_id: 7,
+        data: b"ping".to_vec(),
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Send { request_id: 3, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Send {
+            request_id: 3,
+            result: Ok(4)
+        }
+    );
+    transport.submit(NetworkRequest::Recv {
+        request_id: 4,
+        socket_id: 7,
+        max_len: 4,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Recv { request_id: 4, .. }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Recv {
+            request_id: 4,
+            result: Ok(Some(b"pong".to_vec()))
+        }
+    );
+    transport.submit(NetworkRequest::Close {
+        request_id: 5,
+        socket_id: 7,
+    });
+    assert_eq!(
+        wait_for(
+            &mut transport,
+            |c| matches!(c, NetworkCompletion::Close { request_id: 5 }),
+            Duration::from_secs(2),
+        ),
+        NetworkCompletion::Close { request_id: 5 }
+    );
+    server.join().unwrap();
+
+    // Duplicate listener socket ids also fail closed and keep the original.
+    let listen_port = free_loopback_port();
+    let mut inbound = TcpTransport::new(inbound_policy(listen_port), Duration::from_secs(2));
+    inbound.submit(NetworkRequest::TcpListen {
+        request_id: 10,
+        socket_id: 20,
+        endpoint: localhost(listen_port),
+        backlog: 2,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert_eq!(
+        inbound.poll(Duration::ZERO),
+        vec![NetworkCompletion::TcpListen {
+            request_id: 10,
+            result: Ok(())
+        }]
+    );
+    inbound.submit(NetworkRequest::TcpListen {
+        request_id: 11,
+        socket_id: 20,
+        endpoint: localhost(listen_port),
+        backlog: 2,
+        nodelay: false,
+        keepalive: false,
+        reuseaddr: false,
+    });
+    assert_eq!(
+        inbound.poll(Duration::ZERO),
+        vec![NetworkCompletion::TcpListen {
+            request_id: 11,
+            result: Err(NetError::Other)
+        }]
+    );
+    inbound.submit(NetworkRequest::Close {
+        request_id: 12,
+        socket_id: 20,
+    });
+    assert_eq!(
+        inbound.poll(Duration::ZERO),
+        vec![NetworkCompletion::Close { request_id: 12 }]
+    );
+}

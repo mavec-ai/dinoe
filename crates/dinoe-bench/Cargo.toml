@@ -1,0 +1,12 @@
+[package]
+name = "dinoe-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Reusable release benchmark runner for the Dinoe deterministic sandbox engine."
+
+[dependencies]
+dinoe-core = { workspace = true }

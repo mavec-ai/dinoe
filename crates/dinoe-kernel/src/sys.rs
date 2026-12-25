@@ -841,7 +841,12 @@ impl Kernel {
             _ => return Err(Errno::Inval),
         };
         let follow = flags & O_NOFOLLOW == 0;
-        let path = match self.resolve_at(dirfd, &raw_path, follow) {
+        let exclusive_create = flags & O_CREAT != 0 && flags & O_EXCL != 0;
+        // O_CREAT|O_EXCL never follows a final symlink: an existing entry
+        // (including a dangling symlink) yields EEXIST instead of creating
+        // the symlink target.
+        let follow_final = follow && !exclusive_create;
+        let path = match self.resolve_at(dirfd, &raw_path, follow_final) {
             Ok(path) => path,
             Err(err @ Errno::NoEnt)
                 if flags & O_CREAT != 0 && raw_has_trailing_slash(&raw_path) =>
@@ -863,6 +868,16 @@ impl Kernel {
             }
             Err(err) => return Err(err),
         };
+        if exclusive_create {
+            let exists = if is_proc_path(&path) {
+                self.proc_node_info(&path)?.is_some()
+            } else {
+                self.fs.node_info(&path).is_some()
+            };
+            if exists {
+                return Err(Errno::Exists);
+            }
+        }
         let now = self.now_timestamp()?;
         let umask = self.active_process().umask & 0o777;
         let requested_mode = (args[3] as u32) & MODE_MASK;
@@ -2117,11 +2132,16 @@ impl Kernel {
             if len == 0 {
                 continue;
             }
-            match self.do_read(fd, base, len, mem) {
+            let remaining = (MAX_IO_CHUNK as u64).saturating_sub(total);
+            if remaining == 0 {
+                break;
+            }
+            let request_len = len.min(remaining);
+            match self.do_read(fd, base, request_len, mem) {
                 Ok(IoOutcome::Done(0)) => break,
                 Ok(IoOutcome::Done(n)) => {
                     total = total.saturating_add(n);
-                    if n < len {
+                    if n < request_len || total >= MAX_IO_CHUNK as u64 {
                         break;
                     }
                 }
@@ -2175,11 +2195,16 @@ impl Kernel {
             if len == 0 {
                 continue;
             }
-            match self.do_write(fd, base, len, mem) {
+            let remaining = (MAX_IO_CHUNK as u64).saturating_sub(total);
+            if remaining == 0 {
+                break;
+            }
+            let request_len = len.min(remaining);
+            match self.do_write(fd, base, request_len, mem) {
                 Ok(IoOutcome::Done(0)) => break,
                 Ok(IoOutcome::Done(n)) => {
                     total = total.saturating_add(n);
-                    if n < len {
+                    if n < request_len || total >= MAX_IO_CHUNK as u64 {
                         break;
                     }
                 }
@@ -3104,6 +3129,7 @@ impl Kernel {
                         name: "[heap]".to_string(),
                         shared: false,
                         file_inode: None,
+                        may_write: true,
                     },
                 ) {
                     return Ok(old);
@@ -3182,6 +3208,7 @@ impl Kernel {
                 path: String,
                 offset: u64,
                 inode: u64,
+                writable: bool,
             },
         }
         let anonymous = flags & MAP_ANONYMOUS != 0;
@@ -3204,10 +3231,12 @@ impl Kernel {
                     if info.kind != FileKind::File {
                         return Err(Errno::NoEnt);
                     }
+                    let writable = file.access.can_write();
                     Mapping::File {
                         path: file.path.clone(),
                         offset,
                         inode: info.ino,
+                        writable,
                     }
                 }
                 FdEntry::CharDevice(device) => {
@@ -3284,6 +3313,10 @@ impl Kernel {
             Mapping::File { inode, .. } => Some(*inode),
             Mapping::Anonymous | Mapping::ZeroDevice => None,
         };
+        let may_write = match &mapping {
+            Mapping::File { writable, .. } if shared => *writable || prot.contains(Prot::WRITE),
+            _ => true,
+        };
         let mut new_regions = self.active_process().vm_regions.clone();
         if !vm_insert_region(
             &mut new_regions,
@@ -3295,6 +3328,7 @@ impl Kernel {
                 name,
                 shared,
                 file_inode,
+                may_write,
             },
         ) {
             return Err(Errno::NoMem);
@@ -3339,6 +3373,7 @@ impl Kernel {
                 path,
                 offset: file_offset,
                 inode,
+                ..
             } => {
                 let data = if shared {
                     self.fs.read_inode_at(*inode, *file_offset, bytes)
@@ -3429,6 +3464,19 @@ impl Kernel {
             .checked_add(length)
             .and_then(align_up_page)
             .ok_or(Errno::Inval)?;
+        if prot.contains(Prot::WRITE) {
+            // Linux VM_MAYWRITE: mprotect cannot add write permission to a
+            // shared file mapping created from a read-only descriptor.
+            let denied = self.active_process().vm_regions.iter().any(|region| {
+                region.start < end
+                    && region.end > addr
+                    && !region.prot.contains(Prot::WRITE)
+                    && !region.may_write
+            });
+            if denied {
+                return Err(Errno::Acces);
+            }
+        }
         let mut new_regions = self.active_process().vm_regions.clone();
         if !vm_protect_range(&mut new_regions, addr, end, prot) {
             return Err(Errno::NoMem);

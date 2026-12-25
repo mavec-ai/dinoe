@@ -1370,3 +1370,25 @@ fn udp_bound_disconnect_before_queued_send_completion_prunes_retained_peer() {
     assert_eq!(h.k.validate_network_state(), Ok(()));
     h.close(fd);
 }
+
+#[test]
+fn udp_connect_purges_queued_datagrams_from_other_sources() {
+    let policy = NetworkPolicy::new()
+        .allow_udp_inbound("127.0.0.1".parse().unwrap(), 5353)
+        .unwrap()
+        .allow_udp("127.0.0.1".parse().unwrap(), 9090)
+        .unwrap();
+    let mut h = setup(policy);
+    let fd = h.udp();
+    let raw = sockaddr_v4([127, 0, 0, 1], 5353);
+    let (sid, _) = h.bind_ok(fd, &raw);
+    let source_a = v4(2, 40001);
+    h.deliver(sid, source_a, b"old");
+    // The datagram is queued because the guest has not called recv yet.
+    let b_raw = sockaddr_v4([127, 0, 0, 1], 9090);
+    assert_eq!(h.connect_raw(fd, &b_raw), 0);
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    let (r, data, _) = h.recv_from(fd, 16, MSG_DONTWAIT, true);
+    assert_eq!(r, neg(Errno::Again));
+    assert!(data.is_empty());
+}

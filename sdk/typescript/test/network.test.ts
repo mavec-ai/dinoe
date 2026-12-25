@@ -1612,6 +1612,7 @@ describe("Node/Bun UdpTransport with the real UDP guest fixture", () => {
       family: 4,
       v6only: false,
     });
+    // Duplicate live socket ids fail closed instead of replacing host state.
     const fourth = transport.open({
       kind: "udp_open",
       requestId: 5,
@@ -1619,8 +1620,8 @@ describe("Node/Bun UdpTransport with the real UDP guest fixture", () => {
       family: 4,
       v6only: false,
     });
-    await expect(third).rejects.toMatchObject({ code: "ENOTCONN" });
-    const opened = await fourth;
+    await expect(fourth).rejects.toMatchObject({ code: "EIO" });
+    const opened = await third;
     expect(opened.localAddress).toBe("0.0.0.0");
     expect(opened.localPort).toBeGreaterThan(0);
     expect(transport.openSockets).toBe(1);
@@ -3275,4 +3276,153 @@ describe("UDP server codec, builder policy and UdpTransport binds", () => {
       transport.dispose();
     }
   }, 15_000);
+});
+
+describe("phase0 network resume and transport fail-closed hardening", () => {
+  test("step_limit network run keeps in-flight recv and rejects changed transports", async () => {
+    const program = await fixture("netresume");
+    let firstRecvRequestId: number | undefined;
+    let resolveRecv: ((value: { data: Uint8Array }) => void) | undefined;
+    const recvRequestCounts = new Map<number, number>();
+    const transport: NetworkTransport = {
+      connect: async () => ({ localAddress: "127.0.0.1", localPort: 40010 }),
+      send: async () => {
+        throw new Error("unexpected send");
+      },
+      recv: async (request) => {
+        const count = (recvRequestCounts.get(request.requestId) ?? 0) + 1;
+        recvRequestCounts.set(request.requestId, count);
+        if (count > 1) {
+          throw Object.assign(new Error("duplicate recv request id"), { code: "EIO" });
+        }
+        if (firstRecvRequestId === undefined) {
+          firstRecvRequestId = request.requestId;
+          return await new Promise<{ data: Uint8Array }>((resolve) => {
+            resolveRecv = resolve;
+          });
+        }
+        // Later prefetch requests from the kernel stream window after the
+        // first payload is delivered end cleanly.
+        return { eof: true };
+      },
+      shutdownWrite: async () => {
+        throw new Error("unexpected shutdown");
+      },
+      close: async () => {},
+    };
+    const sandbox = await Sandbox.builder()
+      .program(program)
+      .allowTcp("127.0.0.1", 8080)
+      .maxSteps(30_000)
+      .create();
+    try {
+      let result = await sandbox.run({ networkTransport: transport });
+      expect(result.status).toBe("step_limit");
+      expect(firstRecvRequestId).toBeDefined();
+      expect(recvRequestCounts.get(firstRecvRequestId!)).toBe(1);
+      const pending = sandbox.pendingNetworkRequests();
+      expect(pending).toHaveLength(1);
+      expect(pending[0]?.kind).toBe("recv");
+      expect(resolveRecv).toBeDefined();
+
+      // A pending network run cannot silently switch to a different transport
+      // or to a non-network run(); both must fail closed.
+      const other: NetworkTransport = { ...transport };
+      await expect(sandbox.run({ networkTransport: other })).rejects.toThrow(
+        /incomplete network run/,
+      );
+      await expect(sandbox.run()).rejects.toThrow("pending network I/O");
+
+      resolveRecv!({ data: new TextEncoder().encode("hello") });
+      let resumes = 0;
+      while (result.status === "step_limit" && resumes < 20) {
+        resumes += 1;
+        result = await sandbox.run({ networkTransport: transport });
+      }
+      expect(result.status).toBe("exited");
+      expect(result.exitCode).toBe(0);
+      expect(new TextDecoder().decode(result.stdout)).toBe("resume_ok=1\n");
+      expect(recvRequestCounts.get(firstRecvRequestId!)).toBe(1);
+    } finally {
+      sandbox.close();
+    }
+  });
+
+  test("TcpTransport rejects duplicate live socket ids without replacing existing sockets", async () => {
+    const server = await startEchoServer();
+    const transport = new TcpTransport({
+      allowed: [{ host: "127.0.0.1", port: server.port }],
+    });
+    try {
+      const first = transport.connect({
+        kind: "connect",
+        requestId: 1,
+        socketId: 7,
+        family: 4,
+        address: "127.0.0.1",
+        port: server.port,
+        nodelay: false,
+        keepalive: false,
+      });
+      const duplicate = transport.connect({
+        kind: "connect",
+        requestId: 2,
+        socketId: 7,
+        family: 4,
+        address: "127.0.0.1",
+        port: server.port,
+        nodelay: false,
+        keepalive: false,
+      });
+      await expect(duplicate).rejects.toMatchObject({ code: "EIO" });
+      await expect(first).resolves.toEqual({
+        localAddress: "127.0.0.1",
+        localPort: expect.any(Number),
+      });
+      expect(transport.openSockets).toBe(1);
+      await transport.close({ kind: "close", requestId: 3, socketId: 7 });
+      expect(transport.openSockets).toBe(0);
+
+      const listenPort = await closedLoopbackPort();
+      const inbound = new TcpTransport({
+        allowedInbound: [{ host: "127.0.0.1", port: listenPort }],
+      });
+      try {
+        await inbound.listen!({
+          kind: "listen",
+          requestId: 4,
+          socketId: 9,
+          family: 4,
+          address: "127.0.0.1",
+          port: listenPort,
+          backlog: 4,
+          nodelay: false,
+          keepalive: false,
+          reuseaddr: false,
+        });
+        await expect(
+          inbound.listen!({
+            kind: "listen",
+            requestId: 5,
+            socketId: 9,
+            family: 4,
+            address: "127.0.0.1",
+            port: listenPort,
+            backlog: 4,
+            nodelay: false,
+            keepalive: false,
+            reuseaddr: false,
+          }),
+        ).rejects.toMatchObject({ code: "EIO" });
+        expect(inbound.openListeners).toBe(1);
+        await inbound.close({ kind: "close", requestId: 6, socketId: 9 });
+        expect(inbound.openListeners).toBe(0);
+      } finally {
+        inbound.dispose?.();
+      }
+    } finally {
+      transport.dispose?.();
+      await server.close();
+    }
+  });
 });

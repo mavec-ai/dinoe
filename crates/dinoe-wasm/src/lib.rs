@@ -146,6 +146,46 @@ unsafe fn bytes_from_raw<'a>(ptr: *const u8, len: u32) -> Result<&'a [u8], i32> 
     Ok(unsafe { std::slice::from_raw_parts(ptr, len as usize) })
 }
 
+fn sandbox_building_precheck(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match slot.phase {
+            Phase::Building(_) => OK,
+            Phase::Built(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+fn sandbox_built_precheck(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match slot.phase {
+            Phase::Built(_) => OK,
+            Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+fn sandbox_stdin_precheck(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match slot.phase {
+            Phase::Building(_) | Phase::Built(_) => OK,
+            Phase::Image(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
+fn image_precheck(handle: u32) -> i32 {
+    with_state(|state| match state.get(handle) {
+        None => ERR_INVALID_HANDLE,
+        Some(slot) => match slot.phase {
+            Phase::Image(_) => OK,
+            Phase::Building(_) | Phase::Built(_) => ERR_WRONG_PHASE,
+        },
+    })
+}
+
 fn utf8_from_raw(ptr: *const u8, len: u32) -> Result<String, i32> {
     // SAFETY: the caller upholds the FFI pointer contract.
     let bytes = unsafe { bytes_from_raw(ptr, len) }?;
@@ -207,6 +247,10 @@ pub extern "C" fn dinoe_sandbox_close(handle: u32) -> i32 {
 /// `ptr..ptr+len` must be a readable region of this module's linear memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dinoe_sandbox_set_program(handle: u32, ptr: *const u8, len: u32) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     // SAFETY: caller upholds the pointer contract.
     let bytes = match unsafe { bytes_from_raw(ptr, len) } {
         Ok(bytes) => bytes.to_vec(),
@@ -232,6 +276,10 @@ pub unsafe extern "C" fn dinoe_sandbox_set_program(handle: u32, ptr: *const u8, 
 /// `ptr..ptr+len` must be a readable region of this module's linear memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dinoe_sandbox_add_arg(handle: u32, ptr: *const u8, len: u32) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     // SAFETY: caller upholds the pointer contract.
     let arg = match unsafe { bytes_from_raw(ptr, len) }.and_then(|b| {
         std::str::from_utf8(b)
@@ -261,6 +309,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_arg(handle: u32, ptr: *const u8, len:
 /// `ptr..ptr+len` must be a readable region of this module's linear memory.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dinoe_sandbox_set_stdin(handle: u32, ptr: *const u8, len: u32) -> i32 {
+    let precheck = sandbox_stdin_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     // SAFETY: caller upholds the pointer contract.
     let bytes = match unsafe { bytes_from_raw(ptr, len) } {
         Ok(bytes) => bytes.to_vec(),
@@ -276,6 +328,7 @@ pub unsafe extern "C" fn dinoe_sandbox_set_stdin(handle: u32, ptr: *const u8, le
             }
             Phase::Built(sandbox) => {
                 sandbox.replace_stdin(bytes);
+                slot.error = None;
                 OK
             }
             Phase::Image(_) => ERR_WRONG_PHASE,
@@ -366,6 +419,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_file(
     data_ptr: *const u8,
     data_len: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     // SAFETY: caller upholds the pointer contract.
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
@@ -404,6 +461,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_file_with_mode(
     data_len: u32,
     mode: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     // SAFETY: caller upholds the pointer contract.
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
@@ -442,6 +503,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_dir(
     path_ptr: *const u8,
     path_len: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -472,6 +537,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_dir_with_mode(
     path_len: u32,
     mode: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -536,6 +605,10 @@ fn add_sandbox_char_device(
     minor: u32,
     mode: Option<u32>,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -580,6 +653,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_symlink(
     target_ptr: *const u8,
     target_len: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -628,6 +705,10 @@ pub unsafe extern "C" fn dinoe_sandbox_set_program_name(
     ptr: *const u8,
     len: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let name = match utf8_from_raw(ptr, len) {
         Ok(name) => name,
         Err(code) => return code,
@@ -658,6 +739,10 @@ pub unsafe extern "C" fn dinoe_sandbox_add_env(
     value_ptr: *const u8,
     value_len: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let key = match utf8_from_raw(key_ptr, key_len) {
         Ok(key) => key,
         Err(code) => return code,
@@ -725,6 +810,10 @@ pub unsafe extern "C" fn dinoe_sandbox_set_filesystem(
     ptr: *const u8,
     len: u32,
 ) -> i32 {
+    let precheck = sandbox_building_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     // SAFETY: caller upholds the pointer contract.
     let bytes = match unsafe { bytes_from_raw(ptr, len) } {
         Ok(bytes) => bytes.to_vec(),
@@ -911,7 +1000,10 @@ pub extern "C" fn dinoe_sandbox_network_pending_len(handle: u32) -> i32 {
         Some(slot) => match &mut slot.phase {
             Phase::Built(sandbox) => match sandbox.pending_network_bytes() {
                 Ok(bytes) => match i32::try_from(bytes.len()) {
-                    Ok(len) => len,
+                    Ok(len) => {
+                        slot.error = None;
+                        len
+                    }
                     Err(_) => {
                         slot.error = Some("pending network request encoding too large".to_string());
                         ERR_NETWORK
@@ -957,7 +1049,15 @@ pub unsafe extern "C" fn dinoe_sandbox_network_pending_copy(
         Err(code) => return code,
     };
     // SAFETY: caller upholds the FFI pointer contract.
-    unsafe { copy_bytes_out(dst, cap, &bytes) }
+    let copied = unsafe { copy_bytes_out(dst, cap, &bytes) };
+    if copied >= 0 {
+        with_state(|state| {
+            if let Some(slot) = state.get_mut(handle) {
+                slot.error = None;
+            }
+        });
+    }
+    copied
 }
 
 /// Decode and apply one binary [`dinoe_core::NetworkCompletion`] blob.
@@ -971,6 +1071,10 @@ pub unsafe extern "C" fn dinoe_sandbox_network_complete(
     ptr: *const u8,
     len: u32,
 ) -> i32 {
+    let precheck = sandbox_built_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let bytes = match unsafe { bytes_from_raw(ptr, len) } {
         Ok(bytes) => bytes,
         Err(code) => return code,
@@ -1044,11 +1148,9 @@ pub extern "C" fn dinoe_sandbox_expire_next_deadline(handle: u32) -> i32 {
         None => ERR_INVALID_HANDLE,
         Some(slot) => match &mut slot.phase {
             Phase::Built(sandbox) => {
-                if sandbox.expire_next_deadline() {
-                    1
-                } else {
-                    0
-                }
+                let applied = if sandbox.expire_next_deadline() { 1 } else { 0 };
+                slot.error = None;
+                applied
             }
             Phase::Building(_) | Phase::Image(_) => ERR_WRONG_PHASE,
         },
@@ -1366,7 +1468,7 @@ unsafe fn copy_out(
                         std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, take);
                     }
                 }
-                Some(Ok(take as i32))
+                Some(Ok(i32::try_from(take).unwrap_or(i32::MAX)))
             }
         }
     });
@@ -1525,6 +1627,10 @@ pub unsafe extern "C" fn dinoe_fsimage_add_file(
     data_ptr: *const u8,
     data_len: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1554,6 +1660,10 @@ pub unsafe extern "C" fn dinoe_fsimage_add_file_with_mode(
     data_len: u32,
     mode: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1581,6 +1691,10 @@ pub unsafe extern "C" fn dinoe_fsimage_add_dir(
     path_ptr: *const u8,
     path_len: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1603,6 +1717,10 @@ pub unsafe extern "C" fn dinoe_fsimage_add_dir_with_mode(
     path_len: u32,
     mode: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1657,6 +1775,10 @@ fn add_image_char_device(
     minor: u32,
     mode: Option<u32>,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1683,6 +1805,10 @@ pub unsafe extern "C" fn dinoe_fsimage_add_symlink(
     target_ptr: *const u8,
     target_len: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1703,9 +1829,9 @@ pub unsafe extern "C" fn dinoe_fsimage_add_symlink(
 /// `media_type` is one of the OCI tar/tar+gzip/tar+zstd layer media types and
 /// `diff_id` is the uncompressed tar SHA-256 digest (`sha256:<64 hex>`). The
 /// layer is validated and applied atomically against default sandbox limits.
-/// Layer/argument validation errors from the engine are stored in the handle's
-/// error slot; pointer, UTF-8, handle, phase and oversized-length checks return
-/// their negative codes before entering the handle phase without updating the slot.
+/// Handle and phase are validated first. Pointer, UTF-8 and oversized-length
+/// checks then return their negative codes without updating the error slot;
+/// engine layer/argument validation errors are stored in the handle's error slot.
 ///
 /// # Safety
 ///
@@ -1720,6 +1846,10 @@ pub unsafe extern "C" fn dinoe_fsimage_apply_oci_layer(
     diff_id_ptr: *const u8,
     diff_id_len: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let media_type = match utf8_from_raw(media_type_ptr, media_type_len) {
         Ok(value) => value,
         Err(code) => return code,
@@ -1729,12 +1859,7 @@ pub unsafe extern "C" fn dinoe_fsimage_apply_oci_layer(
         Err(code) => return code,
     };
     if blob_len as usize > dinoe_oci::MAX_OCI_BLOB_BYTES {
-        return with_image_mut(handle, |_| {
-            Err(format!(
-                "layer blob exceeds {} bytes",
-                dinoe_oci::MAX_OCI_BLOB_BYTES
-            ))
-        });
+        return ERR_INVALID_ARGUMENT;
     }
     // SAFETY: caller upholds the FFI pointer contract. Copy before mutating
     // engine state because layer application may allocate and grow memory.
@@ -1759,6 +1884,10 @@ pub unsafe extern "C" fn dinoe_fsimage_file_len(
     path_ptr: *const u8,
     path_len: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1785,6 +1914,10 @@ pub unsafe extern "C" fn dinoe_fsimage_file_copy(
     dst: *mut u8,
     cap: u32,
 ) -> i32 {
+    let precheck = image_precheck(handle);
+    if precheck != OK {
+        return precheck;
+    }
     let path = match utf8_from_raw(path_ptr, path_len) {
         Ok(path) => path,
         Err(code) => return code,
@@ -1875,6 +2008,9 @@ unsafe fn copy_bytes_out(dst: *mut u8, cap: u32, bytes: &[u8]) -> i32 {
     }
     i32::try_from(take).unwrap_or(i32::MAX)
 }
+
+#[cfg(test)]
+mod audit_tests;
 
 #[cfg(test)]
 mod tests {

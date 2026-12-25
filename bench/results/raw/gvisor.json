@@ -1,0 +1,304 @@
+{
+  "engine": "gvisor",
+  "metadata": {
+    "uname": {
+      "system": "Linux",
+      "node": "a203417e4dde",
+      "release": "6.8.0-117-generic",
+      "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+      "machine": "aarch64",
+      "processor": ""
+    },
+    "os_release": {
+      "PRETTY_NAME": "Debian GNU/Linux 12 (bookworm)",
+      "NAME": "Debian GNU/Linux",
+      "VERSION_ID": "12",
+      "VERSION": "12 (bookworm)",
+      "VERSION_CODENAME": "bookworm",
+      "ID": "debian",
+      "HOME_URL": "https://www.debian.org/",
+      "SUPPORT_URL": "https://www.debian.org/support",
+      "BUG_REPORT_URL": "https://bugs.debian.org/"
+    },
+    "machine": "aarch64",
+    "python": "3.11.18 (main, Dec 19 2026, 03:15:35) [GCC 12.2.0]",
+    "cpu_count": 4,
+    "command_prefix": [
+      "runsc",
+      "-ignore-cgroups",
+      "do",
+      "--quiet",
+      "--"
+    ],
+    "engine_version": "runsc version release-20261224.0\nspec: 1.2.1",
+    "children_max_rss_kb_monotonic": 31148,
+    "container_image": {
+      "image": "python:3.11-slim-bookworm",
+      "id": "sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254",
+      "digest": "python@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254"
+    },
+    "gvisor_release": "release-20261224.0"
+  },
+  "canonical": {
+    "bench_noop": {
+      "raw_ms": [
+        15.8484,
+        15.3163,
+        11.8607,
+        11.1563,
+        17.6363,
+        21.4245,
+        14.929,
+        13.2694,
+        14.2232,
+        12.1547,
+        13.1286,
+        14.6172,
+        19.3671,
+        12.5934,
+        16.2437
+      ],
+      "median_ms": 14.6172,
+      "mean_ms": 14.9179,
+      "p95_ms": 21.4245,
+      "min_ms": 11.1563,
+      "max_ms": 21.4245,
+      "n": 15,
+      "stdout": "",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_noop.elf"
+      ]
+    },
+    "bench_cpu": {
+      "raw_ms": [
+        17.1496,
+        16.1706,
+        17.3759,
+        14.9642,
+        14.9582
+      ],
+      "median_ms": 16.1706,
+      "mean_ms": 16.1237,
+      "p95_ms": 17.3759,
+      "min_ms": 14.9582,
+      "max_ms": 17.3759,
+      "n": 5,
+      "stdout": "cpu=92415110974384921",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_cpu.elf"
+      ]
+    },
+    "bench_mem": {
+      "raw_ms": [
+        11.7138,
+        11.4491,
+        12.3778,
+        12.1021,
+        10.347
+      ],
+      "median_ms": 11.7138,
+      "mean_ms": 11.598,
+      "p95_ms": 12.3778,
+      "min_ms": 10.347,
+      "max_ms": 12.3778,
+      "n": 5,
+      "stdout": "mem=2061808586278699117",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_mem.elf"
+      ]
+    },
+    "bench_sys": {
+      "raw_ms": [
+        126.6936,
+        117.5575,
+        128.8818,
+        113.8527,
+        117.2812
+      ],
+      "median_ms": 117.5575,
+      "mean_ms": 120.8533,
+      "p95_ms": 128.8818,
+      "min_ms": 113.8527,
+      "max_ms": 128.8818,
+      "n": 5,
+      "stdout": "sys=60000",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_sys.elf"
+      ]
+    },
+    "bench_fork": {
+      "raw_ms": [
+        36.0136,
+        37.6158,
+        42.0282,
+        42.4697,
+        40.1307
+      ],
+      "median_ms": 40.1307,
+      "mean_ms": 39.6516,
+      "p95_ms": 42.4697,
+      "min_ms": 36.0136,
+      "max_ms": 42.4697,
+      "n": 5,
+      "stdout": "fork=200",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_fork.elf"
+      ]
+    },
+    "bench_fs": {
+      "raw_ms": [
+        15.5638,
+        12.7942,
+        15.4008,
+        13.2749,
+        14.6114
+      ],
+      "median_ms": 14.6114,
+      "mean_ms": 14.329,
+      "p95_ms": 15.5638,
+      "min_ms": 12.7942,
+      "max_ms": 15.5638,
+      "n": 5,
+      "stdout": "fs=10883012126414655488",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_fs.elf"
+      ]
+    }
+  },
+  "large": {
+    "bench_cpu": {
+      "raw_ms": [
+        148.9483,
+        149.3968,
+        148.1508
+      ],
+      "median_ms": 148.9483,
+      "mean_ms": 148.832,
+      "p95_ms": 149.3968,
+      "min_ms": 148.1508,
+      "max_ms": 149.3968,
+      "n": 3,
+      "stdout": "cpu=189596222737628525",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_cpu.elf",
+        "50000000"
+      ],
+      "args": [
+        "50000000"
+      ]
+    },
+    "bench_mem": {
+      "raw_ms": [
+        19.2146,
+        18.5471,
+        19.0733
+      ],
+      "median_ms": 19.0733,
+      "mean_ms": 18.945,
+      "p95_ms": 19.2146,
+      "min_ms": 18.5471,
+      "max_ms": 19.2146,
+      "n": 3,
+      "stdout": "mem=5073457634440642758",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_mem.elf",
+        "100"
+      ],
+      "args": [
+        "100"
+      ]
+    },
+    "bench_sys": {
+      "raw_ms": [
+        2623.1949,
+        2655.5297,
+        2584.7094
+      ],
+      "median_ms": 2623.1949,
+      "mean_ms": 2621.1447,
+      "p95_ms": 2655.5297,
+      "min_ms": 2584.7094,
+      "max_ms": 2655.5297,
+      "n": 3,
+      "stdout": "sys=1500000",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_sys.elf",
+        "500000"
+      ],
+      "args": [
+        "500000"
+      ]
+    },
+    "bench_fork": {
+      "raw_ms": [
+        233.3454,
+        224.5582,
+        216.5601
+      ],
+      "median_ms": 224.5582,
+      "mean_ms": 224.8212,
+      "p95_ms": 233.3454,
+      "min_ms": 216.5601,
+      "max_ms": 233.3454,
+      "n": 3,
+      "stdout": "fork=2000",
+      "command": [
+        "runsc",
+        "-ignore-cgroups",
+        "do",
+        "--quiet",
+        "--",
+        "/bench/fixtures/bench_fork.elf",
+        "2000"
+      ],
+      "args": [
+        "2000"
+      ]
+    }
+  }
+}

@@ -1,0 +1,1542 @@
+{
+  "engine": "dinoe",
+  "methodology": "host macOS arm64; release binaries; warmup + measured iterations; wall clock via std::time::Instant or Python perf_counter_ns",
+  "metadata": {
+    "host": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "macos": "27.3.1",
+      "cpu_brand": "Apple M3",
+      "kernel": "27.3.0"
+    },
+    "tool_versions": {
+      "dinoe": "dinoe 0.17.0",
+      "rustc": "rustc 1.96.1 (31fca3adb 2026-06-26)",
+      "bun": "1.3.14"
+    },
+    "git_head": "cc675fcd172974c7c3a6e53d6fedadacdd845255",
+    "git_dirty": true,
+    "fixtures": {
+      "bench_noop.elf": {
+        "bytes": 1280,
+        "sha256": "6c3ae9971931767e588b4443f3fa5afddb55adbaa04abcff8a2c45f8d76981f5"
+      },
+      "bench_cpu.elf": {
+        "bytes": 1768,
+        "sha256": "e7751a0235af81d386bab2c3cfe267db67334d12827705018b83bc761ffe7572"
+      },
+      "bench_mem.elf": {
+        "bytes": 2096,
+        "sha256": "c81c0b5313d2870616ea53c342c165e30e40f21e5d840d93e897c76505fe9cee"
+      },
+      "bench_sys.elf": {
+        "bytes": 1824,
+        "sha256": "f11b7fc0912002b080bc9627b1af93223c5a04d39144ef06033cb2a0f4c6b1bd"
+      },
+      "bench_fork.elf": {
+        "bytes": 1856,
+        "sha256": "3e90a0b9739bd3055659d678cc0ed1de4046cc85946008d95fe2c3201b815d62"
+      },
+      "bench_fs.elf": {
+        "bytes": 3224,
+        "sha256": "28f12cccf4e20b450042015718384ea0160c393ec28ce25d87ec7f003bc7e051"
+      }
+    },
+    "wasm": {
+      "path": "target/wasm32-unknown-unknown/release/dinoe_wasm.wasm",
+      "bytes": 1575478,
+      "sha256": "23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78"
+    }
+  },
+  "native_in_process": {
+    "bench_noop": {
+      "raw_ms": [
+        0.0175,
+        0.0214,
+        0.018,
+        0.0173,
+        0.019,
+        0.0172,
+        0.0161,
+        0.0158,
+        0.0155,
+        0.0155
+      ],
+      "median_ms": 0.0172,
+      "mean_ms": 0.0173,
+      "p95_ms": 0.0214,
+      "min_ms": 0.0155,
+      "max_ms": 0.0214,
+      "n": 10,
+      "build_ms": 0.1158,
+      "total_ms": 0.1335,
+      "steps": 6,
+      "stdout": "",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 120708,
+          "run_ns": 17500,
+          "total_ns": 138333,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 140458,
+          "run_ns": 21375,
+          "total_ns": 162000,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 118791,
+          "run_ns": 17958,
+          "total_ns": 136833,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 112750,
+          "run_ns": 17250,
+          "total_ns": 130125,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 135083,
+          "run_ns": 18958,
+          "total_ns": 154167,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 7,
+          "warmup": false,
+          "build_ns": 108542,
+          "run_ns": 17167,
+          "total_ns": 125834,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 8,
+          "warmup": false,
+          "build_ns": 124459,
+          "run_ns": 16125,
+          "total_ns": 140708,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 9,
+          "warmup": false,
+          "build_ns": 109375,
+          "run_ns": 15834,
+          "total_ns": 125333,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 10,
+          "warmup": false,
+          "build_ns": 103667,
+          "run_ns": 15541,
+          "total_ns": 119292,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 11,
+          "warmup": false,
+          "build_ns": 109917,
+          "run_ns": 15500,
+          "total_ns": 125542,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        }
+      ]
+    },
+    "bench_cpu": {
+      "raw_ms": [
+        1537.6442,
+        1565.0912,
+        1544.1471,
+        1540.7388,
+        1539.9282
+      ],
+      "median_ms": 1540.7388,
+      "mean_ms": 1545.5099,
+      "p95_ms": 1565.0912,
+      "min_ms": 1537.6442,
+      "max_ms": 1565.0912,
+      "n": 5,
+      "build_ms": 0.0723,
+      "total_ms": 1540.8177,
+      "steps": 8000264,
+      "stdout": "cpu=92415110974384921",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 72292,
+          "run_ns": 1537644209,
+          "total_ns": 1537716750,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 71958,
+          "run_ns": 1565091167,
+          "total_ns": 1565163417,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 84792,
+          "run_ns": 1544147083,
+          "total_ns": 1544232125,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 78708,
+          "run_ns": 1540738833,
+          "total_ns": 1540817666,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 67542,
+          "run_ns": 1539928250,
+          "total_ns": 1539995833,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        }
+      ]
+    },
+    "bench_mem": {
+      "raw_ms": [
+        918.9989,
+        918.8782,
+        921.6107,
+        929.6496,
+        922.7787
+      ],
+      "median_ms": 921.6107,
+      "mean_ms": 922.3832,
+      "p95_ms": 929.6496,
+      "min_ms": 918.8782,
+      "max_ms": 929.6496,
+      "n": 5,
+      "build_ms": 0.1065,
+      "total_ms": 921.7059,
+      "steps": 4587828,
+      "stdout": "mem=2061808586278699117",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 106458,
+          "run_ns": 918998875,
+          "total_ns": 919105583,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 107042,
+          "run_ns": 918878250,
+          "total_ns": 918985375,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 95083,
+          "run_ns": 921610708,
+          "total_ns": 921705875,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 98500,
+          "run_ns": 929649625,
+          "total_ns": 929748333,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 125166,
+          "run_ns": 922778667,
+          "total_ns": 922903958,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        }
+      ]
+    },
+    "bench_sys": {
+      "raw_ms": [
+        110.8352,
+        110.8243,
+        111.4666,
+        111.8242,
+        111.2138
+      ],
+      "median_ms": 111.2138,
+      "mean_ms": 111.2328,
+      "p95_ms": 111.8242,
+      "min_ms": 110.8243,
+      "max_ms": 111.8242,
+      "n": 5,
+      "build_ms": 0.0493,
+      "total_ms": 111.2746,
+      "steps": 580112,
+      "stdout": "sys=60000",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 48458,
+          "run_ns": 110835208,
+          "total_ns": 110883750,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 49333,
+          "run_ns": 110824292,
+          "total_ns": 110873667,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 48000,
+          "run_ns": 111466583,
+          "total_ns": 111514750,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 71333,
+          "run_ns": 111824208,
+          "total_ns": 111895583,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 60750,
+          "run_ns": 111213792,
+          "total_ns": 111274625,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        }
+      ]
+    },
+    "bench_fork": {
+      "raw_ms": [
+        8.2367,
+        8.2522,
+        8.2667,
+        8.1814,
+        8.1886
+      ],
+      "median_ms": 8.2367,
+      "mean_ms": 8.2251,
+      "p95_ms": 8.2667,
+      "min_ms": 8.1814,
+      "max_ms": 8.2667,
+      "n": 5,
+      "build_ms": 0.0412,
+      "total_ms": 8.2781,
+      "steps": 6888,
+      "stdout": "fork=200",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 41417,
+          "run_ns": 8236667,
+          "total_ns": 8278125,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 41250,
+          "run_ns": 8252209,
+          "total_ns": 8293459,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 39834,
+          "run_ns": 8266708,
+          "total_ns": 8306625,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 40333,
+          "run_ns": 8181417,
+          "total_ns": 8221792,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 41167,
+          "run_ns": 8188583,
+          "total_ns": 8229750,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        }
+      ]
+    },
+    "bench_fs": {
+      "raw_ms": [
+        245.9321,
+        245.0905,
+        246.3683,
+        246.8293,
+        257.1863
+      ],
+      "median_ms": 246.3683,
+      "mean_ms": 248.2813,
+      "p95_ms": 257.1863,
+      "min_ms": 245.0905,
+      "max_ms": 257.1863,
+      "n": 5,
+      "build_ms": 0.0595,
+      "total_ms": 246.4278,
+      "steps": 1230590,
+      "stdout": "fs=10883012126414655488",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 53208,
+          "run_ns": 245932083,
+          "total_ns": 245985542,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 55042,
+          "run_ns": 245090542,
+          "total_ns": 245145625,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 59500,
+          "run_ns": 246368291,
+          "total_ns": 246427833,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 73083,
+          "run_ns": 246829333,
+          "total_ns": 246902625,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 82625,
+          "run_ns": 257186292,
+          "total_ns": 257269041,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        }
+      ]
+    }
+  },
+  "native_cli_end_to_end": {
+    "bench_noop": {
+      "raw_ms": [
+        2.9627,
+        2.8003,
+        2.675,
+        2.7476,
+        2.6075,
+        2.6119,
+        2.6589,
+        2.7905,
+        2.6043,
+        2.4149
+      ],
+      "median_ms": 2.667,
+      "mean_ms": 2.6874,
+      "p95_ms": 2.9627,
+      "min_ms": 2.4149,
+      "max_ms": 2.9627,
+      "n": 10,
+      "stdout": ""
+    },
+    "bench_cpu": {
+      "raw_ms": [
+        1548.3903,
+        1545.2615,
+        1557.2357,
+        1546.4341,
+        1549.797
+      ],
+      "median_ms": 1548.3903,
+      "mean_ms": 1549.4237,
+      "p95_ms": 1557.2357,
+      "min_ms": 1545.2615,
+      "max_ms": 1557.2357,
+      "n": 5,
+      "stdout": "cpu=92415110974384921"
+    },
+    "bench_mem": {
+      "raw_ms": [
+        923.1124,
+        920.8217,
+        934.0801,
+        926.4155,
+        938.0529
+      ],
+      "median_ms": 926.4155,
+      "mean_ms": 928.4965,
+      "p95_ms": 938.0529,
+      "min_ms": 920.8217,
+      "max_ms": 938.0529,
+      "n": 5,
+      "stdout": "mem=2061808586278699117"
+    },
+    "bench_sys": {
+      "raw_ms": [
+        114.3239,
+        114.7688,
+        113.8256,
+        114.6838,
+        113.4488
+      ],
+      "median_ms": 114.3239,
+      "mean_ms": 114.2102,
+      "p95_ms": 114.7688,
+      "min_ms": 113.4488,
+      "max_ms": 114.7688,
+      "n": 5,
+      "stdout": "sys=60000"
+    },
+    "bench_fork": {
+      "raw_ms": [
+        10.9114,
+        11.4274,
+        11.0534,
+        11.1092,
+        11.0373
+      ],
+      "median_ms": 11.0534,
+      "mean_ms": 11.1077,
+      "p95_ms": 11.4274,
+      "min_ms": 10.9114,
+      "max_ms": 11.4274,
+      "n": 5,
+      "stdout": "fork=200"
+    },
+    "bench_fs": {
+      "raw_ms": [
+        247.254,
+        246.7649,
+        247.2499,
+        247.8859,
+        247.0573
+      ],
+      "median_ms": 247.2499,
+      "mean_ms": 247.2424,
+      "p95_ms": 247.8859,
+      "min_ms": 246.7649,
+      "max_ms": 247.8859,
+      "n": 5,
+      "stdout": "fs=10883012126414655488"
+    }
+  },
+  "wasm_bun_in_process": {
+    "bench_noop": {
+      "raw_ms": [
+        0.0573,
+        0.0459,
+        0.1123,
+        0.0288,
+        0.035,
+        0.0462,
+        0.19,
+        0.028,
+        0.0214,
+        0.0501
+      ],
+      "median_ms": 0.0461,
+      "mean_ms": 0.0615,
+      "p95_ms": 0.19,
+      "min_ms": 0.0214,
+      "max_ms": 0.19,
+      "n": 10,
+      "build_ms": 0.2372,
+      "total_ms": 0.3147,
+      "steps": 6,
+      "stdout": "",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 251125,
+          "run_ns": 57250,
+          "total_ns": 317750,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 135250,
+          "run_ns": 45917,
+          "total_ns": 181625,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 445625,
+          "run_ns": 112250,
+          "total_ns": 567250,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 125417,
+          "run_ns": 28833,
+          "total_ns": 154708,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 135084,
+          "run_ns": 35000,
+          "total_ns": 170833,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 7,
+          "warmup": false,
+          "build_ns": 223209,
+          "run_ns": 46250,
+          "total_ns": 270000,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 8,
+          "warmup": false,
+          "build_ns": 121083,
+          "run_ns": 190042,
+          "total_ns": 311667,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 9,
+          "warmup": false,
+          "build_ns": 316917,
+          "run_ns": 27958,
+          "total_ns": 345291,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 10,
+          "warmup": false,
+          "build_ns": 330000,
+          "run_ns": 21375,
+          "total_ns": 351875,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        },
+        {
+          "mode": "run",
+          "iteration": 11,
+          "warmup": false,
+          "build_ns": 291917,
+          "run_ns": 50125,
+          "total_ns": 343125,
+          "steps": 6,
+          "status": "exited:0",
+          "stdout": ""
+        }
+      ]
+    },
+    "bench_cpu": {
+      "raw_ms": [
+        1063.475,
+        1060.3546,
+        1063.9953,
+        1059.1099,
+        1067.0892
+      ],
+      "median_ms": 1063.475,
+      "mean_ms": 1062.8048,
+      "p95_ms": 1067.0892,
+      "min_ms": 1059.1099,
+      "max_ms": 1067.0892,
+      "n": 5,
+      "build_ms": 0.2107,
+      "total_ms": 1063.7167,
+      "steps": 8000264,
+      "stdout": "cpu=92415110974384921",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 239042,
+          "run_ns": 1063474958,
+          "total_ns": 1063716708,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 210750,
+          "run_ns": 1060354584,
+          "total_ns": 1060566875,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 243250,
+          "run_ns": 1063995292,
+          "total_ns": 1064240708,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 177958,
+          "run_ns": 1059109875,
+          "total_ns": 1059290583,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 191042,
+          "run_ns": 1067089208,
+          "total_ns": 1067284250,
+          "steps": 8000264,
+          "status": "exited:0",
+          "stdout": "cpu=92415110974384921"
+        }
+      ]
+    },
+    "bench_mem": {
+      "raw_ms": [
+        653.2187,
+        658.1371,
+        654.7779,
+        652.9928,
+        653.8759
+      ],
+      "median_ms": 653.8759,
+      "mean_ms": 654.6005,
+      "p95_ms": 658.1371,
+      "min_ms": 652.9928,
+      "max_ms": 658.1371,
+      "n": 5,
+      "build_ms": 0.256,
+      "total_ms": 654.1342,
+      "steps": 4587828,
+      "stdout": "mem=2061808586278699117",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 315625,
+          "run_ns": 653218666,
+          "total_ns": 653536500,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 255166,
+          "run_ns": 658137125,
+          "total_ns": 658394791,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 390667,
+          "run_ns": 654777916,
+          "total_ns": 655187375,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 240958,
+          "run_ns": 652992834,
+          "total_ns": 653235750,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 256042,
+          "run_ns": 653875916,
+          "total_ns": 654134167,
+          "steps": 4587828,
+          "status": "exited:0",
+          "stdout": "mem=2061808586278699117"
+        }
+      ]
+    },
+    "bench_sys": {
+      "raw_ms": [
+        76.0973,
+        75.9794,
+        75.8115,
+        76.2873,
+        76.0293
+      ],
+      "median_ms": 76.0293,
+      "mean_ms": 76.041,
+      "p95_ms": 76.2873,
+      "min_ms": 75.8115,
+      "max_ms": 76.2873,
+      "n": 5,
+      "build_ms": 0.1669,
+      "total_ms": 76.189,
+      "steps": 580112,
+      "stdout": "sys=60000",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 166917,
+          "run_ns": 76097333,
+          "total_ns": 76265417,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 192709,
+          "run_ns": 75979416,
+          "total_ns": 76183875,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 219875,
+          "run_ns": 75811542,
+          "total_ns": 76032875,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 154500,
+          "run_ns": 76287292,
+          "total_ns": 76443209,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 159000,
+          "run_ns": 76029250,
+          "total_ns": 76189042,
+          "steps": 580112,
+          "status": "exited:0",
+          "stdout": "sys=60000"
+        }
+      ]
+    },
+    "bench_fork": {
+      "raw_ms": [
+        7.5907,
+        7.2607,
+        7.3336,
+        7.9528,
+        7.3682
+      ],
+      "median_ms": 7.3682,
+      "mean_ms": 7.5012,
+      "p95_ms": 7.9528,
+      "min_ms": 7.2607,
+      "max_ms": 7.9528,
+      "n": 5,
+      "build_ms": 0.1822,
+      "total_ms": 7.6355,
+      "steps": 6888,
+      "stdout": "fork=200",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 182208,
+          "run_ns": 7590708,
+          "total_ns": 7774667,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 208000,
+          "run_ns": 7260750,
+          "total_ns": 7469417,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 300667,
+          "run_ns": 7333625,
+          "total_ns": 7635542,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 161750,
+          "run_ns": 7952833,
+          "total_ns": 8115500,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 141750,
+          "run_ns": 7368250,
+          "total_ns": 7511125,
+          "steps": 6888,
+          "status": "exited:0",
+          "stdout": "fork=200"
+        }
+      ]
+    },
+    "bench_fs": {
+      "raw_ms": [
+        171.5931,
+        171.2798,
+        172.1541,
+        172.1838,
+        171.9293
+      ],
+      "median_ms": 171.9293,
+      "mean_ms": 171.828,
+      "p95_ms": 172.1838,
+      "min_ms": 171.2798,
+      "max_ms": 172.1838,
+      "n": 5,
+      "build_ms": 0.1576,
+      "total_ms": 172.087,
+      "steps": 1230590,
+      "stdout": "fs=10883012126414655488",
+      "raw": [
+        {
+          "mode": "run",
+          "iteration": 2,
+          "warmup": false,
+          "build_ns": 154750,
+          "run_ns": 171593125,
+          "total_ns": 171748666,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 3,
+          "warmup": false,
+          "build_ns": 157583,
+          "run_ns": 171279750,
+          "total_ns": 171438709,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 4,
+          "warmup": false,
+          "build_ns": 213458,
+          "run_ns": 172154083,
+          "total_ns": 172383584,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 5,
+          "warmup": false,
+          "build_ns": 184042,
+          "run_ns": 172183792,
+          "total_ns": 172369834,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        },
+        {
+          "mode": "run",
+          "iteration": 6,
+          "warmup": false,
+          "build_ns": 155208,
+          "run_ns": 171929291,
+          "total_ns": 172087042,
+          "steps": 1230590,
+          "status": "exited:0",
+          "stdout": "fs=10883012126414655488"
+        }
+      ]
+    },
+    "cold_process_noop": {
+      "raw_ms": [
+        24.3933,
+        24.5123,
+        24.9294,
+        24.1268,
+        24.6906
+      ],
+      "median_ms": 24.5123,
+      "mean_ms": 24.5305,
+      "p95_ms": 24.9294,
+      "min_ms": 24.1268,
+      "max_ms": 24.9294,
+      "n": 5,
+      "stdout": "{\"mode\":\"run\",\"iteration\":0,\"warmup\":false,\"build_ns\":7910375,\"run_ns\":370667,\"total_ns\":8284792,\"steps\":6,\"status\":\"exited:0\",\"stdout\":\"\"}"
+    },
+    "module": {
+      "size_bytes": 1575478,
+      "imports": 0,
+      "exports": 73,
+      "compile_ms": {
+        "raw_ms": [
+          2.8057,
+          2.7687,
+          2.8713,
+          2.7573,
+          2.7374
+        ],
+        "median_ms": 2.7687,
+        "mean_ms": 2.7881,
+        "p95_ms": 2.8713,
+        "min_ms": 2.7374,
+        "max_ms": 2.8713,
+        "n": 5
+      },
+      "instantiate_ms": {
+        "raw_ms": [
+          0.1757,
+          0.9669,
+          0.2065,
+          0.1678,
+          0.8818
+        ],
+        "median_ms": 0.2065,
+        "mean_ms": 0.4797,
+        "p95_ms": 0.9669,
+        "min_ms": 0.1678,
+        "max_ms": 0.9669,
+        "n": 5
+      },
+      "raw": [
+        {
+          "iteration": 0,
+          "warmup": true,
+          "size": 1575478,
+          "imports": 0,
+          "exports": 73,
+          "compile_ns": 3439250,
+          "instantiate_ns": 272458
+        },
+        {
+          "iteration": 1,
+          "warmup": true,
+          "size": 1575478,
+          "imports": 0,
+          "exports": 73,
+          "compile_ns": 2872291,
+          "instantiate_ns": 167917
+        },
+        {
+          "iteration": 2,
+          "warmup": false,
+          "size": 1575478,
+          "imports": 0,
+          "exports": 73,
+          "compile_ns": 2805667,
+          "instantiate_ns": 175666
+        },
+        {
+          "iteration": 3,
+          "warmup": false,
+          "size": 1575478,
+          "imports": 0,
+          "exports": 73,
+          "compile_ns": 2768709,
+          "instantiate_ns": 966916
+        },
+        {
+          "iteration": 4,
+          "warmup": false,
+          "size": 1575478,
+          "imports": 0,
+          "exports": 73,
+          "compile_ns": 2871333,
+          "instantiate_ns": 206542
+        },
+        {
+          "iteration": 5,
+          "warmup": false,
+          "size": 1575478,
+          "imports": 0,
+          "exports": 73,
+          "compile_ns": 2757292,
+          "instantiate_ns": 167833
+        },
+        {
+          "iteration": 6,
+          "warmup": false,
+          "size": 1575478,
+          "imports": 0,
+          "exports": 73,
+          "compile_ns": 2737375,
+          "instantiate_ns": 881792
+        }
+      ]
+    }
+  },
+  "snapshot_restore_fork": {
+    "partial_steps": 50000,
+    "snapshot_bytes": 1060004,
+    "snapshot_ms": {
+      "raw_ms": [
+        1.8011,
+        1.6211,
+        1.6219,
+        1.6329,
+        1.6332
+      ],
+      "median_ms": 1.6329,
+      "mean_ms": 1.662,
+      "p95_ms": 1.8011,
+      "min_ms": 1.6211,
+      "max_ms": 1.8011,
+      "n": 5
+    },
+    "restore_ms": {
+      "raw_ms": [
+        1.629,
+        1.6232,
+        1.6196,
+        1.6315,
+        1.6264
+      ],
+      "median_ms": 1.6264,
+      "mean_ms": 1.626,
+      "p95_ms": 1.6315,
+      "min_ms": 1.6196,
+      "max_ms": 1.6315,
+      "n": 5
+    },
+    "fork_ms": {
+      "raw_ms": [
+        0.0356,
+        0.0331,
+        0.0302,
+        0.0343,
+        0.0326
+      ],
+      "median_ms": 0.0331,
+      "mean_ms": 0.0332,
+      "p95_ms": 0.0356,
+      "min_ms": 0.0302,
+      "max_ms": 0.0356,
+      "n": 5
+    },
+    "resume_ms": {
+      "raw_ms": [
+        299.251,
+        297.6497,
+        296.8447,
+        296.7385,
+        296.4769
+      ],
+      "median_ms": 296.8447,
+      "mean_ms": 297.3921,
+      "p95_ms": 299.251,
+      "min_ms": 296.4769,
+      "max_ms": 299.251,
+      "n": 5
+    },
+    "partial_ms": {
+      "raw_ms": [
+        9.5771,
+        9.605,
+        9.5977,
+        9.6045,
+        9.5658
+      ],
+      "median_ms": 9.5977,
+      "mean_ms": 9.59,
+      "p95_ms": 9.605,
+      "min_ms": 9.5658,
+      "max_ms": 9.605,
+      "n": 5
+    },
+    "raw": [
+      {
+        "mode": "snapshot",
+        "iteration": 1,
+        "warmup": false,
+        "build_ns": 72875,
+        "partial_ns": 9577125,
+        "snapshot_ns": 1801083,
+        "snapshot_bytes": 1060004,
+        "restore_ns": 1629042,
+        "fork_ns": 35625,
+        "resume_ns": 299250959,
+        "status": "exited:0",
+        "stdout": "cpu=3595148163885252700"
+      },
+      {
+        "mode": "snapshot",
+        "iteration": 2,
+        "warmup": false,
+        "build_ns": 60833,
+        "partial_ns": 9604958,
+        "snapshot_ns": 1621125,
+        "snapshot_bytes": 1060004,
+        "restore_ns": 1623208,
+        "fork_ns": 33125,
+        "resume_ns": 297649667,
+        "status": "exited:0",
+        "stdout": "cpu=3595148163885252700"
+      },
+      {
+        "mode": "snapshot",
+        "iteration": 3,
+        "warmup": false,
+        "build_ns": 57959,
+        "partial_ns": 9597750,
+        "snapshot_ns": 1621875,
+        "snapshot_bytes": 1060004,
+        "restore_ns": 1619625,
+        "fork_ns": 30208,
+        "resume_ns": 296844750,
+        "status": "exited:0",
+        "stdout": "cpu=3595148163885252700"
+      },
+      {
+        "mode": "snapshot",
+        "iteration": 4,
+        "warmup": false,
+        "build_ns": 57875,
+        "partial_ns": 9604541,
+        "snapshot_ns": 1632917,
+        "snapshot_bytes": 1060004,
+        "restore_ns": 1631500,
+        "fork_ns": 34333,
+        "resume_ns": 296738459,
+        "status": "exited:0",
+        "stdout": "cpu=3595148163885252700"
+      },
+      {
+        "mode": "snapshot",
+        "iteration": 5,
+        "warmup": false,
+        "build_ns": 63875,
+        "partial_ns": 9565792,
+        "snapshot_ns": 1633209,
+        "snapshot_bytes": 1060004,
+        "restore_ns": 1626375,
+        "fork_ns": 32625,
+        "resume_ns": 296476875,
+        "status": "exited:0",
+        "stdout": "cpu=3595148163885252700"
+      }
+    ]
+  },
+  "rss": {
+    "dinoe_bench_noop": {
+      "supported": true,
+      "ok": true,
+      "max_rss_bytes": 3325952,
+      "peak_memory_footprint_bytes": 2261328,
+      "command": [
+        "target/release/dinoe-bench",
+        "run",
+        "--program",
+        "bench/fixtures/bench_noop.elf",
+        "--warmup",
+        "0",
+        "--iters",
+        "1"
+      ]
+    },
+    "dinoe_cli_noop": {
+      "supported": true,
+      "ok": true,
+      "max_rss_bytes": 4358144,
+      "peak_memory_footprint_bytes": 2523472,
+      "command": [
+        "target/release/dinoe",
+        "run",
+        "bench/fixtures/bench_noop.elf"
+      ]
+    },
+    "dinoe_wasm_bun_noop": {
+      "supported": true,
+      "ok": true,
+      "max_rss_bytes": 68239360,
+      "peak_memory_footprint_bytes": 41780016,
+      "command": [
+        "bun",
+        "run",
+        "bench/run_dinoe_wasm.ts",
+        "--program",
+        "bench/fixtures/bench_noop.elf",
+        "--warmup",
+        "0",
+        "--iters",
+        "1"
+      ]
+    },
+    "dinoe_wasm_bun_cpu": {
+      "supported": true,
+      "ok": true,
+      "max_rss_bytes": 97894400,
+      "peak_memory_footprint_bytes": 70812440,
+      "command": [
+        "bun",
+        "run",
+        "bench/run_dinoe_wasm.ts",
+        "--program",
+        "bench/fixtures/bench_cpu.elf",
+        "--warmup",
+        "0",
+        "--iters",
+        "1"
+      ]
+    },
+    "bun_baseline_empty": {
+      "supported": true,
+      "ok": true,
+      "max_rss_bytes": 3178496,
+      "peak_memory_footprint_bytes": 1753520,
+      "command": [
+        "bun",
+        "-e",
+        ""
+      ]
+    },
+    "bun_baseline_import_fs": {
+      "supported": true,
+      "ok": true,
+      "max_rss_bytes": 26574848,
+      "peak_memory_footprint_bytes": 9224864,
+      "command": [
+        "bun",
+        "-e",
+        "await import('node:fs/promises')"
+      ]
+    }
+  }
+}

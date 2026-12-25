@@ -1,0 +1,235 @@
+{
+  "engine": "unkernel",
+  "metadata": {
+    "node": "v24.24.0",
+    "platform": "linux",
+    "arch": "arm64",
+    "note": "base busybox image (no distro); guest ELFs copied by prep sh; limits are Node/Docker defaults",
+    "container_image": {
+      "image": "node:24-bookworm-slim",
+      "id": "sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202",
+      "digest": "node@sha256:57701ab7c5e907b8a28c043c4ae5dad66156fc2016bc05602f07d688cf2c0202"
+    },
+    "unkernel_package": "unkernel@0.3.0-261211-8c60aa6"
+  },
+  "boot_to_create_ms": 84.61,
+  "boot_to_first_exec_ms": 205.549,
+  "canonical": {
+    "bench_noop": {
+      "raw_ms": [
+        0.8049,
+        0.7137,
+        0.6615,
+        0.7086,
+        0.9947,
+        0.7485,
+        0.6551,
+        0.5817,
+        0.5425,
+        0.554
+      ],
+      "median_ms": 0.6615,
+      "mean_ms": 0.6965,
+      "p95_ms": 0.9947,
+      "min_ms": 0.5425,
+      "max_ms": 0.9947,
+      "n": 10,
+      "stdout": ""
+    },
+    "bench_cpu": {
+      "raw_ms": [
+        4.2593,
+        3.8681,
+        3.836,
+        4.0848,
+        4.1502
+      ],
+      "median_ms": 4.0848,
+      "mean_ms": 4.0397,
+      "p95_ms": 4.2593,
+      "min_ms": 3.836,
+      "max_ms": 4.2593,
+      "n": 5,
+      "stdout": "cpu=92415110974384921"
+    },
+    "bench_mem": {
+      "raw_ms": [
+        2.2242,
+        2.2679,
+        2.2894,
+        2.166,
+        1.9536
+      ],
+      "median_ms": 2.2242,
+      "mean_ms": 2.1802,
+      "p95_ms": 2.2894,
+      "min_ms": 1.9536,
+      "max_ms": 2.2894,
+      "n": 5,
+      "stdout": "mem=2061808586278699117"
+    },
+    "bench_sys": {
+      "raw_ms": [
+        2.5576,
+        2.385,
+        2.3164,
+        2.6774,
+        2.3569
+      ],
+      "median_ms": 2.385,
+      "mean_ms": 2.4587,
+      "p95_ms": 2.6774,
+      "min_ms": 2.3164,
+      "max_ms": 2.6774,
+      "n": 5,
+      "stdout": "sys=60000"
+    },
+    "bench_fork": {
+      "raw_ms": [
+        3.8172,
+        3.6685,
+        3.2961,
+        3.6462,
+        3.716
+      ],
+      "median_ms": 3.6685,
+      "mean_ms": 3.6288,
+      "p95_ms": 3.8172,
+      "min_ms": 3.2961,
+      "max_ms": 3.8172,
+      "n": 5,
+      "stdout": "fork=200"
+    },
+    "bench_fs": {
+      "raw_ms": [
+        1.7766,
+        1.1493,
+        2.6476,
+        1.225,
+        1.1432
+      ],
+      "median_ms": 1.225,
+      "mean_ms": 1.5883,
+      "p95_ms": 2.6476,
+      "min_ms": 1.1432,
+      "max_ms": 2.6476,
+      "n": 5,
+      "stdout": "fs=10883012126414655488"
+    }
+  },
+  "large": {
+    "bench_cpu": {
+      "raw_ms": [
+        149.9642,
+        150.0588,
+        151.5689
+      ],
+      "median_ms": 150.0588,
+      "mean_ms": 150.5306,
+      "p95_ms": 151.5689,
+      "min_ms": 149.9642,
+      "max_ms": 151.5689,
+      "n": 3,
+      "stdout": "cpu=189596222737628525",
+      "args": [
+        "50000000"
+      ]
+    },
+    "bench_mem": {
+      "raw_ms": [
+        29.0102,
+        29.1654,
+        29.0253
+      ],
+      "median_ms": 29.0253,
+      "mean_ms": 29.067,
+      "p95_ms": 29.1654,
+      "min_ms": 29.0102,
+      "max_ms": 29.1654,
+      "n": 3,
+      "stdout": "mem=5073457634440642758",
+      "args": [
+        "100"
+      ]
+    },
+    "bench_sys": {
+      "raw_ms": [
+        44.0174,
+        42.7715,
+        43.0537
+      ],
+      "median_ms": 43.0537,
+      "mean_ms": 43.2808,
+      "p95_ms": 44.0174,
+      "min_ms": 42.7715,
+      "max_ms": 44.0174,
+      "n": 3,
+      "stdout": "sys=1500000",
+      "args": [
+        "500000"
+      ]
+    },
+    "bench_fork": {
+      "raw_ms": [
+        27.275,
+        25.0936,
+        24.5802
+      ],
+      "median_ms": 25.0936,
+      "mean_ms": 25.6496,
+      "p95_ms": 27.275,
+      "min_ms": 24.5802,
+      "max_ms": 27.275,
+      "n": 3,
+      "stdout": "fork=2000",
+      "args": [
+        "2000"
+      ]
+    }
+  },
+  "stats": {
+    "switches": 30004,
+    "idles": 102,
+    "yields": 61,
+    "uptimeMs": 1271.66802,
+    "cpus": 1,
+    "compileMs": 37.879462999999994,
+    "block": {
+      "reads": 0,
+      "writes": 0,
+      "flushes": 0,
+      "discards": 0,
+      "async": 0,
+      "bytesRead": 0,
+      "bytesWritten": 0,
+      "direct": 0
+    },
+    "jit": {
+      "enabled": true,
+      "requested": true,
+      "compiled": 19,
+      "live": 11,
+      "maxLive": 13,
+      "freed": 8,
+      "failed": 0,
+      "compileMs": 4.260600999999895,
+      "maxCompileMs": 0.658079999999984,
+      "bytes": 86999,
+      "collected": 0,
+      "retained": 8,
+      "maxRetained": 8,
+      "gcNudges": 0,
+      "refused": 0
+    },
+    "vsock": {
+      "open": 1,
+      "accepted": 1,
+      "connected": 65,
+      "refused": 2,
+      "resets": 0,
+      "bytesIn": 3809,
+      "bytesOut": 17445,
+      "violations": 0
+    }
+  }
+}

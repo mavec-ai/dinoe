@@ -250,6 +250,9 @@ fn load_impl(
         prot: Prot,
         page_start: u64,
         page_end: u64,
+        file_start: usize,
+        file_end: usize,
+        map_len: usize,
     }
 
     let mut segments: Vec<Segment> = Vec::new();
@@ -272,12 +275,13 @@ fn load_impl(
                 if interp.is_some() {
                     return Err(ElfError::InvalidInterp);
                 }
-                if filesz == 0 || filesz as usize > MAX_INTERP_LEN {
+                let filesz_usize = usize::try_from(filesz).map_err(|_| ElfError::InvalidInterp)?;
+                if filesz == 0 || filesz_usize > MAX_INTERP_LEN {
                     return Err(ElfError::InvalidInterp);
                 }
                 let start = usize::try_from(offset).map_err(|_| ElfError::InvalidInterp)?;
                 let end = start
-                    .checked_add(filesz as usize)
+                    .checked_add(filesz_usize)
                     .ok_or(ElfError::InvalidInterp)?;
                 let raw = bytes.get(start..end).ok_or(ElfError::InvalidInterp)?;
                 if raw.last() != Some(&0) {
@@ -322,6 +326,8 @@ fn load_impl(
         if file_end > bytes.len() as u64 {
             return Err(ElfError::SegmentOutOfFile);
         }
+        let file_start = usize::try_from(offset).map_err(|_| ElfError::SegmentOutOfFile)?;
+        let file_end_usize = usize::try_from(file_end).map_err(|_| ElfError::SegmentOutOfFile)?;
         if flags & !(PF_R | PF_W | PF_X) != 0 {
             return Err(ElfError::InvalidSegment(index));
         }
@@ -331,6 +337,8 @@ fn load_impl(
         let prot = prot_from_flags(flags);
         let page_start = vaddr & !(PAGE_SIZE_U64 - 1);
         let page_end = align_up_u64(vaddr_end)?;
+        let map_len =
+            usize::try_from(page_end - page_start).map_err(|_| ElfError::ImageTooLarge)?;
         if entry_file >= vaddr_file
             && entry_file < vaddr_file.saturating_add(memsz)
             && flags & PF_X != 0
@@ -346,6 +354,9 @@ fn load_impl(
             prot,
             page_start,
             page_end,
+            file_start,
+            file_end: file_end_usize,
+            map_len,
         });
     }
 
@@ -412,18 +423,18 @@ fn load_impl(
 
     // Map everything from page_start to page_end with the segment protection.
     // Map and copy, rolling back the whole image if any step fails.
-    let mut mapped: Vec<(u64, u64)> = Vec::new();
+    let mut mapped: Vec<(u64, usize)> = Vec::new();
     let mut result: Result<(), ElfError> = Ok(());
     for seg in &ordered {
-        let len = (seg.page_end - seg.page_start) as usize;
+        let len = seg.map_len;
         if let Err(err) = mem.map(seg.page_start, len, Prot::READ_WRITE) {
             result = Err(ElfError::Memory(err));
             break;
         }
-        mapped.push((seg.page_start, seg.page_end));
+        mapped.push((seg.page_start, len));
         if seg.filesz > 0 {
-            let start = seg.offset as usize;
-            let end = start + seg.filesz as usize;
+            let start = seg.file_start;
+            let end = seg.file_end;
             if let Err(err) = mem.write(seg.vaddr, &bytes[start..end]) {
                 result = Err(ElfError::Memory(err));
                 break;
@@ -435,8 +446,7 @@ fn load_impl(
         }
     }
     if let Err(err) = result {
-        for (start, end) in mapped {
-            let len = (end - start) as usize;
+        for (start, len) in mapped {
             let _ = mem.unmap(start, len);
         }
         return Err(err);

@@ -1062,3 +1062,35 @@ auxv=0.0.0.0.0\n"
     assert_eq!(exec_props["uid"]["maximum"], json!(4_294_967_295u32));
     assert_eq!(exec_props["groups"]["maxItems"], json!(64));
 }
+
+#[test]
+fn tool_errors_do_not_expose_host_store_paths() {
+    let (temp, _store, mut server) = setup();
+    let _ = legacy_initialize(&mut server, "2025-11-25");
+    // Replace the store's sandboxes directory with a regular file to trigger
+    // a corrupt-store error that internally contains the absolute store path.
+    let sandboxes = temp.path.join("store").join("sandboxes");
+    fs::remove_dir_all(&sandboxes).unwrap();
+    fs::write(&sandboxes, b"not a directory").unwrap();
+    let response = request(
+        &mut server,
+        90,
+        "tools/call",
+        json!({"name": "sandbox_ls", "arguments": {}}),
+    );
+    assert_eq!(response["result"]["isError"], true);
+    let text = response["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let root = temp.path.to_string_lossy();
+    assert!(
+        !text.contains(root.as_ref()),
+        "tool error leaked host store path: {text}"
+    );
+    assert!(
+        !text.contains("store/sandboxes"),
+        "tool error leaked store-relative path: {text}"
+    );
+    assert_eq!(text, "sandbox store is corrupt");
+}

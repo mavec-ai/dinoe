@@ -644,10 +644,10 @@ impl Kernel {
         if node.kind != ProcKind::Dir {
             return Ok(None);
         }
-        if let ProcTarget::FdDir { pid, .. } | ProcTarget::FdinfoDir { pid, .. } = node.target
-            && !self.proc_can_inspect(pid)
-        {
-            return Err(Errno::Acces);
+        if let ProcTarget::FdDir { pid, .. } | ProcTarget::FdinfoDir { pid, .. } = node.target {
+            if !self.proc_can_inspect(pid) {
+                return Err(Errno::Acces);
+            }
         }
         let mut entries: Vec<(String, FileKind)> = Vec::new();
         match node.target {

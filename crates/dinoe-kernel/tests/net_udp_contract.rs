@@ -1115,12 +1115,13 @@ fn reconnect_disconnect_keep_queued_data_read_write_and_blocking_recv() {
         .unwrap()
     );
 
-    // Datagrams queued under the old peer remain readable after reconnect.
+    // Reconnecting purges datagrams queued from the previous peer so a
+    // connected socket never delivers a non-peer source and remains valid.
     h.deliver(peer, b"oldpeer");
     assert_eq!(h.connect_sys(fd, &sockaddr_v4([127, 0, 0, 1], 9090)), 0);
-    let (r, data, src) = h.recvfrom(fd, 16, 0, true);
-    assert_eq!((r, data.as_slice()), (7, b"oldpeer".as_slice()));
-    assert_eq!(src.unwrap().0, sockaddr_v4([127, 0, 0, 1], 8080));
+    assert_eq!(h.k.validate_network_state(), Ok(()));
+    let (r, data, _) = h.recvfrom(fd, 16, 0, true);
+    assert_eq!((r, data.as_slice()), (neg(Errno::Again), [].as_slice()));
     h.deliver(other, b"newpeer");
     let (r, data, src) = h.recvfrom(fd, 16, 0, true);
     assert_eq!((r, data.as_slice()), (7, b"newpeer".as_slice()));

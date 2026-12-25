@@ -4,6 +4,8 @@
 //! (`create`/`exec`/`snap`/`fork`/`ls`/`rm`), and the MCP stdio server all
 //! live in one local-first binary with no daemon or account.
 
+#![forbid(unsafe_code)]
+
 use std::fs::{self, File};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -36,6 +38,9 @@ const EXIT_DEADLOCK: u8 = 125;
 const EXIT_NETWORK_WAIT: u8 = 126;
 /// Exit code used for host-side CLI or build errors.
 const EXIT_ERROR: u8 = 1;
+/// Maximum bytes read from host-supplied `PROGRAM` or `--stdin-file` inputs.
+/// Matches the default guest address-space budget (16,384 4 KiB pages).
+const MAX_HOST_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -393,8 +398,11 @@ fn run(args: RunArgs) -> Result<u8, String> {
     )?;
     let net_connect_timeout_ms = args.net_connect_timeout_ms;
     let max_steps = args.max_steps;
-    let program = fs::read(&args.program)
-        .map_err(|err| format!("cannot read program {}: {err}", args.program.display()))?;
+    let (program, _) = read_regular_file_bounded(
+        &args.program,
+        &format!("program {}", args.program.display()),
+        MAX_HOST_INPUT_BYTES,
+    )?;
     let mut limits = Limits::default();
     if let Some(limit) = args.max_output_bytes {
         limits.max_output_bytes = limit;
@@ -656,10 +664,59 @@ fn read_stdin(stdin: Option<String>, stdin_file: Option<PathBuf>) -> Result<Vec<
     if let Some(text) = stdin {
         Ok(text.into_bytes())
     } else if let Some(path) = stdin_file {
-        fs::read(&path).map_err(|err| format!("cannot read --stdin-file {}: {err}", path.display()))
+        read_regular_file_bounded(
+            &path,
+            &format!("--stdin-file {}", path.display()),
+            MAX_HOST_INPUT_BYTES,
+        )
+        .map(|(bytes, _)| bytes)
     } else {
         Ok(Vec::new())
     }
+}
+
+/// Read a host-supplied regular file with a hard byte cap.
+///
+/// Rejects directories, character devices, FIFOs and other non-regular files
+/// before opening them (so e.g. `/dev/zero` cannot block or exhaust memory),
+/// verifies the opened descriptor is still a regular file, and reads at most
+/// `max_bytes + 1` bytes so growing files are detected without unbounded reads.
+fn read_regular_file_bounded(
+    path: &Path,
+    what: &str,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, fs::Metadata), String> {
+    let meta = fs::metadata(path).map_err(|err| format!("cannot read {what}: {err}"))?;
+    if !meta.is_file() {
+        return Err(format!("cannot read {what}: not a regular file"));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "cannot read {what}: file exceeds {max_bytes} bytes"
+        ));
+    }
+    let file = File::open(path).map_err(|err| format!("cannot read {what}: {err}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|err| format!("cannot read {what}: {err}"))?;
+    if !opened.is_file() {
+        return Err(format!("cannot read {what}: not a regular file"));
+    }
+    if opened.len() > max_bytes {
+        return Err(format!(
+            "cannot read {what}: file exceeds {max_bytes} bytes"
+        ));
+    }
+    let mut data = Vec::with_capacity(usize::try_from(opened.len()).unwrap_or(0));
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut data)
+        .map_err(|err| format!("cannot read {what}: {err}"))?;
+    if data.len() as u64 > max_bytes {
+        return Err(format!(
+            "cannot read {what}: file exceeds {max_bytes} bytes"
+        ));
+    }
+    Ok((data, opened))
 }
 
 fn parse_env_entries(entries: &[String]) -> Result<Vec<(String, String)>, String> {
@@ -754,7 +811,21 @@ fn load_host_file(spec: &str, flag: &str) -> Result<(String, Vec<u8>, u32), Stri
     }
     let file =
         File::open(path).map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
-    let mut data = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    let opened = file
+        .metadata()
+        .map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;
+    if !opened.is_file() {
+        return Err(format!(
+            "cannot read {flag} host path {host}: not a regular file"
+        ));
+    }
+    if opened.len() > limits.max_file_bytes {
+        return Err(format!(
+            "cannot read {flag} host path {host}: file exceeds max_file_bytes {}",
+            limits.max_file_bytes
+        ));
+    }
+    let mut data = Vec::with_capacity(usize::try_from(opened.len()).unwrap_or(0));
     file.take(limits.max_file_bytes.saturating_add(1))
         .read_to_end(&mut data)
         .map_err(|err| format!("cannot read {flag} host path {host}: {err}"))?;

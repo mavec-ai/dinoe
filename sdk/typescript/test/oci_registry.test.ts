@@ -440,6 +440,48 @@ describe("host-side registry OCI pull", () => {
     }
   });
 
+  test("registry GETs ignore ambient HTTP(S)_PROXY environment variables", async () => {
+    const temp = await tempDir("proxy-env");
+    let registry!: TestServer;
+    registry = startServer(() => jsonResponse({ errors: [{ code: "NAME_UNKNOWN" }] }, 404));
+    let proxyHits = 0;
+    const proxy = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch() {
+        proxyHits += 1;
+        return new Response("proxy", { status: 502 });
+      },
+    });
+    const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+    const keys = ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] as const;
+    const saved = new Map<string, string | undefined>();
+    for (const key of keys) {
+      saved.set(key, process.env[key]);
+      process.env[key] = proxyUrl;
+    }
+    try {
+      await expect(
+        openRegistryImage(`${registry.hostPort}/testimg:t`, {
+          allowedHosts: [registry.hostPort],
+          allowInsecureLoopbackHttp: true,
+          loopbackHttpEndpoint: true,
+        }),
+      ).rejects.toThrow("HTTP 404");
+      expect(registry.requests).toHaveLength(1);
+      expect(proxyHits).toBe(0);
+    } finally {
+      for (const key of keys) {
+        const previous = saved.get(key);
+        if (previous === undefined) delete process.env[key];
+        else process.env[key] = previous;
+      }
+      proxy.stop(true);
+      registry.stop();
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
   test("pulls an authenticated index, applies bytes equal to local layout, and executes", async () => {
     const fixture = await makeFixture();
     const temp = await tempDir("success");
@@ -1306,26 +1348,27 @@ describe("host-side registry OCI pull", () => {
       );
       expect(redirected?.auth).toBe("Bearer tok-same");
 
-      // Loopback HTTP token realm without the opt-in flag is a policy error,
-      // not an actual network request (mock fetch only for this assertion).
-      const originalFetch = globalThis.fetch;
-      let calls = 0;
-      globalThis.fetch = (async () => {
-        calls += 1;
-        return jsonResponse({}, 401, {
-          "WWW-Authenticate": 'Bearer realm="http://127.0.0.1:5001/token"',
-        });
-      }) as unknown as typeof fetch;
+      // A non-loopback HTTP token realm is rejected by policy after the
+      // initial challenge, before any token request is attempted.
+      let challengeServer!: TestServer;
+      challengeServer = startServer(() =>
+        jsonResponse({}, 401, {
+          "WWW-Authenticate":
+            'Bearer realm="http://token.example.test/token",service="reg",scope="repository:testimg:pull"',
+        }),
+      );
       try {
         await expect(
-          openRegistryImage("127.0.0.1:5001/repo:t", {
-            allowedHosts: ["127.0.0.1:5001"],
+          openRegistryImage(`${challengeServer.hostPort}/repo:t`, {
+            allowedHosts: [challengeServer.hostPort, "token.example.test"],
+            allowInsecureLoopbackHttp: true,
+            loopbackHttpEndpoint: true,
           }),
         ).rejects.toThrow("insecure HTTP is not allowed");
+        expect(challengeServer.requests).toHaveLength(1);
       } finally {
-        globalThis.fetch = originalFetch;
+        challengeServer.stop();
       }
-      expect(calls).toBe(1);
 
       // Endpoint HTTP selection requires permission.
       await expect(
@@ -1336,33 +1379,33 @@ describe("host-side registry OCI pull", () => {
       ).rejects.toThrow("loopbackHttpEndpoint requires allowInsecureLoopbackHttp");
 
       // Permission for HTTP loopback URLs does not force the initial endpoint
-      // to HTTP: HTTPS is tried first while HTTP token realms remain allowed.
-      const decoupledUrls: string[] = [];
-      globalThis.fetch = (async (input: RequestInfo | URL) => {
-        decoupledUrls.push(String(input));
-        if (decoupledUrls.length === 1) {
-          return jsonResponse({}, 401, {
-            "WWW-Authenticate": 'Bearer realm="http://127.0.0.1:5001/token"',
-          });
-        }
-        return jsonResponse({ error: "not_found" }, 404);
-      }) as unknown as typeof fetch;
+      // to HTTP: HTTPS is tried first and no plain-HTTP request is sent unless
+      // loopbackHttpEndpoint is explicitly enabled.
+      let httpsFirst!: TestServer;
+      httpsFirst = startServer(() => jsonResponse({ errors: [{ code: "NAME_UNKNOWN" }] }, 404));
       try {
         await expect(
-          openRegistryImage("127.0.0.1:5001/repo:t", {
-            allowedHosts: ["127.0.0.1:5001"],
+          openRegistryImage(`${httpsFirst.hostPort}/repo:t`, {
+            allowedHosts: [httpsFirst.hostPort],
             allowInsecureLoopbackHttp: true,
           }),
-        ).rejects.toThrow("token endpoint returned HTTP 404");
+        ).rejects.toThrow("transport error");
+        expect(httpsFirst.requests).toHaveLength(0);
+        await expect(
+          openRegistryImage(`${httpsFirst.hostPort}/repo:t`, {
+            allowedHosts: [httpsFirst.hostPort],
+            allowInsecureLoopbackHttp: true,
+            loopbackHttpEndpoint: true,
+          }),
+        ).rejects.toThrow("HTTP 404");
+        expect(httpsFirst.requests).toHaveLength(1);
       } finally {
-        globalThis.fetch = originalFetch;
+        httpsFirst.stop();
       }
-      expect(decoupledUrls[0]?.startsWith("https://127.0.0.1:5001/v2/repo/manifests/t")).toBe(
-        true,
-      );
-      expect(decoupledUrls[1]).toBe("http://127.0.0.1:5001/token");
 
-      // Header cap is enforced with UTF-8 byte lengths and cancels the body.
+      // Header cap helper is enforced with UTF-8 byte lengths and cancels the
+      // body; the live node:http path also enforces the same byte cap (Node's
+      // HTTP parser limits header size more tightly at 16 KiB).
       const largeHeaders = new Headers();
       largeHeaders.set("X-Large", "a".repeat(64 * 1024));
       const hugeResponse = new Response("body", { status: 200, headers: largeHeaders });

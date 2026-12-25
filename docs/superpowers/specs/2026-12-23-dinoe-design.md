@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c and M3h2d implemented and verified (0.17.0). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), and §24 the authoritative M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c and M3h2d implemented and verified (0.17.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), and §24 the authoritative M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), which supersedes earlier socket/network roadmap statements and updates the remaining roadmap.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -467,8 +467,13 @@ M2. This addendum supersedes M0 statements where they differ.
 - **CPU (`dinoe-cpu`)** — beyond the M0 integer subset:
   - Atomics: `LDAR`/`STLR`, exclusives (`LDXR`/`LDAXR`/`STXR`/`STLXR`, pair forms),
     `CAS`/`CASA`/`CASAL`/`CASL`, LSE RMW (`LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/
-    `LDUMAX`/`LDUMIN`/`SWP` with A/R/AL orderings), `DMB`/`DSB`/`ISB`/`CLREX`. Single-task
-    execution makes exclusives always succeed and orderings no-ops.
+    `LDUMAX`/`LDUMIN`/`SWP` with A/R/AL orderings), `DMB`/`DSB`/`ISB`/`CLREX`. The original
+    M1 single-task assumption ("exclusives always succeed") was superseded by real guest
+    threads and the Phase 0 audit fix: each `CpuState` has a local exclusive reservation
+    invalidated by memory mutations (write/map/protect/unmap generation), `CLREX`, syscall
+    boundaries, scheduler switches and fork clone clearing; stale `STXR` writes status 1
+    without modifying memory. Pair W/X exclusives decode correctly; unimplemented CASP forms
+    trap as `SIGILL`. Orderings remain sequentially consistent no-ops.
   - Scalar FP: binary32/64 add/sub/mul/div, fused multiply-add family (evaluated non-fused),
     compare/select, neg/abs/sqrt/floor, FP↔integer conversions in both GPR and FP-register
     forms (`FCVTZS`/`FCVTZU`/`SCVTF`/`UCVTF` scalar and vector), single↔double conversion,
@@ -485,7 +490,9 @@ M2. This addendum supersedes M0 statements where they differ.
     snapshot schema version is 3.
   - Documented limits: round-to-nearest only (FPCR modes/FPSR flags stored, not modeled),
     non-fused FMA, host NaN payload propagation, no SVE/SME, PAuth semantics, or privilege
-    instructions; unallocated encodings trap.
+    instructions; unallocated encodings trap. Unimplemented two-source FP forms
+    (`FMAX`/`FMIN`/`FMAXNM`/`FMINNM`/`FNMUL`) and SIMD `U=1` shift variants
+    (`SLI`/`SQSHRUN`/`SQRSHRUN`) trap rather than mis-executing (Phase 0 audit fix).
 - **ELF (`dinoe-elf`)** — `ET_EXEC` and `ET_DYN` loaders; `ET_DYN` accepts a page-aligned
   non-zero bias (`PIE_BASE = 0x2000_0000`, `INTERP_BASE = 0x6000_0000` in core); `PT_INTERP`
   validation and interpreter loading from the guest filesystem; `PT_PHDR` / mapped-phdr
@@ -1985,9 +1992,10 @@ MCP tools remain network-free.
   failed pulls/policy errors create no sandbox/partial state.
 - **TypeScript host SDK —** new `sdk/typescript/src/oci-registry.ts` implements the same
   reference/policy/URL/redirect/anonymous-Bearer/token/digest/size/streaming-body/header
-  limits with host `fetch` (`redirect: "manual"`, `Accept-Encoding: identity`, manual
-  AbortController timeout, streaming decoder cap, cross-origin Authorization stripping) and
-  exports `parseImageReference`/`openRegistryImage`/`RegistryPolicy`/bounds.
+  limits with direct `node:http`/`node:https` GETs (`agent: false`, no ambient proxy
+  environment, `Accept-Encoding: identity`, manual timeout, streaming body cap, cross-origin
+  Authorization stripping) and exports `parseImageReference`/`openRegistryImage`/
+  `RegistryPolicy`/bounds.
   `control.ts` adds `CreateOptions.ociImage`/`registryPolicy` (including
   `loopbackHttpEndpoint` separate from `allowInsecureLoopbackHttp`) with mutual-exclusion
   and required-policy checks, extracts shared `applyOciManifestBytes` reused by
@@ -2018,9 +2026,9 @@ MCP tools remain network-free.
   proxy auth; 401/404/429/5xx are explicit failures without hidden retries.
 - **Bounds:** reference 1024 bytes, repository 255, tag 128, host 253/label 63, allowed hosts
   64, URL 2048 bytes, redirects 5, auth acquisitions 2, token response 64 KiB, token 16 KiB,
-  challenge 8 KiB, response headers 64 KiB (Rust `ureq` enforces while reading; TS host
-  `fetch` measures UTF-8 header bytes and rejects/cancels after receiving headers, also
-  subject to platform fetch limits), sanitized/truncated errors, one 60 s request timeout,
+  challenge 8 KiB, response headers 64 KiB (Rust `ureq` enforces while reading; TS direct
+  `node:http`/`node:https` requests measure UTF-8 header bytes and reject/stream-bound
+  bodies without ambient proxies), sanitized/truncated errors, one 60 s request timeout,
   plus M3b JSON 4 MiB/blob 64 MiB/256 layers/256 MiB cumulative declared layer blob size/
   depth 8/descriptors 4096/metadata 64 MiB/final `Limits`.
   Snapshot v10, WASM ABI 5, 114 syscalls, `DINOEFS` v3 and manifest format 2 are unchanged.
@@ -3278,3 +3286,43 @@ after the final kernel fixes and version bump; Linux differential in Docker arm6
   native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
   and SDK tests all green). This docs-only follow-up commit records the run and is pushed
   to `main`; its CI run is verified green before final delivery.
+
+
+## 25. Phase 0 security hardening (2026-12-25)
+
+Three independent read-only audits of the 0.17.0 baseline (`cc675fc`) plus new
+deterministic fuzz/malformed-input corpora produced 27 findings (2 high, 9
+medium, 15 low, 1 informational). All 26 actionable findings were fixed with
+regression tests; the informational trusted-host FFI allocation/pointer note
+remains a documented residual risk. Highlights: read-only `MAP_SHARED` file
+mappings can no longer gain write through `mprotect` (`VM_MAYWRITE`), `openat`
+`O_CREAT|O_EXCL` no longer follows dangling final symlinks, TCP peer read EOF no
+longer breaks writes/SIGPIPE, UDP connect purges stale peer datagrams, a real
+per-thread exclusive monitor backs LL/SC, crafted W^X/RWX snapshot state is
+rejected, ELF/wasm32 casts and WASM FFI handle/phase precedence are hardened,
+TS registry pulls ignore ambient proxy environment, shared transports fail
+closed on duplicate socket ids, TS resumable network runs retain in-flight
+requests, CLI host reads are bounded regular files, MCP tool errors do not leak
+host store paths, MSRV 1.87 is truthful (let-chains removed and checked with
+Rust 1.87.0), and CI pins action SHAs/Bun with `--locked`. WASM ABI 9 (0
+imports, 73 exports), snapshot v15 wire format (new host-only fields are
+serde-skipped) and 128 syscalls are unchanged. Full record, fixes, tests and
+residual trust-model limits: `docs/research/2026-12-25-phase0-security-audit.md`.
+Phase 0 performance/DX research and the proposed next-milestone recommendation
+are in `docs/research/2026-12-25-phase0-*.md`; roadmap status is unchanged
+pending user approval.
+
+### 25.1 Phase 0 final verification (2026-12-25)
+
+All gates passed on the final tree before commit: `cargo fmt --all -- --check`;
+`cargo clippy --workspace --all-targets --locked -- -D warnings`; wasm32
+`dinoe-wasm` clippy `-D warnings`; `cargo test --workspace --locked` (**552
+tests pass** across 70 binaries/doc-test suites, 0 failed/ignored);
+`cargo +1.87.0 check --workspace --all-targets --locked`; release CLI/bench and
+wasm32 release builds; Bun 1.3.14 `tsc --noEmit` and `bun test` (**100 tests
+pass** across 5 files). Final release WASM: **1,575,478 bytes**, sha256
+`23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`, **0
+imports**, **73 exports**, ABI 9. The Dinoe benchmark suite was rerun on this
+final build (`bench/results/summary.{md,json}`, all stdout checksums matched).
+§24.3's 518-test/92-test/hash figures are the historical M3h2d milestone
+record; current verification is in README and this section.

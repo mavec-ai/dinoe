@@ -129,9 +129,10 @@ impl TcpTransport {
             self.listen_failed(request_id, NetError::Denied);
             return;
         }
-        // Socket ids are single-use in the kernel; replace stale host state.
-        self.listeners.remove(&socket_id);
-        self.connections.remove(&socket_id);
+        if self.socket_id_in_use(socket_id) {
+            self.listen_failed(request_id, NetError::Other);
+            return;
+        }
         let domain = match endpoint.ip {
             NetIp::V4(_) => Domain::IPV4,
             NetIp::V6(_) => Domain::IPV6,
@@ -147,15 +148,17 @@ impl TcpTransport {
             self.listen_failed(request_id, map_io_error(&err));
             return;
         }
-        if domain == Domain::IPV6
-            && let Err(err) = socket.set_only_v6(true)
-        {
-            self.listen_failed(request_id, map_io_error(&err));
-            return;
+        if domain == Domain::IPV6 {
+            if let Err(err) = socket.set_only_v6(true) {
+                self.listen_failed(request_id, map_io_error(&err));
+                return;
+            }
         }
-        if reuseaddr && let Err(err) = socket.set_reuse_address(true) {
-            self.listen_failed(request_id, map_io_error(&err));
-            return;
+        if reuseaddr {
+            if let Err(err) = socket.set_reuse_address(true) {
+                self.listen_failed(request_id, map_io_error(&err));
+                return;
+            }
         }
         let addr = SocketAddr::new(endpoint.ip.to_ip(), endpoint.port);
         if let Err(err) = socket.bind(&SockAddr::from(addr)) {
@@ -193,6 +196,10 @@ impl TcpTransport {
 
     fn start_accept(&mut self, request_id: u64, listener_id: u64, accepted_socket_id: u64) {
         if accepted_socket_id == 0 || accepted_socket_id == listener_id {
+            self.accept_failed(request_id, NetError::Other);
+            return;
+        }
+        if self.socket_id_in_use(accepted_socket_id) {
             self.accept_failed(request_id, NetError::Other);
             return;
         }
@@ -269,20 +276,26 @@ impl TcpTransport {
                 }
                 match prepared {
                     Ok((accepted, stream)) => {
-                        self.connections.remove(&pending.accepted_socket_id);
-                        self.connections.insert(
-                            pending.accepted_socket_id,
-                            Connection {
-                                stream,
-                                state: ConnectionState::Connected,
-                                pending_send: None,
-                                pending_recv: None,
-                            },
-                        );
-                        self.complete(NetworkCompletion::TcpAccept {
-                            request_id: pending.request_id,
-                            result: Ok(accepted),
-                        });
+                        if self.connections.contains_key(&pending.accepted_socket_id)
+                            || self.listeners.contains_key(&pending.accepted_socket_id)
+                        {
+                            drop(stream);
+                            self.accept_failed(pending.request_id, NetError::Other);
+                        } else {
+                            self.connections.insert(
+                                pending.accepted_socket_id,
+                                Connection {
+                                    stream,
+                                    state: ConnectionState::Connected,
+                                    pending_send: None,
+                                    pending_recv: None,
+                                },
+                            );
+                            self.complete(NetworkCompletion::TcpAccept {
+                                request_id: pending.request_id,
+                                result: Ok(accepted),
+                            });
+                        }
                     }
                     Err(error) => {
                         self.accept_failed(pending.request_id, error);
@@ -327,9 +340,13 @@ impl TcpTransport {
             self.connect_failed(request_id, NetError::TimedOut);
             return;
         };
-        // A socket id is single-use in the kernel; if a duplicate appears,
-        // replace the stale connection cleanly.
-        self.connections.remove(&socket_id);
+        // Fail closed on duplicate live socket ids instead of replacing host
+        // state: sharing one transport across sandboxes must never cross-wire
+        // or destroy another sandbox's socket.
+        if self.socket_id_in_use(socket_id) {
+            self.connect_failed(request_id, NetError::Other);
+            return;
+        }
         let domain = match endpoint.ip {
             NetIp::V4(_) => Domain::IPV4,
             NetIp::V6(_) => Domain::IPV6,
@@ -579,6 +596,16 @@ impl TcpTransport {
 
     fn take_ready(&mut self) -> Vec<NetworkCompletion> {
         self.ready.drain(..).collect()
+    }
+
+    fn socket_id_in_use(&self, socket_id: u64) -> bool {
+        self.connections.contains_key(&socket_id)
+            || self.listeners.contains_key(&socket_id)
+            || self.listeners.values().any(|listener| {
+                listener
+                    .pending_accept
+                    .is_some_and(|pending| pending.accepted_socket_id == socket_id)
+            })
     }
 
     fn close_socket_state(&mut self, socket_id: u64) {

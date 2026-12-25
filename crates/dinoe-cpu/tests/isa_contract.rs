@@ -1440,3 +1440,158 @@ fn unsigned_offset_load_with_high_imm12_is_not_misdecoded_as_atomic() {
     assert_eq!(h.mem.read_u32(DATA).unwrap(), 5);
     assert_eq!(h.cpu.reg(12), 0);
 }
+
+#[test]
+fn unsupported_fp_minmax_simd_u_variants_and_casp_trap_as_illegal() {
+    // FMAX/FMIN/FMAXNM/FMINNM/FNMUL, SLI, SQSHRUN, SQRSHRUN, CASP W/A/X:
+    // valid AArch64 encodings outside the implemented subset that previously
+    // matched broader masks and silently executed as another operation.
+    for word in [
+        0x1E22_4820, // fmax s0,s1,s2
+        0x1E22_5820, // fmin s0,s1,s2
+        0x1E22_6820, // fmaxnm s0,s1,s2
+        0x1E22_7820, // fminnm s0,s1,s2
+        0x1E22_8820, // fnmul s0,s1,s2
+        0x6F0B_5420, // sli v0.16b,v1.16b,#3
+        0x2F0D_8420, // sqshrun v0.8b,v1.8h,#3
+        0x2F0D_8C20, // sqrshrun v0.8b,v1.8h,#3
+        0x0820_7C82, // casp w0,w1,w2,w3,[x4]
+        0x0860_7C82, // caspa w0,w1,w2,w3,[x4]
+        0x4820_7C82, // casp x0,x1,x2,x3,[x4]
+    ] {
+        let mut h = host(&[word]);
+        h.mem
+            .write_u64(DATA + 0x100, 0x1122_3344_5566_7788)
+            .unwrap();
+        h.cpu.set_reg(0, 0xAAAA_BBBB_CCCC_DDDD);
+        h.cpu.set_reg(1, 0x1111_2222_3333_4444);
+        let result = h.cpu.step(&mut h.mem);
+        assert!(
+            matches!(result, Err(CpuError::IllegalInstruction { insn, .. }) if insn == word),
+            "word {word:#08x} must trap, got {result:?}"
+        );
+        assert_eq!(h.cpu.reg(0), 0xAAAA_BBBB_CCCC_DDDD);
+        assert_eq!(h.mem.read_u64(DATA + 0x100).unwrap(), 0x1122_3344_5566_7788);
+    }
+    // Legal FADD still executes (0x1E222820 = fadd s0,s1,s2).
+    let mut h = host(&[0x1E22_2820]);
+    h.cpu.set_vreg(1, [u64::from(1.5f32.to_bits()), 0]);
+    h.cpu.set_vreg(2, [u64::from(2.25f32.to_bits()), 0]);
+    run(&mut h, 1);
+    assert_eq!(f32::from_bits(h.cpu.vreg(0)[0] as u32), 3.75);
+}
+
+#[test]
+fn exclusive_monitor_invalidates_on_store_and_clrex_and_pair_w32_works() {
+    let addr = DATA + 0x100;
+
+    // ldxr x0,[x1]; str x2,[x1]; stxr w3,x4,[x1]: intervening store must
+    // invalidate the reservation so STXR reports failure and does not write.
+    let mut h = host(&[0xc85f_7c20, 0xf900_0022, 0xc803_7c24]);
+    h.mem.write_u64(addr, 5).unwrap();
+    h.cpu.set_reg(1, addr);
+    h.cpu.set_reg(2, 0x99);
+    h.cpu.set_reg(4, 0x77);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(0), 5);
+    run(&mut h, 1);
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0x99);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(3), 1, "STXR must fail after intervening store");
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 0x99);
+
+    // clrex clears the reservation.
+    let mut h = host(&[0xc85f_7c20, 0xd503_3f5f, 0xc803_7c24]);
+    h.mem.write_u64(addr, 5).unwrap();
+    h.cpu.set_reg(1, addr);
+    h.cpu.set_reg(4, 0x77);
+    run(&mut h, 3);
+    assert_eq!(h.cpu.reg(3), 1, "CLREX must invalidate LDXR reservation");
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 5);
+
+    // 32-bit pair exclusive: ldxp w0,w1,[x2]; stxp w3,w0,w1,[x2].
+    let mut h = host(&[0x887f_0440, 0x8823_0440]);
+    h.mem.write_u64(addr, 0).unwrap();
+    h.cpu.set_reg(2, addr);
+    run(&mut h, 1);
+    h.cpu.set_reg(0, 0x0000_0000_AABB_CCDD);
+    h.cpu.set_reg(1, 0x0000_0000_1122_3344);
+    run(&mut h, 1);
+    assert_eq!(
+        h.cpu.reg(3),
+        0,
+        "STXP W must succeed with a live reservation"
+    );
+    assert_eq!(
+        h.mem.read(addr, 8).unwrap(),
+        [0xDD, 0xCC, 0xBB, 0xAA, 0x44, 0x33, 0x22, 0x11]
+    );
+}
+
+#[test]
+fn smov_decodes_signed_lane_moves_and_rejects_invalid_widths() {
+    // smov w1, v0.b[3] (0x0E072C01) sign-extends byte 3 to 32 bits.
+    let mut h = host(&[0x0E07_2C01]);
+    // v0 lane s0 = 0x80000080 (byte 3 = 0x80), lane s1 = 0x80000000.
+    h.cpu.set_vreg(0, [0x8000_0000_8000_0000, 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(1), 0xFFFF_FF80);
+
+    // smov x1, v0.b[3] (0x4E072C01) sign-extends to 64 bits.
+    let mut h = host(&[0x4E07_2C01]);
+    h.cpu.set_vreg(0, [0x8000_0000_8000_0000, 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(1), 0xFFFF_FFFF_FFFF_FF80);
+
+    // smov x3, v0.s[1] (0x4E0C2C03) sign-extends a 32-bit lane to 64 bits.
+    let mut h = host(&[0x4E0C_2C03]);
+    h.cpu.set_vreg(0, [0x8000_0000_0000_0000, 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(3), 0xFFFF_FFFF_8000_0000);
+
+    // UMOV W of S lane is unsigned (0x0E0C3C01) and UMOV X of D lane (0x4E183C01).
+    let mut h = host(&[0x0E0C_3C01]);
+    h.cpu.set_vreg(0, [0x8000_0000_0000_0000, 0]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(1), 0x8000_0000);
+
+    let mut h = host(&[0x4E18_3C01]);
+    h.cpu.set_vreg(0, [0, 0x0123_4567_89AB_CDEF]);
+    run(&mut h, 1);
+    assert_eq!(h.cpu.reg(1), 0x0123_4567_89AB_CDEF);
+
+    // SMOV W of an S lane is architecturally invalid (W destination only for
+    // B/H) and must trap, as must UMOV W of a D lane and SMOV of a D lane.
+    for word in [
+        0x0E0C_2C01, // smov w1, v0.s[1] (invalid encoding space)
+        0x0E18_3C01, // umov w1, v0.d[1] (invalid)
+        0x4E18_2C01, // smov x1, v0.d[1] (invalid)
+    ] {
+        let mut h = host(&[word]);
+        let result = h.cpu.step(&mut h.mem);
+        assert!(
+            matches!(result, Err(CpuError::IllegalInstruction { insn, .. }) if insn == word),
+            "word {word:#08x} must trap, got {result:?}"
+        );
+    }
+}
+
+#[test]
+fn svc_boundary_clears_exclusive_reservation() {
+    // ldxr x0,[x1]; svc #0; stxr w3,x4,[x1]
+    let mut h = host(&[0xc85f_7c20, 0xd400_0001, 0xc803_7c24]);
+    let addr = DATA + 0x100;
+    h.mem.write_u64(addr, 7).unwrap();
+    h.cpu.set_reg(1, addr);
+    h.cpu.set_reg(4, 0x55);
+    assert_eq!(h.cpu.step(&mut h.mem).unwrap(), Step::Continue);
+    assert_eq!(h.cpu.step(&mut h.mem).unwrap(), Step::Syscall);
+    h.cpu.set_pc(CODE + 8);
+    assert_eq!(h.cpu.step(&mut h.mem).unwrap(), Step::Continue);
+    assert_eq!(
+        h.cpu.reg(3),
+        1,
+        "SVC boundary must invalidate LDXR reservation"
+    );
+    assert_eq!(h.mem.read_u64(addr).unwrap(), 7);
+}

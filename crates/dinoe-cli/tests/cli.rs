@@ -473,3 +473,46 @@ fn socket_fixture_runs_local_ipc_paths() {
     }
     assert!(!text.contains("=0"));
 }
+
+#[test]
+fn host_program_and_stdin_file_reads_require_bounded_regular_files() {
+    let hello = fixture("hello.elf");
+    let rootfs = hello.parent().unwrap();
+    let out = dinoe(&["run", rootfs.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("not a regular file"),
+        "{}",
+        stderr(&out)
+    );
+
+    #[cfg(unix)]
+    {
+        let out = dinoe(&["run", "/dev/null"]);
+        assert!(!out.status.success());
+        assert!(
+            stderr(&out).contains("not a regular file"),
+            "{}",
+            stderr(&out)
+        );
+    }
+
+    let over = temp_file("oversized", b"");
+    {
+        let file = fs::OpenOptions::new().write(true).open(&over).unwrap();
+        file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    }
+    let out = dinoe(&["run", over.to_str().unwrap()]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("exceeds"), "{}", stderr(&out));
+
+    let out = dinoe(&[
+        "run",
+        hello.to_str().unwrap(),
+        "--stdin-file",
+        over.to_str().unwrap(),
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("exceeds"), "{}", stderr(&out));
+    let _ = fs::remove_file(over);
+}

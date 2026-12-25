@@ -2,10 +2,14 @@
 // bounded HTTP/redirect/auth handling and digest/size verification).
 //
 // Guest execution and image application stay in the WASM engine; this module
-// only performs explicitly allowlisted host `fetch` GETs and returns verified
-// bytes for `control.ts` to apply through the shared OCI manifest pipeline.
+// only performs explicitly allowlisted direct node:http/node:https GETs
+// (never ambient proxies/fetch) and returns verified bytes for `control.ts` to
+// apply through the shared OCI manifest pipeline.
 
 import { createHash } from "node:crypto";
+import * as http from "node:http";
+import * as https from "node:https";
+import type { ClientRequest, IncomingMessage } from "node:http";
 import { isIP } from "node:net";
 
 /** Maximum size of an OCI JSON metadata document. */
@@ -660,56 +664,70 @@ function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array 
   return out;
 }
 
-async function readBodyLimited(
-  response: Response,
+function readNodeBodyLimited(
+  response: IncomingMessage,
   maxBytes: number,
   tolerant: boolean,
 ): Promise<Uint8Array> {
-  const rawLength = response.headers.get("content-length");
-  if (rawLength !== null && /^[0-9]+$/.test(rawLength.trim())) {
-    const length = Number(rawLength.trim());
-    if (Number.isSafeInteger(length) && length > maxBytes) {
-      try {
-        await response.body?.cancel();
-      } catch {
-        // failed connections need no cleanup action
+  return new Promise<Uint8Array>((resolveBody, rejectBody) => {
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let finished = false;
+    const cleanup = (): void => {
+      response.off("data", onData);
+      response.off("end", onEnd);
+      response.off("error", onError);
+      response.off("aborted", onAborted);
+      response.off("close", onClose);
+    };
+    const finish = (error?: Error): void => {
+      if (finished) return;
+      finished = true;
+      cleanup();
+      if (error !== undefined) {
+        rejectBody(error);
+        return;
       }
-      if (tolerant) return new Uint8Array();
-      throw limitError(`registry response body exceeds ${maxBytes} bytes`);
-    }
-  }
-  if (response.body === null) return new Uint8Array();
-  const reader = response.body.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      if (value === undefined) continue;
-      total += value.length;
-      if (total > maxBytes) {
-        try {
-          await reader.cancel();
-        } catch {
-          // ignore cancel failure
-        }
-        if (tolerant) {
-          const remaining = maxBytes - (total - value.length);
-          if (remaining > 0) chunks.push(value.subarray(0, remaining));
-          return concatChunks(chunks, Math.min(total, maxBytes));
-        }
-        throw limitError(`registry response body exceeds ${maxBytes} bytes`);
+      resolveBody(concatChunks(chunks, total));
+    };
+    const onData = (chunk: Buffer): void => {
+      if (finished) return;
+      const remaining = maxBytes - total;
+      if (chunk.length <= remaining) {
+        chunks.push(chunk);
+        total += chunk.length;
+        return;
       }
-      chunks.push(value);
-    }
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("OCI limit exceeded: ")) {
-      throw error;
-    }
-    throw error;
-  }
-  return concatChunks(chunks, total);
+      if (tolerant) {
+        if (remaining > 0) {
+          chunks.push(chunk.subarray(0, remaining));
+          total += remaining;
+        }
+        const result = concatChunks(chunks, total);
+        finished = true;
+        cleanup();
+        response.destroy();
+        resolveBody(result);
+        return;
+      }
+      const error = limitError(`registry response body exceeds ${maxBytes} bytes`);
+      finished = true;
+      cleanup();
+      response.destroy();
+      rejectBody(error);
+    };
+    const onEnd = (): void => finish();
+    const onError = (error: Error): void => finish(error);
+    const onAborted = (): void => finish(new Error("response aborted"));
+    const onClose = (): void => {
+      if (!response.complete) finish(new Error("response closed before end"));
+    };
+    response.on("data", onData);
+    response.once("end", onEnd);
+    response.once("error", onError);
+    response.once("aborted", onAborted);
+    response.once("close", onClose);
+  });
 }
 
 export async function collectResponseHeaders(
@@ -740,61 +758,122 @@ async function fetchOnce(
   auth: string | undefined,
   maxBody: number,
 ): Promise<HttpResult> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), REGISTRY_TIMEOUT_MS);
   const headers: Record<string, string> = {
     "User-Agent": USER_AGENT,
     "Accept-Encoding": "identity",
   };
   if (accept !== undefined) headers.Accept = accept;
   if (auth !== undefined) headers.Authorization = auth;
-  let response: Response;
-  try {
-    response = await fetch(formatUrl(url), {
-      method: "GET",
-      headers,
-      redirect: "manual",
-      signal: controller.signal,
-    });
-  } catch (error) {
-    clearTimeout(timer);
-    if (controller.signal.aborted) {
-      throw registryError("transport error: request timed out");
-    }
-    throw registryError(`transport error: ${errorText(error)}`);
-  }
-  try {
-    const responseHeaders = await collectResponseHeaders(response);
-    const status = response.status;
-    if (status >= 300 && status < 400) {
-      try {
-        await response.body?.cancel();
-      } catch {
-        // redirect bodies are ignored
-      }
-      return { status, headers: responseHeaders, body: new Uint8Array() };
-    }
-    if (status !== 200) {
-      const body = await readBodyLimited(
-        response,
-        Math.min(maxBody, MAX_REGISTRY_ERROR_BODY_BYTES),
-        true,
+
+  // Use node:http/node:https with an explicit one-shot agent instead of the
+  // global fetch implementation: Node/Bun fetch may route through ambient
+  // HTTP_PROXY/HTTPS_PROXY environment configuration, which would violate the
+  // registry's documented no-proxy policy. Direct requests with `agent: false`
+  // never consult environment proxy settings and still verify TLS normally.
+  return await new Promise<HttpResult>((resolveResult, rejectResult) => {
+    let settled = false;
+    let timedOut = false;
+    let request: ClientRequest | undefined;
+    let response: IncomingMessage | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      response?.destroy();
+      request?.destroy();
+      fail(registryError("transport error: request timed out"));
+    }, REGISTRY_TIMEOUT_MS);
+    const cleanup = (): void => clearTimeout(timer);
+    const fail = (error: Error): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      rejectResult(error);
+    };
+    const succeed = (value: HttpResult): void => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolveResult(value);
+    };
+    try {
+      const target = new URL(formatUrl(url));
+      const client = url.scheme === "https" ? https : http;
+      request = client.request(
+        target,
+        { method: "GET", headers, agent: false },
+        (incoming) => {
+          response = incoming;
+          if (settled) {
+            incoming.destroy();
+            return;
+          }
+          const responseHeaders: [string, string][] = [];
+          let headerBytes = 0;
+          const raw = incoming.rawHeaders;
+          for (let i = 0; i + 1 < raw.length; i += 2) {
+            const name = raw[i] ?? "";
+            const value = raw[i + 1] ?? "";
+            headerBytes +=
+              Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8") + 4;
+            responseHeaders.push([name, value]);
+          }
+          if (headerBytes > MAX_REGISTRY_RESPONSE_HEADER_BYTES) {
+            incoming.destroy();
+            fail(
+              registryError(
+                `response headers exceed ${MAX_REGISTRY_RESPONSE_HEADER_BYTES} bytes`,
+              ),
+            );
+            return;
+          }
+          const status = incoming.statusCode ?? 0;
+          if (status >= 300 && status < 400) {
+            incoming.destroy();
+            succeed({ status, headers: responseHeaders, body: new Uint8Array() });
+            return;
+          }
+          const limit =
+            status === 200 ? maxBody : Math.min(maxBody, MAX_REGISTRY_ERROR_BODY_BYTES);
+          const tolerant = status !== 200;
+          const declaredLength = headerFirst(responseHeaders, "content-length")?.trim();
+          if (declaredLength !== undefined && /^[0-9]+$/.test(declaredLength)) {
+            const length = Number(declaredLength);
+            if (Number.isSafeInteger(length) && length > limit) {
+              incoming.destroy();
+              if (tolerant) {
+                succeed({ status, headers: responseHeaders, body: new Uint8Array() });
+              } else {
+                fail(limitError(`registry response body exceeds ${limit} bytes`));
+              }
+              return;
+            }
+          }
+          readNodeBodyLimited(incoming, limit, tolerant).then(
+            (body) => succeed({ status, headers: responseHeaders, body }),
+            (error: unknown) => {
+              incoming.destroy();
+              fail(
+                error instanceof Error
+                  ? error
+                  : registryError(`transport error: ${errorText(error)}`),
+              );
+            },
+          );
+        },
       );
-      return { status, headers: responseHeaders, body };
+      request.on("error", (error: Error) => {
+        fail(
+          registryError(
+            timedOut
+              ? "transport error: request timed out"
+              : `transport error: ${errorText(error)}`,
+          ),
+        );
+      });
+      request.end();
+    } catch (error) {
+      fail(registryError(`transport error: ${errorText(error)}`));
     }
-    const body = await readBodyLimited(response, maxBody, false);
-    if (body.length > maxBody) {
-      throw limitError(`registry response body exceeds ${maxBody} bytes`);
-    }
-    return { status, headers: responseHeaders, body };
-  } catch (error) {
-    if (controller.signal.aborted) {
-      throw registryError("transport error: request timed out");
-    }
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
+  });
 }
 
 function sanitizeMessage(raw: string, maxBytes: number): string {

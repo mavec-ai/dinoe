@@ -1592,7 +1592,6 @@ impl Kernel {
                         return true;
                     }
                     socket.write_shutdown
-                        || socket.peer_closed
                         || socket.reset.is_some()
                         || socket.write_error.is_some()
                         || socket.hup
@@ -2893,7 +2892,7 @@ impl Kernel {
         if let Some(error) = socket.write_error {
             return Err(error.errno());
         }
-        if socket.write_shutdown || socket.peer_closed || socket.hup || socket.reset.is_some() {
+        if socket.write_shutdown || socket.hup || socket.reset.is_some() {
             return Err(self.net_epipe(no_signal));
         }
         if timed_out {
@@ -3286,12 +3285,7 @@ impl Kernel {
                     {
                         out |= POLLIN;
                     }
-                    if want_out
-                        && (socket.send_free() > 0
-                            || socket.write_shutdown
-                            || socket.peer_closed
-                            || socket.hup)
-                    {
+                    if want_out && (socket.send_free() > 0 || socket.write_shutdown || socket.hup) {
                         out |= POLLOUT;
                     }
                     if want_rdhup && (socket.peer_closed || socket.read_shutdown) {
@@ -3425,73 +3419,74 @@ impl Kernel {
                 },
                 NetworkCompletion::Connect { result, .. },
             ) => {
-                if let Some(socket) = self.net_sockets.get_mut(&socket_id)
-                    && matches!(socket.state, NetState::Connecting { request_id: rid } if rid == request_id)
-                {
-                    match result {
-                        Ok(local) => {
-                            socket.state = NetState::Connected;
-                            socket.local = Some(local);
-                            socket.peer = Some(endpoint);
-                            socket.host_attached = true;
-                        }
-                        Err(error) => {
-                            socket.state = NetState::Failed { error };
-                            socket.local = None;
-                            socket.peer = None;
-                            socket.host_attached = false;
+                if let Some(socket) = self.net_sockets.get_mut(&socket_id) {
+                    if matches!(socket.state, NetState::Connecting { request_id: rid } if rid == request_id)
+                    {
+                        match result {
+                            Ok(local) => {
+                                socket.state = NetState::Connected;
+                                socket.local = Some(local);
+                                socket.peer = Some(endpoint);
+                                socket.host_attached = true;
+                            }
+                            Err(error) => {
+                                socket.state = NetState::Failed { error };
+                                socket.local = None;
+                                socket.peer = None;
+                                socket.host_attached = false;
+                            }
                         }
                     }
                 }
                 true
             }
             (NetworkRequest::Send { socket_id, .. }, NetworkCompletion::Send { result, .. }) => {
-                if let Some(socket) = self.net_sockets.get_mut(&socket_id)
-                    && socket.send_request == Some(request_id)
-                {
-                    socket.send_request = None;
-                    match result {
-                        Ok(bytes) => {
-                            let bytes = bytes as usize;
-                            socket.send_buf.drain(..bytes);
-                        }
-                        Err(error) => {
-                            // Write-side failures must not poison the read
-                            // side or discard already-delivered recv data.
-                            socket.write_error = Some(error);
-                            socket.send_buf.clear();
+                if let Some(socket) = self.net_sockets.get_mut(&socket_id) {
+                    if socket.send_request == Some(request_id) {
+                        socket.send_request = None;
+                        match result {
+                            Ok(bytes) => {
+                                let bytes = bytes as usize;
+                                socket.send_buf.drain(..bytes);
+                            }
+                            Err(error) => {
+                                // Write-side failures must not poison the read
+                                // side or discard already-delivered recv data.
+                                socket.write_error = Some(error);
+                                socket.send_buf.clear();
+                            }
                         }
                     }
                 }
                 true
             }
             (NetworkRequest::Recv { socket_id, .. }, NetworkCompletion::Recv { result, .. }) => {
-                if let Some(socket) = self.net_sockets.get_mut(&socket_id)
-                    && socket.recv_request == Some(request_id)
-                {
-                    socket.recv_request = None;
-                    match result {
-                        Ok(Some(data)) => {
-                            if !socket.read_shutdown
-                                && socket.reset.is_none()
-                                && matches!(socket.state, NetState::Connected)
-                            {
-                                let free = socket.recv_free();
-                                let take = data.len().min(free);
-                                socket.recv_buf.extend(data[..take].iter().copied());
+                if let Some(socket) = self.net_sockets.get_mut(&socket_id) {
+                    if socket.recv_request == Some(request_id) {
+                        socket.recv_request = None;
+                        match result {
+                            Ok(Some(data)) => {
+                                if !socket.read_shutdown
+                                    && socket.reset.is_none()
+                                    && matches!(socket.state, NetState::Connected)
+                                {
+                                    let free = socket.recv_free();
+                                    let take = data.len().min(free);
+                                    socket.recv_buf.extend(data[..take].iter().copied());
+                                }
                             }
-                        }
-                        Ok(None) => {
-                            if !socket.read_shutdown {
-                                socket.peer_closed = true;
+                            Ok(None) => {
+                                if !socket.read_shutdown {
+                                    socket.peer_closed = true;
+                                }
                             }
-                        }
-                        Err(error) => {
-                            if !socket.read_shutdown {
-                                socket.reset = Some(error);
-                                socket.peer_closed = true;
-                                socket.hup = true;
-                                socket.recv_buf.clear();
+                            Err(error) => {
+                                if !socket.read_shutdown {
+                                    socket.reset = Some(error);
+                                    socket.peer_closed = true;
+                                    socket.hup = true;
+                                    socket.recv_buf.clear();
+                                }
                             }
                         }
                     }
@@ -3502,17 +3497,17 @@ impl Kernel {
                 NetworkRequest::ShutdownWrite { socket_id, .. },
                 NetworkCompletion::ShutdownWrite { result, .. },
             ) => {
-                if let Some(socket) = self.net_sockets.get_mut(&socket_id)
-                    && socket.shutdown_request == Some(request_id)
-                {
-                    socket.shutdown_request = None;
-                    match result {
-                        Ok(()) => {
-                            socket.write_shutdown_sent = true;
-                        }
-                        Err(error) => {
-                            socket.write_error = Some(error);
-                            socket.hup = true;
+                if let Some(socket) = self.net_sockets.get_mut(&socket_id) {
+                    if socket.shutdown_request == Some(request_id) {
+                        socket.shutdown_request = None;
+                        match result {
+                            Ok(()) => {
+                                socket.write_shutdown_sent = true;
+                            }
+                            Err(error) => {
+                                socket.write_error = Some(error);
+                                socket.hup = true;
+                            }
                         }
                     }
                 }

@@ -218,6 +218,38 @@ fn validate_accepts_well_formed_pages_and_rejects_corrupt_snapshots() {
     pages.insert((BASE + 1).to_string(), page);
     let corrupt: GuestMemory = serde_json::from_value(value).unwrap();
     assert_eq!(corrupt.validate(), Err(MemError::CorruptPage(BASE + 1)));
+
+    // A page whose end would overflow u64 is corrupt, not a valid mapping.
+    let mut value = serde_json::to_value(&mem).unwrap();
+    let pages = value["pages"].as_object_mut().unwrap();
+    let page = pages.remove(&key).unwrap();
+    let overflowing = u64::MAX - (PAGE_SIZE as u64) + 1; // 0xffff_ffff_ffff_f000
+    pages.insert(overflowing.to_string(), page);
+    let corrupt: GuestMemory = serde_json::from_value(value).unwrap();
+    assert_eq!(corrupt.validate(), Err(MemError::CorruptPage(overflowing)));
+
+    // Writable+executable pages are never valid in a restorable snapshot.
+    let mut rwx = GuestMemory::new();
+    rwx.map(BASE, PAGE_SIZE, Prot::READ_WRITE_EXEC).unwrap();
+    assert_eq!(rwx.validate(), Err(MemError::CorruptPage(BASE)));
+}
+
+#[test]
+fn read_validates_range_and_permissions_before_allocating() {
+    let mut mem = GuestMemory::new();
+    mem.map(BASE, PAGE_SIZE, Prot::READ).unwrap();
+    // A huge length on a mapped page must fail range/unmapped validation
+    // without attempting a huge allocation.
+    assert!(matches!(
+        mem.read(BASE, usize::MAX),
+        Err(MemError::InvalidRange | MemError::Unmapped(_))
+    ));
+    assert!(matches!(
+        mem.read(BASE, 2 * PAGE_SIZE),
+        Err(MemError::Unmapped(_))
+    ));
+    assert_eq!(mem.read(BASE, 8).unwrap(), vec![0u8; 8]);
+    assert_eq!(mem.read(BASE, 0).unwrap(), Vec::<u8>::new());
 }
 
 #[test]

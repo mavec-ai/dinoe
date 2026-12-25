@@ -105,14 +105,17 @@ pub(crate) fn try_exec(
         return Ok(Some(Step::Continue));
     }
 
-    // Memory barriers and exclusive-monitor clear. Single-task M1 execution
-    // needs no reordering barriers; CLREX clears a monitor M1 does not track.
-    // DMB: 0xd50330bf | option<<8, DSB: 0xd503309f | option<<8,
-    // ISB: 0xd50330df | option<<8, CLREX: 0xd503305f | option<<8.
+    // Memory barriers and exclusive-monitor clear. The single-threaded
+    // interpreter needs no reordering barriers; CLREX clears the local
+    // exclusive monitor. DMB: 0xd50330bf | option<<8, DSB: 0xd503309f |
+    // option<<8, ISB: 0xd50330df | option<<8, CLREX: 0xd503305f | option<<8.
+    if insn & 0xffff_f0ff == 0xd503_305f {
+        cpu.clear_exclusive();
+        return Ok(Some(Step::Continue));
+    }
     if insn & 0xffff_f0ff == 0xd503_30bf
         || insn & 0xffff_f0ff == 0xd503_309f
         || insn & 0xffff_f0ff == 0xd503_30df
-        || insn & 0xffff_f0ff == 0xd503_305f
     {
         return Ok(Some(Step::Continue));
     }

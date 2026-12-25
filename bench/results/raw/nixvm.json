@@ -1,0 +1,163 @@
+{
+  "engine": "nixvm",
+  "metadata": {
+    "uname": {
+      "system": "Linux",
+      "node": "dff80afb54d4",
+      "release": "6.8.0-117-generic",
+      "version": "#117-Ubuntu SMP PREEMPT_DYNAMIC Thu May  7 17:26:37 UTC 2026",
+      "machine": "aarch64",
+      "processor": ""
+    },
+    "machine": "aarch64",
+    "version": "nixvm 0.0.18 (linux-aarch64)",
+    "runner": "/nixvm/bin/run-elf",
+    "note": "run-elf rsemu backend; guest argv not forwarded; no-argument canonical workloads",
+    "children_max_rss_kb_monotonic": 14864,
+    "container_image": {
+      "image": "python:3.11-alpine3.22",
+      "id": "sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+      "digest": "python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489"
+    },
+    "nixvm_release": "v0.0.18"
+  },
+  "canonical": {
+    "bench_noop": {
+      "raw_ms": [
+        4.6424,
+        4.3031,
+        3.68,
+        3.3008,
+        3.0769,
+        3.1396,
+        2.9216,
+        3.1298,
+        3.0149,
+        2.9984,
+        3.1063,
+        3.0438,
+        3.1176,
+        3.2954,
+        3.1226
+      ],
+      "median_ms": 3.1226,
+      "mean_ms": 3.3262,
+      "p95_ms": 4.6424,
+      "min_ms": 2.9216,
+      "max_ms": 4.6424,
+      "n": 15,
+      "stdout": "",
+      "backend": "rsemu"
+    },
+    "bench_cpu": {
+      "raw_ms": [
+        173.7106,
+        172.8026,
+        174.2667,
+        175.4647,
+        177.8607,
+        172.9729,
+        170.8687,
+        169.7265,
+        174.9606,
+        171.1067
+      ],
+      "median_ms": 173.3417,
+      "mean_ms": 173.374,
+      "p95_ms": 177.8607,
+      "min_ms": 169.7265,
+      "max_ms": 177.8607,
+      "n": 10,
+      "stdout": "cpu=92415110974384921",
+      "backend": "rsemu"
+    },
+    "bench_mem": {
+      "raw_ms": [
+        140.8869,
+        138.5938,
+        137.2555,
+        136.9302,
+        137.2395,
+        137.2485,
+        137.2377,
+        198.6338,
+        138.5142,
+        137.1906
+      ],
+      "median_ms": 137.252,
+      "mean_ms": 143.9731,
+      "p95_ms": 198.6338,
+      "min_ms": 136.9302,
+      "max_ms": 198.6338,
+      "n": 10,
+      "stdout": "mem=2061808586278699117",
+      "backend": "rsemu"
+    },
+    "bench_sys": {
+      "raw_ms": [
+        40.0178,
+        39.1105,
+        38.7322,
+        39.0971,
+        38.9473,
+        38.6975,
+        39.43,
+        38.4388,
+        40.2361,
+        39.2882
+      ],
+      "median_ms": 39.1038,
+      "mean_ms": 39.1995,
+      "p95_ms": 40.2361,
+      "min_ms": 38.4388,
+      "max_ms": 40.2361,
+      "n": 10,
+      "stdout": "sys=60000",
+      "backend": "rsemu"
+    },
+    "bench_fork": {
+      "raw_ms": [
+        18.9356,
+        18.6975,
+        18.8135,
+        18.4752,
+        19.1992,
+        18.7036,
+        18.5279,
+        18.3005,
+        18.2934,
+        18.1874
+      ],
+      "median_ms": 18.6127,
+      "mean_ms": 18.6134,
+      "p95_ms": 19.1992,
+      "min_ms": 18.1874,
+      "max_ms": 19.1992,
+      "n": 10,
+      "stdout": "fork=200",
+      "backend": "rsemu"
+    },
+    "bench_fs": {
+      "raw_ms": [
+        55.2448,
+        28.7162,
+        28.6537,
+        28.621,
+        29.0878,
+        28.9031,
+        28.5547,
+        28.9508,
+        28.7623,
+        28.3864
+      ],
+      "median_ms": 28.7392,
+      "mean_ms": 31.3881,
+      "p95_ms": 55.2448,
+      "min_ms": 28.3864,
+      "max_ms": 55.2448,
+      "n": 10,
+      "stdout": "fs=10883012126414655488",
+      "backend": "rsemu"
+    }
+  }
+}

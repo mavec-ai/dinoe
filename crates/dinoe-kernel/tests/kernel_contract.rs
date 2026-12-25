@@ -11,7 +11,7 @@ use dinoe_abi::{
 use dinoe_cpu::CpuState;
 use dinoe_kernel::credentials::Credentials;
 use dinoe_kernel::vfs::{FileKind, FsError, MemFs, NodeMeta, Timestamp};
-use dinoe_kernel::{Access, FdEntry, Kernel, Limits, MMAP_BASE, OpenFile};
+use dinoe_kernel::{Access, FdEntry, Kernel, Limits, MAX_IO_CHUNK, MMAP_BASE, OpenFile, VmRegion};
 use dinoe_mem::{GuestMemory, Prot};
 
 const CODE: u64 = 0x1_0000;
@@ -2223,4 +2223,68 @@ fn linkat_hardlinks_getdents_and_rename_semantics() {
         neg(Errno::NoEnt),
         h.sys(Sysno::Newfstatat, [AT_FDCWD as u64, b, SCRATCH, 0, 0, 0])
     );
+}
+
+#[test]
+fn openat_creat_excl_rejects_dangling_symlink_without_following() {
+    let mut fs = MemFs::new();
+    fs.add_symlink("/dead", "target").unwrap();
+    let mut h = setup_fs(fs);
+    assert_eq!(
+        h.open("/dead", O_CREAT | O_EXCL | O_WRONLY),
+        neg(Errno::Exists)
+    );
+    assert!(h.k.fs().node_info("/target").is_none());
+    assert_eq!(
+        h.open("/dead", O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW),
+        neg(Errno::Exists)
+    );
+    assert!(h.k.fs().node_info("/target").is_none());
+    assert_eq!(h.k.fs().read_link("/dead").unwrap(), "target");
+    // Without O_EXCL, O_CREAT still follows the symlink for creation.
+    let fd = h.open("/dead", O_CREAT | O_RDWR);
+    assert!(fd >= 3);
+    assert!(h.k.fs().node_info("/target").is_some());
+}
+
+#[test]
+fn readv_writev_cap_cumulative_transfer_at_one_mib() {
+    let mut h = setup_fs(MemFs::with_default_devices());
+    let zero = h.open("/dev/zero", O_RDONLY);
+    let null = h.open("/dev/null", O_WRONLY);
+    assert!(zero >= 3 && null >= 3);
+    let iov = 0x10_0000u64;
+    let buf = 0x11_0000u64;
+    let chunk = MAX_IO_CHUNK as u64;
+    h.mem.map(iov, 4 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    h.mem.map(buf, MAX_IO_CHUNK, Prot::READ_WRITE).unwrap();
+    for i in 0..1024u64 {
+        h.mem.write_u64(iov + i * 16, buf).unwrap();
+        h.mem.write_u64(iov + i * 16 + 8, chunk).unwrap();
+    }
+    assert_eq!(
+        h.sys(Sysno::Readv, [zero as u64, iov, 1024, 0, 0, 0]),
+        chunk as i64
+    );
+    assert_eq!(
+        h.sys(Sysno::Writev, [null as u64, iov, 1024, 0, 0, 0]),
+        chunk as i64
+    );
+}
+
+#[test]
+fn vm_region_rejects_writable_executable_protection() {
+    let mut region = VmRegion {
+        start: 0x1000,
+        end: 0x2000,
+        prot: Prot::READ_WRITE_EXEC,
+        offset: 0,
+        name: "[stack]".to_string(),
+        shared: false,
+        file_inode: None,
+        may_write: true,
+    };
+    assert!(!region.is_valid());
+    region.prot = Prot::READ_WRITE;
+    assert!(region.is_valid());
 }

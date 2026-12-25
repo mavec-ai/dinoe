@@ -19,6 +19,7 @@ pub use fsimage::{FilesystemImage, MAX_ENCODED_FILESYSTEM_BYTES};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dinoe_abi::PAGE_SIZE_U64;
 use dinoe_abi::errno::Errno;
@@ -72,6 +73,12 @@ pub const STACK_SIZE: usize = 1 << 20;
 /// Default seed for the sandbox-local deterministic RNG.
 pub const DEFAULT_SEED: u64 = 0xd1a0_0e5e_ed00_0001;
 /// Default instruction budget for one [`Sandbox::run`] call.
+static NEXT_SANDBOX_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_sandbox_instance_id() -> u64 {
+    NEXT_SANDBOX_INSTANCE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 pub const DEFAULT_STEP_LIMIT: u64 = 10_000_000;
 /// Initial guest process id.
 pub const GUEST_PID: u64 = 1;
@@ -714,6 +721,7 @@ impl SandboxBuilder {
             },
             step_limit: self.step_limit,
             shared_synced_generation: 0,
+            instance_id: next_sandbox_instance_id(),
         })
     }
 }
@@ -1053,6 +1061,7 @@ fn vm_regions_from_memory(memory: &GuestMemory) -> Vec<VmRegion> {
             name,
             shared,
             file_inode: None,
+            may_write: true,
         });
     }
     out
@@ -1087,6 +1096,9 @@ pub struct Sandbox {
     /// shared mapping pages (not serialized; restore initializes it from the
     /// restored kernel generation).
     shared_synced_generation: u64,
+    /// Host-side instance identity used to bind stateful host helpers (such as
+    /// a `NetworkPump`) to a single sandbox. Never serialized or guest-visible.
+    instance_id: u64,
 }
 
 impl Sandbox {
@@ -1094,6 +1106,17 @@ impl Sandbox {
     #[must_use]
     pub fn builder() -> SandboxBuilder {
         SandboxBuilder::new()
+    }
+
+    /// Process-unique host-side identity for this sandbox instance.
+    ///
+    /// Forks and restores receive fresh identities. This value is host runtime
+    /// metadata only: it is never guest-visible, serialized, or part of
+    /// deterministic execution, and exists so host helpers such as network
+    /// pumps can fail closed if accidentally reused across two sandboxes.
+    #[must_use]
+    pub fn instance_id(&self) -> u64 {
+        self.instance_id
     }
 
     /// Flush dirty shared pages across all address spaces and, when requested
@@ -1421,8 +1444,17 @@ impl Sandbox {
                         .find(|tid| is_runnable(&self.state.kernel, &self.state.tasks, *tid))
                 });
             if let Some(tid) = next {
-                if tid != current || self.state.scheduler.quantum_used >= SCHED_QUANTUM {
+                let reschedule = tid != current
+                    || self.state.scheduler.quantum_used >= SCHED_QUANTUM
+                    || current == 0;
+                if reschedule {
                     self.state.scheduler.quantum_used = 0;
+                    // Context switch/preemption boundary: clear every task's
+                    // local exclusive monitor so LL/SC cannot span a switch
+                    // while another task writes shared memory.
+                    for task in self.state.tasks.values_mut() {
+                        task.cpu.clear_exclusive();
+                    }
                 }
                 self.state.scheduler.current_tid = tid;
                 return SelectOutcome::Runnable;
@@ -1498,6 +1530,13 @@ impl Sandbox {
         };
         let parent_asid = parent.asid;
         let mut child_cpu = parent.cpu.clone();
+        // Clone/fork semantics clear the local exclusive monitor for both
+        // parent and child; a child must never inherit the parent's LDXR
+        // reservation.
+        child_cpu.clear_exclusive();
+        if let Some(parent_task) = self.state.tasks.get_mut(&parent_tid) {
+            parent_task.cpu.clear_exclusive();
+        }
         child_cpu.set_reg(0, 0);
         if let Some(stack) = outcome.child_stack {
             child_cpu.set_sp(stack);
@@ -1781,10 +1820,17 @@ impl Sandbox {
             .kernel
             .validate_network_snapshotable()
             .map_err(|message| Error::Fork(format!("live network state: {message}")))?;
+        let mut state = self.state.clone();
+        // A cloned machine gets its own cleared local exclusive monitors so a
+        // reservation in the parent can never authorize a child's STXR.
+        for task in state.tasks.values_mut() {
+            task.cpu.clear_exclusive();
+        }
         Ok(Sandbox {
-            state: self.state.clone(),
+            state,
             step_limit: self.step_limit,
             shared_synced_generation: self.shared_synced_generation,
+            instance_id: next_sandbox_instance_id(),
         })
     }
 
@@ -1913,6 +1959,11 @@ impl Sandbox {
         }
         let mut envelope: SnapshotEnvelope = postcard::from_bytes(payload)
             .map_err(|err| Error::Snapshot(format!("deserialize: {err}")))?;
+        // Host-only VMA may_write metadata is not serialized. Reconstruct it
+        // for regions that cannot be read-only shared file mappings; restored
+        // shared file mappings stay conservatively read-only for mprotect
+        // upgrades unless currently writable.
+        envelope.state.kernel.normalize_restored_vm_regions();
         validate_machine(&envelope.state)?;
         // Normalize a machine that exited right before the snapshot was taken.
         if let Some(code) = envelope.state.kernel.exit_code() {
@@ -1925,6 +1976,7 @@ impl Sandbox {
             state: envelope.state,
             step_limit: envelope.step_limit,
             shared_synced_generation,
+            instance_id: next_sandbox_instance_id(),
         })
     }
 }
@@ -2169,6 +2221,10 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             limits.max_file_bytes
         )));
     }
+    state
+        .kernel
+        .validate_tid_allocator()
+        .map_err(Error::Snapshot)?;
     state
         .kernel
         .validate_socket_state()
@@ -6045,5 +6101,158 @@ mod net_core_tests {
         let clean = sb.snapshot().unwrap();
         assert_eq!(Sandbox::restore(&clean).unwrap().snapshot().unwrap(), clean);
         assert_eq!(sb.fork().unwrap().snapshot().unwrap(), clean);
+    }
+}
+
+#[cfg(test)]
+mod phase0_snapshot_rwx_tests {
+    use super::*;
+    use dinoe_mem::Prot;
+
+    #[test]
+    fn crafted_rwx_memory_snapshot_is_rejected_on_restore() {
+        let mut sandbox = Sandbox::builder()
+            .program(include_bytes!("../../../guest/fixtures/hello.elf").to_vec())
+            .build()
+            .unwrap();
+        let asid = *sandbox.state.address_spaces.keys().next().unwrap();
+        let addr = sandbox.state.address_spaces[&asid].regions()[0].0;
+        sandbox
+            .state
+            .address_spaces
+            .get_mut(&asid)
+            .unwrap()
+            .protect(addr, dinoe_abi::PAGE_SIZE, Prot::READ_WRITE_EXEC)
+            .unwrap();
+        let blob = sandbox.snapshot().unwrap();
+        let error = Sandbox::restore(&blob).unwrap_err();
+        assert!(
+            matches!(&error, Error::Snapshot(message) if message.contains("corrupt memory")),
+            "unexpected restore error: {error}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod phase0_scheduler_monitor_tests {
+    use super::*;
+    use dinoe_mem::Prot;
+
+    const M2A: &[u8] = include_bytes!("../../../guest/fixtures/m2a.elf");
+
+    #[test]
+    fn scheduler_switch_clears_local_exclusive_monitor() {
+        let mut sandbox = Sandbox::builder()
+            .program(M2A)
+            .program_name("/bin/m2a")
+            .build()
+            .unwrap();
+        assert_eq!(sandbox.run_steps(20).status, RunStatus::StepLimit);
+        assert!(sandbox.state.tasks.len() >= 2);
+
+        // Probe CPU executes ldxr x0,[x1] in a separate memory image to arm a
+        // real reservation; injecting it into a task and forcing a quantum
+        // boundary must clear every task's monitor before any STXR.
+        let mut probe_mem = GuestMemory::new();
+        probe_mem
+            .map(0x1_0000, 0x1000, Prot::READ_WRITE_EXEC)
+            .unwrap();
+        probe_mem
+            .write(0x1_0000, &0xc85f_7c20u32.to_le_bytes())
+            .unwrap();
+        probe_mem
+            .write(0x1_0004, &0xc803_7c24u32.to_le_bytes())
+            .unwrap();
+        probe_mem.map(0x2_0000, 0x1000, Prot::READ_WRITE).unwrap();
+        probe_mem.write_u64(0x2_0000, 7).unwrap();
+        let mut cpu = CpuState::new(0x1_0000, 0x3_0000);
+        cpu.set_reg(1, 0x2_0000);
+        assert!(cpu.step(&mut probe_mem).is_ok());
+
+        let tid = *sandbox.state.tasks.keys().next().unwrap();
+        sandbox.state.tasks.get_mut(&tid).unwrap().cpu = cpu;
+        sandbox.state.scheduler.current_tid = tid;
+        sandbox.state.scheduler.quantum_used = SCHED_QUANTUM;
+        assert!(matches!(sandbox.select_task(), SelectOutcome::Runnable));
+
+        let task = sandbox.state.tasks.get_mut(&tid).unwrap();
+        task.cpu.set_reg(4, 0x55);
+        task.cpu.set_pc(0x1_0004);
+        assert!(task.cpu.step(&mut probe_mem).is_ok());
+        assert_eq!(
+            task.cpu.reg(3),
+            1,
+            "scheduler switch must invalidate LDXR reservation"
+        );
+        assert_eq!(probe_mem.read_u64(0x2_0000).unwrap(), 7);
+    }
+}
+
+#[cfg(test)]
+mod phase0_reservation_state_tests {
+    use super::*;
+    use dinoe_mem::Prot;
+
+    const HELLO: &[u8] = include_bytes!("../../../guest/fixtures/hello.elf");
+
+    fn armed_cpu_and_mem() -> (CpuState, GuestMemory) {
+        let mut mem = GuestMemory::new();
+        mem.map(0x1_0000, 0x1000, Prot::READ_WRITE_EXEC).unwrap();
+        // ldxr x0,[x1] at 0x1_0000; stxr w3,x4,[x1] at 0x1_0004.
+        mem.write(0x1_0000, &0xc85f_7c20u32.to_le_bytes()).unwrap();
+        mem.write(0x1_0004, &0xc803_7c24u32.to_le_bytes()).unwrap();
+        mem.map(0x2_0000, 0x1000, Prot::READ_WRITE).unwrap();
+        mem.write_u64(0x2_0000, 7).unwrap();
+        let mut cpu = CpuState::new(0x1_0000, 0x3_0000);
+        cpu.set_reg(1, 0x2_0000);
+        assert!(cpu.step(&mut mem).is_ok());
+        (cpu, mem)
+    }
+
+    fn stxr_should_fail(cpu: &mut CpuState, mem: &mut GuestMemory) {
+        cpu.set_reg(4, 0x55);
+        cpu.set_pc(0x1_0004);
+        assert!(cpu.step(mem).is_ok());
+        assert_eq!(cpu.reg(3), 1);
+        assert_eq!(mem.read_u64(0x2_0000).unwrap(), 7);
+    }
+
+    fn hello_sandbox_with_armed_cpu(cpu: CpuState) -> Sandbox {
+        let mut sandbox = Sandbox::builder()
+            .program(HELLO.to_vec())
+            .program_name("/hello")
+            .max_steps(100_000)
+            .build()
+            .unwrap();
+        sandbox.state.tasks.get_mut(&1).unwrap().cpu = cpu;
+        sandbox
+    }
+
+    #[test]
+    fn snapshot_restore_clears_live_exclusive_reservation() {
+        let (cpu, mut mem) = armed_cpu_and_mem();
+        let sandbox = hello_sandbox_with_armed_cpu(cpu);
+        let blob = sandbox.snapshot().unwrap();
+        let mut restored = Sandbox::restore(&blob).unwrap();
+        let task = restored.state.tasks.get_mut(&1).unwrap();
+        stxr_should_fail(&mut task.cpu, &mut mem);
+    }
+
+    #[test]
+    fn host_fork_clears_child_reservation_and_parent_keeps_its_own() {
+        let (cpu, mut mem) = armed_cpu_and_mem();
+        let sandbox = hello_sandbox_with_armed_cpu(cpu);
+        let mut child = sandbox.fork().unwrap();
+        let child_task = child.state.tasks.get_mut(&1).unwrap();
+        stxr_should_fail(&mut child_task.cpu, &mut mem);
+
+        // The parent monitor remains independent and can still complete.
+        let mut parent = sandbox;
+        let parent_task = parent.state.tasks.get_mut(&1).unwrap();
+        parent_task.cpu.set_reg(4, 0x55);
+        parent_task.cpu.set_pc(0x1_0004);
+        assert!(parent_task.cpu.step(&mut mem).is_ok());
+        assert_eq!(parent_task.cpu.reg(3), 0);
+        assert_eq!(mem.read_u64(0x2_0000).unwrap(), 0x55);
     }
 }

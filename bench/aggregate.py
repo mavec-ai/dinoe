@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Aggregate Phase 0 raw benchmark JSON into summary.json and summary.md.
+
+Reads bench/results/raw/*.json and writes:
+- bench/results/summary.json (machine-readable tables)
+- bench/results/summary.md   (human-readable tables + derived normalized metrics)
+
+All derived "adjusted" native-class throughput numbers subtract the engine's
+no-argument canonical noop median from its large-workload median to approximate
+fixed startup/exec overhead; raw medians are always preserved alongside.
+"""
+
+from __future__ import annotations
+
+import json
+import statistics
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+RAW = ROOT / "bench" / "results" / "raw"
+OUT_JSON = ROOT / "bench" / "results" / "summary.json"
+OUT_MD = ROOT / "bench" / "results" / "summary.md"
+
+WORKLOADS = ["bench_noop", "bench_cpu", "bench_mem", "bench_sys", "bench_fork", "bench_fs"]
+EXPECTED = {
+    "bench_noop": "",
+    "bench_cpu": "cpu=92415110974384921",
+    "bench_mem": "mem=2061808586278699117",
+    "bench_sys": "sys=60000",
+    "bench_fork": "fork=200",
+    "bench_fs": "fs=10883012126414655488",
+}
+LARGE_EXPECTED = {
+    "bench_cpu": "cpu=189596222737628525",
+    "bench_mem": "mem=5073457634440642758",
+    "bench_sys": "sys=1500000",
+    "bench_fork": "fork=2000",
+}
+LARGE_UNITS = {
+    # workload: (iterations or units, unit label, unit count)
+    "bench_cpu": (50_000_000, "iterations", "guest loop iterations"),
+    "bench_mem": (100, "passes", "1 MiB streaming RMW passes"),
+    "bench_sys": (1_500_000, "syscalls", "getpid/getppid/getuid calls"),
+    "bench_fork": (2000, "forks", "fork+exit+wait sequences"),
+}
+CANONICAL_UNITS = {
+    "bench_cpu": (1_000_000, "iterations"),
+    "bench_mem": (2, "passes"),
+    "bench_sys": (60_000, "syscalls"),
+    "bench_fork": (200, "forks"),
+    "bench_fs": (20, "rounds"),
+}
+
+
+def load_raw() -> dict:
+    raw = {}
+    for name in ["dinoe", "linux", "gvisor", "nixvm", "unkernel", "microsandbox"]:
+        path = RAW / f"{name}.json"
+        if not path.exists():
+            raise SystemExit(f"missing raw benchmark file: {path}")
+        raw[name] = json.loads(path.read_text())
+    return raw
+
+
+def extract_median(section: dict, workload: str) -> float:
+    return float(section[workload]["median_ms"])
+
+
+def check_outputs(raw: dict) -> dict:
+    checks = {"canonical": True, "large": True, "details": []}
+    for engine, data in raw.items():
+        if engine == "dinoe":
+            native = data["native_in_process"]
+            sections = [native, data["native_cli_end_to_end"], data["wasm_bun_in_process"]]
+            for section in sections:
+                for workload in WORKLOADS:
+                    actual = section[workload].get("stdout", "")
+                    if actual != EXPECTED[workload]:
+                        checks["canonical"] = False
+                        checks["details"].append(f"{engine} {workload}: {actual!r}")
+        else:
+            for workload in WORKLOADS:
+                actual = data["canonical"][workload].get("stdout", "")
+                if actual != EXPECTED[workload]:
+                    checks["canonical"] = False
+                    checks["details"].append(f"{engine} {workload}: {actual!r}")
+            for workload, expected in LARGE_EXPECTED.items():
+                if workload in data.get("large", {}):
+                    actual = data["large"][workload].get("stdout", "")
+                    if actual != expected:
+                        checks["large"] = False
+                        checks["details"].append(f"{engine} large {workload}: {actual!r}")
+    return checks
+
+
+def canonical_table(raw: dict) -> dict:
+    table = {}
+    dinoe = raw["dinoe"]
+    table["dinoe_native_in_process"] = {
+        w: dinoe["native_in_process"][w]["median_ms"] for w in WORKLOADS
+    }
+    table["dinoe_cli"] = {
+        w: dinoe["native_cli_end_to_end"][w]["median_ms"] for w in WORKLOADS
+    }
+    table["dinoe_wasm_bun"] = {
+        w: dinoe["wasm_bun_in_process"][w]["median_ms"] for w in WORKLOADS
+    }
+    for engine in ["linux", "gvisor", "nixvm", "unkernel", "microsandbox"]:
+        table[engine] = {
+            w: raw[engine]["canonical"][w]["median_ms"] for w in WORKLOADS
+        }
+    return table
+
+
+def canonical_p95_table(raw: dict) -> dict:
+    table = canonical_table(raw)
+    result = {}
+    for key in table:
+        if key == "dinoe_native_in_process":
+            result[key] = {
+                w: raw["dinoe"]["native_in_process"][w]["p95_ms"] for w in WORKLOADS
+            }
+        elif key == "dinoe_cli":
+            result[key] = {
+                w: raw["dinoe"]["native_cli_end_to_end"][w]["p95_ms"] for w in WORKLOADS
+            }
+        elif key == "dinoe_wasm_bun":
+            result[key] = {
+                w: raw["dinoe"]["wasm_bun_in_process"][w]["p95_ms"] for w in WORKLOADS
+            }
+        else:
+            result[key] = {
+                w: raw[key]["canonical"][w]["p95_ms"] for w in WORKLOADS
+            }
+    return result
+
+
+def native_normalized(raw: dict) -> dict:
+    out = {}
+    for engine in ["linux", "gvisor", "unkernel", "microsandbox"]:
+        data = raw[engine]
+        noop = extract_median(data["canonical"], "bench_noop")
+        entry = {}
+        for workload, (units, unit_label, description) in LARGE_UNITS.items():
+            raw_ms = extract_median(data["large"], workload)
+            adjusted_ms = max(0.0, raw_ms - noop)
+            entry[workload] = {
+                "raw_ms": raw_ms,
+                "noop_ms": noop,
+                "adjusted_ms": adjusted_ms,
+                "description": description,
+                "ns_per_unit_raw": raw_ms * 1_000_000 / units,
+                "ns_per_unit_adjusted": adjusted_ms * 1_000_000 / units,
+                "units_per_second_adjusted": units / (adjusted_ms / 1000) if adjusted_ms > 0 else None,
+            }
+        out[engine] = entry
+    return out
+
+
+def dinoe_normalized(raw: dict) -> dict:
+    native = raw["dinoe"]["native_in_process"]
+    wasm = raw["dinoe"]["wasm_bun_in_process"]
+    out = {}
+    for label, section in [("native", native), ("wasm_bun", wasm)]:
+        entry = {}
+        for workload, (units, unit_label) in CANONICAL_UNITS.items():
+            median = section[workload]["median_ms"]
+            entry[workload] = {
+                "median_ms": median,
+                "units": units,
+                "unit_label": unit_label,
+                "ns_per_unit": median * 1_000_000 / units,
+                "units_per_second": units / (median / 1000),
+                "steps": section[workload].get("steps"),
+            }
+            if section[workload].get("steps"):
+                entry[workload]["guest_steps_per_second"] = section[workload]["steps"] / (median / 1000)
+        out[label] = entry
+    nal = raw["dinoe"]["snapshot_restore_fork"]
+    out["snapshot"] = {
+        "snapshot_bytes": nal["snapshot_bytes"],
+        "snapshot_ms": nal["snapshot_ms"]["median_ms"],
+        "restore_ms": nal["restore_ms"]["median_ms"],
+        "fork_ms": nal["fork_ms"]["median_ms"],
+        "resume_ms": nal["resume_ms"]["median_ms"],
+        "partial_steps": nal["partial_steps"],
+    }
+    return out
+
+
+def startup_table(raw: dict) -> dict:
+    dinoe = raw["dinoe"]
+    wasm = dinoe["wasm_bun_in_process"]
+    out = {
+        "dinoe_native_in_process_noop_ms": dinoe["native_in_process"]["bench_noop"]["median_ms"],
+        "dinoe_cli_noop_ms": dinoe["native_cli_end_to_end"]["bench_noop"]["median_ms"],
+        "dinoe_wasm_in_process_noop_ms": wasm["bench_noop"]["median_ms"],
+        "dinoe_wasm_cold_bun_process_noop_ms": wasm["cold_process_noop"]["median_ms"],
+        "dinoe_wasm_module_compile_ms": wasm["module"]["compile_ms"]["median_ms"],
+        "dinoe_wasm_module_instantiate_ms": wasm["module"]["instantiate_ms"]["median_ms"],
+        "linux_noop_process_ms": raw["linux"]["canonical"]["bench_noop"]["median_ms"],
+        "gvisor_runsc_do_noop_ms": raw["gvisor"]["canonical"]["bench_noop"]["median_ms"],
+        "nixvm_run_elf_noop_ms": raw["nixvm"]["canonical"]["bench_noop"]["median_ms"],
+        "unkernel_boot_to_create_ms": raw["unkernel"]["boot_to_create_ms"],
+        "unkernel_boot_to_first_exec_ms": raw["unkernel"]["boot_to_first_exec_ms"],
+        "microsandbox_create_sandbox_ms": raw["microsandbox"]["create_sandbox_ms"],
+        "microsandbox_cold_run_noop_ms": raw["microsandbox"]["cold_run_noop"]["median_ms"],
+        "microsandbox_warm_exec_noop_ms": raw["microsandbox"]["canonical"]["bench_noop"]["median_ms"],
+    }
+    return out
+
+
+def modules_and_rss(raw: dict) -> dict:
+    dinoe = raw["dinoe"]
+    module = dinoe["wasm_bun_in_process"]["module"]
+    rss = {
+        key: value.get("max_rss_bytes")
+        for key, value in dinoe["rss"].items()
+    }
+    return {
+        "wasm_size_bytes": module["size_bytes"],
+        "wasm_imports": module["imports"],
+        "wasm_exports": module["exports"],
+        "wasm_compile_ms": module["compile_ms"]["median_ms"],
+        "wasm_instantiate_ms": module["instantiate_ms"]["median_ms"],
+        "rss_max_bytes": rss,
+        "snapshot": dinoe_normalized(raw)["snapshot"],
+    }
+
+
+def fmt(value: float, digits: int = 3) -> str:
+    return f"{value:,.{digits}f}"
+
+
+def markdown(summary: dict) -> str:
+    canon = summary["canonical_median_ms"]
+    p95 = summary["canonical_p95_ms"]
+    lines = []
+    lines.append("# Phase 0 benchmark summary\n")
+    lines.append("Generated by `bench/aggregate.py` from `bench/results/raw/*.json`.\n")
+    lines.append("## Method\n")
+    lines.append("- Host: macOS arm64; release builds. Dinoe native/CLI/Bun ran directly on the host.")
+    lines.append("- Linux/gVisor/nixvm/unkernel ran inside Docker Desktop Linux arm64 containers (kernel `6.8.0-117-generic`, aarch64). gVisor = `runsc` release-20261224.0 with `-ignore-cgroups do --quiet`; nixvm = v0.0.18 `run-elf` (rsemu backend); unkernel = npm `0.3.0-261211-8c60aa6` on Node 24 in Docker; microsandbox = v0.8.7 HVF microVM directly on macOS.")
+    lines.append("- Each canonical workload runs the exact same committed AArch64 ELF with no arguments; all engines produced identical stdout checksums.")
+    lines.append("- Canonical medians include each engine's normal invocation overhead (fresh sandbox/exec for gVisor/microsandbox/nixvm/Linux; warm in-process for Dinoe native/WASM). Large native-class workloads use larger guest arguments and adjusted values subtract the engine's noop median; they are labeled approximations.\n")
+    lines.append("## Canonical workload medians (ms, lower is better)\n")
+    header = "| Engine | " + " | ".join(WORKLOADS) + " |"
+    lines.append(header)
+    lines.append("|---|" + "---|" * len(WORKLOADS))
+    labels = {
+        "dinoe_native_in_process": "Dinoe native in-process",
+        "dinoe_cli": "Dinoe release CLI e2e",
+        "dinoe_wasm_bun": "Dinoe WASM/Bun in-process",
+        "linux": "Linux arm64 (Docker) process",
+        "gvisor": "gVisor runsc do",
+        "nixvm": "nixvm run-elf rsemu",
+        "unkernel": "unkernel Node SDK",
+        "microsandbox": "microsandbox warm msb exec",
+    }
+    for key in labels:
+        row = [fmt(canon[key][w], 3) for w in WORKLOADS]
+        lines.append(f"| {labels[key]} | " + " | ".join(row) + " |")
+    lines.append("")
+    lines.append("### p95 (ms)\n")
+    lines.append(header)
+    lines.append("|---|" + "---|" * len(WORKLOADS))
+    for key in labels:
+        row = [fmt(p95[key][w], 3) for w in WORKLOADS]
+        lines.append(f"| {labels[key]} | " + " | ".join(row) + " |")
+    lines.append("")
+    lines.append("## Startup / cold path (ms)\n")
+    lines.append("| Path | Median ms |")
+    lines.append("|---|---|")
+    for key, value in summary["startup"].items():
+        lines.append(f"| {key} | {fmt(value, 3)} |")
+    lines.append("")
+    lines.append("## Native-class large-workload normalized throughput (overhead-adjusted approximation)\n")
+    lines.append("| Engine | Workload | raw ms | noop ms | adjusted ms | ns/unit (adj) | units/s (adj) |")
+    lines.append("|---|---|---:|---:|---:|---:|---:|")
+    for engine, workloads in summary["native_normalized"].items():
+        for workload, row in workloads.items():
+            lines.append(
+                f"| {engine} | {workload} | {fmt(row['raw_ms'], 3)} | {fmt(row['noop_ms'], 3)} | "
+                f"{fmt(row['adjusted_ms'], 3)} | {fmt(row['ns_per_unit_adjusted'], 2)} | "
+                f"{fmt(row['units_per_second_adjusted'], 0)} |"
+            )
+    lines.append("")
+    lines.append("## Dinoe in-process normalized guest throughput\n")
+    lines.append("| Runtime | Workload | median ms | ns/unit | units/s | guest steps/s |")
+    lines.append("|---|---|---:|---:|---:|---:|")
+    for runtime in ["native", "wasm_bun"]:
+        for workload, row in summary["dinoe_normalized"][runtime].items():
+            steps = row.get("guest_steps_per_second")
+            steps_text = fmt(steps, 0) if steps is not None else ""
+            lines.append(
+                f"| {runtime} | {workload} | {fmt(row['median_ms'], 3)} | {fmt(row['ns_per_unit'], 2)} | "
+                f"{fmt(row['units_per_second'], 0)} | {steps_text} |"
+            )
+    lines.append("")
+    lines.append("## Snapshot / restore / fork (Dinoe native in-process)\n")
+    snap = summary["modules_and_rss"]["snapshot"]
+    lines.append("| Metric | Value |")
+    lines.append("|---|---|")
+    for key, value in snap.items():
+        lines.append(f"| {key} | {value} |")
+    lines.append("")
+    lines.append("## WASM module, RSS\n")
+    mod = summary["modules_and_rss"]
+    lines.append("| Metric | Value |")
+    lines.append("|---|---|")
+    for key in ["wasm_size_bytes", "wasm_imports", "wasm_exports", "wasm_compile_ms", "wasm_instantiate_ms"]:
+        lines.append(f"| {key} | {mod[key]} |")
+    for key, value in mod["rss_max_bytes"].items():
+        lines.append(f"| rss:{key} | {value} |")
+    lines.append("")
+    lines.append("## Output consistency\n")
+    lines.append(f"- Canonical stdout checksums match across all engines: **{summary['output_checks']['canonical']}**")
+    lines.append(f"- Large workload stdout checksums match: **{summary['output_checks']['large']}**")
+    if summary["output_checks"]["details"]:
+        lines.append("- Mismatches: " + "; ".join(summary["output_checks"]["details"]))
+    lines.append("")
+    return "\n".join(lines)
+
+
+def main() -> int:
+    raw = load_raw()
+    summary = {
+        "output_checks": check_outputs(raw),
+        "canonical_median_ms": canonical_table(raw),
+        "canonical_p95_ms": canonical_p95_table(raw),
+        "startup": startup_table(raw),
+        "native_normalized": native_normalized(raw),
+        "dinoe_normalized": dinoe_normalized(raw),
+        "modules_and_rss": modules_and_rss(raw),
+        "metadata": {
+            "dinoe": raw["dinoe"]["metadata"],
+            "engines": {
+                k: raw[k].get("metadata", {}) for k in ["linux", "gvisor", "nixvm", "unkernel", "microsandbox"]
+            },
+        },
+    }
+    OUT_JSON.write_text(json.dumps(summary, indent=2) + "\n")
+    OUT_MD.write_text(markdown(summary))
+    print(f"wrote {OUT_JSON} and {OUT_MD}")
+    if not summary["output_checks"]["canonical"] or not summary["output_checks"]["large"]:
+        print("ERROR: output checksum mismatch")
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

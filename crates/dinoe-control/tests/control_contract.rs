@@ -557,6 +557,34 @@ fn rootfs_collection_is_bounded_and_symlinks_are_not_followed() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn rootfs_root_symlink_bypass_with_dot_or_trailing_separator_is_rejected() {
+    let temp = TempDir::new("rootfs-root-link");
+    let root = temp.path.join("root");
+    fs::create_dir_all(&root).unwrap();
+    fs::write(root.join("motd"), b"hi\n").unwrap();
+    let link = temp.path.join("root-link");
+    std::os::unix::fs::symlink(&root, &link).unwrap();
+    let limits = Limits::default();
+    for raw in [
+        link.clone(),
+        PathBuf::from(format!("{}/", link.display())),
+        link.join("."),
+        PathBuf::from(format!("{}/./", link.display())),
+    ] {
+        let err = collect_rootfs(&raw, &limits).unwrap_err();
+        assert!(
+            err.to_string().contains("not a directory"),
+            "unexpected error for {}: {err}",
+            raw.display()
+        );
+    }
+    // Normalizing a `.` suffix on a real directory still works.
+    let tree = collect_rootfs(&root.join("."), &limits).unwrap();
+    assert_eq!(tree.files.len(), 1);
+}
+
 #[test]
 fn corrupt_store_and_manifest_data_is_rejected_without_panics() {
     let temp = TempDir::new("corrupt");

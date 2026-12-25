@@ -416,6 +416,20 @@ describe("LocalSandboxStore control plane", () => {
       await expect(store.create("file-root", { rootfs: file })).rejects.toThrow(
         "not a directory",
       );
+      await expect(store.create("empty-root", { rootfs: "" })).rejects.toThrow(
+        "cannot inspect rootfs",
+      );
+      const rootLink = join(temp, "root-link");
+      await symlink(root, rootLink);
+      for (const linkedRoot of [`${rootLink}/`, join(rootLink, "."), `${rootLink}/./`]) {
+        await expect(store.create("linked-root", { rootfs: linkedRoot })).rejects.toThrow(
+          "not a directory",
+        );
+      }
+      // Invalid identity overrides must fail without leaking the decoded image handle.
+      for (let i = 0; i < 64; i += 1) {
+        await expect(store.exec("ok", "/bin/echo", { uid: -1 })).rejects.toBeInstanceOf(DinoeError);
+      }
       await expect(
         store.exec("ok", "/bin/echo", { env: { "BAD=KEY": "x" } }),
       ).rejects.toBeInstanceOf(DinoeError);
@@ -615,11 +629,16 @@ describe("LocalSandboxStore control plane", () => {
       await expect(sdk.create("badpath", { ociLayout: join(temp, "missing") })).rejects.toThrow(
         "invalid OCI layout",
       );
+      await expect(sdk.create("emptylayout", { ociLayout: "" })).rejects.toThrow(
+        "invalid OCI layout",
+      );
       const linkedLayout = join(temp, "layout-link");
       await symlink(layout, linkedLayout);
-      await expect(
-        sdk.create("linkedlayout", { ociLayout: `${linkedLayout}/` }),
-      ).rejects.toThrow("not a directory");
+      for (const linked of [`${linkedLayout}/`, join(linkedLayout, "."), `${linkedLayout}/./`]) {
+        await expect(
+          sdk.create("linkedlayout", { ociLayout: linked }),
+        ).rejects.toThrow("not a directory");
+      }
 
       // Config architecture mismatch is rejected.
       const wrongArchLayout = join(temp, "wrong-arch");

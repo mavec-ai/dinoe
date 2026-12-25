@@ -168,10 +168,15 @@ const result = await sandbox.run({ networkTransport: transport });
   destroys sockets on `close()`, and uses `socket.end()` for `shutdownWrite`. Optional
   `allowedInbound` enables exact literal listener endpoints (see the TCP server/listener
   section below); default inbound policy is deny.
+  Duplicate live socket ids fail closed (`EIO`) instead of replacing host state; use one
+  transport/instance per sandbox (a `NetworkPump`/SDK network run is bound to one sandbox).
   `connectTimeoutMs` is bounded; no DNS/hostname lookup or proxy/environment input is used.
-  Call `transport.dispose()` (alias `closeAll()`) after an abandoned/resumable run such as
-  `status: "step_limit"`, or when closing a sandbox while host sockets may still be open;
-  the optional `NetworkTransport.dispose?()` hook exists for custom transports.
+  `sandbox.run({ networkTransport, ... })` keeps in-flight network request bookkeeping
+  across resumable `step_limit` runs: resume with the same transport objects (a changed
+  transport or non-network `run()` fails closed while pending); call
+  `transport.dispose()` (alias `closeAll()`) after an abandoned run or when closing a
+  sandbox while host sockets may still be open; the optional `NetworkTransport.dispose?()`
+  hook exists for custom transports.
 - Long socket timeouts are handled with cancellable chunked timers in the SDK pump, so
   `SO_RCVTIMEO`/`SO_SNDTIMEO` values above the host 32-bit `setTimeout` limit wait the
   intended real duration instead of expiring after ~1 ms. The SDK pump awaits settlement or
@@ -646,10 +651,10 @@ against the default filesystem limits. Host registry pulls add: reference <= 102
 repository <= 255, tag <= 128, host <= 253/label <= 63, allowed hosts <= 64, URL <= 2048
 bytes, redirects <= 5, Bearer acquisitions <= 2, token <= 16 KiB, token response <= 64 KiB,
 challenge <= 8 KiB, response headers <= 64 KiB (Rust `ureq` enforces this while reading;
-the TS host `fetch` implementation measures UTF-8 header bytes and rejects/cancels after
-the host runtime receives headers, subject to the platform fetch header limit), sanitized
-error text and a 60 s request timeout, plus the same layout metadata/layer bounds and final
-filesystem validation.
+the TS host uses direct `node:http`/`node:https` requests with `agent: false`, measures
+UTF-8 header bytes and rejects/streams-bounds responses, and never consults ambient proxy
+environment settings), sanitized error text and a 60 s request timeout, plus the same
+layout metadata/layer bounds and final filesystem validation.
 Both sources cap manifests at 256 layers and 256 MiB cumulative declared layer blob size.
 Neither layout nor registry import applies OCI runtime config or xattrs (layer modes/owners
 are enforced by M3c DAC; OCI character-device entries are accepted with zero size and

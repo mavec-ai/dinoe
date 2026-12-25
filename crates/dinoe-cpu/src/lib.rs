@@ -109,6 +109,12 @@ impl CpuState {
         } else {
             None
         };
+        if matches!(outcome, Some(Step::Syscall)) {
+            // A syscall is an exception boundary; clear the local monitor so a
+            // kernel write or context switch cannot be bypassed by a stale
+            // reservation.
+            self.clear_exclusive();
+        }
         outcome.ok_or(CpuError::IllegalInstruction { pc, insn })
     }
 }

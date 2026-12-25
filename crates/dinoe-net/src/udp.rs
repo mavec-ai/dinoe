@@ -107,8 +107,15 @@ impl UdpTransport {
             });
             return;
         }
-        // A socket id is single-use in the kernel; replace any stale entry.
-        self.sockets.remove(&socket_id);
+        // Fail closed on duplicate live socket ids rather than replacing host
+        // sockets (cross-sandbox reuse must never cross-wire descriptors).
+        if self.sockets.contains_key(&socket_id) {
+            self.complete(NetworkCompletion::UdpOpen {
+                request_id,
+                result: Err(NetError::Other),
+            });
+            return;
+        }
         let bind_addr = match family {
             NetDomain::Ipv4 => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), 0),
             NetDomain::Ipv6 => SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 0),
@@ -193,7 +200,13 @@ impl UdpTransport {
         // Explicit inbound binds force single-stack IPv6 and never enable
         // SO_REUSEADDR (UDP reuse would permit live port sharing).
         let v6only = family == NetDomain::Ipv6;
-        self.sockets.remove(&socket_id);
+        if self.sockets.contains_key(&socket_id) {
+            self.complete(NetworkCompletion::UdpBind {
+                request_id,
+                result: Err(NetError::Other),
+            });
+            return;
+        }
         let socket = match Self::create_udp_socket(family, v6only, bind_addr) {
             Ok(socket) => socket,
             Err(error) => {

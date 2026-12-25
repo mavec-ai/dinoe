@@ -13,6 +13,8 @@ members = [
     "crates/dinoe-control",
     "crates/dinoe-mcp",
     "crates/dinoe-oci",
+    "crates/dinoe-bench",
+    "crates/dinoe-audit",
 ]
 
 [workspace.package]

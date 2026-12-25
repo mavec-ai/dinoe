@@ -26,8 +26,11 @@ pub(crate) fn try_exec(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, Cp
     if insn >> 24 == 0x1f {
         return fmadd(cpu, insn);
     }
-    // Two-source arithmetic: FADD/FSUB/FMUL/FDIV and FCSEL share the prefix.
-    if insn & 0xff20_0c00 == 0x1e20_0800 {
+    // Two-source arithmetic: FADD/FSUB/FMUL/FDIV share the prefix and require
+    // bits 15:14 == 00 (bits 15:12 otherwise encode FMAX/FMIN/FNMUL/etc.,
+    // which are not implemented and must trap as SIGILL rather than execute
+    // as a different operation).
+    if insn & 0xff20_cc00 == 0x1e20_0800 {
         return arith(cpu, insn);
     }
     if insn & 0xff20_0c00 == 0x1e20_0c00 {

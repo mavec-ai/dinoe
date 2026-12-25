@@ -1916,3 +1916,59 @@ fn stale_timed_out_marker_clears_across_non_network_dispatch() {
         Some(BlockReason::NetRead { needed: 1, .. })
     ));
 }
+
+#[test]
+fn peer_read_eof_does_not_block_future_sends_or_queue_sigpipe() {
+    let mut h = setup(policy_v4(8080));
+    let fd = h.net_socket();
+    let target = sockaddr_v4([127, 0, 0, 1], 8080);
+    h.connect_ok(fd, &target, v4("127.0.0.1", 40030));
+    let (rq, sid, _) = h.recv_req();
+    assert_eq!(sid, 1);
+    h.complete(NetworkCompletion::Recv {
+        request_id: rq,
+        result: Ok(None),
+    })
+    .unwrap();
+    h.k.poll_wakeups();
+    let rev = h.revents(fd, POLL_MASK);
+    assert!(
+        rev & POLLOUT != 0,
+        "POLLOUT expected after peer EOF, got {rev:#x}"
+    );
+    assert!(
+        rev & (POLLIN | POLLRDHUP) == (POLLIN | POLLRDHUP),
+        "read side should report EOF/RDHUP, got {rev:#x}"
+    );
+    // Writing after peer EOF is permitted until the host send reports a real
+    // write-side failure; no SIGPIPE is queued by the EOF itself.
+    let p = h.scratch(b"reply");
+    assert_eq!(h.sys(Sysno::Sendto, [fd as u64, p, 5, 0, 0, 0]), 5);
+    let (send_id, data) = h.send_req();
+    assert_eq!(data, b"reply");
+    assert_eq!(
+        h.k.thread(1).unwrap().signal.pending & (1u64 << (SIGPIPE - 1)),
+        0
+    );
+    h.complete(NetworkCompletion::Send {
+        request_id: send_id,
+        result: Ok(5),
+    })
+    .unwrap();
+    let p2 = h.scratch(b"more");
+    assert_eq!(h.sys(Sysno::Sendto, [fd as u64, p2, 4, 0, 0, 0]), 4);
+    let (send_id2, _) = h.send_req();
+    h.complete(NetworkCompletion::Send {
+        request_id: send_id2,
+        result: Err(NetError::BrokenPipe),
+    })
+    .unwrap();
+    assert_eq!(
+        h.sys(
+            Sysno::Sendto,
+            [fd as u64, p2, 4, u64::from(MSG_NOSIGNAL), 0, 0]
+        ),
+        neg(Errno::Pipe)
+    );
+    h.close(fd);
+}

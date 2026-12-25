@@ -1,10 +1,12 @@
-//! AArch64 atomics for Dinoe's single-task interpreter (M1).
+//! AArch64 atomics for Dinoe's interpreter.
 //!
-//! M1 has one guest task and no preemption between instructions, so every
-//! atomic operation has a simple sequentially consistent implementation:
-//! exclusive stores always succeed, compare-and-swap compares and writes
-//! without interference, and acquire/release ordering is a no-op. A multi-task
-//! M1b must replace the exclusive monitor and add scheduling points.
+//! Load-acquire/store-release, compare-and-swap, LSE RMW and pair exclusives
+//! have sequentially consistent semantics (orderings are no-ops). Load/store
+//! exclusive pairs use a per-`CpuState` local monitor backed by `GuestMemory`'s
+//! mutation generation: ordinary guest writes, kernel/syscall boundaries, CLREX,
+//! scheduler switches and fork/clone clearing invalidate the reservation, and a
+//! stale STXR/STLXR/STXP writes status 1 without modifying memory. Unimplemented
+//! CASP encodings trap instead of executing as an unconditional store.
 
 use dinoe_mem::GuestMemory;
 
@@ -30,10 +32,12 @@ pub(crate) fn try_exclusive(
     let base = cpu.gpr(rn);
 
     if is_pair {
-        // 64-bit pair exclusives encode size == 0b11 (X registers);
-        // 32-bit pairs (W registers) encode size == 0b00.
+        // Pair-exclusive encodings use size == 0b10 (W registers, 4-byte
+        // elements) and 0b11 (X registers, 8-byte elements). Size 0b00/0b01
+        // in this shape are CASP encodings, which are not implemented and
+        // must trap instead of running as an unconditional store.
         let elem = match size_code {
-            0b00 => 4usize,
+            0b10 => 4usize,
             0b11 => 8usize,
             _ => return Ok(None),
         };
@@ -42,14 +46,25 @@ pub(crate) fn try_exclusive(
             let bytes = read_mem(mem, base, total)?;
             cpu.set_gpr(rt, read_le(&bytes[..elem]));
             cpu.set_gpr(rt2, read_le(&bytes[elem..]));
+            cpu.set_exclusive_reservation(base, total as u64, mem.write_generation());
         } else {
-            let mut bytes = [0u8; 16];
-            let first = cpu.gpr(rt).to_le_bytes();
-            let second = cpu.gpr(rt2).to_le_bytes();
-            bytes[..elem].copy_from_slice(&first[..elem]);
-            bytes[elem..total].copy_from_slice(&second[..elem]);
-            write_mem(mem, base, &bytes[..total])?;
-            cpu.set_gpr(rs, 0);
+            let expected = cpu.exclusive_reservation().is_some_and(|reservation| {
+                reservation.addr == base
+                    && reservation.size == total as u64
+                    && reservation.generation == mem.write_generation()
+            });
+            cpu.clear_exclusive();
+            if expected {
+                let mut bytes = [0u8; 16];
+                let first = cpu.gpr(rt).to_le_bytes();
+                let second = cpu.gpr(rt2).to_le_bytes();
+                bytes[..elem].copy_from_slice(&first[..elem]);
+                bytes[elem..total].copy_from_slice(&second[..elem]);
+                write_mem(mem, base, &bytes[..total])?;
+                cpu.set_gpr(rs, 0);
+            } else {
+                cpu.set_gpr(rs, 1);
+            }
         }
         return Ok(Some(Step::Continue));
     }
@@ -61,10 +76,21 @@ pub(crate) fn try_exclusive(
     if is_load {
         let bytes = read_mem(mem, base, width)?;
         cpu.set_gpr(rt, read_le(&bytes));
+        cpu.set_exclusive_reservation(base, width as u64, mem.write_generation());
     } else {
-        let value = cpu.gpr(rt).to_le_bytes();
-        write_mem(mem, base, &value[..width])?;
-        cpu.set_gpr(rs, 0);
+        let expected = cpu.exclusive_reservation().is_some_and(|reservation| {
+            reservation.addr == base
+                && reservation.size == width as u64
+                && reservation.generation == mem.write_generation()
+        });
+        cpu.clear_exclusive();
+        if expected {
+            let value = cpu.gpr(rt).to_le_bytes();
+            write_mem(mem, base, &value[..width])?;
+            cpu.set_gpr(rs, 0);
+        } else {
+            cpu.set_gpr(rs, 1);
+        }
     }
     Ok(Some(Step::Continue))
 }

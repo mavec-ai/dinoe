@@ -160,6 +160,7 @@ impl From<Error> for NetworkDriverError {
 pub struct NetworkPump {
     transport: Box<dyn NetworkTransport>,
     submitted: BTreeSet<u64>,
+    owner: Option<u64>,
 }
 
 impl NetworkPump {
@@ -168,6 +169,7 @@ impl NetworkPump {
         Self {
             transport: Box::new(transport),
             submitted: BTreeSet::new(),
+            owner: None,
         }
     }
 
@@ -176,6 +178,7 @@ impl NetworkPump {
         Self {
             transport,
             submitted: BTreeSet::new(),
+            owner: None,
         }
     }
 
@@ -202,6 +205,20 @@ impl NetworkPump {
         sandbox: &mut Sandbox,
         timeout: Duration,
     ) -> Result<usize, NetworkDriverError> {
+        // Request ids are sandbox-local. Fail closed if one pump is accidentally
+        // shared between different sandboxes so submitted/completion state can
+        // never cross-wire; callers must create one pump per sandbox.
+        let owner = sandbox.instance_id();
+        match self.owner {
+            Some(bound) if bound != owner => {
+                return Err(NetworkDriverError::Transport(
+                    "network pump is bound to a different sandbox; use one pump per sandbox"
+                        .to_string(),
+                ));
+            }
+            Some(_) => {}
+            None => self.owner = Some(owner),
+        }
         let requests = sandbox.pending_network_requests();
         let pending_ids: BTreeSet<u64> = requests.iter().map(NetworkRequest::request_id).collect();
         self.submitted.retain(|id| pending_ids.contains(id));
@@ -330,10 +347,10 @@ pub fn run_with_network(
                     let elapsed = started.elapsed();
                     if let Some(deadline_ns) = deadline {
                         remaining = remaining.saturating_sub(elapsed);
-                        if let Some((tracked, rem)) = &mut deadline_tracker
-                            && *tracked == deadline_ns
-                        {
-                            *rem = remaining;
+                        if let Some((tracked, rem)) = &mut deadline_tracker {
+                            if *tracked == deadline_ns {
+                                *rem = remaining;
+                            }
                         }
                     }
                     if applied > 0 {

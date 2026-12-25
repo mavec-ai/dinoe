@@ -517,12 +517,15 @@ pub(crate) fn try_dp(cpu: &mut CpuState, insn: u32, _pc: u64) -> Result<Option<S
         return dup_element(cpu, insn);
     }
     // Advanced SIMD copy: INS (general to element) and UMOV/SMOV (element to
-    // general). Bit 29 selects signed SMOV for the read-lane form.
+    // general). SMOV vs UMOV is selected by bits 15:10 (0x0b vs 0x0f).
     if insn & 0xbfe0_fc00 == 0x0e00_1c00 {
         return ins_general_to_lane(cpu, insn);
     }
+    if insn & 0x9fe0_fc00 == 0x0e00_2c00 {
+        return mov_lane_to_general(cpu, insn, true);
+    }
     if insn & 0x9fe0_fc00 == 0x0e00_3c00 {
-        return mov_lane_to_general(cpu, insn);
+        return mov_lane_to_general(cpu, insn, false);
     }
     // Vector logical: AND/BIC/ORR/ORN/EOR/BSL/BIT/BIF.
     if insn & 0x9f20_fc00 == 0x0e20_1c00 {
@@ -1063,7 +1066,9 @@ fn simd_shift_imm(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuErro
 
     // Narrowing shifts write 64 bits of the destination (upper or lower half).
     if opcode == 0x10 || opcode == 0x11 {
-        if scalar || esize_bits > 32 {
+        // U=1 encodes SQSHRUN/SQRSHRUN (saturating narrow), which are not
+        // implemented; trap instead of silently executing SHRN/RSHRN.
+        if u || scalar || esize_bits > 32 {
             return Ok(None);
         }
         if imm7 < esize_bits || imm7 >= 2 * esize_bits {
@@ -1095,6 +1100,10 @@ fn simd_shift_imm(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuErro
 
     // Remaining forms are lane-wise shifts (or a single 64-bit scalar).
     if imm7 < esize_bits || imm7 >= 2 * esize_bits {
+        return Ok(None);
+    }
+    // U=1 with opcode 0x0a is SLI (insert into low bits), not SHL.
+    if opcode == 0x0a && u {
         return Ok(None);
     }
     let (left_shift, round, shift) = match opcode {
@@ -1368,13 +1377,28 @@ fn ins_general_to_lane(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, Cp
     Ok(Some(Step::Continue))
 }
 
-/// `UMOV Xd/Wd, Vn.<T>[index]` (bit 29 == 0) and `SMOV` (bit 29 == 1).
-fn mov_lane_to_general(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, CpuError> {
-    let is_signed = (insn >> 29) & 1 != 0;
+/// `UMOV Xd/Wd, Vn.<T>[index]` and `SMOV` lane moves.
+///
+/// The two encodings differ in bits 15:10 (`0x0f` UMOV, `0x0b` SMOV); bit 30
+/// selects the 64-bit destination register (X vs W).
+fn mov_lane_to_general(
+    cpu: &mut CpuState,
+    insn: u32,
+    is_signed: bool,
+) -> Result<Option<Step>, CpuError> {
     let q = (insn >> 30) & 1 != 0;
     let Some((elem_bytes, index)) = lane_fields(insn) else {
         return Ok(None);
     };
+    if is_signed {
+        // SMOV sources are B/H/S, and the W-destination form excludes S.
+        if elem_bytes == 8 || (!q && elem_bytes == 4) {
+            return Ok(None);
+        }
+    } else if (q && elem_bytes != 8) || (!q && elem_bytes == 8) {
+        // UMOV Wd supports B/H/S; UMOV Xd supports D only.
+        return Ok(None);
+    }
     let rn = ((insn >> 5) & 0x1f) as usize;
     let rd = (insn & 0x1f) & 0x1f;
     let bits = (elem_bytes * 8) as u32;

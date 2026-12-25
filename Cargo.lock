@@ -262,6 +262,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "dinoe-audit"
+version = "0.17.0"
+dependencies = [
+ "dinoe-control",
+ "dinoe-core",
+ "dinoe-cpu",
+ "dinoe-elf",
+ "dinoe-kernel",
+ "dinoe-mcp",
+ "dinoe-mem",
+ "dinoe-oci",
+ "flate2",
+ "serde_json",
+]
+
+[[package]]
+name = "dinoe-bench"
+version = "0.17.0"
+dependencies = [
+ "dinoe-core",
+]
+
+[[package]]
 name = "dinoe-cli"
 version = "0.17.0"
 dependencies = [

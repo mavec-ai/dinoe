@@ -186,6 +186,18 @@ export interface SandboxRunRuntimeOptions {
   networkSliceSteps?: number;
 }
 
+/** Persistent host-side bookkeeping for resumable network runs. */
+interface PendingNetworkRun {
+  networkTransport: NetworkTransport | undefined;
+  datagramTransport: DatagramTransport | undefined;
+  started: Set<number>;
+  active: Map<number, Promise<void>>;
+  completionQueue: NetworkCompletion[];
+  failure: unknown;
+  failed: boolean;
+  waitDeadline: { key: number; remainingMs: number } | null;
+}
+
 /** Error thrown for invalid usage, build failures, or closed handles. */
 export class DinoeError extends Error {
   constructor(message: string) {
@@ -1118,6 +1130,7 @@ export class Sandbox {
   readonly #engine: Engine;
   #handle: number;
   readonly #maxSteps: number;
+  #networkRun: PendingNetworkRun | null = null;
 
   /** @internal Sandboxes are created by {@link SandboxBuilder.create}. */
   constructor(engine: Engine, handle: number, maxSteps = DEFAULT_MAX_STEPS) {
@@ -1380,6 +1393,19 @@ export class Sandbox {
       options?.networkTransport === undefined &&
       options?.datagramTransport === undefined
     ) {
+      if (this.#networkRun !== null) {
+        const pending = this.pendingNetworkRequests().length;
+        if (
+          pending > 0 ||
+          this.#networkRun.started.size > 0 ||
+          this.#networkRun.active.size > 0
+        ) {
+          throw new DinoeError(
+            "sandbox has pending network I/O from an incomplete network run; resume it with the same transports or close the sandbox",
+          );
+        }
+        this.#networkRun = null;
+      }
       const ex = this.#engine.exports;
       const statusCode = ex.dinoe_sandbox_run(handle);
       if (statusCode < 0) {
@@ -1410,20 +1436,51 @@ export class Sandbox {
     const ex = this.#engine.exports;
     const maxSteps = this.#maxSteps;
     let totalSteps = 0;
-    let waitDeadline: { key: number; remainingMs: number } | null = null;
-    const started = new Set<number>();
-    const active = new Map<number, Promise<void>>();
-    const completionQueue: NetworkCompletion[] = [];
-    let failure: unknown;
-    let failed = false;
+    let existing = this.#networkRun;
+    if (existing !== null) {
+      const pendingCount = this.pendingNetworkRequests().length;
+      const idle =
+        existing.started.size === 0 &&
+        existing.active.size === 0 &&
+        existing.completionQueue.length === 0 &&
+        pendingCount === 0;
+      if (
+        !idle &&
+        (existing.networkTransport !== transport ||
+          existing.datagramTransport !== datagramTransport)
+      ) {
+        throw new DinoeError(
+          "sandbox has an incomplete network run; resume with the same networkTransport/datagramTransport or close the sandbox",
+        );
+      }
+      if (idle) existing = null;
+    }
+    if (existing === null) {
+      existing = {
+        networkTransport: transport,
+        datagramTransport,
+        started: new Set<number>(),
+        active: new Map<number, Promise<void>>(),
+        completionQueue: [],
+        failure: undefined,
+        failed: false,
+        waitDeadline: null,
+      };
+    }
+    const networkState = existing;
+    this.#networkRun = networkState;
+    const started = networkState.started;
+    const active = networkState.active;
+    const completionQueue = networkState.completionQueue;
     const recordFailure = (error: unknown): void => {
-      if (!failed) {
-        failed = true;
-        failure = error;
+      if (!networkState.failed) {
+        networkState.failed = true;
+        networkState.failure = error;
       }
     };
     const throwIfFailed = (): void => {
-      if (!failed) return;
+      if (!networkState.failed) return;
+      const failure = networkState.failure;
       throw failure instanceof DinoeError
         ? failure
         : new DinoeError(failure instanceof Error ? failure.message : String(failure));
@@ -1705,7 +1762,11 @@ export class Sandbox {
         result.status === "deadlock"
       ) {
         // Drain Close requests queued by process teardown/terminal stops.
-        await drainCloseRequests();
+        try {
+          await drainCloseRequests();
+        } finally {
+          this.#networkRun = null;
+        }
         return { ...result, steps: totalSteps };
       }
       if (result.status === "step_limit") {
@@ -1729,16 +1790,16 @@ export class Sandbox {
       }
       const timeoutNs = ex.dinoe_sandbox_next_wait_timeout_ns(handle);
       if (timeoutNs < 0) {
-        waitDeadline = null;
+        networkState.waitDeadline = null;
         await waitForAny(null);
       } else {
         let remainingMs: number =
-          waitDeadline !== null && waitDeadline.key === timeoutNs
-            ? waitDeadline.remainingMs
+          networkState.waitDeadline !== null && networkState.waitDeadline.key === timeoutNs
+            ? networkState.waitDeadline.remainingMs
             : timeoutNs <= 0
               ? 0
               : Math.max(1, Math.ceil(timeoutNs / 1_000_000));
-        waitDeadline = { key: timeoutNs, remainingMs };
+        networkState.waitDeadline = { key: timeoutNs, remainingMs };
         let expiredDeadline = false;
         if (remainingMs <= 0) {
           expiredDeadline = true;
@@ -1747,8 +1808,8 @@ export class Sandbox {
           const outcome = await waitForAny(remainingMs);
           const elapsed = Math.max(0, monotonicMs() - waitStartedAt);
           remainingMs = Math.max(0, remainingMs - elapsed);
-          if (waitDeadline !== null && waitDeadline.key === timeoutNs) {
-            waitDeadline.remainingMs = remainingMs;
+          if (networkState.waitDeadline !== null && networkState.waitDeadline.key === timeoutNs) {
+            networkState.waitDeadline.remainingMs = remainingMs;
           }
           if (outcome === "timeout" && remainingMs <= 0) {
             expiredDeadline = true;
@@ -1756,7 +1817,7 @@ export class Sandbox {
         }
         if (expiredDeadline) {
           const expired = ex.dinoe_sandbox_expire_next_deadline(handle);
-          waitDeadline = null;
+          networkState.waitDeadline = null;
           if (expired < 0) {
             throw this.#resultError(handle, expired, "network deadline expiry failed");
           }
@@ -1770,6 +1831,7 @@ export class Sandbox {
   /** Release the engine handle. Using the sandbox afterwards throws. */
   close(): void {
     if (this.#handle !== 0) {
+      this.#networkRun = null;
       this.#engine.exports.dinoe_sandbox_close(this.#handle);
       this.#handle = 0;
     }

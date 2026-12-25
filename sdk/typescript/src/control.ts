@@ -601,7 +601,13 @@ interface HostTree {
   rootMode: number;
 }
 
-async function collectRootfs(root: string): Promise<HostTree> {
+async function collectRootfs(rootInput: string): Promise<HostTree> {
+  if (rootInput.length === 0) {
+    throw new DinoeControlError("cannot inspect rootfs : path is empty");
+  }
+  // Lexically normalize before lstat: trailing separators and "/." would make
+  // lstat follow a final symlink-to-directory and bypass the real-directory check.
+  const root = resolve(rootInput);
   let meta;
   try {
     meta = await lstat(root);
@@ -1197,15 +1203,12 @@ async function applyOciLayout(
   reference: string | undefined,
   image: FilesystemImage,
 ): Promise<void> {
-  // Strip trailing separators before lstat: a trailing slash would follow a
-  // symlink-to-directory and bypass the real-directory check.
-  let normalizedRoot = layoutRoot;
-  while (
-    normalizedRoot.length > 1 &&
-    (normalizedRoot.endsWith(sep) || normalizedRoot.endsWith("/"))
-  ) {
-    normalizedRoot = normalizedRoot.slice(0, -1);
+  if (layoutRoot.length === 0) {
+    throw ociLayoutError("layout path is empty");
   }
+  // Lexically normalize before lstat: trailing separators and "/." would make
+  // lstat follow a symlink-to-directory and bypass the real-directory check.
+  const normalizedRoot = resolve(layoutRoot);
   let rootStat;
   try {
     rootStat = await lstat(normalizedRoot);
@@ -1629,8 +1632,13 @@ export class LocalSandboxStore {
       );
     }
     const image = await this.#decodeImage(name, read.data);
-    const bytes = image.toBytes();
-    return { manifest, image, bytes };
+    try {
+      const bytes = image.toBytes();
+      return { manifest, image, bytes };
+    } catch (error) {
+      image.close();
+      throw error;
+    }
   }
 
   async #loadSnapshot(
@@ -1668,8 +1676,13 @@ export class LocalSandboxStore {
       );
     }
     const image = await this.#decodeImage(name, read.data, `snapshot ${snapshot}`);
-    const bytes = image.toBytes();
-    return { manifest, image, bytes };
+    try {
+      const bytes = image.toBytes();
+      return { manifest, image, bytes };
+    } catch (error) {
+      image.close();
+      throw error;
+    }
   }
 
   async #createWithImage(
@@ -1770,13 +1783,14 @@ export class LocalSandboxStore {
         );
       }
       const loaded = await this.#loadImage(name);
-      const identity = validateIdentity(
-        options.uid === undefined ? loaded.manifest.identity.uid : options.uid,
-        options.gid === undefined ? loaded.manifest.identity.gid : options.gid,
-        options.groups === undefined ? loaded.manifest.identity.groups : options.groups,
-      );
+      let identity: { uid: number; gid: number; groups: number[] };
       let programBytes: Uint8Array | undefined;
       try {
+        identity = validateIdentity(
+          options.uid === undefined ? loaded.manifest.identity.uid : options.uid,
+          options.gid === undefined ? loaded.manifest.identity.gid : options.gid,
+          options.groups === undefined ? loaded.manifest.identity.groups : options.groups,
+        );
         programBytes = loaded.image.readFile(program);
       } finally {
         loaded.image.close();

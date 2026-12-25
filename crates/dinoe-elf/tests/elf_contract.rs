@@ -533,3 +533,39 @@ fn stack_fills_platform_string_and_auxv_identity() {
     assert_eq!(seen[4].0, dinoe_elf::AT_PLATFORM);
     assert_eq!(mem.read_cstr(seen[4].1, 64).unwrap(), b"aarch64");
 }
+
+#[test]
+fn oversized_pt_interp_filesz_is_rejected_before_truncating_to_usize() {
+    let mut elf = valid_elf();
+    // Add a second program header: PT_INTERP with p_filesz = 2^32 + 2.
+    put_u16(&mut elf, 56, 2); // e_phnum = 2
+    let ph = 64 + 56;
+    put_u32(&mut elf, ph, 3); // PT_INTERP
+    put_u64(&mut elf, ph + 8, 0x200); // p_offset
+    put_u64(&mut elf, ph + 32, 0x1_0000_0002); // p_filesz
+    elf[0x200..0x202].copy_from_slice(b"x\0");
+    let mut mem = GuestMemory::new();
+    assert!(matches!(
+        load_elf(&mut mem, &elf),
+        Err(ElfError::InvalidInterp)
+    ));
+    assert_eq!(mem.page_count(), 0, "invalid ELF must not map pages");
+    let mut bounded = GuestMemory::new();
+    assert!(matches!(
+        load_elf_bounded(&mut bounded, &elf, 64),
+        Err(ElfError::InvalidInterp)
+    ));
+    assert_eq!(bounded.page_count(), 0);
+}
+
+#[test]
+fn huge_load_segment_page_span_is_rejected_by_page_budget_or_conversion() {
+    let mut elf = valid_elf();
+    // PT_LOAD memsz = 1 TiB (0x1000_0000_0000): page span must be rejected
+    // before any mapping, including on 32-bit/wasm32 where usize is smaller.
+    put_u64(&mut elf, 64 + 40, 0x1000_0000_0000);
+    let mut mem = GuestMemory::new();
+    let result = load_elf_bounded(&mut mem, &elf, 64);
+    assert!(matches!(result, Err(ElfError::ImageTooLarge)));
+    assert_eq!(mem.page_count(), 0);
+}

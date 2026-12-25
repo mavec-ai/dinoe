@@ -1,0 +1,21 @@
+[package]
+name = "dinoe-audit"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+description = "Deterministic Phase 0 fuzz/property/malformed-input audit harness for Dinoe."
+
+[dev-dependencies]
+dinoe-core = { workspace = true }
+dinoe-cpu = { workspace = true }
+dinoe-elf = { workspace = true }
+dinoe-kernel = { workspace = true }
+dinoe-mcp = { workspace = true }
+dinoe-mem = { workspace = true }
+dinoe-oci = { workspace = true, features = ["layout", "registry"] }
+flate2 = { workspace = true }
+serde_json = { workspace = true }
+dinoe-control = { workspace = true }

@@ -175,6 +175,10 @@ pub struct GuestMemory {
     pages: BTreeMap<u64, Page>,
     shared_count: usize,
     dirty_shared_count: usize,
+    /// Monotonic host-side write/mapping generation used to invalidate
+    /// exclusive reservations; not part of snapshot serialization.
+    #[serde(skip)]
+    write_generation: u64,
 }
 
 impl GuestMemory {
@@ -182,6 +186,16 @@ impl GuestMemory {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Monotonic generation incremented on guest-visible memory mutations.
+    #[must_use]
+    pub fn write_generation(&self) -> u64 {
+        self.write_generation
+    }
+
+    fn bump_write_generation(&mut self) {
+        self.write_generation = self.write_generation.wrapping_add(1);
     }
 
     /// Number of mapped 4 KiB pages.
@@ -223,10 +237,16 @@ impl GuestMemory {
         let mut shared = 0usize;
         let mut dirty = 0usize;
         for (&addr, page) in &self.pages {
-            if addr == 0 || !addr.is_multiple_of(PAGE_SIZE_U64) {
+            if addr == 0
+                || !addr.is_multiple_of(PAGE_SIZE_U64)
+                || addr.checked_add(PAGE_SIZE_U64).is_none()
+            {
                 return Err(MemError::CorruptPage(addr));
             }
-            if !page.prot.is_valid() || page.data.len() != PAGE_SIZE_U64 as usize {
+            if !page.prot.is_valid()
+                || (page.prot.contains(Prot::WRITE) && page.prot.contains(Prot::EXEC))
+                || page.data.len() != PAGE_SIZE_U64 as usize
+            {
                 return Err(MemError::CorruptPage(addr));
             }
             if let Some(meta) = page.shared {
@@ -295,6 +315,7 @@ impl GuestMemory {
             );
             page += PAGE_SIZE_U64;
         }
+        self.bump_write_generation();
         Ok(())
     }
 
@@ -340,6 +361,7 @@ impl GuestMemory {
             page += PAGE_SIZE_U64;
             page_offset = page_offset.saturating_add(PAGE_SIZE_U64);
         }
+        self.bump_write_generation();
         Ok(())
     }
 
@@ -414,6 +436,7 @@ impl GuestMemory {
         if was_dirty {
             self.dirty_shared_count = self.dirty_shared_count.saturating_sub(1);
         }
+        self.bump_write_generation();
         Ok(())
     }
 
@@ -450,6 +473,7 @@ impl GuestMemory {
                 }
             }
         }
+        self.bump_write_generation();
         Ok(())
     }
 
@@ -473,6 +497,7 @@ impl GuestMemory {
             }
             page += PAGE_SIZE_U64;
         }
+        self.bump_write_generation();
         Ok(())
     }
 
@@ -507,6 +532,12 @@ impl GuestMemory {
     /// Read `len` bytes starting at `addr`. Every touched page must be mapped
     /// and readable.
     pub fn read(&self, addr: u64, len: usize) -> Result<Vec<u8>, MemError> {
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let end = addr.checked_add(len as u64).ok_or(MemError::InvalidRange)?;
+        // Validate before allocating so a huge invalid read cannot OOM-abort.
+        self.check_range(addr, end, Prot::READ)?;
         let mut out = vec![0u8; len];
         self.read_into(addr, &mut out)?;
         Ok(out)
@@ -579,6 +610,7 @@ impl GuestMemory {
             cursor += take as u64;
         }
         self.dirty_shared_count = self.dirty_shared_count.saturating_add(newly_dirty);
+        self.bump_write_generation();
         Ok(())
     }
 

@@ -212,20 +212,25 @@ bun test
 - **AArch64 interpreter** — the M0 integer subset (moves, add/sub, logical, bitfields,
   conditional select/compare, multiply/divide, shifts, bit operations, loads/stores, branches,
   `SVC`, `BRK`, hints, TLS `TPIDR_EL0`, `NZCV`) plus M1:
-  - **Atomics** — `LDXR`/`LDAXR`/`STXR`/`STLXR` (single and pair), `LDAR`/`STLR`,
+  - **Atomics** — `LDXR`/`LDAXR`/`STXR`/`STLXR` (single and pair W/X), `LDAR`/`STLR`,
     `CAS`/`CASA`/`CASAL`/`CASL`, `LDADD`/`LDCLR`/`LDEOR`/`LDSET`/`LDSMAX`/`LDSMIN`/
     `LDUMAX`/`LDUMIN`/`SWP` and acquire/release aliases; `DMB`/`DSB`/`ISB`/`CLREX`.
+    Exclusives use a real per-thread local monitor invalidated by memory mutations,
+    `CLREX`, syscalls, scheduler switches, and fork clone clearing; `STXR` reports status 1
+    without writing on a stale reservation. Unimplemented `CASP`/CASP-W trap as `SIGILL`.
   - **Scalar FP** — binary32/binary64 add/sub/mul/div, fused multiply-add family (evaluated
     non-fused), compare/select, negate/abs/sqrt/floor, int↔float conversions including the
     FP-register `FCVTZS`/`FCVTZU`/`SCVTF`/`UCVTF` forms, single↔double conversion, FMOV to/from
-    general registers and scalar immediates.
+    general registers and scalar immediates. Unimplemented two-source forms (`FMAX`/`FMIN`/
+    `FMAXNM`/`FMINNM`/`FNMUL`) trap as `SIGILL` rather than executing as another operation.
   - **Advanced SIMD (NEON) integer subset** — Q/D/S/H/B loads/stores, literal and pair forms,
     structured `LD1`/`ST1`/`LD2`/`ST2`/`LD3`/`ST3`/`LD4`/`ST4` (single and multiple
     structures, lane forms, `LD1R` replicate, post-index), `MOVI`/`MVNI`/`ORR`/`BIC`/`FMOV`
     immediates, `DUP` (general/element), `INS`/`UMOV`/`SMOV`/`FMOV` lane moves, vector logical
     ops, `EXT`, `CNT`, `UADDLP`/`UADALP`/`SADDLP`/`SADALP`/`ADDV`/`ADDP`, `XTN`/`UZP`/`ZIP`/
     `TRN`, widening shifts/multiplies, vector add/sub/compare, vector shifts, and immediate
-    shifts (`SHL`/`SSHR`/`USHR`/`SRSHR`/`URSHR`/`SHRN`/`RSHRN`).
+    shifts (`SHL`/`SSHR`/`USHR`/`SRSHR`/`URSHR`/`SHRN`/`RSHRN`); unimplemented `U=1`
+    variants (`SLI`/`SQSHRUN`/`SQRSHRUN`) trap as `SIGILL`.
   - **System registers** — `TPIDR_EL0`, `NZCV`, `FPCR`, `FPSR`, `DCZID_EL0`, `CTR_EL0`,
     `CLIDR_EL0`. `DCZID_EL0` advertises `DZP=1`, so libc string routines take the ordinary
     vector-store path. Unsupported encodings trap as `SIGILL` rather than mis-executing.
@@ -404,7 +409,7 @@ bun test
   `dinoe_sandbox_add_net_allow_udp_inbound` (0 imports, 73 exports); snapshot v15
   rejects all live UDP server state. See "Intentional M3h2d UDP server deviations and
   limits" below and spec §24.
-- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 14),
+- **fork / snapshot / restore** — independent deep-clone branches; versioned (version 15),
   checksummed, consistency- and page-validated snapshot blobs that include tasks, shared
   address spaces, process/thread tables, per-process exec/cmdline/environ/comm metadata and
   tracked VM regions (protected exactly against the address space including shared flags),
@@ -510,40 +515,22 @@ bun test
 - `cargo fmt --all -- --check` — clean.
 - `cargo clippy --workspace --all-targets -- -D warnings` and the `dinoe-wasm` target clippy —
   clean.
-- `cargo test --workspace` — **518 tests pass** across 66 test binaries/doc-test suites
-  (0 failed, 0 ignored): 5 ABI (including pinned 128-syscall count), 12 memory, 12 ELF, 28
-  CPU interpreter, 222 kernel (48 unit including policy/codec/batch-bound/canonicality/
-  UDP-server validation; 11 credential/DAC; 25 kernel contract; 13 TCP client contract; 14
-  `net_server_contract`; 9 UDP client contract; 13 `net_udp_server_contract` covering UDP
-  bind state machine, shared sockaddr parser/length/family ordering, inbound policy/
-  conflicts/TCP independence, blocking completion/retry/v6only/budget, arbitrary source/
-  learned peer cap/FIFO/protected eviction/connect-disconnect pruning, recvfrom copy/fault/
-  cap/zero, poll/epoll/timeout/shutdown/close and review regressions; 12 proc/device; 18
-  process; 5 shared-mapping; 17 socket; 13 thread/event/epoll; 24 timer), 97 core (33 unit
-  including snapshot v15 four-kind policy/unconnected roundtrip, live UDP bind/bound/
-  learned/TCP listener rejection, crafted dirty blob/v14 rejection, guest fork shared
-  bound UDP descriptors/learned peers and NetworkWait/deadline/fork/cleanup; 18 M0/M1; 7
-  credential/exec/snapshot; 8 filesystem-image; 6 proc/device; 6 process; 2 shared; 2
-  socket-fixture; 2 structural-image; 6 thread/event; 7 timer), 46 CLI (1 unit; 15
-  run/rootfs/fixture; 7 control; 19 network including real loopback TCP/UDP, TCP server
-  and UDP server/deny fixtures; 2 OCI layout; 2 registry), 11 control-plane, 11 MCP, 28
-  `dinoe-oci` (11 layer + 4 layout + 2 reference + 8 registry protocol + 2 `ureq`
-  transport + 1 unit), 41 `dinoe-net` (3 unit; 3 TCP fixture contract; 6 pump/mock/
-  timeout/deadlock including mock UDP bind/recv/send; 4 TCP server fixture contract; 12
-  TCP transport including listener lifecycle and wrong-protocol close; 5 UDP fixture
-  contract including `udpserver`/`udpserver6`/`udpserverdeny`; 8 UDP transport including
-  bind/arbitrary source/learned replies/IPv6/FIFO 128/wrong-protocol close), and 5 WASM
-  ABI 9 unit tests.
-- `bun run typecheck` clean; `bun test` — **92 tests pass** across 4 files against the
-  real WASM ABI 9 module: 50 network/transport tests (UDP bind request/completion codec
-  op 12/tags 21-22, builder/static `allowUdpInbound` and combined 64-rule validation,
-  mock `udp_bind` pump + missing bind/transport errors, `UdpTransport` allowedInbound/exact
-  no-reuse bind/duplicate/source/learned reply/FIFO 128/queue-overflow learning/pending
-  cancellation/close/dispose/IPv6, real loopback `udpserver`/`udpserver6`/`udpserverdeny`
-  fixtures, plus the maintained TCP listener/client and UDP client suites), 24 SDK engine
-  tests, 11 control-plane and 7 registry tests.
+- `cargo test --workspace --locked` — **552 tests pass** across 70 test binaries/doc-test
+  suites (0 failed, 0 ignored): all prior ABI/memory/ELF/CPU/kernel/core/net/OCI/control/
+  MCP/CLI/WASM coverage plus the Phase 0 audit regressions and deterministic fuzz harness
+  (`dinoe-audit`: ELF/CPU/network-codec/snapshot/FilesystemImage/OCI/MCP malformed corpora,
+  6 tests), WASM FFI audit tests (null/UTF-8/phase precedence/hostile scalar calls, 2 new),
+  and CPU exclusive-monitor/FP/SIMD/SMOV, kernel symlink/mprotect/half-close/UDP-connect/
+  readv-writev, transport duplicate-ID/pump-binding, TS resume fixture (`netresume.elf`)
+  and CLI/MCP/control regressions. `cargo +1.87.0 check --workspace --all-targets --locked`
+  is clean, proving the declared MSRV 1.87 (let-chains removed).
+- `bun run typecheck` clean; `bun test` — **100 tests pass** across 5 files against the
+  real WASM ABI 9 module: 52 network/transport tests (including duplicate-socket fail-closed
+  and `step_limit` resume with the new `netresume` fixture), 24 SDK engine, 11 control-plane
+  (including handle-leak/path-symlink regressions), 8 registry/OCI (including ambient-proxy
+  egress immunity) and 5 Phase 0 deterministic codec/parser fuzz tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
-  `1,567,328` bytes (sha256 `11eb98781661a3e528143bcbf380ec164e38716d9e24a04d29d13b935d439ec6`),
+  `1,575,478` bytes (sha256 `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`),
   **73 exports** (70 functions + memory + `__data_end`/`__heap_base`), ABI version **9**
   (`dinoe_sandbox_add_net_allow_udp_inbound` plus the existing explicit policy/pump
   exports; no socket/network imports). `dinoe_sandbox_run`/`run_steps` status code 4 is
@@ -583,6 +570,16 @@ bun test
   native+wasm clippy, workspace tests, release WASM/CLI builds, CLI smoke, Bun typecheck
   and SDK tests all green); this docs follow-up records the run and its CI is verified
   green before final delivery.
+- Phase 0 (2026-12-25): three independent read-only audits of baseline `cc675fc` found 27
+  findings (2 high, 9 medium, 15 low, 1 informational); all 26 actionable findings were
+  fixed with regression tests and re-reviewed read-only, the informational FFI trusted-host
+  pointer/allocation note remains documented residual risk. Details and residual limits:
+  `docs/research/2026-12-25-phase0-security-audit.md`; benchmark baseline and comparator
+  feasibility (Dinoe native/CLI/WASM, Linux arm64, gVisor, nixvm, unkernel, microsandbox):
+  `docs/research/2026-12-25-phase0-performance-comparison.md` + `bench/README.md` +
+  `bench/results/summary.md`; DX study and roadmap recommendation:
+  `docs/research/2026-12-25-phase0-dx-study.md` and
+  `docs/research/2026-12-25-phase0-comparison-and-roadmap.md`.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the
@@ -625,6 +622,9 @@ bun test
   `argv_dump.elf` fixtures exercise these paths with our own C source.
 
 ## CLI
+Host-supplied `PROGRAM` and `--stdin-file` inputs are read only from regular files and are
+capped at 64 MiB; non-regular files (FIFOs, devices, directories) and oversized files are
+rejected before unbounded reads.
 
 ```text
 dinoe run [OPTIONS] <PROGRAM> [ARGS]...
@@ -908,7 +908,10 @@ dinoe-abi: Linux asm-generic constants pinned by tests
 | `crates/dinoe-mcp` | Dual-era MCP stdio server over the control plane |
 | `crates/dinoe-cli` | `dinoe` binary (`run` + control verbs + `mcp`) |
 | `crates/dinoe-wasm` | Versioned C ABI (v9) compiled to `wasm32-unknown-unknown` |
+| `crates/dinoe-bench` | Phase 0 release benchmark runner (native in-process) |
+| `crates/dinoe-audit` | Phase 0 deterministic fuzz/property/malformed-input audit harness (test-only) |
 | `sdk/typescript` | `@mavec/dinoe` engine SDK + `/network` TCP+UDP adapter + `/control` store adapter |
+| `bench/` | Phase 0 benchmark guest sources/fixtures, runners, comparator probes, raw + aggregated results |
 | `guest/` | Our Apache-2.0 AArch64 C test programs + committed ELF fixtures + `build.sh` |
 
 Every engine and tooling crate (`dinoe-*`, including `dinoe-control`/`dinoe-mcp`) is
@@ -937,7 +940,7 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   all tasks/address spaces, process table, signals, timerfd/POSIX/interval timers, CPU
   counters and blocked sleeps, pipe buffers/refcounts, outputs, clock, RNG and limits. A
   machine branch is fully independent.
-- Snapshot format: `DINOESNP` magic · version 13 (`u16` LE) · FNV-1a 64 checksum LE ·
+- Snapshot format: `DINOESNP` magic · version 15 (`u16` LE) · FNV-1a 64 checksum LE ·
   postcard payload `{ step_limit, state }` where state includes tasks, shared address
   spaces with per-page shared backing/offset/dirty metadata, scheduler state, kernel
   processes/threads/signals/pending timer `siginfo`/per-thread
@@ -947,7 +950,8 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   timerfd objects and POSIX/interval timers, pipes, eventfds, epoll instances/interests/
   cursors, AF_UNIX socket table/next ids/autobind counter/endpoints/queues/bindings,
   AF_INET TCP+UDP network socket kinds/options/queues/policy/counters/validated pending
-  requests, inode table/metadata/link counts/char and socket devices,
+  requests (four-kind outbound/inbound TCP/UDP policy), live UDP/TCP server state rejection,
+  inode table/metadata/link counts/char and socket devices,
   proc/char-device/socket descriptors and stop status.
   Re-snapshotting an untouched restored machine is byte-identical. Restore validates
   magic/version/checksum, page-table invariants and total page limit, task/live-thread
@@ -1007,7 +1011,8 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
 - Host-mediated TCP and UDP are explicit and default-deny: the kernel's `NetworkPolicy`
   allows only exact canonical literal IP + port + TCP/UDP rules in outbound and exact
   concrete literal local IP + port TCP/UDP rules for inbound (combined max 64; no DNS,
-  hostname, wildcard, CIDR, port 0, mapped IPv6, proxy, or environment input). For
+  hostname, wildcard, CIDR, port 0, proxy, or environment input; IPv4-mapped IPv6 policy
+  literals canonicalize to IPv4, while mapped guest bind/listen literals are rejected). For
   outbound, checks happen before enqueueing any request (`EACCES` on denial) and the
   kernel never performs host socket/path/process I/O. For inbound, `bind` requires an
   exact inbound rule (else `EACCES`), rejects wildcards/mapped/port-0/guest conflicts
@@ -1822,6 +1827,20 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 
 ## Research and design
 
+- [`docs/research/2026-12-25-phase0-security-audit.md`](docs/research/2026-12-25-phase0-security-audit.md)
+  — Phase 0 threat model, three independent read-only audits (27 findings), all
+  actionable fixes with regression/fuzz coverage, residual trust-model limits.
+- [`docs/research/2026-12-25-phase0-performance-comparison.md`](docs/research/2026-12-25-phase0-performance-comparison.md)
+  — Phase 0 reproducible benchmark baseline (native/CLI/WASM, Linux arm64,
+  gVisor, nixvm, unkernel, microsandbox), pinned comparator versions/licenses,
+  architecture/performance comparison and JIT/backend analysis.
+- [`docs/research/2026-12-25-phase0-dx-study.md`](docs/research/2026-12-25-phase0-dx-study.md)
+  — Daytona/E2B/Docker/microsandbox/gVisor versus Dinoe DX gap matrix and ranked
+  recommendations.
+- [`docs/research/2026-12-25-phase0-comparison-and-roadmap.md`](docs/research/2026-12-25-phase0-comparison-and-roadmap.md)
+  — synthesis and proposed next milestone (recommendation pending approval).
+- [`docs/superpowers/plans/2026-12-25-dinoe-phase0-audit-benchmark-dx.md`](docs/superpowers/plans/2026-12-25-dinoe-phase0-audit-benchmark-dx.md)
+  — Phase 0 execution plan and evidence ledger.
 - [`docs/research/2026-12-23-engine-landscape.md`](docs/research/2026-12-23-engine-landscape.md)
   — gVisor, nixvm, microsandbox, and unkernel comparison and decisions.
 - [`docs/research/2026-12-23-dx-landscape.md`](docs/research/2026-12-23-dx-landscape.md)

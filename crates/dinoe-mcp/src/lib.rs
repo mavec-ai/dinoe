@@ -391,7 +391,7 @@ impl McpServer {
         let info = self
             .store
             .create_with_identity(&args.name, image, seed, &identity)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| tool_control_error(&err))?;
         to_tool_value(&info)
     }
 
@@ -433,7 +433,7 @@ impl McpServer {
         let result = self
             .store
             .exec_with_identity(&args.name, &args.program, &options, &overrides)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| tool_control_error(&err))?;
         Ok(run_result_to_value(&args.name, &result))
     }
 
@@ -442,19 +442,21 @@ impl McpServer {
         let info = self
             .store
             .fork(&args.name, &args.into, args.snapshot.as_deref())
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| tool_control_error(&err))?;
         to_tool_value(&info)
     }
 
     fn tool_sandbox_ls(&self, args: &Value) -> Result<Value, String> {
         let _: EmptyArgs = parse_tool_args(args)?;
-        let infos = self.store.ls().map_err(|err| err.to_string())?;
+        let infos = self.store.ls().map_err(|err| tool_control_error(&err))?;
         Ok(json!({"sandboxes": infos}))
     }
 
     fn tool_sandbox_rm(&self, args: &Value) -> Result<Value, String> {
         let args: RmArgs = parse_tool_args(args)?;
-        self.store.rm(&args.name).map_err(|err| err.to_string())?;
+        self.store
+            .rm(&args.name)
+            .map_err(|err| tool_control_error(&err))?;
         Ok(json!({"name": args.name, "removed": true}))
     }
 
@@ -463,8 +465,21 @@ impl McpServer {
         let info = self
             .store
             .snap(&args.name, &args.snapshot)
-            .map_err(|err| err.to_string())?;
+            .map_err(|err| tool_control_error(&err))?;
         to_tool_value(&info)
+    }
+}
+
+/// Convert a store/control error into a model-facing tool error without
+/// exposing absolute host store paths. Errors that may embed host paths are
+/// reduced to category messages; guest-facing validation errors are preserved.
+fn tool_control_error(err: &dinoe_control::ControlError) -> String {
+    match err {
+        dinoe_control::ControlError::StoreIo { .. } => "sandbox store I/O error".to_string(),
+        dinoe_control::ControlError::CorruptStore(_) => "sandbox store is corrupt".to_string(),
+        dinoe_control::ControlError::HostIo { .. }
+        | dinoe_control::ControlError::HostEntry { .. } => "host filesystem error".to_string(),
+        other => other.to_string(),
     }
 }
 

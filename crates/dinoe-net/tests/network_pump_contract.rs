@@ -138,30 +138,32 @@ impl NetworkTransport for ChunkTransport {
     }
 
     fn poll(&mut self, timeout: Duration) -> Vec<NetworkCompletion> {
-        if self.completions.is_empty()
-            && let Some(request_id) = self.pending_recv
-            && let Some(due) = self.next_chunk_at
-        {
-            let now = Instant::now();
-            if now >= due {
-                self.pending_recv = None;
-                self.next_chunk_at = Some(now + Duration::from_millis(30));
-                self.completions.push_back(NetworkCompletion::Recv {
-                    request_id,
-                    result: Ok(Some(vec![b'x'])),
-                });
-            } else if !timeout.is_zero() {
-                std::thread::sleep((due - now).min(timeout));
-                if Instant::now() >= due {
+        let mut handled = false;
+        if self.completions.is_empty() {
+            if let (Some(request_id), Some(due)) = (self.pending_recv, self.next_chunk_at) {
+                handled = true;
+                let now = Instant::now();
+                if now >= due {
                     self.pending_recv = None;
-                    self.next_chunk_at = Some(Instant::now() + Duration::from_millis(30));
+                    self.next_chunk_at = Some(now + Duration::from_millis(30));
                     self.completions.push_back(NetworkCompletion::Recv {
                         request_id,
                         result: Ok(Some(vec![b'x'])),
                     });
+                } else if !timeout.is_zero() {
+                    std::thread::sleep((due - now).min(timeout));
+                    if Instant::now() >= due {
+                        self.pending_recv = None;
+                        self.next_chunk_at = Some(Instant::now() + Duration::from_millis(30));
+                        self.completions.push_back(NetworkCompletion::Recv {
+                            request_id,
+                            result: Ok(Some(vec![b'x'])),
+                        });
+                    }
                 }
             }
-        } else if self.completions.is_empty() && !timeout.is_zero() {
+        }
+        if !handled && self.completions.is_empty() && !timeout.is_zero() {
             std::thread::sleep(timeout);
         }
         self.completions.drain(..).collect()
@@ -506,4 +508,27 @@ fn run_with_network_mock_datagram_transport_pumps_udp_bind_recv_send() {
             b"hi".as_slice(),
         ))
     );
+}
+
+#[test]
+fn pump_fails_closed_if_reused_for_a_different_sandbox() {
+    let mut first = Sandbox::builder()
+        .program(fixture("hello"))
+        .program_name("/bin/hello")
+        .build()
+        .unwrap();
+    let mut second = Sandbox::builder()
+        .program(fixture("hello"))
+        .program_name("/bin/hello")
+        .build()
+        .unwrap();
+    let (transport, _state) = MockTransport::new(true);
+    let mut pump = NetworkPump::new(transport);
+    assert_eq!(pump.pump(&mut first, Duration::ZERO).unwrap(), 0);
+    let error = pump.pump(&mut second, Duration::ZERO).unwrap_err();
+    assert!(
+        error.to_string().contains("different sandbox"),
+        "unexpected error: {error}"
+    );
+    assert_eq!(pump.pump(&mut first, Duration::ZERO).unwrap(), 0);
 }
