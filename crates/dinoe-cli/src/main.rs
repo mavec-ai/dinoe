@@ -16,19 +16,23 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use clap::{Parser, Subcommand};
 use dinoe_control::{
-    ExecOptions, HostTree, IdentityOverrides, SandboxIdentity, SandboxStore,
+    ExecOptions, HostTree, IdentityOverrides, ImageStore, SandboxIdentity, SandboxStore,
     apply_image_extras_with_devices, build_image_with_modes_and_devices, collect_rootfs,
 };
 use dinoe_core::{
-    DEFAULT_SEED, DEFAULT_STEP_LIMIT, DeviceId, FaultKind, Limits, RunResult, RunStatus, Sandbox,
+    DEFAULT_SEED, DEFAULT_STEP_LIMIT, DeviceId, FaultKind, Limits, NetworkPolicy, RunResult,
+    RunStatus, Sandbox, SandboxBuilder,
 };
 use dinoe_net::{
     HostTransport, NetworkPump, policy_from_allow_literals_with_udp_inbound, run_with_network,
 };
 use dinoe_oci::{
-    LayoutOptions, RegistryPolicy, UreqTransport, import_layout_empty, import_registry_empty,
+    ImageReference, LayoutOptions, RegistryPolicy, UreqTransport, import_layout_empty,
+    import_registry_empty,
 };
 use serde::Serialize;
+
+mod images;
 
 /// Exit code used when the guest exhausts its instruction budget.
 const EXIT_STEP_LIMIT: u8 = 124;
@@ -60,8 +64,12 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Command {
-    /// Run an AArch64 Linux ELF in a fresh sandbox and exit with its status
+    /// Run an AArch64 Linux ELF or a command in a cached image
     Run(RunArgs),
+    /// Pull or import a linux/arm64 image into the local content-addressed cache
+    Pull(images::PullArgs),
+    /// List or remove cached images
+    Image(images::ImageArgs),
     /// Create a named persistent sandbox from a host rootfs/files
     Create(CreateArgs),
     /// Run a guest program inside a named sandbox and persist filesystem changes
@@ -138,11 +146,11 @@ struct RunArgs {
     /// Emit a machine-readable JSON report (stdout/stderr are base64-encoded)
     #[arg(long)]
     json: bool,
-    /// Path to the AArch64 Linux ELF64 executable
-    #[arg(value_name = "PROGRAM")]
+    /// Cached OCI image reference, or path to an AArch64 Linux ELF64 executable
+    #[arg(value_name = "TARGET")]
     program: PathBuf,
     /// Arguments passed to the guest after argv[0] (put `--` before guest
-    /// arguments that begin with `-`)
+    /// arguments that begin with `-`; for cached images use `-- <command> [args]...`)
     #[arg(value_name = "ARGS")]
     args: Vec<String>,
 }
@@ -339,7 +347,13 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let store_dir = cli.store;
     let result = match cli.command {
-        Command::Run(args) => run(args),
+        Command::Run(args) => run(args, store_dir.as_deref()),
+        Command::Pull(args) => {
+            resolve_store(store_dir.as_deref()).and_then(|root| images::pull(args, &root))
+        }
+        Command::Image(args) => {
+            resolve_store(store_dir.as_deref()).and_then(|root| image(args, &root))
+        }
         Command::Create(args) => create(args, store_dir.as_deref()),
         Command::Exec(args) => exec(args, store_dir.as_deref()),
         Command::Snap(args) => snap(args, store_dir.as_deref()),
@@ -386,7 +400,33 @@ fn open_store(cli_store: Option<&Path>) -> Result<SandboxStore, String> {
     Ok(SandboxStore::new(resolve_store(cli_store)?))
 }
 
-fn run(args: RunArgs) -> Result<u8, String> {
+fn image(args: images::ImageArgs, store_root: &Path) -> Result<u8, String> {
+    match args.command {
+        images::ImageCommand::Ls(ls) => images::image_ls(ls, store_root),
+        images::ImageCommand::Rm(rm) => images::image_rm(rm, store_root),
+    }
+}
+
+fn is_host_program_target(path: &Path) -> bool {
+    if fs::symlink_metadata(path).is_ok() {
+        return true;
+    }
+    let Some(text) = path.to_str() else {
+        return true;
+    };
+    text.is_empty() || text.starts_with('/') || text.starts_with('.') || text.ends_with(".elf")
+}
+
+fn cached_image_error(err: dinoe_control::ControlError, canonical: &str) -> String {
+    match err {
+        dinoe_control::ControlError::ImageNotFound(_) => format!(
+            "image {canonical:?} not found in cache; run `dinoe pull {canonical} --rootfs <DIR>` or `--oci <DIR>` (or an allowlisted registry), or `dinoe image ls` to list cached images"
+        ),
+        other => other.to_string(),
+    }
+}
+
+fn run(args: RunArgs, cli_store: Option<&Path>) -> Result<u8, String> {
     if !(1..=300_000).contains(&args.net_connect_timeout_ms) {
         return Err("--net-connect-timeout-ms must be between 1 and 300000".to_string());
     }
@@ -398,67 +438,94 @@ fn run(args: RunArgs) -> Result<u8, String> {
     )?;
     let net_connect_timeout_ms = args.net_connect_timeout_ms;
     let max_steps = args.max_steps;
-    let (program, _) = read_regular_file_bounded(
-        &args.program,
-        &format!("program {}", args.program.display()),
-        MAX_HOST_INPUT_BYTES,
-    )?;
     let mut limits = Limits::default();
     if let Some(limit) = args.max_output_bytes {
         limits.max_output_bytes = limit;
     }
-    let program_name = program_name_for(&args.program, args.rootfs.as_deref());
     let identity = SandboxIdentity {
         uid: args.uid,
         gid: args.gid,
-        groups: args.groups,
+        groups: args.groups.clone(),
     };
     identity.validate().map_err(|err| err.to_string())?;
     let credentials = identity.to_credentials().map_err(|err| err.to_string())?;
+    let env_entries = parse_env_entries(&args.env)?;
+    let image_ref = if args.rootfs.is_none() && !is_host_program_target(&args.program) {
+        args.program
+            .to_str()
+            .and_then(|target| ImageReference::parse(target).ok())
+    } else {
+        None
+    };
     let mut builder = Sandbox::builder()
-        .program(program)
-        .program_name(program_name)
         .seed(args.seed)
         .limits(limits.clone())
         .max_steps(max_steps)
         .network_policy(network_policy.clone())
         .credentials(credentials);
-    if let Some(rootfs) = &args.rootfs {
-        let tree = collect_rootfs(rootfs, &limits).map_err(|err| err.to_string())?;
-        let HostTree {
-            dirs,
-            files,
-            symlinks,
-            devices,
-            dir_modes,
-            file_modes,
-            device_modes,
-            root_mode,
-        } = tree;
-        if let Some(mode) = root_mode {
-            builder = builder.dir_with_mode("/", mode);
+    if let Some(parsed) = image_ref {
+        let canonical = parsed.canonical();
+        let store_root = resolve_store(cli_store)?;
+        let cached = ImageStore::new(&store_root)
+            .get(&canonical)
+            .map_err(|err| cached_image_error(err, &canonical))?;
+        let resolved =
+            images::resolve_guest_command(&cached.image, &canonical, &args.args, &env_entries)?;
+        builder = builder
+            .filesystem_image(cached.image)
+            .program(resolved.program)
+            .program_name(resolved.path);
+        if !env_entries.iter().any(|(key, _)| key == "PATH") {
+            builder = builder.env("PATH", images::DEFAULT_GUEST_PATH);
         }
-        for dir in dirs {
-            let mode = dir_modes.get(&dir).copied().unwrap_or(0o755);
-            builder = builder.dir_with_mode(dir, mode);
+        for arg in resolved.args {
+            builder = builder.arg(arg);
         }
-        for (path, data) in files {
-            let mode = file_modes.get(&path).copied().unwrap_or(0o644);
-            builder = builder.file_with_mode(path, data, mode);
+    } else {
+        let (program, _) = read_regular_file_bounded(
+            &args.program,
+            &format!("program {}", args.program.display()),
+            MAX_HOST_INPUT_BYTES,
+        )?;
+        let program_name = program_name_for(&args.program, args.rootfs.as_deref());
+        builder = builder.program(program).program_name(program_name);
+        if let Some(rootfs) = &args.rootfs {
+            let tree = collect_rootfs(rootfs, &limits).map_err(|err| err.to_string())?;
+            let HostTree {
+                dirs,
+                files,
+                symlinks,
+                devices,
+                dir_modes,
+                file_modes,
+                device_modes,
+                root_mode,
+            } = tree;
+            if let Some(mode) = root_mode {
+                builder = builder.dir_with_mode("/", mode);
+            }
+            for dir in dirs {
+                let mode = dir_modes.get(&dir).copied().unwrap_or(0o755);
+                builder = builder.dir_with_mode(dir, mode);
+            }
+            for (path, data) in files {
+                let mode = file_modes.get(&path).copied().unwrap_or(0o644);
+                builder = builder.file_with_mode(path, data, mode);
+            }
+            for (path, major, minor) in devices {
+                let mode = device_modes.get(&path).copied().unwrap_or(0o666);
+                builder = builder.char_device_with_mode(path, major, minor, mode);
+            }
+            for (path, target) in symlinks {
+                builder = builder.symlink(path, target);
+            }
         }
-        for (path, major, minor) in devices {
-            let mode = device_modes.get(&path).copied().unwrap_or(0o666);
-            builder = builder.char_device_with_mode(path, major, minor, mode);
-        }
-        for (path, target) in symlinks {
-            builder = builder.symlink(path, target);
+        for arg in args.args {
+            builder = builder.arg(arg);
         }
     }
-    for arg in args.args {
-        builder = builder.arg(arg);
-    }
-    for (key, value) in parse_env_entries(&args.env)? {
-        builder = builder.env(key, value);
+    for (key, value) in &env_entries {
+        builder = builder.env(key.clone(), value.clone());
     }
     for spec in &args.files {
         let (guest, data, mode) = load_host_file(spec, "--file")?;
@@ -470,7 +537,22 @@ fn run(args: RunArgs) -> Result<u8, String> {
     }
     let stdin = read_stdin(args.stdin, args.stdin_file)?;
     builder = builder.stdin(stdin);
+    run_built_sandbox(
+        builder,
+        network_policy,
+        net_connect_timeout_ms,
+        max_steps,
+        args.json,
+    )
+}
 
+fn run_built_sandbox(
+    builder: SandboxBuilder,
+    network_policy: NetworkPolicy,
+    net_connect_timeout_ms: u64,
+    max_steps: u64,
+    json: bool,
+) -> Result<u8, String> {
     let mut sandbox = builder.build().map_err(|err| err.to_string())?;
     let result = if network_policy.is_empty() {
         sandbox.run()
@@ -482,7 +564,7 @@ fn run(args: RunArgs) -> Result<u8, String> {
         let mut pump = NetworkPump::new(transport);
         run_with_network(&mut sandbox, &mut pump, max_steps).map_err(|err| err.to_string())?
     };
-    emit_result(&result, args.json)?;
+    emit_result(&result, json)?;
     Ok(exit_code_for(&result))
 }
 

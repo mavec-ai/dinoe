@@ -606,3 +606,163 @@ fn create_oci_image_errors_usage_conflicts_and_no_partial_state() {
     assert_eq!(out.status.code(), Some(1));
     assert!(!store.join("sandboxes/unreachable").exists());
 }
+
+#[test]
+fn pull_registry_image_runs_and_digest_pin_is_enforced() {
+    use dinoe_oci::ImageReference;
+
+    let temp = TempDir::new("pull");
+    let fixture = make_fixture();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let config_path = format!("/v2/testimg/blobs/{}", fixture.config_digest);
+    let layer_path = format!("/v2/testimg/blobs/{}", fixture.layer_digest);
+    let fixture_for_server = fixture.clone();
+    let registry = TestRegistry::start(listener, move |path, _headers| {
+        if path == "/v2/testimg/manifests/1"
+            || path
+                == format!(
+                    "/v2/testimg/manifests/{}",
+                    fixture_for_server.manifest_digest
+                )
+        {
+            return response(
+                200,
+                vec![
+                    ("Content-Type", MEDIA_TYPE_MANIFEST),
+                    (
+                        "Docker-Content-Digest",
+                        fixture_for_server.manifest_digest.as_str(),
+                    ),
+                ],
+                fixture_for_server.manifest.clone(),
+            );
+        }
+        if path == config_path {
+            return response(
+                200,
+                vec![
+                    ("Content-Type", "application/octet-stream"),
+                    (
+                        "Docker-Content-Digest",
+                        fixture_for_server.config_digest.as_str(),
+                    ),
+                ],
+                fixture_for_server.config.clone(),
+            );
+        }
+        if path == layer_path {
+            return response(
+                200,
+                vec![
+                    ("Content-Type", "application/octet-stream"),
+                    (
+                        "Docker-Content-Digest",
+                        fixture_for_server.layer_digest.as_str(),
+                    ),
+                ],
+                fixture_for_server.layer.clone(),
+            );
+        }
+        response(
+            404,
+            vec![],
+            br#"{"errors":[{"code":"NAME_UNKNOWN"}]}"#.to_vec(),
+        )
+    });
+
+    let store = temp.path.join("store");
+    let tag_ref = format!("{addr}/testimg:1");
+    let tag_canonical = ImageReference::parse(&tag_ref).unwrap().canonical();
+
+    // Missing host allowlist fails closed without touching the cache.
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "pull",
+            &tag_ref,
+            "--registry-allow-insecure-loopback-http",
+            "--registry-loopback-http-endpoint",
+        ],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stderr(&out).contains("OCI registry policy"),
+        "{}",
+        stderr(&out)
+    );
+    assert!(!store.join("images").exists());
+
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "pull",
+            &tag_ref,
+            "--registry-allow",
+            &addr,
+            "--registry-allow-insecure-loopback-http",
+            "--registry-loopback-http-endpoint",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let info: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(info["reference"], tag_canonical);
+    assert_eq!(info["architecture"], "linux/arm64");
+    assert_eq!(
+        info["provenance"],
+        json!({"source": "oci-registry", "reference": tag_canonical})
+    );
+    assert_eq!(
+        fs::read_to_string(store.join("images/refs.json"))
+            .unwrap()
+            .matches(&tag_canonical)
+            .count(),
+        1
+    );
+
+    let out = dinoe_with_store(&store, &["run", &tag_ref, "--stdin", "hi\n", "--", "echo"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "echo:hi\n");
+
+    let pinned_ref = format!("{addr}/testimg@{}", fixture.manifest_digest);
+    let pinned_canonical = ImageReference::parse(&pinned_ref).unwrap().canonical();
+    let out = dinoe_with_store(
+        &store,
+        &[
+            "pull",
+            &pinned_ref,
+            "--registry-allow",
+            &addr,
+            "--registry-allow-insecure-loopback-http",
+            "--registry-loopback-http-endpoint",
+            "--registry-require-digest",
+            "--json",
+        ],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let pinned: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(pinned["reference"], pinned_canonical);
+    assert_eq!(
+        pinned["provenance"],
+        json!({"source": "oci-registry", "reference": pinned_canonical})
+    );
+    let out = dinoe_with_store(
+        &store,
+        &["run", &pinned_ref, "--stdin", "pin\n", "--", "echo"],
+    );
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), "echo:pin\n");
+
+    let recorded = registry.request_lines();
+    assert!(
+        recorded.iter().any(|request| {
+            request.starts_with(&format!(
+                "GET /v2/testimg/manifests/{} ",
+                fixture.manifest_digest
+            ))
+        }),
+        "{recorded:?}"
+    );
+}
