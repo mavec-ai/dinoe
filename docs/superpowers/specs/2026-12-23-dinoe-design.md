@@ -1992,10 +1992,11 @@ MCP tools remain network-free.
   failed pulls/policy errors create no sandbox/partial state.
 - **TypeScript host SDK —** new `sdk/typescript/src/oci-registry.ts` implements the same
   reference/policy/URL/redirect/anonymous-Bearer/token/digest/size/streaming-body/header
-  limits with direct `node:http`/`node:https` GETs (`agent: false`, no ambient proxy
-  environment, `Accept-Encoding: identity`, manual timeout, streaming body cap, cross-origin
-  Authorization stripping) and exports `parseImageReference`/`openRegistryImage`/
-  `RegistryPolicy`/bounds.
+  limits with direct HTTP/1.1 GETs over `node:net`/`node:tls` sockets (never ambient proxy
+  environment or fetch, `Accept-Encoding: identity`, `Connection: close`, manual timeout,
+  bounded header/body framing including Content-Length/chunked+trailer/close-delimited,
+  TLS verification/SNI, cross-origin Authorization stripping) and exports
+  `parseImageReference`/`openRegistryImage`/`RegistryPolicy`/bounds.
   `control.ts` adds `CreateOptions.ociImage`/`registryPolicy` (including
   `loopbackHttpEndpoint` separate from `allowInsecureLoopbackHttp`) with mutual-exclusion
   and required-policy checks, extracts shared `applyOciManifestBytes` reused by
@@ -2026,9 +2027,10 @@ MCP tools remain network-free.
   proxy auth; 401/404/429/5xx are explicit failures without hidden retries.
 - **Bounds:** reference 1024 bytes, repository 255, tag 128, host 253/label 63, allowed hosts
   64, URL 2048 bytes, redirects 5, auth acquisitions 2, token response 64 KiB, token 16 KiB,
-  challenge 8 KiB, response headers 64 KiB (Rust `ureq` enforces while reading; TS direct
-  `node:http`/`node:https` requests measure UTF-8 header bytes and reject/stream-bound
-  bodies without ambient proxies), sanitized/truncated errors, one 60 s request timeout,
+  challenge 8 KiB, response headers 64 KiB (Rust `ureq` enforces while reading; TS raw
+  socket HTTP/1.1 requests measure header bytes and reject/stream-bound bodies without
+  ambient proxies; Bun 1.3.14 Linux `node:http` was found to honor and cache proxy env),
+  sanitized/truncated errors, one 60 s request timeout,
   plus M3b JSON 4 MiB/blob 64 MiB/256 layers/256 MiB cumulative declared layer blob size/
   depth 8/descriptors 4096/metadata 64 MiB/final `Limits`.
   Snapshot v10, WASM ABI 5, 114 syscalls, `DINOEFS` v3 and manifest format 2 are unchanged.
@@ -3319,8 +3321,9 @@ All gates passed on the final tree before commit: `cargo fmt --all -- --check`;
 `dinoe-wasm` clippy `-D warnings`; `cargo test --workspace --locked` (**552
 tests pass** across 70 binaries/doc-test suites, 0 failed/ignored);
 `cargo +1.87.0 check --workspace --all-targets --locked`; release CLI/bench and
-wasm32 release builds; Bun 1.3.14 `tsc --noEmit` and `bun test` (**100 tests
-pass** across 5 files). Final release WASM: **1,575,478 bytes**, sha256
+wasm32 release builds; Bun 1.3.14 `tsc --noEmit` and `bun test` (**101 tests
+pass** across 5 files after the registry transport follow-up). Final release
+WASM: **1,575,478 bytes**, sha256
 `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`, **0
 imports**, **73 exports**, ABI 9. The Dinoe benchmark suite was rerun on this
 final build (`bench/results/summary.{md,json}`, all stdout checksums matched).

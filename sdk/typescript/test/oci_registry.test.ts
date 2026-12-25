@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:net";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -207,8 +209,38 @@ async function writeLayout(root: string, fixture: TsFixture): Promise<void> {
   );
 }
 
-interface RecordedRequest {
-  method: string;
+
+async function withRawRegistry(
+  response: string,
+  run: (hostPort: string, requests: string[]) => Promise<void>,
+): Promise<void> {
+  const requests: string[] = [];
+  const server = createServer((socket) => {
+    let data = "";
+    let responded = false;
+    socket.on("data", (chunk) => {
+      data += chunk.toString("latin1");
+      if (!responded && data.includes("\r\n\r\n")) {
+        responded = true;
+        requests.push(data);
+        socket.end(response, "latin1");
+      }
+    });
+    socket.on("error", () => {});
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const hostPort = `127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    await run(hostPort, requests);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+}
+
+interface RecordedRequest {  method: string;
   path: string;
   query: string;
   auth: string | null;
@@ -1404,8 +1436,8 @@ describe("host-side registry OCI pull", () => {
       }
 
       // Header cap helper is enforced with UTF-8 byte lengths and cancels the
-      // body; the live node:http path also enforces the same byte cap (Node's
-      // HTTP parser limits header size more tightly at 16 KiB).
+      // body; the live raw-socket parser enforces the same byte cap (covered
+      // by the raw HTTP/1.1 transport regression test below).
       const largeHeaders = new Headers();
       largeHeaders.set("X-Large", "a".repeat(64 * 1024));
       const hugeResponse = new Response("body", { status: 200, headers: largeHeaders });
@@ -1453,6 +1485,74 @@ describe("host-side registry OCI pull", () => {
       capServer.stop();
       await rm(capTemp, { recursive: true, force: true });
     }
+  });
+
+  test("raw HTTP/1.1 transport enforces framing, header and body bounds", async () => {
+    const policy = (hostPort: string) => ({
+      allowedHosts: [hostPort],
+      allowInsecureLoopbackHttp: true,
+      loopbackHttpEndpoint: true,
+    });
+    const request = (hostPort: string) =>
+      openRegistryImage(`${hostPort}/testimg:1`, policy(hostPort));
+
+    await withRawRegistry(
+      `HTTP/1.1 200 OK\r\nX-Large: ${"a".repeat(70 * 1024)}\r\n\r\n`,
+      async (hostPort, requests) => {
+        await expect(request(hostPort)).rejects.toThrow(
+          "response headers exceed 65536 bytes",
+        );
+        expect(requests).toHaveLength(1);
+        expect(requests[0]).toContain("Connection: close\r\n");
+        expect(requests[0]).not.toContain("Proxy");
+      },
+    );
+
+    await withRawRegistry(
+      "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+      async (hostPort) => {
+        await expect(request(hostPort)).rejects.toThrow(
+          "conflicting Transfer-Encoding and Content-Length",
+        );
+      },
+    );
+
+    await withRawRegistry(
+      "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabc",
+      async (hostPort) => {
+        await expect(request(hostPort)).rejects.toThrow(
+          "connection closed before response body completed",
+        );
+      },
+    );
+
+    await withRawRegistry(
+      "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
+      async (hostPort) => {
+        await expect(request(hostPort)).rejects.toThrow("malformed chunk size");
+      },
+    );
+
+    const chunkedBody = JSON.stringify({
+      errors: [{ code: "MANIFEST_UNKNOWN", message: "chunked-ok" }],
+    });
+    await withRawRegistry(
+      `HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n${Buffer.byteLength(chunkedBody).toString(16)}\r\n${chunkedBody}\r\n0\r\nX-Trailer: yes\r\n\r\n`,
+      async (hostPort) => {
+        await expect(request(hostPort)).rejects.toThrow(
+          "HTTP 404: MANIFEST_UNKNOWN: chunked-ok",
+        );
+      },
+    );
+
+    await withRawRegistry(
+      `HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n${chunkedBody}`,
+      async (hostPort) => {
+        await expect(request(hostPort)).rejects.toThrow(
+          "HTTP 404: MANIFEST_UNKNOWN: chunked-ok",
+        );
+      },
+    );
   });
 
 });

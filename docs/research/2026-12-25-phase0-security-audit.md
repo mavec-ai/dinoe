@@ -105,7 +105,7 @@ surface; CI workflow.
 
 | ID | Severity | Finding | Fix and regression |
 |---|---|---|---|
-| C1 | Medium | TS registry pulls used global `fetch`; Bun routed through ambient HTTP_PROXY/HTTPS_PROXY, violating documented no-proxy policy and risking proxy observation/credential exposure. | `sdk/typescript/src/oci-registry.ts`: direct `node:http`/`node:https` GET with `agent: false` (no ambient proxy lookup; TLS verification intact); bounded header/body streaming, redirect/timeout/cap behavior preserved. Stale `fetch` comments/docs updated to direct HTTP(S). Test `registry GETs ignore ambient HTTP(S)_PROXY environment variables` in `oci_registry.test.ts`; fetch-mock tests updated to real local servers (header-cap helper test remains as a unit check; Node's HTTP parser enforces a stricter 16 KiB limit on the live path). |
+| C1 | Medium | TS registry pulls used global `fetch`; Bun routed through ambient HTTP_PROXY/HTTPS_PROXY, violating documented no-proxy policy and risking proxy observation/credential exposure. | `sdk/typescript/src/oci-registry.ts`: initial `node:http`/`node:https` replacement still honored proxy env on Bun 1.3.14 Linux (caught by first CI run, see §7), so the final implementation is a direct, bounded HTTP/1.1 client over `node:net`/`node:tls` sockets (never consults proxy env or fetch; TLS verification/SNI intact; Content-Length, chunked+trailer and close-delimited framing; 64 KiB header cap, body caps, redirect/timeout/error behavior preserved; malformed/conflicting framing fails closed). Stale `fetch` docs updated. Tests: `registry GETs ignore ambient HTTP(S)_PROXY environment variables`, live `raw HTTP/1.1 transport enforces framing, header and body bounds` (header cap, TE+CL conflict, truncation, malformed chunk, chunked trailer, close-delimited), and real local server mocks; `collectResponseHeaders` helper remains a unit test. |
 | C2 | Medium | Host transports keyed only by sandbox-local socket IDs; sharing one transport/pump across sandboxes replaced/destroyed sockets and could cross-wire data. | Rust `dinoe-net` TcpTransport/UdpTransport fail closed on duplicate live socket/listener/accepted IDs instead of replacing; `NetworkPump` bound to one sandbox via new host-only `Sandbox::instance_id()` (fresh per fork/restore, not serialized/guest-visible). TS TcpTransport/UdpTransport fail closed on duplicate IDs/pending setups/listeners/accepts and reject duplicate TCP in-flight recv. Tests: Rust `tcp_transport_rejects_duplicate_live_socket_ids_without_replacing_them`, `udp_transport_rejects_duplicate_live_socket_ids_without_replacing_them`, `pump_fails_closed_if_reused_for_a_different_sandbox`; TS updated UDP ordering test + `TcpTransport rejects duplicate live socket ids without replacing existing sockets`. |
 | C3 | Medium | CLI `PROGRAM` and `--stdin-file` used unbounded `fs::read` (`/dev/zero`, FIFOs, huge files could OOM/block). | `crates/dinoe-cli/src/main.rs`: shared `read_regular_file_bounded` (metadata/opened-fd regular check before/after open, 64 MiB cap, `take(cap+1)` read) used for both. `load_host_file` gained the same opened-fd regular/size recheck; `dinoe-bench` program load also bounded. Test `host_program_and_stdin_file_reads_require_bounded_regular_files` (directory, `/dev/null`, sparse >cap for program and stdin-file). Residual: path-based pre-checks still have a same-user TOCTOU/FIFO-open window, consistent with the documented trusted local store/rootfs path model (e.g., `store.rs`/`layout.rs`/TS control bounded readers); not a guest-reachable boundary. |
 | C4 | Low | TS `LocalSandboxStore.exec` leaked a WASM FilesystemImage handle when identity validation threw before `finally`. | `sdk/typescript/src/control.ts`: decode/read/validate inside `try/finally { loaded.image.close() }`; `#loadImage`/`#loadSnapshot` close on `toBytes` error. Regression loop in `control.test.ts` runs repeated invalid identity overrides then valid flow. |
@@ -188,7 +188,7 @@ Two fresh read-only reviewers re-checked the Phase 0 diff:
   and generation uses wrapping `u64` (collision only after 2^64 mutations);
   snapshot blobs remain trusted artifacts.
 - **Host/TS/control/CI re-review:** all audit items verified fixed (direct
-  node:http/https registry with proxy-env test, duplicate transport fail-closed +
+  registry transport with proxy-env test, duplicate transport fail-closed +
   pump binding, CLI bounded reads, image-handle cleanup, path symlink root
   normalization, resumable network-run state + `netresume` test, MCP error
   sanitization, MSRV 1.87 + pinned CI actions/Bun/`--locked`/msrv job, fuzz
@@ -218,7 +218,8 @@ All final gates passed on the post-re-review tree:
 - `cargo +1.87.0 check --workspace --all-targets --locked` — clean (MSRV claim).
 - Release `dinoe-cli`, `dinoe-bench`, and wasm32 `dinoe-wasm` builds — success.
 - Bun 1.3.14 in `sdk/typescript`: `bun run typecheck` clean; `bun test` —
-  **100 tests pass** across 5 files after re-embedding the final module.
+  **101 tests pass** across 5 files after re-embedding the final module (the added
+  test is the raw HTTP/1.1 framing/header-bound regression described below).
 - Final WASM module: **1,575,478 bytes**, sha256
   `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`, **0
   imports**, **73 exports** (70 functions + memory + `__data_end`/`__heap_base`),
@@ -226,6 +227,15 @@ All final gates passed on the post-re-review tree:
 - `python3 bench/run_dinoe.py && python3 bench/aggregate.py` rerun on the final
   build; all canonical and large stdout checksums matched across engines. Raw
   and aggregated evidence under `bench/results/`; docs updated to final numbers.
+- **CI follow-up (Linux proxy behavior):** the first push CI run (`51713572603`)
+  failed 7 TS registry tests on Ubuntu because Bun 1.3.14 Linux routes
+  `node:http` through ambient `HTTP_PROXY` even with `agent: false` and caches
+  proxy configuration. Replaced `node:http`/`node:https` with the raw
+  `node:net`/`node:tls` HTTP/1.1 client above, added framing regression tests,
+  and verified the full TS suite in Linux `oven/bun:1.3.14` containers both with
+  and without dead proxy env vars, plus an HTTPS localhost/IP TLS probe with
+  certificate verification and a Node 24 HTTP probe. Final Bun test count: 101
+  tests across 5 files.
 - Commit, push, and GitHub Actions CI evidence are recorded in
   `docs/superpowers/plans/2026-12-25-dinoe-phase0-audit-benchmark-dx.md` and
   README after the push/CI check.

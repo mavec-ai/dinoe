@@ -2,14 +2,14 @@
 // bounded HTTP/redirect/auth handling and digest/size verification).
 //
 // Guest execution and image application stay in the WASM engine; this module
-// only performs explicitly allowlisted direct node:http/node:https GETs
-// (never ambient proxies/fetch) and returns verified bytes for `control.ts` to
-// apply through the shared OCI manifest pipeline.
+// only performs explicitly allowlisted direct HTTP/1.1 GETs over node:net /
+// node:tls sockets (ignoring ambient proxy environment and fetch) and returns
+// verified bytes for `control.ts` to apply through the shared OCI manifest
+// pipeline.
 
 import { createHash } from "node:crypto";
-import * as http from "node:http";
-import * as https from "node:https";
-import type { ClientRequest, IncomingMessage } from "node:http";
+import * as net from "node:net";
+import * as tls from "node:tls";
 import { isIP } from "node:net";
 
 /** Maximum size of an OCI JSON metadata document. */
@@ -664,70 +664,29 @@ function concatChunks(chunks: readonly Uint8Array[], total: number): Uint8Array 
   return out;
 }
 
-function readNodeBodyLimited(
-  response: IncomingMessage,
-  maxBytes: number,
-  tolerant: boolean,
-): Promise<Uint8Array> {
-  return new Promise<Uint8Array>((resolveBody, rejectBody) => {
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    let finished = false;
-    const cleanup = (): void => {
-      response.off("data", onData);
-      response.off("end", onEnd);
-      response.off("error", onError);
-      response.off("aborted", onAborted);
-      response.off("close", onClose);
-    };
-    const finish = (error?: Error): void => {
-      if (finished) return;
-      finished = true;
-      cleanup();
-      if (error !== undefined) {
-        rejectBody(error);
-        return;
-      }
-      resolveBody(concatChunks(chunks, total));
-    };
-    const onData = (chunk: Buffer): void => {
-      if (finished) return;
-      const remaining = maxBytes - total;
-      if (chunk.length <= remaining) {
-        chunks.push(chunk);
-        total += chunk.length;
-        return;
-      }
-      if (tolerant) {
-        if (remaining > 0) {
-          chunks.push(chunk.subarray(0, remaining));
-          total += remaining;
-        }
-        const result = concatChunks(chunks, total);
-        finished = true;
-        cleanup();
-        response.destroy();
-        resolveBody(result);
-        return;
-      }
-      const error = limitError(`registry response body exceeds ${maxBytes} bytes`);
-      finished = true;
-      cleanup();
-      response.destroy();
-      rejectBody(error);
-    };
-    const onEnd = (): void => finish();
-    const onError = (error: Error): void => finish(error);
-    const onAborted = (): void => finish(new Error("response aborted"));
-    const onClose = (): void => {
-      if (!response.complete) finish(new Error("response closed before end"));
-    };
-    response.on("data", onData);
-    response.once("end", onEnd);
-    response.once("error", onError);
-    response.once("aborted", onAborted);
-    response.once("close", onClose);
-  });
+function headerValues(headers: readonly [string, string][], name: string): string[] {
+  const lower = name.toLowerCase();
+  const out: string[] = [];
+  for (const [key, value] of headers) {
+    if (key.toLowerCase() === lower) out.push(value);
+  }
+  return out;
+}
+
+function isValidHeaderName(name: string): boolean {
+  return /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name);
+}
+
+function isValidHeaderValue(value: string): boolean {
+  return !/[\u0000-\u0008\u000a-\u001f\u007f]/.test(value);
+}
+
+function trimOws(value: string): string {
+  let start = 0;
+  let end = value.length;
+  while (start < end && (value[start] === " " || value[start] === "\t")) start += 1;
+  while (end > start && (value[end - 1] === " " || value[end - 1] === "\t")) end -= 1;
+  return value.slice(start, end);
 }
 
 export async function collectResponseHeaders(
@@ -752,124 +711,452 @@ export async function collectResponseHeaders(
   return headers;
 }
 
+interface RawResponseHead {
+  status: number;
+  headers: [string, string][];
+}
+
+function parseResponseHead(raw: Buffer): RawResponseHead {
+  const text = raw.toString("latin1");
+  const lines = text.split("\r\n");
+  const statusLine = lines[0] ?? "";
+  if (/[\u0000-\u001f\u007f]/.test(statusLine)) {
+    throw registryError("transport error: malformed HTTP status line");
+  }
+  const match = /^HTTP\/1\.[01] ([0-9]{3})(?: .*)?$/.exec(statusLine);
+  if (match === null) {
+    throw registryError("transport error: malformed HTTP status line");
+  }
+  const status = Number(match[1]);
+  if (!Number.isInteger(status) || status < 100 || status > 599) {
+    throw registryError("transport error: invalid HTTP status code");
+  }
+  const headers: [string, string][] = [];
+  let headerBytes = 0;
+  for (let i = 1; i < lines.length; i += 1) {
+    const line = lines[i] ?? "";
+    if (/[\u0000-\u0008\u000a-\u001f\u007f]/.test(line)) {
+      throw registryError("transport error: malformed HTTP header");
+    }
+    const colon = line.indexOf(":");
+    if (colon <= 0) throw registryError("transport error: malformed HTTP header");
+    const name = line.slice(0, colon);
+    const value = trimOws(line.slice(colon + 1));
+    if (!isValidHeaderName(name)) {
+      throw registryError("transport error: malformed HTTP header");
+    }
+    headerBytes += Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8") + 4;
+    if (headerBytes > MAX_REGISTRY_RESPONSE_HEADER_BYTES) {
+      throw registryError(
+        `response headers exceed ${MAX_REGISTRY_RESPONSE_HEADER_BYTES} bytes`,
+      );
+    }
+    headers.push([name, value]);
+  }
+  return { status, headers };
+}
+
 async function fetchOnce(
   url: RegistryUrl,
   accept: string | undefined,
   auth: string | undefined,
   maxBody: number,
 ): Promise<HttpResult> {
-  const headers: Record<string, string> = {
-    "User-Agent": USER_AGENT,
-    "Accept-Encoding": "identity",
-  };
-  if (accept !== undefined) headers.Accept = accept;
-  if (auth !== undefined) headers.Authorization = auth;
+  const requestHeaders: [string, string][] = [
+    ["Host", hostPortDisplay(url.host, url.port)],
+    ["User-Agent", USER_AGENT],
+    ["Accept-Encoding", "identity"],
+    ["Connection", "close"],
+  ];
+  if (accept !== undefined) requestHeaders.push(["Accept", accept]);
+  if (auth !== undefined) requestHeaders.push(["Authorization", auth]);
+  for (const [name, value] of requestHeaders) {
+    if (
+      !isValidHeaderName(name) ||
+      !isValidHeaderValue(value) ||
+      !/^[\t\x20-\x7e]*$/.test(value)
+    ) {
+      throw registryError("transport error: invalid request header");
+    }
+  }
+  let requestText = `GET ${url.pathQuery} HTTP/1.1\r\n`;
+  for (const [name, value] of requestHeaders) requestText += `${name}: ${value}\r\n`;
+  requestText += "\r\n";
+  const requestBytes = Buffer.from(requestText, "latin1");
+  const port = effectivePort(url);
 
-  // Use node:http/node:https with an explicit one-shot agent instead of the
-  // global fetch implementation: Node/Bun fetch may route through ambient
-  // HTTP_PROXY/HTTPS_PROXY environment configuration, which would violate the
-  // registry's documented no-proxy policy. Direct requests with `agent: false`
-  // never consult environment proxy settings and still verify TLS normally.
+  // Raw HTTP/1.1 over node:net/node:tls is used instead of node:http or fetch:
+  // Bun 1.3.14 routes node:http through ambient HTTP_PROXY/HTTPS_PROXY on
+  // Linux (even with `agent: false`, and it caches proxy configuration), which
+  // would violate the registry's documented no-proxy policy. Plain TCP/TLS
+  // sockets never consult proxy environment variables on Bun or Node.
   return await new Promise<HttpResult>((resolveResult, rejectResult) => {
     let settled = false;
-    let timedOut = false;
-    let request: ClientRequest | undefined;
-    let response: IncomingMessage | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      response?.destroy();
-      request?.destroy();
-      fail(registryError("transport error: request timed out"));
-    }, REGISTRY_TIMEOUT_MS);
-    const cleanup = (): void => clearTimeout(timer);
+    let socket: net.Socket | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    type Phase = "head" | "fixed" | "chunk-size" | "chunk-data" | "chunk-data-crlf" | "trailer" | "close";
+    let phase: Phase = "head";
+    let headBuf: Buffer = Buffer.alloc(0);
+    let pending: Buffer = Buffer.alloc(0);
+    let informational = 0;
+    let status = 0;
+    let headers: [string, string][] = [];
+    const bodyChunks: Buffer[] = [];
+    let total = 0;
+    let remaining = 0;
+    let bodyLimit = 0;
+    let bodyTolerant = false;
+    let trailerBytes = 0;
+
     const fail = (error: Error): void => {
       if (settled) return;
       settled = true;
-      cleanup();
+      if (timer !== undefined) clearTimeout(timer);
+      socket?.destroy();
       rejectResult(error);
     };
-    const succeed = (value: HttpResult): void => {
+    const succeed = (result: HttpResult): void => {
       if (settled) return;
       settled = true;
-      cleanup();
-      resolveResult(value);
+      if (timer !== undefined) clearTimeout(timer);
+      socket?.destroy();
+      resolveResult(result);
     };
-    try {
-      const target = new URL(formatUrl(url));
-      const client = url.scheme === "https" ? https : http;
-      request = client.request(
-        target,
-        { method: "GET", headers, agent: false },
-        (incoming) => {
-          response = incoming;
-          if (settled) {
-            incoming.destroy();
+    const succeedBody = (): void => {
+      succeed({ status, headers, body: concatChunks(bodyChunks, total) });
+    };
+    const failLimit = (): void => {
+      fail(limitError(`registry response body exceeds ${bodyLimit} bytes`));
+    };
+
+    const processBody = (): void => {
+      while (!settled) {
+        switch (phase) {
+          case "head":
+            return;
+          case "fixed": {
+            if (pending.length === 0) return;
+            const take = Math.min(pending.length, remaining);
+            bodyChunks.push(pending.subarray(0, take));
+            total += take;
+            remaining -= take;
+            pending = pending.subarray(take);
+            if (remaining === 0) {
+              succeedBody();
+              return;
+            }
+            if (pending.length === 0) return;
+            break;
+          }
+          case "close": {
+            if (pending.length === 0) return;
+            if (total + pending.length > bodyLimit) {
+              const room = bodyLimit - total;
+              if (room > 0) {
+                bodyChunks.push(pending.subarray(0, room));
+                total += room;
+              }
+              if (bodyTolerant) succeedBody();
+              else failLimit();
+              return;
+            }
+            bodyChunks.push(pending);
+            total += pending.length;
+            pending = Buffer.alloc(0);
             return;
           }
-          const responseHeaders: [string, string][] = [];
-          let headerBytes = 0;
-          const raw = incoming.rawHeaders;
-          for (let i = 0; i + 1 < raw.length; i += 2) {
-            const name = raw[i] ?? "";
-            const value = raw[i + 1] ?? "";
-            headerBytes +=
-              Buffer.byteLength(name, "utf8") + Buffer.byteLength(value, "utf8") + 4;
-            responseHeaders.push([name, value]);
-          }
-          if (headerBytes > MAX_REGISTRY_RESPONSE_HEADER_BYTES) {
-            incoming.destroy();
-            fail(
-              registryError(
-                `response headers exceed ${MAX_REGISTRY_RESPONSE_HEADER_BYTES} bytes`,
-              ),
-            );
-            return;
-          }
-          const status = incoming.statusCode ?? 0;
-          if (status >= 300 && status < 400) {
-            incoming.destroy();
-            succeed({ status, headers: responseHeaders, body: new Uint8Array() });
-            return;
-          }
-          const limit =
-            status === 200 ? maxBody : Math.min(maxBody, MAX_REGISTRY_ERROR_BODY_BYTES);
-          const tolerant = status !== 200;
-          const declaredLength = headerFirst(responseHeaders, "content-length")?.trim();
-          if (declaredLength !== undefined && /^[0-9]+$/.test(declaredLength)) {
-            const length = Number(declaredLength);
-            if (Number.isSafeInteger(length) && length > limit) {
-              incoming.destroy();
-              if (tolerant) {
-                succeed({ status, headers: responseHeaders, body: new Uint8Array() });
-              } else {
-                fail(limitError(`registry response body exceeds ${limit} bytes`));
+          case "chunk-size": {
+            const lineEnd = pending.indexOf("\r\n");
+            if (lineEnd < 0) {
+              if (pending.length > 1024) {
+                fail(registryError("transport error: malformed chunk size"));
               }
               return;
             }
+            const line = pending.subarray(0, lineEnd).toString("latin1");
+            pending = pending.subarray(lineEnd + 2);
+            const semi = line.indexOf(";");
+            const hex = semi >= 0 ? line.slice(0, semi) : line;
+            if (!/^[0-9A-Fa-f]+$/.test(hex) || hex.length > 13) {
+              fail(registryError("transport error: malformed chunk size"));
+              return;
+            }
+            const size = parseInt(hex, 16);
+            if (!Number.isSafeInteger(size)) {
+              fail(registryError("transport error: malformed chunk size"));
+              return;
+            }
+            if (size === 0) {
+              phase = "trailer";
+              trailerBytes = 0;
+              continue;
+            }
+            remaining = size;
+            phase = "chunk-data";
+            if (!bodyTolerant && size > bodyLimit - total) {
+              failLimit();
+              return;
+            }
+            continue;
           }
-          readNodeBodyLimited(incoming, limit, tolerant).then(
-            (body) => succeed({ status, headers: responseHeaders, body }),
-            (error: unknown) => {
-              incoming.destroy();
+          case "chunk-data": {
+            if (pending.length === 0) return;
+            const take = Math.min(pending.length, remaining);
+            if (total + take > bodyLimit) {
+              const room = bodyLimit - total;
+              if (room > 0) {
+                bodyChunks.push(pending.subarray(0, room));
+                total += room;
+              }
+              if (bodyTolerant) succeedBody();
+              else failLimit();
+              return;
+            }
+            bodyChunks.push(pending.subarray(0, take));
+            total += take;
+            remaining -= take;
+            pending = pending.subarray(take);
+            if (remaining === 0) {
+              phase = "chunk-data-crlf";
+              continue;
+            }
+            return;
+          }
+          case "chunk-data-crlf": {
+            if (pending.length < 2) return;
+            if (pending[0] !== 0x0d || pending[1] !== 0x0a) {
+              fail(registryError("transport error: malformed chunk terminator"));
+              return;
+            }
+            pending = pending.subarray(2);
+            phase = "chunk-size";
+            continue;
+          }
+          case "trailer": {
+            if (pending.length >= 2 && pending[0] === 0x0d && pending[1] === 0x0a) {
+              pending = pending.subarray(2);
+              succeedBody();
+              return;
+            }
+            const lineEnd = pending.indexOf("\r\n");
+            if (lineEnd < 0) {
+              if (trailerBytes + pending.length > MAX_REGISTRY_RESPONSE_HEADER_BYTES) {
+                fail(
+                  registryError(
+                    `response headers exceed ${MAX_REGISTRY_RESPONSE_HEADER_BYTES} bytes`,
+                  ),
+                );
+              }
+              return;
+            }
+            if (trailerBytes + lineEnd + 2 > MAX_REGISTRY_RESPONSE_HEADER_BYTES) {
               fail(
-                error instanceof Error
-                  ? error
-                  : registryError(`transport error: ${errorText(error)}`),
+                registryError(
+                  `response headers exceed ${MAX_REGISTRY_RESPONSE_HEADER_BYTES} bytes`,
+                ),
               );
-            },
+              return;
+            }
+            const line = pending.subarray(0, lineEnd).toString("latin1");
+            pending = pending.subarray(lineEnd + 2);
+            trailerBytes += lineEnd + 2;
+            if (/[\u0000-\u0008\u000a-\u001f\u007f]/.test(line)) {
+              fail(registryError("transport error: malformed HTTP trailer"));
+              return;
+            }
+            const colon = line.indexOf(":");
+            if (colon <= 0 || !isValidHeaderName(line.slice(0, colon))) {
+              fail(registryError("transport error: malformed HTTP trailer"));
+              return;
+            }
+            continue;
+          }
+        }
+      }
+    };
+
+    const processHead = (): void => {
+      if (settled) return;
+      const end = headBuf.indexOf("\r\n\r\n");
+      if (end < 0) {
+        if (headBuf.length > MAX_REGISTRY_RESPONSE_HEADER_BYTES + 4) {
+          fail(
+            registryError(
+              `response headers exceed ${MAX_REGISTRY_RESPONSE_HEADER_BYTES} bytes`,
+            ),
           );
-        },
-      );
-      request.on("error", (error: Error) => {
+        }
+        return;
+      }
+      if (end > MAX_REGISTRY_RESPONSE_HEADER_BYTES) {
         fail(
           registryError(
-            timedOut
-              ? "transport error: request timed out"
-              : `transport error: ${errorText(error)}`,
+            `response headers exceed ${MAX_REGISTRY_RESPONSE_HEADER_BYTES} bytes`,
           ),
         );
-      });
-      request.end();
+        return;
+      }
+      let parsed: RawResponseHead;
+      try {
+        parsed = parseResponseHead(headBuf.subarray(0, end));
+      } catch (error) {
+        fail(
+          error instanceof Error
+            ? error
+            : registryError("transport error: malformed HTTP response"),
+        );
+        return;
+      }
+      pending = headBuf.subarray(end + 4);
+      headBuf = Buffer.alloc(0);
+      if (parsed.status >= 100 && parsed.status < 200) {
+        if (parsed.status === 101) {
+          fail(registryError("transport error: unsupported protocol switch"));
+          return;
+        }
+        informational += 1;
+        if (informational > 5) {
+          fail(registryError("transport error: too many informational responses"));
+          return;
+        }
+        headBuf = pending;
+        pending = Buffer.alloc(0);
+        if (headBuf.length > 0) processHead();
+        return;
+      }
+      status = parsed.status;
+      headers = parsed.headers;
+      if (status >= 300 && status < 400) {
+        succeed({ status, headers, body: new Uint8Array() });
+        return;
+      }
+      if (status === 204 || status === 205) {
+        succeed({ status, headers, body: new Uint8Array() });
+        return;
+      }
+      bodyLimit = status === 200 ? maxBody : Math.min(maxBody, MAX_REGISTRY_ERROR_BODY_BYTES);
+      bodyTolerant = status !== 200;
+      const teTokens = headerValues(headers, "transfer-encoding")
+        .flatMap((value) => value.split(","))
+        .map((token) => token.trim().toLowerCase())
+        .filter((token) => token.length > 0);
+      const clValues = headerValues(headers, "content-length");
+      if (teTokens.length > 0) {
+        if (clValues.length > 0) {
+          fail(
+            registryError(
+              "transport error: conflicting Transfer-Encoding and Content-Length",
+            ),
+          );
+          return;
+        }
+        if (teTokens.length !== 1 || teTokens[0] !== "chunked") {
+          fail(registryError("transport error: unsupported Transfer-Encoding"));
+          return;
+        }
+        phase = "chunk-size";
+        processBody();
+        return;
+      }
+      if (clValues.length > 0) {
+        let declared: number | undefined;
+        for (const rawValue of clValues) {
+          const value = trimOws(rawValue);
+          if (!/^[0-9]+$/.test(value)) {
+            fail(registryError("transport error: invalid Content-Length"));
+            return;
+          }
+          const parsedLength = Number(value);
+          if (!Number.isSafeInteger(parsedLength)) {
+            fail(registryError("transport error: invalid Content-Length"));
+            return;
+          }
+          if (declared !== undefined && declared !== parsedLength) {
+            fail(registryError("transport error: conflicting Content-Length headers"));
+            return;
+          }
+          declared = parsedLength;
+        }
+        const length = declared ?? 0;
+        if (length > bodyLimit) {
+          if (bodyTolerant) {
+            succeed({ status, headers, body: new Uint8Array() });
+          } else {
+            failLimit();
+          }
+          return;
+        }
+        if (length === 0) {
+          succeed({ status, headers, body: new Uint8Array() });
+          return;
+        }
+        remaining = length;
+        phase = "fixed";
+        processBody();
+        return;
+      }
+      phase = "close";
+      processBody();
+    };
+
+    const onData = (chunk: Buffer): void => {
+      if (settled || chunk.length === 0) return;
+      if (phase === "head") {
+        headBuf = headBuf.length === 0 ? chunk : Buffer.concat([headBuf, chunk]);
+        processHead();
+        return;
+      }
+      pending = pending.length === 0 ? chunk : Buffer.concat([pending, chunk]);
+      processBody();
+    };
+    const onEnd = (): void => {
+      if (settled) return;
+      if (phase === "close") {
+        succeedBody();
+        return;
+      }
+      if (phase === "head") {
+        fail(registryError("transport error: connection closed before response headers"));
+      } else {
+        fail(registryError("transport error: connection closed before response body completed"));
+      }
+    };
+    const onClose = (): void => {
+      if (!settled) {
+        fail(registryError("transport error: connection closed before response completed"));
+      }
+    };
+    const onError = (error: Error): void => {
+      fail(registryError(`transport error: ${errorText(error)}`));
+    };
+
+    timer = setTimeout(() => {
+      fail(registryError("transport error: request timed out"));
+    }, REGISTRY_TIMEOUT_MS);
+
+    try {
+      const onConnect = (): void => {
+        try {
+          socket?.write(requestBytes);
+        } catch (error) {
+          fail(registryError(`transport error: ${errorText(error)}`));
+        }
+      };
+      if (url.scheme === "https") {
+        const options: tls.ConnectionOptions = {
+          host: url.host,
+          port,
+          rejectUnauthorized: true,
+        };
+        if (isIP(url.host) === 0) options.servername = url.host;
+        socket = tls.connect(options, onConnect);
+      } else {
+        socket = net.connect({ host: url.host, port }, onConnect);
+      }
+      socket.on("data", onData);
+      socket.on("end", onEnd);
+      socket.on("close", onClose);
+      socket.on("error", onError);
     } catch (error) {
       fail(registryError(`transport error: ${errorText(error)}`));
     }

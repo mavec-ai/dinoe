@@ -204,14 +204,16 @@ changes.
   reconstruction, stale CPU comments, explicit clone reservation clearing,
   `network_complete` precheck, empty rootfs/layout path rejection, terminal
   network-run cleanup in `finally`, bounded bench load, sanitized RSS command
-  paths); all fixed with additional tests (`552` workspace tests, `100` Bun
-  tests). No unresolved critical/high/medium findings.
+  paths); all fixed with additional tests (`552` workspace tests, `101` Bun
+  tests after the CI Linux-proxy follow-up below). No unresolved
+  critical/high/medium findings.
 - Final gates on the post-re-review tree: `cargo fmt --all -- --check`;
   `cargo clippy --workspace --all-targets --locked -- -D warnings`; wasm32
   `dinoe-wasm` clippy `-D warnings`; `cargo test --workspace --locked` (552
   passed / 70 suites / 0 failed / 0 ignored); `cargo +1.87.0 check --workspace
   --all-targets --locked`; release CLI/bench and wasm32 release builds; Bun
-  `tsc --noEmit` and `bun test` (100 passed / 5 files). Final WASM: 1,575,478
+  `tsc --noEmit` and `bun test` (101 passed / 5 files after the registry
+  transport follow-up). Final WASM: 1,575,478
   bytes, sha256 `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`,
   0 imports, 73 exports, ABI 9.
 - Final Dinoe benchmark rerun on that build (`bench/results/raw/dinoe.json`

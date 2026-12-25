@@ -524,11 +524,12 @@ bun test
   readv-writev, transport duplicate-ID/pump-binding, TS resume fixture (`netresume.elf`)
   and CLI/MCP/control regressions. `cargo +1.87.0 check --workspace --all-targets --locked`
   is clean, proving the declared MSRV 1.87 (let-chains removed).
-- `bun run typecheck` clean; `bun test` — **100 tests pass** across 5 files against the
+- `bun run typecheck` clean; `bun test` — **101 tests pass** across 5 files against the
   real WASM ABI 9 module: 52 network/transport tests (including duplicate-socket fail-closed
   and `step_limit` resume with the new `netresume` fixture), 24 SDK engine, 11 control-plane
-  (including handle-leak/path-symlink regressions), 8 registry/OCI (including ambient-proxy
-  egress immunity) and 5 Phase 0 deterministic codec/parser fuzz tests.
+  (including handle-leak/path-symlink regressions), 9 registry/OCI (including ambient-proxy
+  egress immunity and raw HTTP/1.1 framing bounds) and 5 Phase 0 deterministic codec/parser
+  fuzz tests.
 - WASM module imports: none (`WebAssembly.Module.imports` → `[]`), release size
   `1,575,478` bytes (sha256 `23e128022585c5cc60665f4a97dc142ca47c7aeeb667c126f6830cfd9821cf78`),
   **73 exports** (70 functions + memory + `__data_end`/`__heap_base`), ABI version **9**
