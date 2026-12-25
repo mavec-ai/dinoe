@@ -13,10 +13,12 @@ use dinoe_abi::fcntl::{
     O_ACCMODE, O_APPEND, O_CLOEXEC, O_CREAT, O_DIRECT, O_DIRECTORY, O_DSYNC, O_EXCL, O_LARGEFILE,
     O_NOCTTY, O_NOFOLLOW, O_NONBLOCK, O_RDONLY, O_RDWR, O_SYNC, O_TRUNC, O_WRONLY,
 };
+use dinoe_abi::flock::{LOCK_EX, LOCK_NB, LOCK_SH, LOCK_UN};
 use dinoe_abi::mman::{
     MAP_ANONYMOUS, MAP_FIXED, MAP_NORESERVE, MAP_PRIVATE, MAP_SHARED, MAP_SHARED_VALIDATE,
     MS_ASYNC, MS_INVALIDATE, MS_SYNC,
 };
+use dinoe_abi::statfs::{STATFS_BSIZE, STATFS_NAMELEN, STATFS_SIZE, TMPFS_MAGIC};
 use dinoe_abi::sysno::Sysno;
 use dinoe_abi::time::{
     CLOCK_BOOTTIME, CLOCK_MONOTONIC, CLOCK_PROCESS_CPUTIME_ID, CLOCK_REALTIME,
@@ -143,6 +145,9 @@ impl Kernel {
             Sysno::Dup => self.sys_dup(args),
             Sysno::Dup3 => self.sys_dup3(args),
             Sysno::Fcntl => self.sys_fcntl(args),
+            Sysno::Flock => self.sys_flock(args),
+            Sysno::Statfs => self.sys_statfs(args, mem),
+            Sysno::Fstatfs => self.sys_fstatfs(args, mem),
             Sysno::Ioctl => self.sys_ioctl(args),
             Sysno::Sendfile => self.sys_sendfile(args, mem),
             Sysno::Symlinkat => self.sys_symlinkat(args, mem),
@@ -776,6 +781,59 @@ impl Kernel {
             }
             _ => Err(Errno::Inval),
         }
+    }
+
+    fn sys_flock(&self, args: [u64; 6]) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        self.active_process().fds.get(&fd).ok_or(Errno::BadF)?;
+        let operation = args[1] as u32;
+        match operation & !LOCK_NB {
+            LOCK_SH | LOCK_EX | LOCK_UN => Ok(0),
+            _ => Err(Errno::Inval),
+        }
+    }
+
+    fn sys_statfs(&self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let raw = read_path(mem, args[0])?;
+        if raw.is_empty() {
+            return Err(Errno::NoEnt);
+        }
+        let path = self.resolve_at(AT_FDCWD as i32, &raw, true)?;
+        self.path_node_info(&path)?.ok_or(Errno::NoEnt)?;
+        self.write_statfs(args[1], mem)?;
+        Ok(0)
+    }
+
+    fn sys_fstatfs(&self, args: [u64; 6], mem: &mut GuestMemory) -> Result<u64, Errno> {
+        let fd = u32::try_from(args[0]).map_err(|_| Errno::BadF)?;
+        self.active_process().fds.get(&fd).ok_or(Errno::BadF)?;
+        self.write_statfs(args[1], mem)?;
+        Ok(0)
+    }
+
+    fn write_statfs(&self, buf: u64, mem: &mut GuestMemory) -> Result<(), Errno> {
+        let mut out = [0u8; STATFS_SIZE];
+        let block_size = STATFS_BSIZE;
+        let total_blocks = self.limits.max_fs_bytes.div_ceil(block_size);
+        let used_blocks = self.fs.total_bytes().div_ceil(block_size).min(total_blocks);
+        let free_blocks = total_blocks.saturating_sub(used_blocks);
+        let total_files = (self.limits.max_files as u64).saturating_add(1);
+        let used_entries = (self.fs.entry_count() as u64).saturating_add(1);
+        let free_files = total_files.saturating_sub(used_entries);
+        out[0..8].copy_from_slice(&TMPFS_MAGIC.to_le_bytes());
+        out[8..16].copy_from_slice(&block_size.to_le_bytes());
+        out[16..24].copy_from_slice(&total_blocks.to_le_bytes());
+        out[24..32].copy_from_slice(&free_blocks.to_le_bytes());
+        out[32..40].copy_from_slice(&free_blocks.to_le_bytes());
+        out[40..48].copy_from_slice(&total_files.to_le_bytes());
+        out[48..56].copy_from_slice(&free_files.to_le_bytes());
+        out[56..60].copy_from_slice(&0x6469_6e6fu32.to_le_bytes());
+        out[60..64].copy_from_slice(&1u32.to_le_bytes());
+        out[64..72].copy_from_slice(&STATFS_NAMELEN.to_le_bytes());
+        out[72..80].copy_from_slice(&block_size.to_le_bytes());
+        // f_flags (offset 80) and f_spare[4] (offsets 88..120) remain zero.
+        mem.write(buf, &out).map_err(|_| Errno::Fault)?;
+        Ok(())
     }
 
     fn sys_ioctl(&mut self, args: [u64; 6]) -> Result<u64, Errno> {

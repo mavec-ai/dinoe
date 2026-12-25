@@ -516,3 +516,43 @@ fn host_program_and_stdin_file_reads_require_bounded_regular_files() {
     assert!(stderr(&out).contains("exceeds"), "{}", stderr(&out));
     let _ = fs::remove_file(over);
 }
+
+#[test]
+fn flockfs_fixture_exercises_compat_syscalls() {
+    const EXPECTED: &str = "flock_ex=0\n\
+flock_sh=0\n\
+flock_un=0\n\
+flock_nb=0\n\
+flock_bad_op=-22\n\
+flock_bad_fd=-9\n\
+fstatfs=0\n\
+fstatfs_fields=1\n\
+statfs_root=0\n\
+statfs_fields=1\n\
+statfs_file=0\n\
+statfs_missing=-2\n\
+statfs_fault=-14\n\
+fstatfs_bad_fd=-9\n\
+fstatfs_fault=-14\n";
+    let fixture = fixture("flockfs.elf");
+    let out = dinoe(&["run", fixture.to_str().unwrap()]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stdout(&out), EXPECTED);
+    assert_eq!(stderr(&out), "");
+
+    let out = dinoe(&["run", fixture.to_str().unwrap(), "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["status"], "exited");
+    assert_eq!(report["exitCode"], 0);
+    assert_eq!(report["unsupportedSyscalls"], serde_json::json!([]));
+    assert_eq!(
+        BASE64.decode(report["stdout"].as_str().unwrap()).unwrap(),
+        EXPECTED.as_bytes()
+    );
+    assert_eq!(
+        BASE64.decode(report["stderr"].as_str().unwrap()).unwrap(),
+        b""
+    );
+}

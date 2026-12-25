@@ -8,8 +8,10 @@
 
 pub mod errno;
 pub mod fcntl;
+pub mod flock;
 pub mod mman;
 pub mod socket;
+pub mod statfs;
 pub mod sysno;
 pub mod time;
 pub mod timerfd;

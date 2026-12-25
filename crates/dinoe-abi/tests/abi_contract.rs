@@ -9,6 +9,9 @@ fn syscall_numbers_match_linux_asm_generic() {
     // Values from Linux include/uapi/asm-generic/unistd.h (AArch64 uses this table).
     let cases = [
         (Sysno::Openat, 56),
+        (Sysno::Flock, 32),
+        (Sysno::Statfs, 43),
+        (Sysno::Fstatfs, 44),
         (Sysno::Pipe2, 59),
         (Sysno::Eventfd2, 19),
         (Sysno::EpollCreate1, 20),
@@ -220,7 +223,19 @@ fn fcntl_and_mman_constants_match_linux_aarch64() {
     let syscall_count = (0..=1000u64)
         .filter(|nr| Sysno::from_u64(*nr).is_some())
         .count();
-    assert_eq!(syscall_count, 128);
+    assert_eq!(syscall_count, 131);
+    assert_eq!(Sysno::from_u64(32).map(Sysno::name), Some("flock"));
+    assert_eq!(Sysno::from_u64(43).map(Sysno::name), Some("statfs"));
+    assert_eq!(Sysno::from_u64(44).map(Sysno::name), Some("fstatfs"));
+    assert_eq!(dinoe_abi::sysno::SYSCALL_COUNT, 131);
+    assert_eq!(dinoe_abi::flock::LOCK_SH, 1);
+    assert_eq!(dinoe_abi::flock::LOCK_EX, 2);
+    assert_eq!(dinoe_abi::flock::LOCK_NB, 4);
+    assert_eq!(dinoe_abi::flock::LOCK_UN, 8);
+    assert_eq!(dinoe_abi::statfs::STATFS_SIZE, 120);
+    assert_eq!(dinoe_abi::statfs::TMPFS_MAGIC, 0x0102_1994);
+    assert_eq!(dinoe_abi::statfs::STATFS_BSIZE, 4096);
+    assert_eq!(dinoe_abi::statfs::STATFS_NAMELEN, 255);
 }
 
 #[test]

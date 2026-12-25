@@ -2288,3 +2288,139 @@ fn vm_region_rejects_writable_executable_protection() {
     region.prot = Prot::READ_WRITE;
     assert!(region.is_valid());
 }
+
+const LOCK_SH: u64 = 1;
+const LOCK_EX: u64 = 2;
+const LOCK_NB: u64 = 4;
+const LOCK_UN: u64 = 8;
+const TMPFS_MAGIC: u64 = 0x0102_1994;
+
+fn le_u64(bytes: &[u8], offset: usize) -> u64 {
+    u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
+}
+
+#[test]
+fn flock_is_a_bounded_advisory_compatibility_syscall() {
+    let mut h = setup();
+    let fd = h.open("/lock", O_CREAT | O_RDWR);
+    assert!(fd >= 0);
+    assert_eq!(h.sys_raw(32, [fd as u64, LOCK_EX | LOCK_NB, 0, 0, 0, 0]), 0);
+    assert_eq!(h.sys_raw(32, [fd as u64, LOCK_SH, 0, 0, 0, 0]), 0);
+    assert_eq!(h.sys_raw(32, [fd as u64, LOCK_UN, 0, 0, 0, 0]), 0);
+    assert_eq!(h.sys_raw(32, [0, LOCK_SH | LOCK_NB, 0, 0, 0, 0]), 0);
+    assert_eq!(
+        h.sys_raw(32, [fd as u64, LOCK_NB, 0, 0, 0, 0]),
+        neg(Errno::Inval)
+    );
+    assert_eq!(h.sys_raw(32, [fd as u64, 0, 0, 0, 0, 0]), neg(Errno::Inval));
+    assert_eq!(
+        h.sys_raw(32, [fd as u64, LOCK_SH | LOCK_EX, 0, 0, 0, 0]),
+        neg(Errno::Inval)
+    );
+    assert_eq!(
+        h.sys_raw(32, [fd as u64, LOCK_EX | 0x10, 0, 0, 0, 0]),
+        neg(Errno::Inval)
+    );
+    assert_eq!(h.sys_raw(32, [999, LOCK_EX, 0, 0, 0, 0]), neg(Errno::BadF));
+    assert_eq!(
+        h.sys_raw(32, [999, LOCK_NB, 0, 0, 0, 0]),
+        neg(Errno::BadF),
+        "invalid fd takes precedence over invalid operation"
+    );
+    assert_eq!(
+        h.sys_raw(32, [u64::from(u32::MAX) + 1, LOCK_EX, 0, 0, 0, 0]),
+        neg(Errno::BadF)
+    );
+    assert!(h.k.unsupported_syscalls().is_empty());
+}
+
+#[test]
+fn statfs_and_fstatfs_encode_deterministic_arm64_stats() {
+    let mut h = setup();
+    let fd = h.open("/tmp/statfs", O_CREAT | O_RDWR);
+    assert!(fd >= 0);
+    let first_buf = DATA + 0x3000;
+    assert_eq!(h.sys_raw(44, [fd as u64, first_buf, 0, 0, 0, 0]), 0);
+    let raw = h.mem.read(first_buf, 120).unwrap();
+    let limits = Limits::default();
+    let total_blocks = limits.max_fs_bytes.div_ceil(4096);
+    let used_blocks = h.k.fs().total_bytes().div_ceil(4096);
+    assert_eq!(le_u64(&raw, 0), TMPFS_MAGIC);
+    assert_eq!(le_u64(&raw, 8), 4096);
+    assert_eq!(le_u64(&raw, 16), total_blocks);
+    assert_eq!(le_u64(&raw, 24), total_blocks - used_blocks);
+    assert_eq!(le_u64(&raw, 32), total_blocks - used_blocks);
+    let total_files = limits.max_files as u64 + 1;
+    let free_files = total_files - (h.k.fs().entry_count() as u64 + 1);
+    assert_eq!(le_u64(&raw, 40), total_files);
+    assert_eq!(le_u64(&raw, 48), free_files);
+    assert_eq!(
+        &raw[56..64],
+        &[&0x6469_6e6fu32.to_le_bytes()[..], &1u32.to_le_bytes()[..]].concat()[..]
+    );
+    assert_eq!(le_u64(&raw, 64), 255);
+    assert_eq!(le_u64(&raw, 72), 4096);
+    assert_eq!(le_u64(&raw, 80), 0);
+    assert!(raw[88..120].iter().all(|byte| *byte == 0));
+
+    let root_ptr = h.cstr("/");
+    let root_buf = DATA + 0x3100;
+    assert_eq!(h.sys_raw(43, [root_ptr, root_buf, 0, 0, 0, 0]), 0);
+    assert_eq!(h.mem.read(root_buf, 120).unwrap(), raw);
+
+    let file_ptr = h.cstr("/tmp/statfs");
+    let file_buf = DATA + 0x3200;
+    assert_eq!(h.sys_raw(43, [file_ptr, file_buf, 0, 0, 0, 0]), 0);
+    assert_eq!(h.mem.read(file_buf, 120).unwrap(), raw);
+
+    // File creation and growth deterministically reduce the synthetic free counts.
+    let fd2 = h.open("/tmp/statfs2", O_CREAT | O_RDWR);
+    assert!(fd2 >= 0);
+    let payload = DATA + 0x2000;
+    h.mem.write(payload, &vec![b'x'; 4090]).unwrap();
+    assert_eq!(h.write_fd(fd2, payload, 4090), 4090);
+    let grown_buf = DATA + 0x3300;
+    assert_eq!(h.sys_raw(44, [fd as u64, grown_buf, 0, 0, 0, 0]), 0);
+    let grown = h.mem.read(grown_buf, 120).unwrap();
+    let grown_used = h.k.fs().total_bytes().div_ceil(4096);
+    assert!(grown_used > used_blocks);
+    assert_eq!(le_u64(&grown, 24), total_blocks - grown_used);
+    assert_eq!(
+        le_u64(&grown, 48),
+        total_files - (h.k.fs().entry_count() as u64 + 1)
+    );
+    assert!(le_u64(&grown, 48) < le_u64(&raw, 48));
+
+    // Error ordering and fault handling.
+    let missing_ptr = h.cstr("/does-not-exist");
+    assert_eq!(
+        h.sys_raw(43, [missing_ptr, first_buf, 0, 0, 0, 0]),
+        neg(Errno::NoEnt)
+    );
+    let empty_ptr = h.cstr("");
+    assert_eq!(
+        h.sys_raw(43, [empty_ptr, first_buf, 0, 0, 0, 0]),
+        neg(Errno::NoEnt)
+    );
+    let child_ptr = h.cstr("/tmp/statfs/child");
+    assert_eq!(
+        h.sys_raw(43, [child_ptr, first_buf, 0, 0, 0, 0]),
+        neg(Errno::NotDir)
+    );
+    assert_eq!(h.sys_raw(43, [0, first_buf, 0, 0, 0, 0]), neg(Errno::Fault));
+    assert_eq!(
+        h.sys_raw(43, [root_ptr, DATA + 0x4000, 0, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+    assert_eq!(
+        h.sys_raw(44, [999, first_buf, 0, 0, 0, 0]),
+        neg(Errno::BadF)
+    );
+    assert_eq!(
+        h.sys_raw(44, [fd as u64, DATA + 0x4000, 0, 0, 0, 0]),
+        neg(Errno::Fault)
+    );
+    let proc_ptr = h.cstr("/proc");
+    assert_eq!(h.sys_raw(43, [proc_ptr, first_buf, 0, 0, 0, 0]), 0);
+    assert!(h.k.unsupported_syscalls().is_empty());
+}

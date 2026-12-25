@@ -20,12 +20,18 @@ pub enum Sysno {
     Fcntl = 25,
     /// `ioctl(2)` (terminal probes return `ENOTTY`)
     Ioctl = 29,
+    /// `flock(2)` (advisory lock operations accepted; no cross-process exclusion)
+    Flock = 32,
     /// `mknodat(2)` (character and regular nodes)
     Mknodat = 33,
     /// `mkdirat(2)`
     Mkdirat = 34,
     /// `unlinkat(2)`
     Unlinkat = 35,
+    /// `statfs(2)` (deterministic synthetic filesystem statistics)
+    Statfs = 43,
+    /// `fstatfs(2)` (deterministic synthetic filesystem statistics)
+    Fstatfs = 44,
     /// `ftruncate(2)`
     Ftruncate = 46,
     /// `faccessat(2)`
@@ -268,6 +274,9 @@ pub enum Sysno {
     Accept4 = 242,
 }
 
+/// Number of implemented Linux syscall numbers in [`Sysno`].
+pub const SYSCALL_COUNT: usize = 131;
+
 impl Sysno {
     /// Decode a raw syscall number. Returns `None` for numbers outside the
     /// implemented surface.
@@ -279,9 +288,12 @@ impl Sysno {
             24 => Some(Self::Dup3),
             25 => Some(Self::Fcntl),
             29 => Some(Self::Ioctl),
+            32 => Some(Self::Flock),
             33 => Some(Self::Mknodat),
             34 => Some(Self::Mkdirat),
             35 => Some(Self::Unlinkat),
+            43 => Some(Self::Statfs),
+            44 => Some(Self::Fstatfs),
             46 => Some(Self::Ftruncate),
             48 => Some(Self::Faccessat),
             49 => Some(Self::Chdir),
@@ -421,9 +433,12 @@ impl Sysno {
             Self::Dup3 => "dup3",
             Self::Fcntl => "fcntl",
             Self::Ioctl => "ioctl",
+            Self::Flock => "flock",
             Self::Mknodat => "mknodat",
             Self::Mkdirat => "mkdirat",
             Self::Unlinkat => "unlinkat",
+            Self::Statfs => "statfs",
+            Self::Fstatfs => "fstatfs",
             Self::Ftruncate => "ftruncate",
             Self::Faccessat => "faccessat",
             Self::Chdir => "chdir",
