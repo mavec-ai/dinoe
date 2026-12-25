@@ -659,8 +659,16 @@ bun test
   an additional local check (not in raw JSON) ran a full default `python3` script with
   `import sys,json`, exiting 0 (409,816,291 steps; records `mremap(216)` unsupported).
   Full details: `docs/research/2026-12-26-m4a2-templates-pty-sessions.md` and
-  `docs/superpowers/plans/2026-12-26-m4a2-templates-pty-sessions.md`. Fresh
-  review/CI delivery links are recorded there after delivery.
+  `docs/superpowers/plans/2026-12-26-m4a2-templates-pty-sessions.md`. Two fresh
+  read-only review rounds found and resolved PTY/session/evidence defects in
+  `a9701e3`/`7f7da54` (snapshot v17 adds persistent canonical line boundaries;
+  cross-process single-writer store concurrency remains a documented
+  limitation). Delivery `5cb7d4b` pushed to `main`; GitHub Actions CI run
+  `51859939979`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51859939979) succeeded at
+  `2026-12-25T22:54:55Z` across `msrv`, `rust-and-sdk`, `dependency-policy`,
+  `miri` x86_64+aarch64 and `fuzz-smoke`; this docs follow-up records the run
+  and its docs-only CI is verified green before final delivery.
 - **M4a1 (0.18.0) local verification:** `cargo fmt --all --check` and fuzz-workspace fmt clean;
   `scripts/check-unsafe-policy.sh`, `scripts/check-fuzz-sha2-soft.py`, native/wasm/fuzz
   clippy `-D warnings`, and `cargo-deny` root+fuzz policies clean. `cargo test --workspace

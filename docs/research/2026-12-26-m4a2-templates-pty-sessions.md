@@ -477,5 +477,13 @@ stored in that raw JSON:
   sandbox without a cross-process lock/ownership claim; concurrent writers can
   race/lose updates and must be serialized externally (explicit in §6,
   spec §30.5 and README).
-- **Delivery:** commit/push `main`, GitHub Actions CI and docs follow-up links
-  are recorded in the plan ledger/README after delivery.
+- **Delivery:** `5cb7d4b` pushed to `main`; GitHub Actions CI run
+  `51859939979`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51859939979) completed
+  success at `2026-12-25T22:54:55Z` on
+  `5cb7d4b2cfe8387685eee6fc11e6b5db46b351a2`: jobs `msrv`, `rust-and-sdk`
+  (unsafe policy, fmt, native+wasm clippy, 619 workspace tests, release
+  WASM/ABI 0/78/75, release CLI smoke, Bun typecheck + 106 tests),
+  `dependency-policy`, `miri (ubuntu-latest)`, `miri (ubuntu-24.04-arm)` and
+  `fuzz-smoke` all succeeded. This docs follow-up records the run; its
+  docs-only CI is verified green before final delivery.

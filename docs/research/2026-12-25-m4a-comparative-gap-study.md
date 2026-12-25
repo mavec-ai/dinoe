@@ -593,4 +593,6 @@ boundaries:
   cross-process exclusion and `statfs` stays synthetic; stores/caches/sessions
   remain single-writer with no cross-process lock, so overlapping
   shell/exec/snap/fork or control-plane writers can race and must be
-  serialized externally.
+  serialized externally. Delivery `5cb7d4b` passed GitHub Actions CI run
+  `51859939979`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51859939979) across all jobs.

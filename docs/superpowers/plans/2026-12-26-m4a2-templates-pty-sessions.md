@@ -418,8 +418,11 @@ research note `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`):
    Miri 8/8, fuzz smoke/seeds (add ptytool seed), cargo-deny root+fuzz, Bun
    typecheck/tests, Python bench tests, WASM ABI script, unsafe policy,
    release binary/WASM hashes, CLI smoke.
-6. Two fresh read-only reviews; fix all blocker/high/medium/low; regressions.
-7. Commit/push `main`, green CI, docs follow-up recording CI links, clean tree.
+6. Two fresh read-only review rounds completed; all actionable findings fixed
+   with regressions in `a9701e3`/`7f7da54` (single-writer concurrency remains a
+   documented limitation).
+7. Commit/push `main`, green CI run `51859939979`, docs follow-up recording CI
+   links and clean tree (`HEAD == origin/main`).
 
 ## Post-review hardening (commits `a9701e3`, `7f7da54`)
 
@@ -529,5 +532,14 @@ and is documented in spec §30/README/research §6 (store/cache callers must
 serialize writes). No unresolved blocker/high/medium/low code findings remain
 after round 2.
 
-**Delivery:** pending commit/push `main`, green GitHub Actions CI, docs
-follow-up recording run links, and clean tree (`HEAD == origin/main`).
+**Delivery:** implementation + docs `5cb7d4b` pushed to `main`; GitHub Actions
+CI run `51859939979`
+(https://github.com/mavec-ai/dinoe/actions/runs/51859939979) completed success
+at `2026-12-25T22:54:55Z` on
+`5cb7d4b2cfe8387685eee6fc11e6b5db46b351a2`: jobs `msrv`, `rust-and-sdk`
+(unsafe policy, fmt, native+wasm clippy, 619 workspace tests, release WASM/ABI
+0/78/75, release CLI smoke, Bun typecheck + 106 tests), `dependency-policy`,
+`miri (ubuntu-latest)`, `miri (ubuntu-24.04-arm)` and `fuzz-smoke` all
+succeeded. This docs follow-up records the review/CI closure; its docs-only CI
+is verified green before final delivery, and the tree is clean with
+`HEAD == origin/main`.
