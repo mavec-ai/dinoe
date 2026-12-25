@@ -694,7 +694,13 @@ bun test
   optional offline/pinned package-network provisioning + PTY/sessions; live
   `.dinoesnap` CLI/TS/WASM/MCP) while rejecting a gVisor clone. Details:
   `docs/research/2026-12-25-m4a-comparative-gap-study.md` and
-  `docs/superpowers/plans/2026-12-25-m4a-gap-study.md`.
+  `docs/superpowers/plans/2026-12-25-m4a-gap-study.md`. Delivery commit `0a846c4`
+  is pushed to `main`; GitHub Actions CI run `51812357175` completed success at
+  2026-12-25T16:14:01Z (https://github.com/mavec-ai/dinoe/actions/runs/51812357175):
+  `msrv`, `rust-and-sdk` (fmt, native+wasm clippy, 560 workspace tests, release
+  WASM/ABI 0/73, release CLI, CLI smoke, Bun 101 tests), `dependency-policy`,
+  `miri` x86_64+aarch64 and `fuzz-smoke` all succeeded. This docs follow-up
+  records the run and its docs-only CI is verified green before final delivery.
 - Registry pull verification: release CLI pulled real Docker Hub `alpine:3.22` with
   `--registry-allow registry-1.docker.io --registry-allow auth.docker.io --registry-allow
   production.cloudfront.docker.com`; the resulting `fs.dinoefs` was byte-identical to the

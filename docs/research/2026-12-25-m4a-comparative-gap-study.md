@@ -485,3 +485,22 @@ paths sanitized to repo-relative form; Docker wrapper commands recorded in
 engine `runner` metadata). `bench/run_gap_probes.py` returns non-zero and does
 not write the raw file on deterministic mismatch, special-probe validation
 failure or payload validation issues.
+
+## 8. Verification and delivery
+
+- `python3 -m unittest bench/test_gap_probes.py -v` → **28 tests pass**;
+  `python3 bench/run_gap_probes.py` → exit 0, raw written only after delivery
+  gate, deterministic/special checks true, hashes/rootfs/images/scripts/
+  runtime bundles verified; `python3 bench/aggregate.py`, `cargo fmt --all --
+  --check`, unsafe-policy, WASM ABI check and `git diff --check` clean. No
+  Rust engine code changed; full rust/sdk/fuzz/Miri CI ran on GitHub Actions.
+- Two read-only review rounds found no remaining blocker/high/medium/low issues
+  after fixes (strict probe status/exit/special validation, delivery-gated raw
+  writes, ETIMEDOUT classification, sanitized commands, verified runtime
+  bundles, cleanup/timeouts, docs wording/caveats).
+- Delivery commit `0a846c4` pushed to `main`; GitHub Actions CI run
+  `51812357175` completed success at 2026-12-25T16:14:01Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51812357175) with `msrv`,
+  `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`
+  all green. This docs follow-up records the run; its docs-only CI is verified
+  green before final delivery.

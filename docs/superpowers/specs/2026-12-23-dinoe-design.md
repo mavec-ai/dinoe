@@ -3565,3 +3565,30 @@ envelope); M4b Linux/x86-64 compatibility and M4c deterministic JIT remain
 evidence-gated. Full evidence, gap matrix and plan:
 `docs/research/2026-12-25-m4a-comparative-gap-study.md` and
 `docs/superpowers/plans/2026-12-25-m4a-gap-study.md`.
+
+### 28.1 Comparative gap study local verification and delivery (2026-12-25)
+
+- `python3 -m unittest bench/test_gap_probes.py -v`: **28 tests pass** (strict
+  deterministic status/exit/stdout checks, special literal/hostname semantics,
+  payload/runtime-bundle/special-check validation, delivery-gate write guard,
+  malformed Dinoe JSON rejection, non-UTF-8 driver output isolation, static
+  unkernel ETIMEDOUT/guest_busybox check).
+- `python3 bench/run_gap_probes.py`: exit 0; wrote
+  `bench/results/raw/gap_probes.json` with six engines × five probes plus two
+  Dinoe special probes; deterministic/special checks all true; rootfs, images,
+  comparator artifacts, runtime bundle hashes (`gvisor-bin`, `unkernel dist`,
+  `libkrunfw`), Dinoe binary hash and script hashes verified; host paths
+  sanitized; raw write gated by delivery checks.
+- `python3 bench/aggregate.py` still validates canonical/agent raw; `cargo fmt
+  --all -- --check`, `scripts/check-unsafe-policy.sh`, `scripts/check-wasm-abi.py`
+  and `git diff --check` clean. No Rust engine code changed; full Rust
+  tests/clippy/Miri/fuzz/CI ran on GitHub Actions.
+- Two independent read-only review rounds found no remaining blocker/high/
+  medium/low issues after fixes (strict status/exit and special checks,
+  delivery gate, ETIMEDOUT, sanitized commands, runtime bundle hashes, cleanup/
+  timeout/UTF-8 isolation, doc/plan consistency).
+- Delivery commit `0a846c4` pushed to `main`; GitHub Actions CI run
+  `51812357175` completed success at 2026-12-25T16:14:01Z
+  (https://github.com/mavec-ai/dinoe/actions/runs/51812357175): `msrv`,
+  `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`
+  all succeeded. This docs follow-up records the run.

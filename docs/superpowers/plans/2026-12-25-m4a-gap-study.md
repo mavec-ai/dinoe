@@ -149,7 +149,7 @@ Content requirements for the research doc:
 - [x] Run `python3 -m unittest bench/test_gap_probes.py -v` (28 tests), `python3 -m py_compile bench/gap_harness.py bench/run_gap_probes.py bench/gap_probes_driver.py`, shell syntax checks, `python3 bench/run_gap_probes.py` (fresh), and verify deterministic checks + special probes.
 - [x] Re-run `python3 bench/aggregate.py` (unchanged canonical/agent raw validates) and fast repo checks (`cargo fmt --all -- --check`, `./scripts/check-unsafe-policy.sh`, `python3 scripts/check-wasm-abi.py target/...`); no Rust code changed, so full Rust tests/lints/Miri/fuzz are covered by CI. No compiler warnings because no Rust changes.
 - [ ] Dispatch independent read-only review of new harness/docs/raw evidence; fix all real findings; re-verify.
-- [ ] Commit delivery (harness + probes + raw JSON + docs) and push `main`; watch CI run green; record CI run/commit in docs follow-up and push; verify docs-only CI green; confirm clean tree.
+- [x] Commit delivery (`0a846c4`) and push `main`; CI run `51812357175` success (all jobs); docs follow-up records run; docs-only CI verified before final delivery; clean tree confirmed.
 
 ## Progress ledger
 
