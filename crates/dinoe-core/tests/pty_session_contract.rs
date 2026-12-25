@@ -2,6 +2,7 @@ use dinoe_core::{Error, RunStatus, SNAPSHOT_VERSION, Sandbox};
 
 const PTYTOOL: &[u8] = include_bytes!("../../../guest/fixtures/ptytool.elf");
 const TTYTIMER: &[u8] = include_bytes!("../../../guest/fixtures/ttytimer.elf");
+const TTYPGID: &[u8] = include_bytes!("../../../guest/fixtures/ttypgid.elf");
 
 fn host_session(rows: u16, cols: u16) -> Sandbox {
     Sandbox::builder()
@@ -74,7 +75,7 @@ fn host_attached_tty_scripted_session_signals_resize_and_snapshot_restore() {
         u16::from_le_bytes([snapshot[8], snapshot[9]]),
         SNAPSHOT_VERSION
     );
-    assert_eq!(SNAPSHOT_VERSION, 16);
+    assert_eq!(SNAPSHOT_VERSION, 17);
     let mut restored = Sandbox::restore(&snapshot).unwrap();
     assert!(restored.has_tty());
     let mut restored_out = Vec::new();
@@ -218,4 +219,30 @@ fn host_tty_wait_advances_virtual_timer_deadline_before_pty_wait() {
     let mut out = Vec::new();
     assert_eq!(run_slice(&mut sandbox, &mut out), RunStatus::Exited(0));
     assert_eq!(text(&out), "");
+}
+
+#[test]
+fn setpgid_emptying_foreground_group_snapshots_and_restores_host_session() {
+    let mut sandbox = Sandbox::builder()
+        .program(TTYPGID.to_vec())
+        .program_name("/bin/ttypgid")
+        .attach_tty(24, 80)
+        .max_steps(10_000_000)
+        .build()
+        .unwrap();
+    let mut out = Vec::new();
+    assert_eq!(run_slice(&mut sandbox, &mut out), RunStatus::PtyWait);
+    assert_eq!(text(&out), "ready\r\n");
+    // The original foreground group (pid 1) is now empty; prune cleared
+    // fg_pgrp, and snapshot validation/restore must still succeed.
+    let snapshot = sandbox.snapshot().unwrap();
+    let mut restored = Sandbox::restore(&snapshot).unwrap();
+    assert!(restored.has_tty());
+    restored.close_tty_input().unwrap();
+    let mut restored_out = Vec::new();
+    assert_eq!(
+        run_slice(&mut restored, &mut restored_out),
+        RunStatus::Exited(0)
+    );
+    let _ = sandbox;
 }

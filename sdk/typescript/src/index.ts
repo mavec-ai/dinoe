@@ -1487,13 +1487,14 @@ export class Sandbox {
   }
 
   /**
-   * Run until the guest exits, faults, exhausts its step budget, deadlocks, or
-   * reaches a network wait.
+   * Run until the guest exits, faults, exhausts its step budget, deadlocks,
+   * reaches a network wait, or returns a resumable host-terminal `"pty_wait"`.
    *
    * Without a `networkTransport`, the engine's built-in run entry is used and
    * a guest blocked on network I/O returns status `"network_wait"` while
    * remaining resumable. With a transport, requests are pumped cooperatively
-   * until completion or the instruction budget is exhausted.
+   * until completion or the instruction budget is exhausted; a guest waiting
+   * for terminal progress returns `"pty_wait"` with cumulative steps.
    */
   async run(options?: SandboxRunRuntimeOptions): Promise<RunResult> {
     const handle = this.#requireOpen();

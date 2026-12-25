@@ -436,6 +436,7 @@ impl Kernel {
         if let Some(process) = self.process_mut(pid) {
             process.pgid = pgid;
         }
+        self.prune_pty_sessions();
         Ok(0)
     }
 

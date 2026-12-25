@@ -1671,3 +1671,59 @@ fn tool_session_args_slots_output_limit_and_close_save_persistence() {
     );
     assert_eq!(tool_result_structured(&close)["closed"], true);
 }
+
+#[test]
+fn tool_session_save_and_rm_failures_keep_live_sessions_for_retry() {
+    let (_temp, store, mut server) = session_setup();
+    // close {save:true} failure keeps the live session so close without save
+    // can still succeed afterwards.
+    let start = session_call(
+        &mut server,
+        1,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let id = tool_result_structured(&start)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    store.rm("pty").unwrap();
+    let failed_save = session_call(
+        &mut server,
+        2,
+        "sandbox_session_close",
+        json!({"sessionId": id, "save": true}),
+    );
+    assert_eq!(failed_save["result"]["isError"], true);
+    let discard = session_call(
+        &mut server,
+        3,
+        "sandbox_session_close",
+        json!({"sessionId": id}),
+    );
+    assert_eq!(tool_result_structured(&discard)["closed"], true);
+
+    // sandbox_rm failure (sandbox already removed externally) must not drop a
+    // tracked live session before the store removal succeeds.
+    store.create("pty", session_image(), 7).unwrap();
+    let start = session_call(
+        &mut server,
+        4,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let id = tool_result_structured(&start)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    store.rm("pty").unwrap();
+    let failed_rm = session_call(&mut server, 5, "sandbox_rm", json!({"name": "pty"}));
+    assert_eq!(failed_rm["result"]["isError"], true);
+    let still_live = session_call(
+        &mut server,
+        6,
+        "sandbox_session_close",
+        json!({"sessionId": id}),
+    );
+    assert_eq!(tool_result_structured(&still_live)["closed"], true);
+}

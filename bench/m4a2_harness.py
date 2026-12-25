@@ -187,7 +187,7 @@ def validate_payload(payload: dict) -> bool:
     _require(isinstance(doctor, dict), "template.doctor")
     _require(doctor.get("ok") is True, "template.doctor.ok")
     _require(doctor.get("wasmAbi") == 10, "template.doctor.wasmAbi")
-    _require(doctor.get("snapshotVersion") == 16, "template.doctor.snapshotVersion")
+    _require(doctor.get("snapshotVersion") == 17, "template.doctor.snapshotVersion")
     _require(doctor.get("syscalls") == 131, "template.doctor.syscalls")
     _require(doctor.get("ptySupported") is True, "template.doctor.ptySupported")
     _require(doctor.get("imagesCount") == 1, "template.doctor.imagesCount")

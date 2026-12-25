@@ -8,6 +8,7 @@ use dinoe_abi::termios::{
 use dinoe_abi::{AT_FDCWD, PAGE_SIZE};
 use dinoe_cpu::CpuState;
 use dinoe_kernel::credentials::Credentials;
+use dinoe_kernel::pty::Pty;
 use dinoe_kernel::vfs::{DeviceId, FileKind, MemFs};
 use dinoe_kernel::{
     BlockReason, Kernel, Limits, PTY_BUFFER_BYTES, PTY_EOF_PENDING_MAX, PTY_EOF_SLOT_NEEDED,
@@ -933,13 +934,14 @@ fn pty_blocking_write_spin_guards_for_onlcr_newline_and_veof_slots() {
     }
     let (outcome, _) = h.write(master, b"\x04");
     assert_eq!(outcome, SyscallOutcome::Blocked);
+    // The sentinel encodes the blocked first byte (cc[VEOF] == 4 by default).
     assert!(matches!(
         h.k.thread(1).unwrap().blocked,
         Some(BlockReason::PtyWrite {
             pty: 0,
             side: PtySide::Master,
-            needed: PTY_EOF_SLOT_NEEDED
-        })
+            needed
+        }) if needed == PTY_EOF_SLOT_NEEDED + 4
     ));
     h.k.poll_wakeups();
     assert!(h.k.thread(1).unwrap().blocked.is_some());
@@ -1053,4 +1055,85 @@ fn host_attached_tty_waiter_detected_through_epoll_watched_by_ppoll() {
     assert!(h.k.thread(1).unwrap().blocked.is_none());
     let (outcome, ready) = h.call(Sysno::Ppoll, [BUF, 1, 0, 0, 0, 0]);
     assert_eq!((outcome, ready), (SyscallOutcome::Completed, 1));
+}
+
+#[test]
+fn pty_termios_changes_rewake_blocked_writes_and_preserve_committed_veol_lines() {
+    // Slave newline blocked on 2-byte ONLCR requirement wakes when OPOST is
+    // cleared and only one byte is free.
+    let mut h = setup_with_limits(Limits::default());
+    let (master, slave, _) = h.pty_pair();
+    {
+        let pty = h.k.ptys_mut().get_mut(&0).unwrap();
+        assert_eq!(
+            pty.write_slave(&vec![b'x'; PTY_BUFFER_BYTES - 1]),
+            PTY_BUFFER_BYTES - 1
+        );
+    }
+    let (outcome, _) = h.write(slave, b"\n");
+    assert_eq!(outcome, SyscallOutcome::Blocked);
+    h.k.ptys_mut().get_mut(&0).unwrap().termios.oflag &= !dinoe_abi::termios::OPOST;
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    h.mem.write(BUF, b"\n").unwrap();
+    let (outcome, written) = h.call(Sysno::Write, [slave as u64, BUF, 1, 0, 0, 0]);
+    assert_eq!((outcome, written), (SyscallOutcome::Completed, 1));
+    let _ = master;
+
+    // Master VEOF blocked on full EOF slots wakes when its byte stops being
+    // VEOF (termios changed) and then stores it as an ordinary byte.
+    let mut h = setup_with_limits(Limits::default());
+    let (master, slave, _) = h.pty_pair();
+    for _ in 0..PTY_EOF_PENDING_MAX {
+        assert_eq!(
+            h.k.ptys_mut().get_mut(&0).unwrap().write_master(b"\x04").0,
+            1
+        );
+    }
+    let (outcome, _) = h.write(master, b"\x04");
+    assert_eq!(outcome, SyscallOutcome::Blocked);
+    h.k.ptys_mut().get_mut(&0).unwrap().termios.cc[dinoe_abi::termios::VEOF] = 5;
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    h.mem.write(BUF, b"\x04").unwrap();
+    let (outcome, written) = h.call(Sysno::Write, [master as u64, BUF, 1, 0, 0, 0]);
+    assert_eq!((outcome, written), (SyscallOutcome::Completed, 1));
+    let _ = slave;
+
+    // Committed lines keep their boundaries when VEOL later changes.
+    let mut p = Pty::new(24, 80, true);
+    let (n, _) = p.write_master(b"ab;cd\n");
+    assert_eq!(n, 6);
+    let mut changed = p.termios;
+    changed.cc[dinoe_abi::termios::VEOL] = b';';
+    assert!(p.set_termios(changed));
+    assert_eq!(p.read_slave(64), PtyRead::Data(b"ab;cd\n".to_vec()));
+}
+
+#[test]
+fn host_tty_epoll_oneshot_disarmed_interest_is_not_classified_as_host_waiter() {
+    let mut h = setup_with_limits(Limits::default());
+    h.k.attach_host_tty(24, 80).unwrap();
+    let epfd = h.sys(Sysno::EpollCreate1, [0, 0, 0, 0, 0, 0]);
+    assert!(epfd >= 0);
+    let mut event = [0u8; 12];
+    event[0..4].copy_from_slice(&(1u32 | (1u32 << 30)).to_le_bytes()); // EPOLLIN|EPOLLONESHOT
+    event[4..8].copy_from_slice(&11u32.to_le_bytes());
+    h.mem.write(BUF, &event).unwrap();
+    assert_eq!(h.sys(Sysno::EpollCtl, [epfd as u64, 1, 0, BUF, 0, 0]), 0);
+    assert_eq!(h.k.host_tty_write(b"x\n").unwrap(), 2);
+    h.k.poll_wakeups();
+    h.mem.write(BUF + 0x400, &[0u8; 32]).unwrap();
+    let ready = h.sys(Sysno::EpollPwait, [epfd as u64, BUF + 0x400, 1, 0, 0, 0]);
+    assert_eq!(ready, 1);
+    assert!(epfd >= 0);
+    // The one-shot interest is now disarmed; an indefinite ppoll on the epoll
+    // fd must classify as deadlocked, not as waiting for host tty progress.
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&(epfd as i32).to_le_bytes());
+    pfd[4..6].copy_from_slice(&1i16.to_le_bytes());
+    h.mem.write(BUF + 0x500, &pfd).unwrap();
+    let (outcome, _) = h.call(Sysno::Ppoll, [BUF + 0x500, 1, 0, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Blocked);
+    assert!(!h.k.has_host_pty_waiter());
 }

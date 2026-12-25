@@ -130,7 +130,7 @@ fn doctor_json_reports_honest_deterministic_capabilities() {
         .to_string();
     assert_eq!(report["version"], expected_version);
     assert_eq!(report["wasmAbi"], 10);
-    assert_eq!(report["snapshotVersion"], 16);
+    assert_eq!(report["snapshotVersion"], 17);
     assert_eq!(report["syscalls"], 131);
     assert_eq!(
         report["limits"],
@@ -220,7 +220,7 @@ fn doctor_json_reports_honest_deterministic_capabilities() {
     let text = stdout(&human);
     for needle in [
         "dinoe ",
-        "snapshot v16",
+        "snapshot v17",
         "WASM ABI 10",
         "131 syscalls",
         "network:",

@@ -506,6 +506,13 @@ impl Kernel {
         &mut self.ptys
     }
 
+    /// Low-level mutable view of the live thread table for snapshot/restore
+    /// validation tests. Callers must preserve kernel invariants.
+    #[doc(hidden)]
+    pub fn threads_mut(&mut self) -> &mut BTreeMap<u64, Thread> {
+        &mut self.threads
+    }
+
     /// Next deterministic anonymous shared-mapping backing id.
     #[must_use]
     pub fn next_anon_shared_id(&self) -> u64 {

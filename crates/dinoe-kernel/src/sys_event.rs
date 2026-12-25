@@ -424,6 +424,33 @@ impl Kernel {
         Ok(SyscallReply::Blocked)
     }
 
+    /// True when `interest` could still wake its waiter because of host
+    /// terminal progress: armed, targeting a host-attached PTY, and (for
+    /// edge-triggered mode) not already at a recorded ready edge.
+    pub(crate) fn epoll_host_pty_wait_possible(&self, interest: &EpollInterest) -> bool {
+        if !interest.armed {
+            return false;
+        }
+        let FdEntry::Pty { id, .. } = &interest.target else {
+            return false;
+        };
+        if !self.ptys.get(id).is_some_and(|pty| pty.host_attached) {
+            return false;
+        }
+        if EpollInstance::is_edge(interest) {
+            let requested = interest.events & EPOLL_EVENT_BITS;
+            let poll_events = epoll_requested_poll_events(requested);
+            let current = epoll_events_from_poll(
+                self.poll_revents_entry(&interest.target, poll_events),
+                requested,
+            );
+            if current != 0 && current & !interest.last_ready == 0 {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Mutable readiness check used by `ppoll` on an epoll descriptor and by
     /// scheduler wakeups; clears stale edge-triggered bits for interests that
     /// are no longer ready so a later transition reports again.

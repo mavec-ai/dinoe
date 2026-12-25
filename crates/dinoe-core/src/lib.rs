@@ -89,8 +89,8 @@ pub const GUEST_GID: u64 = 1000;
 
 /// Snapshot blob magic bytes (`DINOESNP`).
 pub const SNAPSHOT_MAGIC: &[u8; 8] = b"DINOESNP";
-/// Snapshot wire-format version (v16).
-pub const SNAPSHOT_VERSION: u16 = 16;
+/// Snapshot wire-format version (v17).
+pub const SNAPSHOT_VERSION: u16 = 17;
 /// Snapshot header length: magic (8) + version (2) + payload FNV-1a checksum (8).
 pub const SNAPSHOT_HEADER_LEN: usize = 8 + 2 + 8;
 
@@ -2870,15 +2870,18 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                             "thread {tid} blocks on missing pty {pty}"
                         )));
                     };
-                    let needed_valid = if *needed == dinoe_kernel::PTY_EOF_SLOT_NEEDED {
-                        *side == dinoe_kernel::PtySide::Master
-                            && object.termios.canonical()
-                            && object.line_edit.is_empty()
-                            && object.input_eof_pending >= dinoe_kernel::PTY_EOF_PENDING_MAX
-                    } else {
-                        *needed >= 1
-                            && *needed <= dinoe_kernel::PTY_BUFFER_BYTES
-                            && (*side == dinoe_kernel::PtySide::Master || *needed <= 2)
+                    let needed_valid = match side {
+                        dinoe_kernel::PtySide::Master => {
+                            if *needed == 1 {
+                                true
+                            } else if let Some(first) = dinoe_kernel::pty::eof_slot_first(*needed) {
+                                object.write_needed(dinoe_kernel::PtySide::Master, Some(first))
+                                    == *needed
+                            } else {
+                                false
+                            }
+                        }
+                        dinoe_kernel::PtySide::Slave => matches!(*needed, 1 | 2),
                     };
                     if !needed_valid {
                         return Err(Error::Snapshot(format!(
@@ -3660,6 +3663,95 @@ mod validation_tests {
         let err = validate_machine(&bad_fg).unwrap_err();
         assert!(
             matches!(&err, Error::Snapshot(message) if message.contains("missing foreground group 99")),
+            "unexpected error: {err:?}"
+        );
+
+        // Blocked PtyWrite validation: master needs only 1 or a valid encoded
+        // VEOF sentinel; slave needs 1 or 2. Build a valid sentinel wait by
+        // replacing the existing slave-read wait/ref with a master VEOF wait.
+        let mut sentinel = state.clone();
+        {
+            let thread = sentinel.kernel.threads_mut().get_mut(&1).unwrap();
+            let former = thread.blocked.take().expect("pty wait in captured state");
+            assert!(matches!(former, BlockReason::PtyRead { .. }));
+            thread.blocked = Some(BlockReason::PtyWrite {
+                pty: 0,
+                side: dinoe_kernel::PtySide::Master,
+                needed: dinoe_kernel::pty::eof_slot_needed(4),
+            });
+        }
+        {
+            let pty = sentinel.kernel.ptys_mut().get_mut(&0).unwrap();
+            pty.slave_refs = pty.slave_refs.saturating_sub(1);
+            pty.master_refs = 1;
+            pty.input_eof_pending = dinoe_kernel::PTY_EOF_PENDING_MAX;
+        }
+        assert!(
+            validate_machine(&sentinel).is_ok(),
+            "valid VEOF sentinel wait must validate: {:?}",
+            validate_machine(&sentinel)
+        );
+        let mut bad_master_needed = sentinel.clone();
+        bad_master_needed
+            .kernel
+            .threads_mut()
+            .get_mut(&1)
+            .unwrap()
+            .blocked = Some(BlockReason::PtyWrite {
+            pty: 0,
+            side: dinoe_kernel::PtySide::Master,
+            needed: 2,
+        });
+        let err = validate_machine(&bad_master_needed).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("invalid pty write wait")),
+            "unexpected error: {err:?}"
+        );
+        let mut bad_sentinel = sentinel.clone();
+        bad_sentinel
+            .kernel
+            .threads_mut()
+            .get_mut(&1)
+            .unwrap()
+            .blocked = Some(BlockReason::PtyWrite {
+            pty: 0,
+            side: dinoe_kernel::PtySide::Master,
+            needed: dinoe_kernel::pty::eof_slot_needed(9),
+        });
+        let err = validate_machine(&bad_sentinel).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("invalid pty write wait")),
+            "unexpected error: {err:?}"
+        );
+        let mut bad_slave_needed = sentinel.clone();
+        bad_slave_needed
+            .kernel
+            .threads_mut()
+            .get_mut(&1)
+            .unwrap()
+            .blocked = Some(BlockReason::PtyWrite {
+            pty: 0,
+            side: dinoe_kernel::PtySide::Slave,
+            needed: 3,
+        });
+        let err = validate_machine(&bad_slave_needed).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("invalid pty write wait")),
+            "unexpected error: {err:?}"
+        );
+
+        // Canonical line-length metadata must sum to the buffered input size.
+        let mut bad_lines = state.clone();
+        bad_lines
+            .kernel
+            .ptys_mut()
+            .get_mut(&0)
+            .unwrap()
+            .input_line_lens
+            .push_back(1);
+        let err = validate_machine(&bad_lines).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("invalid or unbounded")),
             "unexpected error: {err:?}"
         );
     }

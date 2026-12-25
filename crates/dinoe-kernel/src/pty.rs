@@ -6,6 +6,8 @@
 //! process group. It never touches host terminals or descriptors; host I/O is
 //! explicit bytes passed through `dinoe-core` session methods.
 
+use std::collections::VecDeque;
+
 use dinoe_abi::termios::{
     ECHO, ECHOCTL, ECHOE, ECHOK, ECHONL, ICANON, ICRNL, IEXTEN, IGNCR, INLCR, ISIG, NCCS, NOFLSH,
     ONLCR, OPOST, TERMIOS_SIZE, VEOF, VEOL, VEOL2, VERASE, VINTR, VKILL, VQUIT, VSUSP,
@@ -23,6 +25,25 @@ pub const PTY_EOF_PENDING_MAX: u32 = 1024;
 /// EOF-marker slot (`input_eof_pending == PTY_EOF_PENDING_MAX` and an empty
 /// edit line). Not a byte-buffer requirement.
 pub const PTY_EOF_SLOT_NEEDED: usize = PTY_BUFFER_BYTES + 1;
+
+/// Encoded blocked-write `needed` value for a canonical VEOF waiting on an
+/// EOF-marker slot; carries the blocked first byte so wakeups re-evaluate
+/// `termios` changes (`cc[VEOF]`) instead of freezing stale assumptions.
+#[must_use]
+pub const fn eof_slot_needed(first: u8) -> usize {
+    PTY_EOF_SLOT_NEEDED + first as usize
+}
+
+/// Decode a blocked-write `needed` sentinel back to its blocked first byte.
+#[must_use]
+pub const fn eof_slot_first(needed: usize) -> Option<u8> {
+    let offset = needed.wrapping_sub(PTY_EOF_SLOT_NEEDED);
+    if offset <= u8::MAX as usize && needed >= PTY_EOF_SLOT_NEEDED {
+        Some(offset as u8)
+    } else {
+        None
+    }
+}
 /// Device major for synthesized `/dev/pts/N` slave nodes.
 pub const PTY_PTS_MAJOR: u32 = 136;
 /// `/dev/ptmx` is character device 5:2 on Linux.
@@ -288,6 +309,11 @@ pub struct Pty {
     /// Bytes ready to be read by the slave (complete canonical lines or raw
     /// bytes).
     pub input: Vec<u8>,
+    /// Lengths of the complete canonical lines currently buffered in `input`
+    /// (in order; sums to `input.len()` in canonical mode, empty in raw mode).
+    /// Persistent line boundaries prevent later `VEOL` changes from
+    /// retroactively splitting already-committed lines.
+    pub input_line_lens: VecDeque<usize>,
     /// Queued zero-length canonical EOF reads.
     pub input_eof_pending: u32,
     /// Current unterminated canonical edit line.
@@ -312,6 +338,7 @@ impl Pty {
             winsize: Winsize::new(rows, cols),
             fg_pgrp: None,
             input: Vec::new(),
+            input_line_lens: VecDeque::new(),
             input_eof_pending: 0,
             line_edit: Vec::new(),
             output: Vec::new(),
@@ -423,8 +450,38 @@ impl Pty {
 
     fn flush_input(&mut self) {
         self.input.clear();
+        self.input_line_lens.clear();
         self.line_edit.clear();
         self.input_eof_pending = 0;
+    }
+
+    fn record_input_line(&mut self, line: &[u8]) {
+        let start = self.input.len();
+        self.input.extend_from_slice(line);
+        if self.termios.canonical() && self.input.len() > start {
+            self.input_line_lens.push_back(self.input.len() - start);
+        }
+    }
+
+    fn drain_buffered_input(&mut self, take: usize) -> Vec<u8> {
+        let take = take.min(self.input.len());
+        let data: Vec<u8> = self.input.drain(..take).collect();
+        if self.termios.canonical() {
+            let mut remaining = take;
+            while remaining > 0 {
+                let Some(front) = self.input_line_lens.front_mut() else {
+                    break;
+                };
+                if *front <= remaining {
+                    remaining -= *front;
+                    self.input_line_lens.pop_front();
+                } else {
+                    *front -= remaining;
+                    remaining = 0;
+                }
+            }
+        }
+        data
     }
 
     fn erase_last(&mut self) {
@@ -497,7 +554,7 @@ impl Pty {
                     self.input_eof_pending += 1;
                 } else {
                     let line = std::mem::take(&mut self.line_edit);
-                    self.input.extend_from_slice(&line);
+                    self.record_input_line(&line);
                 }
                 return true;
             }
@@ -519,7 +576,7 @@ impl Pty {
                 // and commit the line with room for that delimiter.
                 self.line_edit.push(b);
                 let line = std::mem::take(&mut self.line_edit);
-                self.input.extend_from_slice(&line);
+                self.record_input_line(&line);
                 if termios.lflag & ECHO != 0 || termios.lflag & ECHONL != 0 {
                     self.push_output(&[b]);
                 }
@@ -586,17 +643,6 @@ impl Pty {
         consumed
     }
 
-    /// Byte index one past the first complete canonical line delimiter in
-    /// `input`, or `None` if only an unterminated partial line is buffered.
-    fn canonical_line_end(&self) -> Option<usize> {
-        let cc = self.termios.cc;
-        let veol = cc[VEOL];
-        let veol2 = cc[VEOL2];
-        self.input.iter().position(|&byte| {
-            byte == b'\n' || (veol != 0 && byte == veol) || (veol2 != 0 && byte == veol2)
-        })
-    }
-
     /// Side-effect-free plan for a read on `side`.
     #[must_use]
     pub fn plan_read(&self, side: PtySide, max: usize) -> PtyReadPlan {
@@ -614,10 +660,11 @@ impl Pty {
             PtySide::Slave => {
                 if !self.input.is_empty() {
                     let take = if self.termios.canonical() {
-                        match self.canonical_line_end() {
-                            Some(pos) => (pos + 1).min(limit),
-                            None => self.input.len().min(limit),
-                        }
+                        self.input_line_lens
+                            .front()
+                            .copied()
+                            .unwrap_or(self.input.len())
+                            .min(limit)
                     } else {
                         self.input.len().min(limit)
                     };
@@ -638,7 +685,7 @@ impl Pty {
         match plan {
             PtyReadPlan::Data(take) => match side {
                 PtySide::Master => self.output.drain(..take.min(self.output.len())).collect(),
-                PtySide::Slave => self.input.drain(..take.min(self.input.len())).collect(),
+                PtySide::Slave => self.drain_buffered_input(take),
             },
             PtyReadPlan::Eof { consume } => {
                 if consume && self.input_eof_pending > 0 {
@@ -666,14 +713,15 @@ impl Pty {
             return PtyRead::Empty;
         }
         let take = if self.termios.canonical() {
-            match self.canonical_line_end() {
-                Some(pos) => (pos + 1).min(max),
-                None => self.input.len().min(max),
-            }
+            self.input_line_lens
+                .front()
+                .copied()
+                .unwrap_or(self.input.len())
+                .min(max)
         } else {
             self.input.len().min(max)
         };
-        PtyRead::Data(self.input.drain(..take).collect())
+        PtyRead::Data(self.drain_buffered_input(take))
     }
 
     /// Attempt one non-blocking master read.
@@ -696,7 +744,7 @@ impl Pty {
     pub fn close_input(&mut self) {
         if self.termios.canonical() && !self.line_edit.is_empty() {
             let line = std::mem::take(&mut self.line_edit);
-            self.input.extend_from_slice(&line);
+            self.record_input_line(&line);
         }
         self.input_open = false;
     }
@@ -707,12 +755,21 @@ impl Pty {
         if !new.is_supported() {
             return false;
         }
-        if self.termios.canonical() && !new.canonical() && !self.line_edit.is_empty() {
+        let was_canonical = self.termios.canonical();
+        if was_canonical && !new.canonical() && !self.line_edit.is_empty() {
             let line = std::mem::take(&mut self.line_edit);
             self.input.extend_from_slice(&line);
         }
         if !new.canonical() {
             self.input_eof_pending = 0;
+            self.input_line_lens.clear();
+        } else if !was_canonical {
+            // Transitioning raw -> canonical: existing raw input bytes become
+            // one deterministic buffered line boundary.
+            self.input_line_lens.clear();
+            if !self.input.is_empty() {
+                self.input_line_lens.push_back(self.input.len());
+            }
         }
         self.termios = new;
         true
@@ -732,12 +789,14 @@ impl Pty {
                 if self.termios.canonical()
                     && self.line_edit.is_empty()
                     && self.input_eof_pending >= PTY_EOF_PENDING_MAX
-                    && first.is_some_and(|byte| veof != 0 && byte == veof)
                 {
-                    PTY_EOF_SLOT_NEEDED
-                } else {
-                    1
+                    if let Some(byte) = first {
+                        if veof != 0 && byte == veof {
+                            return eof_slot_needed(byte);
+                        }
+                    }
                 }
+                1
             }
             PtySide::Slave => 1 + usize::from(self.termios.map_newline() && first == Some(b'\n')),
         }
@@ -763,9 +822,27 @@ impl Pty {
         {
             return false;
         }
-        if !self.termios.canonical() && (!self.line_edit.is_empty() || self.input_eof_pending != 0)
-        {
-            return false;
+        if !self.termios.canonical() {
+            if !self.line_edit.is_empty()
+                || self.input_eof_pending != 0
+                || !self.input_line_lens.is_empty()
+            {
+                return false;
+            }
+        } else {
+            let mut total = 0usize;
+            for &len in &self.input_line_lens {
+                if len == 0 {
+                    return false;
+                }
+                let Some(next) = total.checked_add(len) else {
+                    return false;
+                };
+                total = next;
+            }
+            if total != self.input.len() {
+                return false;
+            }
         }
         if self.session.is_none() && self.fg_pgrp.is_some() {
             return false;
@@ -1005,23 +1082,36 @@ impl Kernel {
                 if !pty.input_open {
                     return true;
                 }
-                if needed == PTY_EOF_SLOT_NEEDED {
-                    return !pty.termios.canonical()
-                        || !pty.line_edit.is_empty()
-                        || pty.input_eof_pending < PTY_EOF_PENDING_MAX;
-                }
+                let required = if let Some(first) = eof_slot_first(needed) {
+                    let updated = pty.write_needed(PtySide::Master, Some(first));
+                    if updated == needed {
+                        return !pty.termios.canonical()
+                            || !pty.line_edit.is_empty()
+                            || pty.input_eof_pending < PTY_EOF_PENDING_MAX;
+                    }
+                    updated
+                } else {
+                    1
+                };
                 let used = if pty.termios.canonical() {
                     pty.input.len().saturating_add(pty.line_edit.len())
                 } else {
                     pty.input.len()
                 };
-                PTY_BUFFER_BYTES.saturating_sub(used) >= needed
+                PTY_BUFFER_BYTES.saturating_sub(used) >= required
             }
             PtySide::Slave => {
                 if !pty.master_exists() || pty.slave_closed() {
                     return true;
                 }
-                PTY_BUFFER_BYTES.saturating_sub(pty.output.len()) >= needed
+                // A newline blocked under OPOST|ONLCR may need only one byte
+                // after another process clears the output mapping.
+                let required = if needed == 2 && !pty.termios.map_newline() {
+                    1
+                } else {
+                    needed
+                };
+                PTY_BUFFER_BYTES.saturating_sub(pty.output.len()) >= required
             }
         }
     }
@@ -1038,13 +1128,10 @@ impl Kernel {
                 self.ptys.get(id).is_some_and(|object| object.host_attached)
             }
             Some(FdEntry::Epoll { id }) => self.epolls.get(id).is_some_and(|epoll| {
-                epoll.interests.values().any(|interest| {
-                    matches!(
-                        &interest.target,
-                        FdEntry::Pty { id, .. }
-                            if self.ptys.get(id).is_some_and(|object| object.host_attached)
-                    )
-                })
+                epoll
+                    .interests
+                    .values()
+                    .any(|interest| self.epoll_host_pty_wait_possible(interest))
             }),
             _ => false,
         }
@@ -1072,13 +1159,10 @@ impl Kernel {
                 deadline: None,
                 ..
             }) => self.epolls.get(epoll).is_some_and(|instance| {
-                instance.interests.values().any(|interest| {
-                    matches!(
-                        &interest.target,
-                        FdEntry::Pty { id, .. }
-                            if self.ptys.get(id).is_some_and(|pty| pty.host_attached)
-                    )
-                })
+                instance
+                    .interests
+                    .values()
+                    .any(|interest| self.epoll_host_pty_wait_possible(interest))
             }),
             _ => false,
         })
