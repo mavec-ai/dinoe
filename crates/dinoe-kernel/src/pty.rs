@@ -19,6 +19,10 @@ use crate::process::{SIGINT, SIGQUIT, SIGTSTP};
 pub const PTY_BUFFER_BYTES: usize = 64 * 1024;
 /// Maximum queued zero-length VEOF reads in canonical mode.
 pub const PTY_EOF_PENDING_MAX: u32 = 1024;
+/// Blocked-write `needed` sentinel for a canonical VEOF waiting for a free
+/// EOF-marker slot (`input_eof_pending == PTY_EOF_PENDING_MAX` and an empty
+/// edit line). Not a byte-buffer requirement.
+pub const PTY_EOF_SLOT_NEEDED: usize = PTY_BUFFER_BYTES + 1;
 /// Device major for synthesized `/dev/pts/N` slave nodes.
 pub const PTY_PTS_MAJOR: u32 = 136;
 /// `/dev/ptmx` is character device 5:2 on Linux.
@@ -425,13 +429,17 @@ impl Pty {
 
     fn erase_last(&mut self) {
         let iutf8 = self.termios.iflag & 0x4000 != 0; // IUTF8
-        if self.line_edit.pop().is_some() && iutf8 {
-            while self
-                .line_edit
-                .last()
-                .is_some_and(|byte| (byte & 0xC0) == 0x80)
-            {
-                self.line_edit.pop();
+        let Some(mut byte) = self.line_edit.pop() else {
+            return;
+        };
+        if iutf8 {
+            // Erase a complete UTF-8 character: continuation bytes plus the
+            // leading byte. ASCII/lead bytes are removed by the initial pop.
+            while (byte & 0xC0) == 0x80 {
+                let Some(previous) = self.line_edit.pop() else {
+                    break;
+                };
+                byte = previous;
             }
         }
     }
@@ -494,13 +502,12 @@ impl Pty {
                 return true;
             }
             let mut b = byte;
-            if b == b'\r' && termios.iflag & ICRNL != 0 {
-                b = b'\n';
-            }
-            if b == b'\r' && termios.iflag & IGNCR != 0 {
+            if byte == b'\r' && termios.iflag & IGNCR != 0 {
                 return true;
             }
-            if b == b'\n' && termios.iflag & INLCR != 0 {
+            if byte == b'\r' && termios.iflag & ICRNL != 0 {
+                b = b'\n';
+            } else if byte == b'\n' && termios.iflag & INLCR != 0 {
                 b = b'\r';
             }
             let eol = (cc[VEOL] != 0 && b == cc[VEOL]) || (cc[VEOL2] != 0 && b == cc[VEOL2]);
@@ -508,11 +515,13 @@ impl Pty {
                 if self.input_used() >= PTY_BUFFER_BYTES {
                     return false;
                 }
-                self.line_edit.push(b'\n');
+                // Preserve the actual line delimiter (newline or VEOL/VEOL2)
+                // and commit the line with room for that delimiter.
+                self.line_edit.push(b);
                 let line = std::mem::take(&mut self.line_edit);
                 self.input.extend_from_slice(&line);
                 if termios.lflag & ECHO != 0 || termios.lflag & ECHONL != 0 {
-                    self.push_output(b"\n");
+                    self.push_output(&[b]);
                 }
                 return true;
             }
@@ -524,13 +533,12 @@ impl Pty {
             true
         } else {
             let mut b = byte;
-            if b == b'\r' && termios.iflag & ICRNL != 0 {
-                b = b'\n';
-            }
-            if b == b'\r' && termios.iflag & IGNCR != 0 {
+            if byte == b'\r' && termios.iflag & IGNCR != 0 {
                 return true;
             }
-            if b == b'\n' && termios.iflag & INLCR != 0 {
+            if byte == b'\r' && termios.iflag & ICRNL != 0 {
+                b = b'\n';
+            } else if byte == b'\n' && termios.iflag & INLCR != 0 {
                 b = b'\r';
             }
             if self.input.len() >= PTY_BUFFER_BYTES {
@@ -578,6 +586,17 @@ impl Pty {
         consumed
     }
 
+    /// Byte index one past the first complete canonical line delimiter in
+    /// `input`, or `None` if only an unterminated partial line is buffered.
+    fn canonical_line_end(&self) -> Option<usize> {
+        let cc = self.termios.cc;
+        let veol = cc[VEOL];
+        let veol2 = cc[VEOL2];
+        self.input.iter().position(|&byte| {
+            byte == b'\n' || (veol != 0 && byte == veol) || (veol2 != 0 && byte == veol2)
+        })
+    }
+
     /// Side-effect-free plan for a read on `side`.
     #[must_use]
     pub fn plan_read(&self, side: PtySide, max: usize) -> PtyReadPlan {
@@ -595,7 +614,7 @@ impl Pty {
             PtySide::Slave => {
                 if !self.input.is_empty() {
                     let take = if self.termios.canonical() {
-                        match self.input.iter().position(|&byte| byte == b'\n') {
+                        match self.canonical_line_end() {
                             Some(pos) => (pos + 1).min(limit),
                             None => self.input.len().min(limit),
                         }
@@ -647,7 +666,7 @@ impl Pty {
             return PtyRead::Empty;
         }
         let take = if self.termios.canonical() {
-            match self.input.iter().position(|&byte| byte == b'\n') {
+            match self.canonical_line_end() {
                 Some(pos) => (pos + 1).min(max),
                 None => self.input.len().min(max),
             }
@@ -692,6 +711,9 @@ impl Pty {
             let line = std::mem::take(&mut self.line_edit);
             self.input.extend_from_slice(&line);
         }
+        if !new.canonical() {
+            self.input_eof_pending = 0;
+        }
         self.termios = new;
         true
     }
@@ -699,6 +721,26 @@ impl Pty {
     /// Discard pending input (called by `TCSETSF`).
     pub fn flush_pending_input(&mut self) {
         self.flush_input();
+    }
+
+    /// Buffer/slot requirement for a blocked write starting with `first`.
+    #[must_use]
+    pub fn write_needed(&self, side: PtySide, first: Option<u8>) -> usize {
+        match side {
+            PtySide::Master => {
+                let veof = self.termios.cc[VEOF];
+                if self.termios.canonical()
+                    && self.line_edit.is_empty()
+                    && self.input_eof_pending >= PTY_EOF_PENDING_MAX
+                    && first.is_some_and(|byte| veof != 0 && byte == veof)
+                {
+                    PTY_EOF_SLOT_NEEDED
+                } else {
+                    1
+                }
+            }
+            PtySide::Slave => 1 + usize::from(self.termios.map_newline() && first == Some(b'\n')),
+        }
     }
 
     /// Snapshot invariant check for this PTY object.
@@ -710,6 +752,9 @@ impl Pty {
         if !self.master_exists() && self.input_open {
             return false;
         }
+        if self.slave_refs > 0 && !self.slave_opened {
+            return false;
+        }
         if self.input.len() > PTY_BUFFER_BYTES
             || self.line_edit.len() > PTY_BUFFER_BYTES
             || self.input_used() > PTY_BUFFER_BYTES
@@ -718,7 +763,11 @@ impl Pty {
         {
             return false;
         }
-        if !self.termios.canonical() && !self.line_edit.is_empty() {
+        if !self.termios.canonical() && (!self.line_edit.is_empty() || self.input_eof_pending != 0)
+        {
+            return false;
+        }
+        if self.session.is_none() && self.fg_pgrp.is_some() {
             return false;
         }
         self.fg_pgrp != Some(0) && self.session != Some(0)
@@ -760,22 +809,23 @@ impl Kernel {
     }
 
     pub(crate) fn alloc_pty_id(&mut self) -> Result<u64, Errno> {
-        if self.ptys.len() >= self.limits.max_ptys {
-            return Err(Errno::NFile);
-        }
-        let attempts = self
+        let limit = self
             .limits
             .max_ptys
-            .saturating_add(1)
             .min((PTY_MAX_ID as usize).saturating_add(1));
-        let mut candidate = self.next_pty_id & PTY_MAX_ID;
-        for _ in 0..attempts {
+        if self.ptys.len() >= limit {
+            return Err(Errno::NFile);
+        }
+        for candidate in 0..limit as u64 {
             let path = pts_path(candidate);
             if !self.ptys.contains_key(&candidate) && self.fs.node_info(&path).is_none() {
-                self.next_pty_id = (candidate + 1) & PTY_MAX_ID;
+                self.next_pty_id = if candidate < PTY_MAX_ID {
+                    candidate + 1
+                } else {
+                    0
+                };
                 return Ok(candidate);
             }
-            candidate = (candidate + 1) & PTY_MAX_ID;
         }
         Err(Errno::NFile)
     }
@@ -843,7 +893,68 @@ impl Kernel {
         }
         if dead {
             self.ptys.remove(&id);
+            for process in self.processes.values_mut() {
+                if process.ctty == Some(id) {
+                    process.ctty = None;
+                }
+            }
             self.remove_pty_node(id);
+        }
+    }
+
+    /// Detach any processes still pointing at `id` and clear its session/
+    /// foreground-group association (used by `TIOCSCTTY` steals and owner
+    /// session exit).
+    pub(crate) fn detach_pty_ctty(&mut self, id: u64) {
+        if let Some(pty) = self.ptys.get_mut(&id) {
+            pty.session = None;
+            pty.fg_pgrp = None;
+        }
+        for process in self.processes.values_mut() {
+            if process.ctty == Some(id) {
+                process.ctty = None;
+            }
+        }
+    }
+
+    /// Clear controlling-terminal/session links that no longer have any live
+    /// process, and clear a live foreground pgrp that no longer exists.
+    pub(crate) fn prune_pty_sessions(&mut self) {
+        let mut live_sids = std::collections::BTreeSet::new();
+        let mut live_pgrps = std::collections::BTreeSet::new();
+        for process in self.processes.values() {
+            if !process.is_zombie() {
+                live_sids.insert(process.sid);
+                live_pgrps.insert((process.pgid, process.sid));
+            }
+        }
+        for pty in self.ptys.values_mut() {
+            if let Some(sid) = pty.session {
+                if live_sids.contains(&sid) {
+                    if let Some(pgid) = pty.fg_pgrp {
+                        if !live_pgrps.contains(&(pgid, sid)) {
+                            pty.fg_pgrp = None;
+                        }
+                    }
+                } else {
+                    pty.session = None;
+                    pty.fg_pgrp = None;
+                }
+            } else {
+                pty.fg_pgrp = None;
+            }
+        }
+        for process in self.processes.values_mut() {
+            let Some(id) = process.ctty else {
+                continue;
+            };
+            let valid = self
+                .ptys
+                .get(&id)
+                .is_some_and(|pty| pty.session == Some(process.sid));
+            if !valid {
+                process.ctty = None;
+            }
         }
     }
 
@@ -894,6 +1005,11 @@ impl Kernel {
                 if !pty.input_open {
                     return true;
                 }
+                if needed == PTY_EOF_SLOT_NEEDED {
+                    return !pty.termios.canonical()
+                        || !pty.line_edit.is_empty()
+                        || pty.input_eof_pending < PTY_EOF_PENDING_MAX;
+                }
                 let used = if pty.termios.canonical() {
                     pty.input.len().saturating_add(pty.line_edit.len())
                 } else {
@@ -921,6 +1037,15 @@ impl Kernel {
             Some(FdEntry::Pty { id, .. }) => {
                 self.ptys.get(id).is_some_and(|object| object.host_attached)
             }
+            Some(FdEntry::Epoll { id }) => self.epolls.get(id).is_some_and(|epoll| {
+                epoll.interests.values().any(|interest| {
+                    matches!(
+                        &interest.target,
+                        FdEntry::Pty { id, .. }
+                            if self.ptys.get(id).is_some_and(|object| object.host_attached)
+                    )
+                })
+            }),
             _ => false,
         }
     }
@@ -1145,6 +1270,48 @@ mod tests {
             p.read_master(4096),
             PtyRead::Data(b"partial^C\r\n".to_vec())
         );
+    }
+
+    #[test]
+    fn canonical_utf8_erase_veol_delimiters_and_input_translation() {
+        // IUTF8 deletes a whole multi-byte character, not a lead byte or the
+        // previous character's continuation byte.
+        let mut p = Pty::new(24, 80, true);
+        p.termios.iflag |= 0x4000; // IUTF8
+        let (n, _) = p.write_master("aéx".as_bytes());
+        assert_eq!(n, "aéx".len());
+        let (n, _) = p.write_master(b"\x7f");
+        assert_eq!(n, 1);
+        let (n, _) = p.write_master(b"\x7f");
+        assert_eq!(n, 1);
+        let (n, _) = p.write_master(b"\n");
+        assert_eq!(n, 1);
+        assert_eq!(p.read_slave(64), PtyRead::Data(b"a\n".to_vec()));
+
+        // VEOL terminates and is returned as the actual delimiter byte.
+        let mut p = Pty::new(24, 80, true);
+        p.termios.cc[VEOL] = b';';
+        let (n, _) = p.write_master(b"ab;cd\n");
+        assert_eq!(n, 6);
+        let _ = p.read_master(4096);
+        assert_eq!(p.read_slave(64), PtyRead::Data(b"ab;".to_vec()));
+        assert_eq!(p.read_slave(64), PtyRead::Data(b"cd\n".to_vec()));
+
+        // IGNCR wins over ICRNL; INLCR applies only to the original newline.
+        let mut p = Pty::new(24, 80, true);
+        p.termios.iflag |= IGNCR;
+        let (n, _) = p.write_master(b"a\rb\n");
+        assert_eq!(n, 4);
+        assert_eq!(p.read_slave(64), PtyRead::Data(b"ab\n".to_vec()));
+        let mut p = Pty::new(24, 80, true);
+        p.termios.iflag &= !ICRNL;
+        p.termios.iflag |= INLCR;
+        let (n, _) = p.write_master(b"a\n");
+        assert_eq!(n, 2);
+        assert_eq!(p.read_slave(64), PtyRead::Empty);
+        let (n, _) = p.write_master(b"\x04");
+        assert_eq!(n, 1);
+        assert_eq!(p.read_slave(64), PtyRead::Data(b"a\r".to_vec()));
     }
 
     #[test]

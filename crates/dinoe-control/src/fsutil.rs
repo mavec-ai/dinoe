@@ -161,8 +161,9 @@ pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<(), ControlErr
         })
 }
 
-/// Replace a file atomically with a synced temporary file and rename.
-pub(crate) fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+/// Write `bytes` to a new synced temporary file beside `path` and return the
+/// temporary path. The caller commits it with `fs::rename` or removes it.
+pub(crate) fn write_synced_temp(path: &Path, bytes: &[u8]) -> Result<PathBuf, std::io::Error> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(std::io::ErrorKind::InvalidInput, "path has no parent")
     })?;
@@ -173,10 +174,19 @@ pub(crate) fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), std:
             .create_new(true)
             .open(&temp)?;
         file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)
+        file.sync_all()
     })();
+    if let Err(err) = result {
+        let _ = fs::remove_file(&temp);
+        return Err(err);
+    }
+    Ok(temp)
+}
+
+/// Replace a file atomically with a synced temporary file and rename.
+pub(crate) fn atomic_write_replace(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    let temp = write_synced_temp(path, bytes)?;
+    let result = fs::rename(&temp, path);
     if result.is_err() {
         let _ = fs::remove_file(&temp);
     }

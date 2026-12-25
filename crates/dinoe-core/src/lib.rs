@@ -1560,6 +1560,12 @@ impl Sandbox {
                 return SelectOutcome::NetworkWait;
             }
             if self.state.kernel.has_host_pty_waiter() {
+                // Host terminal input is external; still advance any virtual
+                // deadline/timer first so timers do not starve behind a
+                // host-attached terminal wait.
+                if self.state.kernel.advance_next_deadline() {
+                    continue;
+                }
                 return SelectOutcome::PtyWait;
             }
             if self.state.kernel.advance_next_deadline() {
@@ -2611,6 +2617,16 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             "next pty id is outside the representable range".to_string(),
         ));
     }
+    let mut live_sids: BTreeSet<u64> = BTreeSet::new();
+    let mut live_pgrps: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for pid in &pids {
+        if let Some(process) = state.kernel.process(*pid) {
+            if !process.is_zombie() {
+                live_sids.insert(process.sid);
+                live_pgrps.insert((process.pgid, process.sid));
+            }
+        }
+    }
     let mut host_ptys = 0usize;
     for (&id, pty) in ptys {
         if id > dinoe_kernel::PTY_MAX_ID || !pty.is_valid() {
@@ -2620,6 +2636,24 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
         }
         if pty.host_attached {
             host_ptys += 1;
+        }
+        if let Some(session) = pty.session {
+            if !live_sids.contains(&session) {
+                return Err(Error::Snapshot(format!(
+                    "pty {id} is attached to missing session {session}"
+                )));
+            }
+            if let Some(pgrp) = pty.fg_pgrp {
+                if !live_pgrps.contains(&(pgrp, session)) {
+                    return Err(Error::Snapshot(format!(
+                        "pty {id} has missing foreground group {pgrp} in session {session}"
+                    )));
+                }
+            }
+        } else if pty.fg_pgrp.is_some() {
+            return Err(Error::Snapshot(format!(
+                "pty {id} has a foreground group without a session"
+            )));
         }
         let node = fs.node_info(&dinoe_kernel::pty::pts_path(id));
         let valid_node = node.is_some_and(|info| {
@@ -2632,6 +2666,36 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
             return Err(Error::Snapshot(format!(
                 "pty {id} has no matching /dev/pts/{id} device node"
             )));
+        }
+    }
+    match fs.node_info("/dev/pts") {
+        Some(info) if info.kind == FileKind::Dir => {
+            let entries = fs
+                .list_dir("/dev/pts")
+                .ok_or_else(|| Error::Snapshot("cannot list /dev/pts".to_string()))?;
+            let mut seen = BTreeSet::new();
+            for (name, kind) in entries {
+                let id = name.parse::<u64>().ok().filter(|id| id.to_string() == name);
+                if let Some(id) = id {
+                    if ptys.contains_key(&id) && kind == FileKind::CharDevice && seen.insert(id) {
+                        continue;
+                    }
+                }
+                return Err(Error::Snapshot(format!(
+                    "unexpected /dev/pts entry {name:?}"
+                )));
+            }
+            if seen.len() != ptys.len() {
+                return Err(Error::Snapshot(
+                    "live pty table and /dev/pts nodes disagree".to_string(),
+                ));
+            }
+        }
+        None if ptys.is_empty() => {}
+        _ => {
+            return Err(Error::Snapshot(
+                "live pty state requires a real /dev/pts directory".to_string(),
+            ));
         }
     }
     if host_ptys > 1 {
@@ -2801,10 +2865,22 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     *refs.entry(*pty).or_insert(0) += 1;
                 }
                 BlockReason::PtyWrite { pty, side, needed } => {
-                    if !ptys.contains_key(pty)
-                        || *needed == 0
-                        || *needed > dinoe_kernel::PTY_BUFFER_BYTES
-                    {
+                    let Some(object) = ptys.get(pty) else {
+                        return Err(Error::Snapshot(format!(
+                            "thread {tid} blocks on missing pty {pty}"
+                        )));
+                    };
+                    let needed_valid = if *needed == dinoe_kernel::PTY_EOF_SLOT_NEEDED {
+                        *side == dinoe_kernel::PtySide::Master
+                            && object.termios.canonical()
+                            && object.line_edit.is_empty()
+                            && object.input_eof_pending >= dinoe_kernel::PTY_EOF_PENDING_MAX
+                    } else {
+                        *needed >= 1
+                            && *needed <= dinoe_kernel::PTY_BUFFER_BYTES
+                            && (*side == dinoe_kernel::PtySide::Master || *needed <= 2)
+                    };
+                    if !needed_valid {
                         return Err(Error::Snapshot(format!(
                             "thread {tid} has invalid pty write wait"
                         )));
@@ -3173,9 +3249,14 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                     )));
                 }
                 if let Some(ctty) = proc.ctty {
-                    if !ptys.contains_key(&ctty) {
+                    let Some(pty) = ptys.get(&ctty) else {
                         return Err(Error::Snapshot(format!(
                             "live process {pid} references missing controlling terminal {ctty}"
+                        )));
+                    };
+                    if pty.session != Some(proc.sid) {
+                        return Err(Error::Snapshot(format!(
+                            "live process {pid} controlling terminal {ctty} belongs to another session"
                         )));
                     }
                 }
@@ -3205,6 +3286,11 @@ fn validate_machine(state: &MachineState) -> Result<(), Error> {
                 if proc.shared_pending != 0 || proc.leader_exit_status.is_some() {
                     return Err(Error::Snapshot(format!(
                         "zombie process {pid} still has live signal state"
+                    )));
+                }
+                if proc.ctty.is_some() {
+                    return Err(Error::Snapshot(format!(
+                        "zombie process {pid} still has a controlling terminal"
                     )));
                 }
                 if proc.exit_credentials.is_none() {
@@ -3536,6 +3622,44 @@ mod validation_tests {
         let err = validate_machine(&oversized).unwrap_err();
         assert!(
             matches!(&err, Error::Snapshot(message) if message.contains("invalid or unbounded")),
+            "unexpected error: {err:?}"
+        );
+
+        // Orphan /dev/pts entries are rejected in both directions.
+        let mut orphan = state.clone();
+        orphan
+            .kernel
+            .fs_mut()
+            .add_char_device_with_meta(
+                "/dev/pts/7",
+                dinoe_kernel::vfs::DeviceId::new(dinoe_kernel::PTY_PTS_MAJOR, 7).unwrap(),
+                dinoe_kernel::vfs::NodeMeta::new(
+                    0o620,
+                    dinoe_kernel::GUEST_UID as u32,
+                    dinoe_kernel::GUEST_GID as u32,
+                    dinoe_kernel::vfs::Timestamp::INITIAL,
+                ),
+            )
+            .unwrap();
+        let err = validate_machine(&orphan).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("unexpected /dev/pts entry")),
+            "unexpected error: {err:?}"
+        );
+
+        // Session/foreground-group associations must reference live owners.
+        let mut bad_session = state.clone();
+        bad_session.kernel.ptys_mut().get_mut(&0).unwrap().session = Some(99);
+        let err = validate_machine(&bad_session).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("missing session 99")),
+            "unexpected error: {err:?}"
+        );
+        let mut bad_fg = state.clone();
+        bad_fg.kernel.ptys_mut().get_mut(&0).unwrap().fg_pgrp = Some(99);
+        let err = validate_machine(&bad_fg).unwrap_err();
+        assert!(
+            matches!(&err, Error::Snapshot(message) if message.contains("missing foreground group 99")),
             "unexpected error: {err:?}"
         );
     }

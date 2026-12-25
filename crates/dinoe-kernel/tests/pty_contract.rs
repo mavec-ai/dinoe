@@ -7,8 +7,13 @@ use dinoe_abi::termios::{
 };
 use dinoe_abi::{AT_FDCWD, PAGE_SIZE};
 use dinoe_cpu::CpuState;
+use dinoe_kernel::credentials::Credentials;
 use dinoe_kernel::vfs::{DeviceId, FileKind, MemFs};
-use dinoe_kernel::{Kernel, Limits, PTY_PTS_MAJOR, SyscallOutcome, Termios, Winsize};
+use dinoe_kernel::{
+    BlockReason, Kernel, Limits, PTY_BUFFER_BYTES, PTY_EOF_PENDING_MAX, PTY_EOF_SLOT_NEEDED,
+    PTY_PTMX_MAJOR, PTY_PTMX_MINOR, PTY_PTS_MAJOR, PtyRead, PtySide, SyscallOutcome, Termios,
+    Winsize,
+};
 use dinoe_mem::{GuestMemory, Prot};
 
 const CODE: u64 = 0x1_0000;
@@ -31,6 +36,24 @@ struct H {
 fn setup_with_limits(limits: Limits) -> H {
     let fs = MemFs::with_default_devices();
     setup_fs(fs, limits)
+}
+
+fn setup_with_credentials(credentials: Credentials) -> H {
+    let mut mem = GuestMemory::new();
+    mem.map(DATA, 8 * PAGE_SIZE, Prot::READ_WRITE).unwrap();
+    H {
+        k: Kernel::new_with_credentials(
+            MemFs::with_default_devices(),
+            Vec::new(),
+            HEAP,
+            Limits::default(),
+            7,
+            credentials,
+        ),
+        cpu: CpuState::new(CODE, DATA + 0x6000),
+        mem,
+        next_str: 0,
+    }
 }
 
 fn setup_fs(fs: MemFs, limits: Limits) -> H {
@@ -234,6 +257,62 @@ fn ptmx_devpts_lifecycle_termios_winsize_ctty_and_mutation_guards() {
     assert_eq!(
         rdev,
         u64::from(DeviceId::new(PTY_PTS_MAJOR, 0).unwrap().encode_rdev())
+    );
+
+    // fstat and /proc/self/fd/<master> agree on pty device, mode and inode.
+    let read_stat = |h: &mut H, fd: i64| -> (u64, u32, u64) {
+        h.mem.write(BUF, &[0u8; 128]).unwrap();
+        assert_eq!(h.sys(Sysno::Fstat, [fd as u64, BUF, 0, 0, 0, 0]), 0);
+        let st = h.mem.read(BUF, 128).unwrap();
+        (
+            u64::from_le_bytes(st[8..16].try_into().unwrap()),
+            u32::from_le_bytes(st[16..20].try_into().unwrap()),
+            u64::from_le_bytes(st[32..40].try_into().unwrap()),
+        )
+    };
+    let (master_ino, master_mode, master_rdev) = read_stat(&mut h, master);
+    let (slave_ino, slave_mode, slave_rdev) = read_stat(&mut h, slave);
+    assert_eq!(
+        master_rdev,
+        u64::from(
+            DeviceId::new(PTY_PTMX_MAJOR, PTY_PTMX_MINOR)
+                .unwrap()
+                .encode_rdev()
+        )
+    );
+    assert_eq!(
+        slave_rdev,
+        u64::from(DeviceId::new(PTY_PTS_MAJOR, 0).unwrap().encode_rdev())
+    );
+    assert_eq!(master_mode, 0o020000 | 0o666);
+    assert_eq!(slave_mode, 0o020000 | 0o620);
+    assert_eq!(master_ino, 0x900);
+    assert_eq!(slave_ino, 0x901);
+    let proc_master = h.cstr(&format!("/proc/self/fd/{master}"));
+    h.mem.write(BUF, &[0u8; 128]).unwrap();
+    assert_eq!(
+        h.sys(
+            Sysno::Newfstatat,
+            [AT_FDCWD as u64, proc_master, BUF, 0, 0, 0],
+        ),
+        0
+    );
+    let pst = h.mem.read(BUF, 128).unwrap();
+    assert_eq!(
+        u64::from_le_bytes(pst[8..16].try_into().unwrap()),
+        master_ino
+    );
+    assert_eq!(
+        u32::from_le_bytes(pst[16..20].try_into().unwrap()),
+        master_mode
+    );
+    assert_eq!(
+        u64::from_le_bytes(pst[32..40].try_into().unwrap()),
+        master_rdev
+    );
+    assert_eq!(
+        h.sys(Sysno::Faccessat, [AT_FDCWD as u64, proc_master, 0, 0, 0, 0],),
+        0
     );
 
     // Termios defaults are visible through the other side and shared.
@@ -628,6 +707,12 @@ fn pty_isig_foreground_signals_ctty_detach_limits_and_fd_refcounts() {
     assert_eq!(small.close(first), 0);
     let again = small.open("/dev/ptmx", O_RDWR);
     assert_eq!(again, 3);
+    // Closing id 0 frees the lowest id for reuse.
+    assert_eq!(small.ioctl(again, TIOCGPTN, BUF), 0);
+    assert_eq!(
+        u32::from_le_bytes(small.mem.read(BUF, 4).unwrap().try_into().unwrap()),
+        0
+    );
     assert_eq!(small.close(again), 0);
 
     // O_NONBLOCK master open and nonblocking slave read EAGAIN path.
@@ -656,11 +741,22 @@ fn pty_isig_foreground_signals_ctty_detach_limits_and_fd_refcounts() {
         h.sys(Sysno::EpollCtl, [epfd as u64, 1, slave2 as u64, BUF, 0, 0]),
         0
     );
+    // MOD and DEL find the PTY interest by id+side.
+    event[0..4].copy_from_slice(&3u32.to_le_bytes()); // POLLIN|POLLOUT
+    h.mem.write(BUF, &event).unwrap();
+    assert_eq!(
+        h.sys(Sysno::EpollCtl, [epfd as u64, 3, slave2 as u64, BUF, 0, 0]),
+        0
+    );
     let (_, w) = h.write(master2, b"ep\n");
     assert_eq!(w, 3);
     h.mem.write(BUF + 0x400, &[0u8; 32]).unwrap();
     let ready = h.sys(Sysno::EpollPwait, [epfd as u64, BUF + 0x400, 1, 0, 0, 0]);
-    assert!(ready >= 0, "epoll wait failed: {ready}");
+    assert_eq!(ready, 1);
+    assert_eq!(
+        h.sys(Sysno::EpollCtl, [epfd as u64, 2, slave2 as u64, 0, 0, 0]),
+        0
+    );
     assert_eq!(h.close(epfd), 0);
     let closed = h.close(master2);
     assert_eq!(closed, 0);
@@ -785,4 +881,176 @@ fn host_attached_tty_waiter_reports_indefinite_poll_and_wakes_on_host_input() {
     // Host resize records winsize and only signals when dimensions change.
     h.k.host_tty_resize(40, 100).unwrap();
     h.k.host_tty_resize(40, 100).unwrap();
+}
+
+#[test]
+fn pty_blocking_write_spin_guards_for_onlcr_newline_and_veof_slots() {
+    let mut h = setup_with_limits(Limits::default());
+    let (master, slave, _) = h.pty_pair();
+    // Fill the slave output buffer to one byte below capacity; the next
+    // newline needs two bytes under OPOST|ONLCR and must block with needed=2.
+    {
+        let pty = h.k.ptys_mut().get_mut(&0).unwrap();
+        assert_eq!(
+            pty.write_slave(&vec![b'x'; PTY_BUFFER_BYTES - 1]),
+            PTY_BUFFER_BYTES - 1
+        );
+    }
+    let (outcome, _) = h.write(slave, b"\n");
+    assert_eq!(outcome, SyscallOutcome::Blocked);
+    assert!(matches!(
+        h.k.thread(1).unwrap().blocked,
+        Some(BlockReason::PtyWrite {
+            pty: 0,
+            side: PtySide::Slave,
+            needed: 2
+        })
+    ));
+    // With only one byte free the wake predicate must stay false (the old
+    // needed=1 wait woke immediately and retried forever).
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_some());
+    // Draining one byte makes room for the 2-byte CRLF and wakes the writer.
+    assert_eq!(
+        h.k.ptys_mut().get_mut(&0).unwrap().read_master(1),
+        PtyRead::Data(vec![b'x'])
+    );
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    h.mem.write(BUF, b"\n").unwrap();
+    let (outcome, written) = h.call(Sysno::Write, [slave as u64, BUF, 1, 0, 0, 0]);
+    assert_eq!((outcome, written), (SyscallOutcome::Completed, 1));
+    let _ = master;
+
+    // A canonical VEOF with all 1024 EOF slots full blocks on a slot, not on
+    // buffer capacity, and only wakes when the slave drains an EOF.
+    let mut h = setup_with_limits(Limits::default());
+    let (master, slave, _) = h.pty_pair();
+    for _ in 0..PTY_EOF_PENDING_MAX {
+        let (n, signals) = h.k.ptys_mut().get_mut(&0).unwrap().write_master(b"\x04");
+        assert_eq!(n, 1);
+        assert!(signals.is_empty());
+    }
+    let (outcome, _) = h.write(master, b"\x04");
+    assert_eq!(outcome, SyscallOutcome::Blocked);
+    assert!(matches!(
+        h.k.thread(1).unwrap().blocked,
+        Some(BlockReason::PtyWrite {
+            pty: 0,
+            side: PtySide::Master,
+            needed: PTY_EOF_SLOT_NEEDED
+        })
+    ));
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_some());
+    let (outcome, value, _) = h.read(slave, 1);
+    assert_eq!((outcome, value), (SyscallOutcome::Completed, 0));
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    h.mem.write(BUF, b"\x04").unwrap();
+    let (outcome, written) = h.call(Sysno::Write, [master as u64, BUF, 1, 0, 0, 0]);
+    assert_eq!((outcome, written), (SyscallOutcome::Completed, 1));
+}
+
+#[test]
+fn pty_veof_poll_reports_pollin_without_pollhup_and_ctty_death_clears_process() {
+    let mut h = setup_with_limits(Limits::default());
+    let (master, slave, _) = h.pty_pair();
+    let (n, _) = h.k.ptys_mut().get_mut(&0).unwrap().write_master(b"\x04");
+    assert_eq!(n, 1);
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&(slave as i32).to_le_bytes());
+    pfd[4..6].copy_from_slice(&(0x001 | 0x010i16).to_le_bytes()); // POLLIN|POLLHUP
+    h.mem.write(BUF, &pfd).unwrap();
+    let timeout = [0u8; 16];
+    h.mem.write(BUF + 0x200, &timeout).unwrap();
+    let (outcome, ready) = h.call(Sysno::Ppoll, [BUF, 1, BUF + 0x200, 0, 0, 0]);
+    assert_eq!((outcome, ready), (SyscallOutcome::Completed, 1));
+    let revents = i16::from_le_bytes(h.mem.read(BUF + 6, 2).unwrap().try_into().unwrap());
+    assert_ne!(revents & 0x001, 0, "POLLIN on queued VEOF");
+    assert_eq!(revents & 0x010, 0, "queued VEOF is not a hangup");
+
+    // Attaching the controlling terminal then closing the pair clears ctty.
+    let (master2, slave2, _) = h.pty_pair();
+    assert_eq!(h.ioctl(slave2, TIOCSCTTY, 0), 0);
+    assert_eq!(h.k.process(1).unwrap().ctty, Some(1));
+    assert_eq!(h.close(master2), 0);
+    assert_eq!(h.close(slave2), 0);
+    assert_eq!(h.k.process(1).unwrap().ctty, None);
+    assert_eq!(h.open("/dev/tty", O_RDWR), neg(Errno::NoXio));
+    let _ = (master, slave);
+}
+
+#[test]
+fn pty_ctty_session_ownership_steal_and_leader_exit_cleanup() {
+    // Unprivileged session leaders cannot steal another session's terminal.
+    let mut h = setup_with_limits(Limits::default());
+    let (_master, slave, _) = h.pty_pair();
+    assert_eq!(h.ioctl(slave, TIOCSCTTY, 0), 0);
+    assert_eq!(h.k.ptys().get(&0).unwrap().session, Some(1));
+    let (child_tid, mut child_cpu) = h.spawn_child();
+    let (outcome, _) = h.call_with(child_tid, &mut child_cpu, Sysno::Setsid, [0; 6]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    let (outcome, value) = h.call_with(
+        child_tid,
+        &mut child_cpu,
+        Sysno::Ioctl,
+        [slave as u64, TIOCSCTTY as u64, 0, 0, 0, 0],
+    );
+    assert_eq!(
+        (outcome, value),
+        (SyscallOutcome::Completed, neg(Errno::Perm))
+    );
+    assert_eq!(h.k.ptys().get(&0).unwrap().session, Some(1));
+    h.finish_child(child_tid);
+
+    // A privileged TIOCSCTTY arg=1 steals and detaches the old session's ctty;
+    // exit of the stealing session leader clears the terminal association.
+    let mut h = setup_with_credentials(Credentials::new(0, 0, Vec::new()));
+    let (_master, slave, _) = h.pty_pair();
+    assert_eq!(h.ioctl(slave, TIOCSCTTY, 0), 0);
+    let (child_tid, mut child_cpu) = h.spawn_child();
+    let (outcome, _) = h.call_with(child_tid, &mut child_cpu, Sysno::Setsid, [0; 6]);
+    assert_eq!(outcome, SyscallOutcome::Completed);
+    let (outcome, value) = h.call_with(
+        child_tid,
+        &mut child_cpu,
+        Sysno::Ioctl,
+        [slave as u64, TIOCSCTTY as u64, 1, 0, 0, 0],
+    );
+    assert_eq!((outcome, value), (SyscallOutcome::Completed, 0));
+    assert_eq!(h.k.process(1).unwrap().ctty, None, "old session detached");
+    assert_eq!(h.k.process(child_tid).unwrap().ctty, Some(0));
+    assert_eq!(h.k.ptys().get(&0).unwrap().session, Some(child_tid));
+    assert_eq!(h.k.ptys().get(&0).unwrap().fg_pgrp, Some(child_tid));
+    h.finish_child(child_tid);
+    assert_eq!(h.k.ptys().get(&0).unwrap().session, None);
+    assert_eq!(h.k.ptys().get(&0).unwrap().fg_pgrp, None);
+}
+
+#[test]
+fn host_attached_tty_waiter_detected_through_epoll_watched_by_ppoll() {
+    let mut h = setup_with_limits(Limits::default());
+    h.k.attach_host_tty(24, 80).unwrap();
+    let epfd = h.sys(Sysno::EpollCreate1, [0, 0, 0, 0, 0, 0]);
+    assert!(epfd >= 0);
+    let mut event = [0u8; 12];
+    event[0..4].copy_from_slice(&1u32.to_le_bytes()); // EPOLLIN
+    event[4..8].copy_from_slice(&7u32.to_le_bytes());
+    h.mem.write(BUF, &event).unwrap();
+    assert_eq!(h.sys(Sysno::EpollCtl, [epfd as u64, 1, 0, BUF, 0, 0]), 0);
+    let mut pfd = [0u8; 8];
+    pfd[0..4].copy_from_slice(&(epfd as i32).to_le_bytes());
+    pfd[4..6].copy_from_slice(&1i16.to_le_bytes());
+    h.mem.write(BUF, &pfd).unwrap();
+    // Indefinite ppoll on the epoll instance whose only interest is the
+    // host-attached slave terminal must classify as a host-PTY waiter.
+    let (outcome, _) = h.call(Sysno::Ppoll, [BUF, 1, 0, 0, 0, 0]);
+    assert_eq!(outcome, SyscallOutcome::Blocked);
+    assert!(h.k.has_host_pty_waiter());
+    assert_eq!(h.k.host_tty_write(b"x\n").unwrap(), 2);
+    h.k.poll_wakeups();
+    assert!(h.k.thread(1).unwrap().blocked.is_none());
+    let (outcome, ready) = h.call(Sysno::Ppoll, [BUF, 1, 0, 0, 0, 0]);
+    assert_eq!((outcome, ready), (SyscallOutcome::Completed, 1));
 }

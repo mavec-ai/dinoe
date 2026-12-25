@@ -54,6 +54,10 @@ pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 pub const MAX_SESSION_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum decoded input bytes accepted by one session `send` call.
 pub const MAX_SESSION_INPUT_BYTES: usize = 1024 * 1024;
+/// Maximum queued terminal input bytes retained by one live session.
+pub const MAX_SESSION_PENDING_INPUT_BYTES: usize = MAX_SESSION_INPUT_BYTES;
+/// Maximum `args` entries accepted by `sandbox_session_start`.
+pub const MAX_SESSION_ARGS: usize = 256;
 /// Maximum concurrent in-memory PTY sessions per MCP server.
 pub const MAX_TOOL_SESSIONS: usize = 4;
 const SESSION_RUN_SLICE_STEPS: u64 = 100_000;
@@ -475,6 +479,11 @@ impl McpServer {
         if args.program.is_empty() {
             return Err("program must not be empty".to_string());
         }
+        if args.args.len() > MAX_SESSION_ARGS {
+            return Err(format!(
+                "args must contain at most {MAX_SESSION_ARGS} items"
+            ));
+        }
         let max_steps = args.max_steps.unwrap_or(MAX_TOOL_STEPS);
         if max_steps > MAX_TOOL_STEPS {
             return Err(format!("maxSteps must be <= {MAX_TOOL_STEPS}"));
@@ -537,6 +546,13 @@ impl McpServer {
         let Some(mut session) = self.sessions.remove(&args.session_id) else {
             return Err(format!("unknown session {:?}", args.session_id));
         };
+        if session.pending_input.len().saturating_add(input.len()) > MAX_SESSION_PENDING_INPUT_BYTES
+        {
+            self.sessions.insert(args.session_id, session);
+            return Err(format!(
+                "pending session input exceeds {MAX_SESSION_PENDING_INPUT_BYTES} bytes; wait for the guest to consume queued input"
+            ));
+        }
         session.pending_input.extend(input);
         let outcome = match run_session(&mut session, steps) {
             Ok(outcome) => outcome,
@@ -548,9 +564,10 @@ impl McpServer {
         let value = session_result_value(&session.id, &session.sandbox_name, &session, &outcome);
         if outcome.status.is_terminal() {
             let name = session.sandbox_name.clone();
-            self.store
-                .finish_session(&name, &session.sandbox)
-                .map_err(|err| tool_control_error(&err))?;
+            if let Err(err) = self.store.finish_session(&name, &session.sandbox) {
+                self.sessions.insert(args.session_id, session);
+                return Err(tool_control_error(&err));
+            }
         } else {
             self.sessions.insert(args.session_id, session);
         }
@@ -581,9 +598,13 @@ impl McpServer {
         };
         let saved = args.save.unwrap_or(false);
         if saved {
-            self.store
+            if let Err(err) = self
+                .store
                 .finish_session(&session.sandbox_name, &session.sandbox)
-                .map_err(|err| tool_control_error(&err))?;
+            {
+                self.sessions.insert(args.session_id, session);
+                return Err(tool_control_error(&err));
+            }
         }
         Ok(json!({
             "sessionId": session.id,
@@ -616,11 +637,11 @@ impl McpServer {
 
     fn tool_sandbox_rm(&mut self, args: &Value) -> Result<Value, String> {
         let args: RmArgs = parse_tool_args(args)?;
-        self.sessions
-            .retain(|_, session| session.sandbox_name != args.name);
         self.store
             .rm(&args.name)
             .map_err(|err| tool_control_error(&err))?;
+        self.sessions
+            .retain(|_, session| session.sandbox_name != args.name);
         Ok(json!({"name": args.name, "removed": true}))
     }
 
@@ -870,7 +891,7 @@ fn tool_definitions() -> Vec<Value> {
             "properties": {
                 "name": {"type": "string"},
                 "program": {"type": "string", "description": "Guest ELF path inside the sandbox"},
-                "args": {"type": "array", "items": {"type": "string"}, "maxItems": 256},
+                "args": {"type": "array", "items": {"type": "string"}, "maxItems": MAX_SESSION_ARGS},
                 "env": {"type": "object", "additionalProperties": {"type": "string"}},
                 "rows": {"type": "integer", "minimum": 0, "maximum": 65535},
                 "cols": {"type": "integer", "minimum": 0, "maximum": 65535},
@@ -1032,9 +1053,24 @@ fn run_session(session: &mut McpSession, max_steps: u64) -> Result<SessionOutcom
     let mut output: Vec<u8> = Vec::new();
     let mut truncated = false;
     let mut may_feed = true;
-    let mut feed_was_full = false;
     loop {
-        if may_feed && !session.pending_input.is_empty() {
+        if steps >= max_steps {
+            return Ok(SessionOutcome {
+                status: SessionStatus::StepLimit,
+                steps,
+                output,
+                truncated,
+            });
+        }
+        if output.len() >= MAX_SESSION_OUTPUT_BYTES {
+            return Ok(SessionOutcome {
+                status: SessionStatus::OutputLimit,
+                steps,
+                output,
+                truncated,
+            });
+        }
+        let feed_was_full = if may_feed && !session.pending_input.is_empty() {
             let first = *session
                 .pending_input
                 .front()
@@ -1053,33 +1089,21 @@ fn run_session(session: &mut McpSession, max_steps: u64) -> Result<SessionOutcom
                 .map_err(|err| format!("terminal write failed: {err}"))?;
             let drain = accepted.min(session.pending_input.len());
             session.pending_input.drain(..drain);
-            feed_was_full = accepted == 0;
             may_feed = false;
-        }
-        if steps >= max_steps {
-            return Ok(SessionOutcome {
-                status: SessionStatus::StepLimit,
-                steps,
-                output,
-                truncated,
-            });
-        }
-        if output.len() >= MAX_SESSION_OUTPUT_BYTES {
-            return Ok(SessionOutcome {
-                status: SessionStatus::OutputLimit,
-                steps,
-                output,
-                truncated,
-            });
-        }
+            accepted == 0
+        } else {
+            false
+        };
         let slice = (max_steps - steps).min(SESSION_RUN_SLICE_STEPS);
         let result = session.sandbox.run_steps(slice);
         steps = steps.saturating_add(result.steps);
+        let output_before = output.len();
         let remaining_cap = MAX_SESSION_OUTPUT_BYTES.saturating_sub(output.len());
         if remaining_cap > 0 {
             let chunk = session.sandbox.read_tty_output(remaining_cap);
             output.extend_from_slice(&chunk);
         }
+        let drained_output = output.len() > output_before;
         let pending_output = session.sandbox.tty_output_pending();
         let terminal = match &result.status {
             RunStatus::Exited(code) => Some(SessionStatus::Exited(*code)),
@@ -1146,12 +1170,34 @@ fn run_session(session: &mut McpSession, max_steps: u64) -> Result<SessionOutcom
                 }
                 if !session.pending_input.is_empty() {
                     if feed_was_full && result.steps == 0 {
+                        if drained_output {
+                            // Draining host output may free guest write/progress;
+                            // retry staging before declaring the input stuck.
+                            may_feed = true;
+                            continue;
+                        }
+                        // A complete canonical line cannot fit in the bounded
+                        // 64 KiB input buffer. Close host input so the kernel
+                        // flushes the partial line and EOF, then discard the
+                        // remaining pending bytes: the session stays usable
+                        // for output/close instead of wedging permanently.
+                        session.pending_input.clear();
+                        session
+                            .sandbox
+                            .close_tty_input()
+                            .map_err(|err| format!("terminal close-input failed: {err}"))?;
                         return Err(
-                            "terminal input buffer is full (canonical line exceeds 64 KiB)"
+                            "terminal input buffer is full (canonical line exceeds 64 KiB); host input was closed"
                                 .to_string(),
                         );
                     }
                     may_feed = true;
+                    continue;
+                }
+                if drained_output {
+                    // Draining terminal output may unblock guest writers; keep
+                    // making progress until the session is idle or hits the
+                    // per-call output cap.
                     continue;
                 }
                 return Ok(SessionOutcome {

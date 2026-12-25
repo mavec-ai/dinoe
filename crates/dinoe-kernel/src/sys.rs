@@ -958,18 +958,30 @@ impl Kernel {
                 if pid != sid {
                     return Err(Errno::Perm);
                 }
+                if !self.ptys.contains_key(&id) {
+                    return Err(Errno::NoXio);
+                }
                 let existing = self.active_process().ctty;
                 if existing == Some(id) {
                     return Ok(0);
                 }
-                if existing.is_some() {
-                    let steal = arg == 1 && self.active_credentials().is_privileged();
-                    if !steal {
-                        return Err(Errno::Perm);
+                let steal = arg == 1 && self.active_credentials().is_privileged();
+                if existing.is_some() && !steal {
+                    return Err(Errno::Perm);
+                }
+                let owner = self.ptys.get(&id).and_then(|pty| pty.session);
+                if owner.is_some_and(|other| other != sid) && !steal {
+                    return Err(Errno::Perm);
+                }
+                if let Some(old) = existing {
+                    if old != id {
+                        self.detach_pty_ctty(old);
                     }
                 }
-                if !self.ptys.contains_key(&id) {
-                    return Err(Errno::NoXio);
+                if owner.is_some() {
+                    // Detach any previous session controlling this terminal
+                    // (including a privileged steal with arg == 1).
+                    self.detach_pty_ctty(id);
                 }
                 self.active_process_mut().ctty = Some(id);
                 let pty = self.ptys.get_mut(&id).ok_or(Errno::NoXio)?;
@@ -1431,6 +1443,9 @@ impl Kernel {
         let Some(id) = self.active_process().ctty else {
             return Err(Errno::NoXio);
         };
+        if !self.ptys.contains_key(&id) {
+            return Err(Errno::NoXio);
+        }
         self.open_pts(id, access, flags)
     }
 
@@ -2401,10 +2416,14 @@ impl Kernel {
                     if nonblock {
                         return Err(Errno::Again);
                     }
+                    let needed = self
+                        .ptys
+                        .get(&id)
+                        .map_or(1, |pty| pty.write_needed(side, data.first().copied()));
                     return Ok(IoOutcome::Blocked(BlockReason::PtyWrite {
                         pty: id,
                         side,
-                        needed: 1,
+                        needed,
                     }));
                 }
                 Ok(IoOutcome::Done(written as u64))
@@ -3350,7 +3369,7 @@ impl Kernel {
                 let (major, minor, mode) = match side {
                     PtySide::Master => (
                         crate::pty::PTY_PTMX_MAJOR,
-                        u32::try_from(*id).unwrap_or(0),
+                        crate::pty::PTY_PTMX_MINOR,
                         0o666,
                     ),
                     PtySide::Slave => (
@@ -3466,14 +3485,22 @@ impl Kernel {
             return Ok(None);
         };
         if let FdEntry::Pty { id, side, .. } = entry {
-            let (major, minor) = match side {
-                PtySide::Master => (crate::pty::PTY_PTMX_MAJOR, u32::try_from(*id).unwrap_or(0)),
-                PtySide::Slave => (crate::pty::PTY_PTS_MAJOR, u32::try_from(*id).unwrap_or(0)),
+            let (major, minor, mode) = match side {
+                PtySide::Master => (
+                    crate::pty::PTY_PTMX_MAJOR,
+                    crate::pty::PTY_PTMX_MINOR,
+                    0o666,
+                ),
+                PtySide::Slave => (
+                    crate::pty::PTY_PTS_MAJOR,
+                    u32::try_from(*id).unwrap_or(0),
+                    0o620,
+                ),
             };
             let rdev = crate::vfs::DeviceId::new(major, minor)
                 .map_or(0, |device| u64::from(device.encode_rdev()));
             return Ok(Some(encode_stat_raw_with_rdev(
-                S_IFCHR | 0o620,
+                S_IFCHR | mode,
                 0x900u64 + *id * 2 + u64::from(*side == PtySide::Slave),
                 1,
                 node.uid,

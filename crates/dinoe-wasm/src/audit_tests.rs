@@ -764,5 +764,14 @@ fn tty_abi_session_roundtrip_status_resize_and_errors() {
     );
     assert_eq!(dinoe_sandbox_tty_close_input(no_tty), ERR_TTY);
     assert_eq!(dinoe_sandbox_tty_resize(no_tty, 24, 80), ERR_TTY);
+    // SAFETY: non-zero cap with a valid writable buffer; no-tty fails closed.
+    unsafe {
+        let mut byte = 0u8;
+        assert_eq!(dinoe_sandbox_tty_read(no_tty, &mut byte, 1), ERR_TTY);
+        assert_eq!(
+            dinoe_sandbox_tty_read(no_tty, std::ptr::null_mut(), 0),
+            ERR_TTY
+        );
+    }
     assert_eq!(dinoe_sandbox_close(no_tty), OK);
 }

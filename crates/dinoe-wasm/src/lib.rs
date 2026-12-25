@@ -1172,18 +1172,23 @@ pub unsafe extern "C" fn dinoe_sandbox_tty_read(handle: u32, dst: *mut u8, cap: 
     if precheck != OK {
         return precheck;
     }
-    if cap == 0 {
-        return 0;
-    }
-    if dst.is_null() {
+    if cap != 0 && dst.is_null() {
         return ERR_NULL_POINTER;
     }
     let bytes = with_state(|state| match state.get_mut(handle) {
         None => Err(ERR_INVALID_HANDLE),
         Some(slot) => match &mut slot.phase {
             Phase::Built(sandbox) => {
+                if !sandbox.has_tty() {
+                    slot.error = Some("terminal session error: no attached tty".to_string());
+                    return Err(ERR_TTY);
+                }
                 slot.error = None;
-                Ok(sandbox.read_tty_output(cap as usize))
+                if cap == 0 {
+                    Ok(Vec::new())
+                } else {
+                    Ok(sandbox.read_tty_output(cap as usize))
+                }
             }
             Phase::Building(_) | Phase::Image(_) => Err(ERR_WRONG_PHASE),
         },

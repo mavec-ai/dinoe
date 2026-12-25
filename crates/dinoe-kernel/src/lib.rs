@@ -66,8 +66,8 @@ pub use process::{
     VmRegion,
 };
 pub use pty::{
-    PTY_BUFFER_BYTES, PTY_EOF_PENDING_MAX, PTY_MAX_ID, PTY_PTMX_MAJOR, PTY_PTMX_MINOR,
-    PTY_PTS_MAJOR, PtyRead, PtyReadPlan, PtySide, Termios, Winsize,
+    PTY_BUFFER_BYTES, PTY_EOF_PENDING_MAX, PTY_EOF_SLOT_NEEDED, PTY_MAX_ID, PTY_PTMX_MAJOR,
+    PTY_PTMX_MINOR, PTY_PTS_MAJOR, PtyRead, PtyReadPlan, PtySide, Termios, Winsize,
 };
 pub use socket::{
     Datagram, DgramPeer, Packet, PeerCred, Socket, SocketKind, SocketState, UnixAddress,
@@ -1570,6 +1570,7 @@ impl Kernel {
         if tgid == 1 {
             self.exit_code = Some(status.shell_code());
         }
+        self.prune_pty_sessions();
     }
 
     /// Terminate a process group by an uncaught/default-fatal signal.

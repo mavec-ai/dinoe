@@ -108,7 +108,7 @@ def read_u32(data: bytes, pos: int) -> tuple[int, int]:
     raise ValueError("invalid LEB128")
 
 
-def check(path: Path) -> None:
+def inspect(path: Path) -> dict[str, int]:
     data = path.read_bytes()
     if data[:8] != b"\x00asm\x01\x00\x00\x00":
         raise ValueError("not a WebAssembly 1.0 binary")
@@ -153,7 +153,21 @@ def check(path: Path) -> None:
         )
     if kinds.get("memory") != 2 or kinds.get("__data_end") != 3 or kinds.get("__heap_base") != 3:
         raise ValueError("unexpected non-function export kinds")
-    print(f"WASM ABI surface ok: 0 imports, {len(exports)} exports (75 functions + memory + 2 globals)")
+    # The exact export surface above is ABI v10 (75 functions + memory + 2 globals).
+    return {
+        "abi": 10,
+        "imports": imports,
+        "exports": len(exports),
+        "functions": len(functions),
+    }
+
+
+def check(path: Path) -> None:
+    info = inspect(path)
+    print(
+        f"WASM ABI surface ok: {info['imports']} imports, {info['exports']} exports "
+        f"({info['functions']} functions + memory + 2 globals), ABI {info['abi']}"
+    )
 
 
 def main() -> int:

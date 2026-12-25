@@ -1098,4 +1098,47 @@ describe("LocalSandboxStore control plane", () => {
       await rm(temp, { recursive: true, force: true });
     }
   });
+
+
+  test("template limits persist a 20 MiB inline file beyond old default caps", async () => {
+    const temp = await tempDir("template-limits");
+    try {
+      const store = new LocalSandboxStore(join(temp, "store"));
+      const info = await store.create("bigfile", {
+        files: { "/big": new Uint8Array(20 * 1024 * 1024) },
+      });
+      expect(info).toEqual({ name: "bigfile", seed: DEFAULT_SEED.toString(), snapshots: [] });
+      const bytes = await readFile(join(temp, "store", "sandboxes", "bigfile", "fs.dinoefs"));
+      expect(bytes.length).toBeGreaterThan(20 * 1024 * 1024);
+      await expect(
+        store.create("too-big", {
+          files: { "/huge": new Uint8Array(DEFAULT_LIMITS.maxFileBytes + 1) },
+        }),
+      ).rejects.toThrow("limit exceeded");
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
+
+  test("detached session marker blocks exec/snap/current fork but allows snapshot fork", async () => {
+    const temp = await tempDir("session-guard");
+    try {
+      const storeDir = join(temp, "store");
+      const store = new LocalSandboxStore(storeDir);
+      const echo = await guest("echo");
+      await store.create("dev", { files: { "/bin/echo": echo } });
+      await store.snap("dev", "clean");
+      const sessionFile = join(storeDir, "sandboxes", "dev", "session.dinoesnap");
+      await writeFile(sessionFile, "fake-live-session");
+      await expect(store.exec("dev", "/bin/echo")).rejects.toThrow("detached shell session");
+      await expect(store.snap("dev", "s2")).rejects.toThrow("detached shell session");
+      await expect(store.fork("dev", "copy")).rejects.toThrow("detached shell session");
+      const fromSnap = await store.fork("dev", "copy", { snapshot: "clean" });
+      expect(fromSnap.name).toBe("copy");
+      await store.rm("dev");
+      expect(existsSync(sessionFile)).toBe(false);
+    } finally {
+      await rm(temp, { recursive: true, force: true });
+    }
+  });
 });

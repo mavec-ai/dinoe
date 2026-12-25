@@ -1298,14 +1298,20 @@ export class Sandbox {
     return code;
   }
 
-  /** Read and drain up to `maxBytes` of pending terminal output (default 64 KiB). */
+  /**
+   * Read and drain up to `maxBytes` of pending terminal output (default 64 KiB,
+   * and at most 64 KiB per call; the engine caps each drain).
+   */
   ttyRead(maxBytes = 65_536): Uint8Array {
     const handle = this.#requireOpen();
     if (!Number.isInteger(maxBytes) || maxBytes < 0 || maxBytes > 0xffff_ffff) {
       throw new DinoeError("maxBytes must be an integer between 0 and 2^32-1");
     }
-    if (maxBytes === 0) return new Uint8Array(0);
-    const { ptr, len: cap } = this.#engine.allocBytes(new Uint8Array(maxBytes));
+    const readCap = Math.min(maxBytes, 65_536);
+    const { ptr, len: cap } =
+      readCap === 0
+        ? { ptr: 0, len: 0 }
+        : this.#engine.allocBytes(new Uint8Array(readCap));
     try {
       const read = this.#engine.exports.dinoe_sandbox_tty_read(handle, ptr, cap);
       if (read < 0) {
@@ -1314,7 +1320,7 @@ export class Sandbox {
       if (read === 0) return new Uint8Array(0);
       return new Uint8Array(this.#engine.exports.memory.buffer, ptr, read).slice();
     } finally {
-      this.#engine.freeBytes(ptr, cap);
+      if (cap > 0) this.#engine.freeBytes(ptr, cap);
     }
   }
 
@@ -1878,6 +1884,9 @@ export class Sandbox {
         await yieldToHost();
         throwIfFailed();
         continue;
+      }
+      if (result.status === "pty_wait") {
+        return { ...result, steps: totalSteps };
       }
       // network_wait
       throwIfFailed();

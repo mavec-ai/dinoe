@@ -107,7 +107,7 @@ pub fn network(data: &[u8]) {
 }
 
 /// Fuzz snapshot restore: mode 0 is a raw blob, mode 1 wraps arbitrary bytes
-/// in a valid v15 header+FNV checksum so postcard/validation run, other modes
+/// in a valid v16 header+FNV checksum so postcard/validation run, other modes
 /// pass the input directly to `Sandbox::restore`.
 pub fn snapshot(data: &[u8]) {
     if data.len() > MAX_SNAPSHOT_BYTES {
@@ -228,6 +228,9 @@ pub fn sandbox(data: &[u8]) {
     let Ok(mut sandbox) = Sandbox::builder()
         .program(data.to_vec())
         .program_name("/guest")
+        // Pass a deterministic argument so the ptytool ELF seed exercises its
+        // guest /dev/ptmx + devpts/termios path; other fixtures ignore args.
+        .arg("ptmx")
         .limits(limits)
         .build()
     else {

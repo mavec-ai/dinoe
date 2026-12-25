@@ -47,7 +47,7 @@ export type { RegistryPolicy } from "./oci-registry";
 const MANIFEST_FORMAT = 2;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MANIFEST_BYTES = 64 * 1024;
-const MAX_ENCODED_FILESYSTEM_BYTES = 128 * 1024 * 1024;
+const MAX_ENCODED_FILESYSTEM_BYTES = 384 * 1024 * 1024;
 const MAX_NAME_LEN = 64;
 const MAX_ROOTFS_DEPTH = 256;
 const MAX_GUEST_PATH = 4096;
@@ -55,6 +55,7 @@ const SANDBOXES_DIR = "sandboxes";
 const MANIFEST_FILE = "meta.json";
 const IMAGE_FILE = "fs.dinoefs";
 const SNAPSHOTS_DIR = "snapshots";
+const SESSION_FILE = "session.dinoesnap";
 const MAX_U64 = (1n << 64n) - 1n;
 
 const encoder = new TextEncoder();
@@ -1610,9 +1611,29 @@ export class LocalSandboxStore {
     return image;
   }
 
+  async #ensureNoSession(name: string): Promise<void> {
+    const path = join(this.#sandboxDir(name), SESSION_FILE);
+    let st;
+    try {
+      st = await lstat(path);
+    } catch (error) {
+      if (errno(error) === "ENOENT") return;
+      throw error;
+    }
+    if (!st.isFile()) {
+      throw new DinoeControlError(
+        `corrupt store: session snapshot for sandbox ${JSON.stringify(name)} is not a regular file`,
+      );
+    }
+    throw new DinoeControlError(
+      `sandbox ${JSON.stringify(name)} has a detached shell session; resume it with \`dinoe shell ${name}\` or remove it with \`dinoe rm ${name}\``,
+    );
+  }
+
   async #loadImage(
     name: string,
   ): Promise<{ manifest: ParsedManifest; image: FilesystemImage; bytes: Uint8Array }> {
+    await this.#ensureNoSession(name);
     const manifest = await this.#readManifest(name);
     const path = join(this.#sandboxDir(name), IMAGE_FILE);
     const read = await readBounded(path, MAX_ENCODED_FILESYSTEM_BYTES);

@@ -53,8 +53,8 @@ const EXIT_ERROR: u8 = 1;
 /// while remaining a bounded deterministic stop (SDK/MCP keep the smaller core
 /// default).
 const CLI_DEFAULT_STEP_LIMIT: u64 = 500_000_000;
-/// Maximum bytes read from host-supplied `PROGRAM` or `--stdin-file` inputs.
-/// Matches the default guest address-space budget (32,768 4 KiB pages).
+/// Maximum bytes read from host-supplied `PROGRAM` or `--stdin-file` inputs
+/// (64 MiB, half the 128 MiB default guest address-space budget).
 const MAX_HOST_INPUT_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Parser)]

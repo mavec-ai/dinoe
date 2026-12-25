@@ -280,7 +280,7 @@ impl Kernel {
                             {
                                 out |= POLLIN;
                             }
-                            if pty.input_eof_pending > 0 || !pty.input_open {
+                            if !pty.input_open {
                                 out |= POLLHUP;
                             }
                             if !pty.master_exists() {

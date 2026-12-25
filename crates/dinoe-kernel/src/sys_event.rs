@@ -77,6 +77,18 @@ fn same_epoll_target(a: &FdEntry, b: &FdEntry) -> bool {
         (FdEntry::TimerFd { id: a }, FdEntry::TimerFd { id: b }) => a == b,
         (FdEntry::Socket { id: a }, FdEntry::Socket { id: b }) => a == b,
         (FdEntry::NetSocket { id: a }, FdEntry::NetSocket { id: b }) => a == b,
+        (
+            FdEntry::Pty {
+                id: aid,
+                side: aside,
+                ..
+            },
+            FdEntry::Pty {
+                id: bid,
+                side: bside,
+                ..
+            },
+        ) => aid == bid && aside == bside,
         _ => false,
     }
 }

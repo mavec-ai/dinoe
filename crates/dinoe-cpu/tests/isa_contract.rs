@@ -1787,3 +1787,285 @@ fn simd_python_template_regressions_widening_permute_table_lookup_and_scalar_dup
     assert_eq!(&out[..4], &44u32.to_le_bytes());
     assert_eq!(&out[4..], &[0u8; 12]);
 }
+
+#[test]
+fn simd_widening_permute_and_unallocated_ins_encodings() {
+    fn get_u32_lanes(v: [u64; 2]) -> [u32; 4] {
+        let bytes: [u8; 16] = std::array::from_fn(|i| v[i / 8].to_le_bytes()[i % 8]);
+        std::array::from_fn(|i| u32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap()))
+    }
+
+    // Unallocated Q=0 INS element/general encodings must trap, not execute.
+    for word in [
+        0x2e0c_0420u32,
+        0x2e02_0420,
+        0x2e04_0420,
+        0x2e01_1c20,
+        0x2e04_1c20,
+    ] {
+        let mut h = host(&[word]);
+        let result = h.cpu.step(&mut h.mem);
+        assert!(
+            matches!(result, Err(CpuError::IllegalInstruction { insn, .. }) if insn == word),
+            "unallocated word {word:#010x} must trap, got {result:?}"
+        );
+    }
+    // The valid Q=1 MOV Vd.B[0], Vn.B[0] form still executes.
+    let mut h = host(&[0x6e01_0420]);
+    let src: [u8; 16] = std::array::from_fn(|i| (0x10 + i) as u8);
+    set_v(&mut h, 1, src);
+    set_v(&mut h, 0, [0u8; 16]);
+    run(&mut h, 1);
+    let out = get_v(&h, 0);
+    assert_eq!(out[0], 0x10);
+
+    // SADDL/UADDL/SSUBL/USUBL (opcodes 0x00/0x08), all Q halves and both
+    // signed/unsigned variants, H->S widening.
+    let n_h: [u16; 8] = [1, 2, 3, 4, 100, 200, 300, 400];
+    let m_h: [u16; 8] = [10, 20, 30, 40, 5, 6, 7, 8];
+    let mut n_bytes = [0u8; 16];
+    let mut m_bytes = [0u8; 16];
+    for i in 0..8 {
+        n_bytes[2 * i..2 * i + 2].copy_from_slice(&n_h[i].to_le_bytes());
+        m_bytes[2 * i..2 * i + 2].copy_from_slice(&m_h[i].to_le_bytes());
+    }
+    for q in [false, true] {
+        for u in [false, true] {
+            for subtract in [false, true] {
+                let opcode: u32 = if subtract { 0x08 } else { 0x00 };
+                let word = 0x0e20_0000
+                    | ((q as u32) << 30)
+                    | ((u as u32) << 29)
+                    | (1u32 << 22)
+                    | (17u32 << 16)
+                    | (opcode << 10)
+                    | (23u32 << 5)
+                    | 24;
+                let mut h = host(&[word]);
+                set_v(&mut h, 23, n_bytes);
+                set_v(&mut h, 17, m_bytes);
+                run(&mut h, 1);
+                let got = get_u32_lanes(h.cpu.vreg(24));
+                let offset = if q { 4 } else { 0 };
+                let expected: [u32; 4] = std::array::from_fn(|i| {
+                    let a = n_h[offset + i] as i32;
+                    let b = m_h[offset + i] as i32;
+                    if u {
+                        let a = n_h[offset + i] as u32;
+                        let b = m_h[offset + i] as u32;
+                        if subtract {
+                            a.wrapping_sub(b)
+                        } else {
+                            a.wrapping_add(b)
+                        }
+                    } else if subtract {
+                        a.wrapping_sub(b) as u32
+                    } else {
+                        a.wrapping_add(b) as u32
+                    }
+                });
+                assert_eq!(got, expected, "opcode {opcode:#x} q={q} u={u}");
+            }
+        }
+    }
+
+    // SADDW/UADDW/SSUBW/USUBW (opcodes 0x04/0x0c), Q=0/1, H->S.
+    let wide: [u32; 4] = [1000, 200, 30, 4];
+    for q in [false, true] {
+        for u in [false, true] {
+            for subtract in [false, true] {
+                let opcode: u32 = if subtract { 0x0c } else { 0x04 };
+                let word = 0x0e20_0000
+                    | ((q as u32) << 30)
+                    | ((u as u32) << 29)
+                    | (1u32 << 22)
+                    | (17u32 << 16)
+                    | (opcode << 10)
+                    | (23u32 << 5)
+                    | 24;
+                let mut h = host(&[word]);
+                let mut wide_bytes = [0u8; 16];
+                for (i, value) in wide.into_iter().enumerate() {
+                    wide_bytes[4 * i..4 * i + 4].copy_from_slice(&value.to_le_bytes());
+                }
+                set_v(&mut h, 23, wide_bytes);
+                set_v(&mut h, 17, m_bytes);
+                run(&mut h, 1);
+                let got = get_u32_lanes(h.cpu.vreg(24));
+                let offset = if q { 4 } else { 0 };
+                let expected: [u32; 4] = std::array::from_fn(|i| {
+                    if u {
+                        if subtract {
+                            wide[i].wrapping_sub(m_h[offset + i] as u32)
+                        } else {
+                            wide[i].wrapping_add(m_h[offset + i] as u32)
+                        }
+                    } else {
+                        let a = wide[i] as i32;
+                        let b = m_h[offset + i] as i32;
+                        if subtract {
+                            a.wrapping_sub(b) as u32
+                        } else {
+                            a.wrapping_add(b) as u32
+                        }
+                    }
+                });
+                assert_eq!(got, expected, "wide opcode {opcode:#x} q={q} u={u}");
+            }
+        }
+    }
+
+    // SMULL/UMULL and SMLAL/UMLAL, Q=0/1, H->S and S->D.
+    for q in [false, true] {
+        for u in [false, true] {
+            for accumulate in [false, true] {
+                let opcode: u32 = if accumulate { 0x20 } else { 0x30 };
+                let word = 0x0e20_0000
+                    | ((q as u32) << 30)
+                    | ((u as u32) << 29)
+                    | (1u32 << 22)
+                    | (17u32 << 16)
+                    | (opcode << 10)
+                    | (23u32 << 5)
+                    | 24;
+                let mut h = host(&[word]);
+                set_v(&mut h, 23, n_bytes);
+                set_v(&mut h, 17, m_bytes);
+                set_v(&mut h, 24, [0x55; 16]);
+                run(&mut h, 1);
+                let got = get_u32_lanes(h.cpu.vreg(24));
+                let offset = if q { 4 } else { 0 };
+                let expected: [u32; 4] = std::array::from_fn(|i| {
+                    let a = if u {
+                        n_h[offset + i] as u32
+                    } else {
+                        n_h[offset + i] as i16 as i32 as u32
+                    };
+                    let b = if u {
+                        m_h[offset + i] as u32
+                    } else {
+                        m_h[offset + i] as i16 as i32 as u32
+                    };
+                    let product = a.wrapping_mul(b);
+                    if accumulate {
+                        0x5555_5555u32.wrapping_add(product)
+                    } else {
+                        product
+                    }
+                });
+                assert_eq!(got, expected, "mul opcode {opcode:#x} q={q} u={u}");
+            }
+        }
+        // S->D widening: umull v24.2d, v23.2s, v17.2s / umull2
+        let word = 0x0e20_0000
+            | ((q as u32) << 30)
+            | (1u32 << 29)
+            | (2u32 << 22)
+            | (17u32 << 16)
+            | (0x30u32 << 10)
+            | (23u32 << 5)
+            | 24;
+        let mut h = host(&[word]);
+        let mut ns = [0u8; 16];
+        let mut ms = [0u8; 16];
+        for i in 0..4 {
+            ns[4 * i..4 * i + 4].copy_from_slice(&(2u32 + i as u32).to_le_bytes());
+            ms[4 * i..4 * i + 4].copy_from_slice(&(10u32 + i as u32).to_le_bytes());
+        }
+        set_v(&mut h, 23, ns);
+        set_v(&mut h, 17, ms);
+        run(&mut h, 1);
+        let offset = if q { 2 } else { 0 };
+        let got = h.cpu.vreg(24);
+        for (i, actual) in got.into_iter().enumerate() {
+            let a = u64::from(2u32 + (offset + i) as u32);
+            let b = u64::from(10u32 + (offset + i) as u32);
+            assert_eq!(actual, a * b, "S->D q={q} lane {i}");
+        }
+    }
+
+    // Permute dispatch ignores Rm (all six ops and multiple Rm values) while
+    // computing correct UZP/ZIP/TRN operations for Q=0/1 and size H/S.
+    let perm_ops: [(u32, &str); 6] = [
+        (0x06, "uzp1"),
+        (0x16, "uzp2"),
+        (0x0e, "zip1"),
+        (0x1e, "zip2"),
+        (0x0a, "trn1"),
+        (0x1a, "trn2"),
+    ];
+    for (op_bits, name) in perm_ops {
+        for size_code in [1u32, 2u32] {
+            let elem = 1usize << size_code;
+            for q in [false, true] {
+                for rm in [2u32, 17u32, 31u32] {
+                    let word = 0x0e00_0000
+                        | ((q as u32) << 30)
+                        | (size_code << 22)
+                        | (rm << 16)
+                        | (op_bits << 10)
+                        | (22u32 << 5)
+                        | 24;
+                    let mut h = host(&[word]);
+                    let n_bytes: [u8; 16] = std::array::from_fn(|i| (0x10 + i) as u8);
+                    let m_bytes: [u8; 16] = std::array::from_fn(|i| (0x80 + i) as u8);
+                    set_v(&mut h, 22, n_bytes);
+                    set_v(&mut h, rm as usize, m_bytes);
+                    run(&mut h, 1);
+                    let out = get_v(&h, 24);
+                    let width = if q { 16 } else { 8 };
+                    let lanes = width / elem;
+                    let half = lanes / 2;
+                    let read = |bytes: &[u8; 16], idx: usize| -> [u8; 8] {
+                        let mut lane = [0u8; 8];
+                        lane[..elem].copy_from_slice(&bytes[idx * elem..(idx + 1) * elem]);
+                        lane
+                    };
+                    let mut expected = [0u8; 16];
+                    let mut put = |idx: usize, lane: [u8; 8]| {
+                        expected[idx * elem..(idx + 1) * elem].copy_from_slice(&lane[..elem]);
+                    };
+                    match op_bits {
+                        0x06 => {
+                            for i in 0..half {
+                                put(i, read(&n_bytes, 2 * i));
+                                put(half + i, read(&m_bytes, 2 * i));
+                            }
+                        }
+                        0x16 => {
+                            for i in 0..half {
+                                put(i, read(&n_bytes, 2 * i + 1));
+                                put(half + i, read(&m_bytes, 2 * i + 1));
+                            }
+                        }
+                        0x0e => {
+                            for i in 0..half {
+                                put(2 * i, read(&n_bytes, i));
+                                put(2 * i + 1, read(&m_bytes, i));
+                            }
+                        }
+                        0x1e => {
+                            for i in 0..half {
+                                put(2 * i, read(&n_bytes, half + i));
+                                put(2 * i + 1, read(&m_bytes, half + i));
+                            }
+                        }
+                        0x0a => {
+                            for i in 0..half {
+                                put(2 * i, read(&n_bytes, 2 * i));
+                                put(2 * i + 1, read(&m_bytes, 2 * i));
+                            }
+                        }
+                        _ => {
+                            for i in 0..half {
+                                put(2 * i, read(&n_bytes, 2 * i + 1));
+                                put(2 * i + 1, read(&m_bytes, 2 * i + 1));
+                            }
+                        }
+                    }
+                    assert_eq!(out, expected, "{name} size={size_code} q={q} rm={rm}");
+                }
+            }
+        }
+    }
+}

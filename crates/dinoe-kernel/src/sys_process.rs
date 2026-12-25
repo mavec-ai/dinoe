@@ -458,6 +458,7 @@ impl Kernel {
             process.pgid = pid;
             process.ctty = None;
         }
+        self.prune_pty_sessions();
         Ok(pid)
     }
 

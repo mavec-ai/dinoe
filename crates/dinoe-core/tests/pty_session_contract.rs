@@ -1,6 +1,7 @@
 use dinoe_core::{Error, RunStatus, SNAPSHOT_VERSION, Sandbox};
 
 const PTYTOOL: &[u8] = include_bytes!("../../../guest/fixtures/ptytool.elf");
+const TTYTIMER: &[u8] = include_bytes!("../../../guest/fixtures/ttytimer.elf");
 
 fn host_session(rows: u16, cols: u16) -> Sandbox {
     Sandbox::builder()
@@ -186,4 +187,35 @@ fn host_tty_write_reports_partial_backpressure_without_losing_bytes() {
         rendered.contains("line:aaaa"),
         "rendered prefix: {rendered:?}"
     );
+}
+
+#[test]
+fn host_tty_wait_advances_virtual_timer_deadline_before_pty_wait() {
+    let mut sandbox = Sandbox::builder()
+        .program(TTYTIMER.to_vec())
+        .program_name("/bin/ttytimer")
+        .attach_tty(24, 80)
+        .max_steps(10_000_000)
+        .build()
+        .unwrap();
+    let result = sandbox.run_steps(1_000_000);
+    assert_eq!(result.status, RunStatus::PtyWait);
+    let output = text(&sandbox.drain_tty_output());
+    assert!(
+        output.contains("alarm\r\n"),
+        "timer did not fire: {output:?}"
+    );
+    assert!(output.contains("interrupted\r\n"), "{output:?}");
+    assert!(output.starts_with("> "), "{output:?}");
+    assert!(output.ends_with("> "), "{output:?}");
+    assert!(
+        sandbox.virtual_time_ns() >= 1_000_000_000,
+        "virtual clock stayed at {}",
+        sandbox.virtual_time_ns()
+    );
+    // EOF wakes the read and the guest exits cleanly.
+    sandbox.close_tty_input().unwrap();
+    let mut out = Vec::new();
+    assert_eq!(run_slice(&mut sandbox, &mut out), RunStatus::Exited(0));
+    assert_eq!(text(&out), "");
 }

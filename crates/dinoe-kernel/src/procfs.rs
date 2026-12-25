@@ -1525,16 +1525,26 @@ impl Kernel {
             FdEntry::NetSocket { id } => (FileKind::Socket, 0o777, 0x800u64 + *id, 0, None),
             FdEntry::Pty { id, side, .. } => {
                 let minor = u32::try_from(*id).unwrap_or(0);
-                let device = match side {
-                    crate::pty::PtySide::Master => crate::vfs::DeviceId::new(
-                        crate::pty::PTY_PTMX_MAJOR,
-                        crate::pty::PTY_PTMX_MINOR,
+                let (device, mode) = match side {
+                    crate::pty::PtySide::Master => (
+                        crate::vfs::DeviceId::new(
+                            crate::pty::PTY_PTMX_MAJOR,
+                            crate::pty::PTY_PTMX_MINOR,
+                        ),
+                        0o666,
                     ),
-                    crate::pty::PtySide::Slave => {
-                        crate::vfs::DeviceId::new(crate::pty::PTY_PTS_MAJOR, minor)
-                    }
+                    crate::pty::PtySide::Slave => (
+                        crate::vfs::DeviceId::new(crate::pty::PTY_PTS_MAJOR, minor),
+                        0o620,
+                    ),
                 };
-                (FileKind::CharDevice, 0o620, 0x900u64 + *id * 2, 0, device)
+                (
+                    FileKind::CharDevice,
+                    mode,
+                    0x900u64 + *id * 2 + u64::from(*side == crate::pty::PtySide::Slave),
+                    0,
+                    device,
+                )
             }
             FdEntry::File(_) | FdEntry::Dir(_) | FdEntry::CharDevice(_) | FdEntry::ProcFile(_) => {
                 return Ok(None);

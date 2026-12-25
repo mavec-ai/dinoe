@@ -1103,12 +1103,18 @@ fn tool_errors_do_not_expose_host_store_paths() {
     assert_eq!(text, "sandbox store is corrupt");
 }
 
+fn session_image() -> FilesystemImage {
+    let mut image = FilesystemImage::new();
+    image.add_file("/bin/ptytool", &fixture("ptytool")).unwrap();
+    image.add_file("/bin/persist", &fixture("persist")).unwrap();
+    image.add_file("/bin/ttyout", &fixture("ttyout")).unwrap();
+    image
+}
+
 fn session_setup() -> (TempDir, SandboxStore, McpServer) {
     let temp = TempDir::new("session");
     let store = SandboxStore::new(temp.path.join("store"));
-    let mut image = FilesystemImage::new();
-    image.add_file("/bin/ptytool", &fixture("ptytool")).unwrap();
-    store.create("pty", image, 7).unwrap();
+    store.create("pty", session_image(), 7).unwrap();
     let server = McpServer::new(store.clone());
     (temp, store, server)
 }
@@ -1391,4 +1397,277 @@ fn tool_session_close_save_discard_and_input_errors_are_bounded() {
     // rm succeeds with no live session and removes sandbox state.
     let rm = session_call(&mut server, 13, "sandbox_rm", json!({"name": "pty"}));
     assert_eq!(tool_result_structured(&rm)["removed"], true);
+}
+
+#[test]
+fn tool_session_input_queue_is_bounded_and_overlong_line_recovers() {
+    let (_temp, _store, mut server) = session_setup();
+    let start = session_call(
+        &mut server,
+        1,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let id = tool_result_structured(&start)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let cap = dinoe_mcp::MAX_SESSION_INPUT_BYTES;
+    // Exactly one MiB can be queued with steps=0; it stays pending without
+    // executing or being silently truncated.
+    let full = "x".repeat(cap);
+    let queued = session_call(
+        &mut server,
+        2,
+        "sandbox_session_send",
+        json!({"sessionId": id, "input": full, "steps": 0}),
+    );
+    let queued = tool_result_structured(&queued);
+    assert_eq!(queued["status"], "step_limit");
+    assert_eq!(queued["pendingInputBytes"], cap);
+    // Adding any more bytes is rejected before mutation; the session and its
+    // bounded queue remain intact.
+    let overflow = session_call(
+        &mut server,
+        3,
+        "sandbox_session_send",
+        json!({"sessionId": id, "input": "y", "steps": 0}),
+    );
+    assert!(session_error_text(&overflow).contains("pending session input exceeds"));
+    let resume = session_call(
+        &mut server,
+        4,
+        "sandbox_session_send",
+        json!({"sessionId": id, "steps": 0}),
+    );
+    assert_eq!(tool_result_structured(&resume)["pendingInputBytes"], cap);
+    let close = session_call(
+        &mut server,
+        5,
+        "sandbox_session_close",
+        json!({"sessionId": id}),
+    );
+    assert_eq!(tool_result_structured(&close)["closed"], true);
+
+    // A canonical line over 64 KiB closes host input and clears the queue so
+    // the session can still drain the flushed line/EOF and retire cleanly.
+    let start = session_call(
+        &mut server,
+        6,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let id = tool_result_structured(&start)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let line = format!("{}\n", "x".repeat(70_000));
+    let too_long = session_call(
+        &mut server,
+        7,
+        "sandbox_session_send",
+        json!({"sessionId": id, "input": line}),
+    );
+    let message = session_error_text(&too_long);
+    assert!(
+        message.contains("canonical line exceeds 64 KiB"),
+        "{message}"
+    );
+    assert!(message.contains("host input was closed"), "{message}");
+    // The session was re-inserted in a recoverable state: repeated empty
+    // sends drain the flushed 64 KiB line + EOF until the guest exits.
+    let mut attempt = 0u64;
+    loop {
+        let drain = session_call(
+            &mut server,
+            8 + attempt,
+            "sandbox_session_send",
+            json!({"sessionId": id}),
+        );
+        assert_eq!(drain["result"]["isError"], false, "{drain}");
+        let drained = &drain["result"]["structuredContent"];
+        assert_eq!(drained["pendingInputBytes"], 0);
+        let status = drained["status"].as_str().unwrap();
+        if status == "exited" {
+            assert_eq!(drained["exitCode"], 0);
+            break;
+        }
+        assert_eq!(status, "pty_wait", "unexpected status: {drained:?}");
+        attempt += 1;
+        assert!(attempt < 32, "session did not drain to exit: {drained:?}");
+    }
+}
+
+#[test]
+fn tool_session_args_slots_output_limit_and_close_save_persistence() {
+    let (_temp, store, mut server) = session_setup();
+    // 256 args are accepted; the 257th is rejected before starting.
+    let mut ok_args = vec!["a"; dinoe_mcp::MAX_SESSION_ARGS];
+    ok_args[0] = "host";
+    let too_many = vec!["a"; dinoe_mcp::MAX_SESSION_ARGS + 1];
+    let bad_args = session_call(
+        &mut server,
+        1,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": too_many}),
+    );
+    assert!(session_error_text(&bad_args).contains("args must contain at most 256 items"));
+
+    // Four live sessions are allowed; a fifth is rejected.
+    for name in ["p2", "p3", "p4", "p5"] {
+        store.create(name, session_image(), 7).unwrap();
+    }
+    let live = session_call(
+        &mut server,
+        2,
+        "sandbox_session_start",
+        json!({"name": "pty", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let first_id = tool_result_structured(&live)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let mut ids = vec![first_id];
+    for (i, name) in ["p2", "p3", "p4"].into_iter().enumerate() {
+        let started = session_call(
+            &mut server,
+            3 + i as u64,
+            "sandbox_session_start",
+            json!({"name": name, "program": "/bin/ptytool", "args": ["host"]}),
+        );
+        ids.push(
+            tool_result_structured(&started)["sessionId"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    assert_eq!(ids, ["s1", "s2", "s3", "s4"]);
+    let fifth = session_call(
+        &mut server,
+        7,
+        "sandbox_session_start",
+        json!({"name": "p5", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    assert!(session_error_text(&fifth).contains("at most 4 live sessions"));
+    // Closing a session frees its slot and lets p5 start.
+    let closed = session_call(
+        &mut server,
+        8,
+        "sandbox_session_close",
+        json!({"sessionId": "s4"}),
+    );
+    assert_eq!(tool_result_structured(&closed)["closed"], true);
+    let fifth = session_call(
+        &mut server,
+        9,
+        "sandbox_session_start",
+        json!({"name": "p5", "program": "/bin/ptytool", "args": ["host"]}),
+    );
+    let fifth_id = tool_result_structured(&fifth)["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(fifth_id, "s5");
+    // Close remaining live sessions (save=false) so pty is reusable.
+    for id in ["s1", "s2", "s3", "s5"] {
+        let close = session_call(
+            &mut server,
+            10,
+            "sandbox_session_close",
+            json!({"sessionId": id}),
+        );
+        assert_eq!(tool_result_structured(&close)["closed"], true);
+    }
+
+    // close {save:true} persists a live guest's filesystem writes.
+    let persist_session = session_call(
+        &mut server,
+        11,
+        "sandbox_session_start",
+        json!({
+            "name": "pty",
+            "program": "/bin/persist",
+            "args": ["spin"],
+            "maxSteps": 200_000
+        }),
+    );
+    let persist = tool_result_structured(&persist_session);
+    assert_eq!(persist["status"], "step_limit");
+    let persist_id = persist["sessionId"].as_str().unwrap().to_string();
+    let output = BASE64.decode(persist["output"].as_str().unwrap()).unwrap();
+    assert!(String::from_utf8_lossy(&output).contains("count=0"));
+    let save_close = session_call(
+        &mut server,
+        12,
+        "sandbox_session_close",
+        json!({"sessionId": persist_id, "save": true}),
+    );
+    assert_eq!(tool_result_structured(&save_close)["saved"], true);
+    let exec = session_call(
+        &mut server,
+        13,
+        "sandbox_exec",
+        json!({"name": "pty", "program": "/bin/persist"}),
+    );
+    let exec = &exec["result"]["structuredContent"];
+    let exec_output = BASE64.decode(exec["stdout"].as_str().unwrap()).unwrap();
+    assert!(
+        String::from_utf8_lossy(&exec_output).contains("count=1"),
+        "{exec:?}"
+    );
+
+    // Session output is capped at 16 MiB per call; output_limit is resumable.
+    let output_session = session_call(
+        &mut server,
+        14,
+        "sandbox_session_start",
+        json!({"name": "p5", "program": "/bin/ttyout"}),
+    );
+    assert_eq!(output_session["result"]["isError"], false);
+    let first = &output_session["result"]["structuredContent"];
+    assert_eq!(first["status"], "output_limit");
+    assert_eq!(
+        BASE64
+            .decode(first["output"].as_str().unwrap())
+            .unwrap()
+            .len(),
+        dinoe_mcp::MAX_SESSION_OUTPUT_BYTES
+    );
+    let id = output_session["result"]["structuredContent"]["sessionId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let tail = session_call(
+        &mut server,
+        15,
+        "sandbox_session_send",
+        json!({"sessionId": id}),
+    );
+    let tail = &tail["result"]["structuredContent"];
+    assert_eq!(tail["status"], "exited");
+    assert_eq!(tail["exitCode"], 0);
+    let tail_bytes = BASE64.decode(tail["output"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        tail_bytes.len(),
+        17_000_000 - dinoe_mcp::MAX_SESSION_OUTPUT_BYTES
+    );
+
+    // Exactly MAX_SESSION_ARGS entries are accepted (first is ptytool's mode).
+    let accepted_session = session_call(
+        &mut server,
+        16,
+        "sandbox_session_start",
+        json!({"name": "p5", "program": "/bin/ptytool", "args": ok_args}),
+    );
+    let accepted = tool_result_structured(&accepted_session);
+    assert_eq!(accepted["status"], "pty_wait");
+    let accepted_id = accepted["sessionId"].as_str().unwrap().to_string();
+    let close = session_call(
+        &mut server,
+        17,
+        "sandbox_session_close",
+        json!({"sessionId": accepted_id}),
+    );
+    assert_eq!(tool_result_structured(&close)["closed"], true);
 }

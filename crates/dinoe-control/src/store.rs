@@ -8,7 +8,7 @@ use serde::Deserialize;
 
 use crate::fsutil::{
     self, BoundedReadError, atomic_write_replace, exclusive_write, read_bounded, unique_temp_path,
-    write_new_file,
+    write_new_file, write_synced_temp,
 };
 use crate::{
     ControlError, ExecOptions, IMAGE_FILE, IdentityOverrides, MANIFEST_FILE, MANIFEST_FORMAT,
@@ -795,19 +795,40 @@ impl SandboxStore {
         updated.validate(&Limits::default()).map_err(map_core)?;
         let bytes = updated.encode().map_err(map_core)?;
         let image_path = self.image_path(name)?;
-        atomic_write_replace(&image_path, &bytes).map_err(|source| ControlError::StoreIo {
-            path: image_path,
-            source,
-        })?;
-        let session_path = self.session_path(name)?;
-        match fs::remove_file(&session_path) {
-            Ok(()) => Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(ControlError::StoreIo {
-                path: session_path,
+        // Prepare the synced image temp first; then remove the detached
+        // session marker before committing the image rename so a crash or
+        // failure can never leave a stale session snapshot that would later
+        // overwrite newer filesystem state.
+        let temp =
+            write_synced_temp(&image_path, &bytes).map_err(|source| ControlError::StoreIo {
+                path: image_path.clone(),
                 source,
-            }),
+            })?;
+        let session_path = self.session_path(name)?;
+        let had_session = match fs::remove_file(&session_path) {
+            Ok(()) => true,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
+            Err(source) => {
+                let _ = fs::remove_file(&temp);
+                return Err(ControlError::StoreIo {
+                    path: session_path,
+                    source,
+                });
+            }
+        };
+        if let Err(source) = fs::rename(&temp, &image_path) {
+            let _ = fs::remove_file(&temp);
+            if had_session {
+                // Best-effort restore of the detached snapshot on a transient
+                // rename failure so the session remains resumable.
+                let _ = self.save_session(name, sandbox);
+            }
+            return Err(ControlError::StoreIo {
+                path: image_path,
+                source,
+            });
         }
+        Ok(())
     }
 
     /// Count detached session snapshots in the store. Read-only and

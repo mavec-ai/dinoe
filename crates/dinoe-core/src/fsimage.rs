@@ -35,7 +35,11 @@ use dinoe_kernel::vfs::{
 use crate::{Error, Limits};
 
 /// Maximum size of an encoded filesystem image (header + payload).
-pub const MAX_ENCODED_FILESYSTEM_BYTES: usize = 128 * 1024 * 1024;
+///
+/// This deliberately exceeds the default `max_fs_bytes` (128 MiB) by enough
+/// headroom for worst-case directory/entry metadata, paths and symlink
+/// targets so every filesystem accepted by default limits can be persisted.
+pub const MAX_ENCODED_FILESYSTEM_BYTES: usize = 384 * 1024 * 1024;
 /// Hard structural cap on entries in one decoded image (before `Limits`
 /// validation). Large enough for custom limits while bounding malformed blobs.
 pub const MAX_FILESYSTEM_IMAGE_ENTRIES: usize = 65_536;

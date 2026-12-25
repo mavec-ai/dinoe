@@ -798,7 +798,9 @@ fn ins_element_to_element(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>,
     let Some((elem_bytes, dst_index)) = lane_fields(insn) else {
         return Ok(None);
     };
-    if elem_bytes == 8 && !q {
+    // Every allocated INS (element) form is the 128-bit Q=1 encoding;
+    // Q=0 B/H/S/D encodings are unallocated and must trap.
+    if !q {
         return Ok(None);
     }
     let src_index = ((insn >> 11) & 0xf) as usize;
@@ -1541,9 +1543,8 @@ fn ins_general_to_lane(cpu: &mut CpuState, insn: u32) -> Result<Option<Step>, Cp
     let Some((elem_bytes, index)) = lane_fields(insn) else {
         return Ok(None);
     };
-    // For 64-bit elements Q must be 1 (128-bit vector); narrower elements
-    // accept both 64-bit and 128-bit forms.
-    if elem_bytes == 8 && !q {
+    // INS (general) MOV Vd.<T>[i], Wn/Xn is allocated only with Q=1.
+    if !q {
         return Ok(None);
     }
     let rn = (insn >> 5) & 0x1f;

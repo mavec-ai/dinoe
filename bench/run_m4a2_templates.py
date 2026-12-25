@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -131,16 +132,35 @@ def timed_json(args: list[str]) -> tuple[dict, float]:
     return json.loads(proc.stdout.decode("utf-8")), elapsed_ms
 
 
-def verify_cache(store: Path, info: dict) -> int:
+def verify_cache(store: Path, info: dict) -> tuple[int, bool]:
     manifest = info["manifestDigest"]
     rootfs = info["rootfsDigest"]
     require(manifest.startswith("sha256:") and rootfs.startswith("sha256:"), "bad cache digests")
     manifest_path = store / "images" / "manifests" / "sha256" / (manifest[7:] + ".json")
     blob_path = store / "images" / "blobs" / "sha256" / rootfs[7:]
     require(manifest_path.is_file() and blob_path.is_file(), "cache content files missing")
-    require(sha256_file(manifest_path) == manifest[7:], "manifest file digest mismatch")
-    require(sha256_file(blob_path) == rootfs[7:], "blob file digest mismatch")
-    return blob_path.stat().st_size
+    manifest_ok = sha256_file(manifest_path) == manifest[7:]
+    blob_ok = sha256_file(blob_path) == rootfs[7:]
+    require(manifest_ok, "manifest file digest mismatch")
+    require(blob_ok, "blob file digest mismatch")
+    return blob_path.stat().st_size, manifest_ok and blob_ok
+
+
+def inspect_wasm(path: Path) -> dict:
+    script = ROOT / "scripts" / "check-wasm-abi.py"
+    spec = importlib.util.spec_from_file_location("check_wasm_abi", script)
+    require(spec is not None and spec.loader is not None, "cannot load check-wasm-abi.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    info = module.inspect(path)
+    require(
+        info.get("abi") == 10
+        and info.get("imports") == 0
+        and info.get("exports") == 78
+        and info.get("functions") == 75,
+        f"unexpected WASM ABI surface: {info!r}",
+    )
+    return info
 
 
 def decode_dinoe_json(proc: subprocess.CompletedProcess[bytes], what: str) -> dict:
@@ -179,7 +199,8 @@ def main() -> int:
             ]
         )
         require(pull.get("reference") == "docker.io/library/py:3.11", f"pull reference: {pull!r}")
-        blob_bytes = verify_cache(store, pull)
+        blob_bytes, cache_digests_verified = verify_cache(store, pull)
+        wasm_info = inspect_wasm(WASM)
 
         doctor = json.loads(
             run_cmd([str(DINOE), "--store", store_str, "doctor", "--json"]).stdout.decode("utf-8")
@@ -256,10 +277,12 @@ def main() -> int:
         pty_durations = []
         output_bytes = 0
         missing_lines: list[int] = []
+        pty_exit = None
         for _ in range(3):
             start = time.perf_counter_ns()
             proc = run_cmd(pty_cmd)
             elapsed_ms = round((time.perf_counter_ns() - start) / 1_000_000, 4)
+            pty_exit = proc.returncode
             require(proc.returncode == 0, f"pty run failed: {proc.stderr[:300]!r}")
             require(proc.stderr == b"", f"pty stderr: {proc.stderr[:300]!r}")
             text = proc.stdout.decode("utf-8")
@@ -269,6 +292,10 @@ def main() -> int:
             require(not missing, f"missing pty lines: {missing[:5]}")
             pty_durations.append(elapsed_ms)
             output_bytes = len(proc.stdout)
+        # All three runs above require returncode == 0; record the measured
+        # process exit code only (CLI scripted --tty has no JSON run report,
+        # so no guest step count or unsupported-syscall list is fabricated).
+        require(pty_exit == 0, f"unexpected pty exit code {pty_exit!r}")
         pty_run = {
             "command": f"dinoe run --tty --stdin '<{PTY_LINES} lines + exit>' --rows 24 --cols 80 guest/fixtures/ptytool.elf -- host",
             "lines": PTY_LINES,
@@ -276,15 +303,9 @@ def main() -> int:
             "outputBytes": output_bytes,
             "durationsMs": pty_durations,
             "summary": h.summarize_durations(pty_durations),
-            "status": "exited",
-            "exitCode": 0,
-            "steps": 1,
+            "exitCode": pty_exit,
             "stderr": "",
-            "unsupportedSyscalls": [],
         }
-        # CLI scripted PTY does not print guest step counts; steps is a
-        # positive schema marker rather than a measured instruction count.
-        pty_run["stepsNote"] = "scripted CLI --tty has no JSON step counter; 1 is a schema marker"
 
         # Durable CLI shell detach/resume smoke.
         shell_root = work / "shell-root"
@@ -307,7 +328,8 @@ def main() -> int:
         require(b"line:hello\r\n" in detached.stdout, "shell detach missing guest line")
         require(b"detached" in detached.stderr, "shell detach missing stderr marker")
         session_file = shell_store / "sandboxes" / "box" / "session.dinoesnap"
-        require(session_file.is_file(), "shell session snapshot missing")
+        session_present = session_file.is_file()
+        require(session_present, "shell session snapshot missing")
         session_bytes = session_file.stat().st_size
         resumed = subprocess.run(
             [str(DINOE), "--store", str(shell_store), "shell", "box"],
@@ -317,14 +339,16 @@ def main() -> int:
             timeout=60,
         )
         require(resumed.returncode == 0, f"shell resume failed: {resumed.stderr[:300]!r}")
-        require(b"line:again\r\n" in resumed.stdout, "resumed shell missing guest line")
-        require(not session_file.exists(), "session snapshot was not removed on exit")
+        resumed_line_observed = b"line:again\r\n" in resumed.stdout
+        require(resumed_line_observed, "resumed shell missing guest line")
+        session_removed = not session_file.exists()
+        require(session_removed, "session snapshot was not removed on exit")
         shell_session = {
-            "detached": True,
+            "detached": session_present and b"detached" in detached.stderr,
             "sessionBytes": session_bytes,
-            "resumedExit": 0,
-            "resumedLineObserved": True,
-            "sessionRemoved": True,
+            "resumedExit": resumed.returncode,
+            "resumedLineObserved": resumed_line_observed,
+            "sessionRemoved": session_removed,
         }
 
         payload = {
@@ -345,9 +369,10 @@ def main() -> int:
                 "wasm": {
                     "sha256": sha256_file(WASM),
                     "bytes": WASM.stat().st_size,
-                    "abi": 10,
-                    "imports": 0,
-                    "exports": 78,
+                    "abi": wasm_info["abi"],
+                    "imports": wasm_info["imports"],
+                    "exports": wasm_info["exports"],
+                    "functions": wasm_info["functions"],
                 },
                 "template": {
                     "source": DOCKER_IMAGE,
@@ -379,7 +404,7 @@ def main() -> int:
                     "rootfsDigest": pull["rootfsDigest"],
                     "blobBytes": blob_bytes,
                     "durationMs": pull_ms,
-                    "cacheVerified": True,
+                    "cacheVerified": cache_digests_verified,
                 },
                 "doctor": doctor_summary,
                 "pythonRun": python_run,
@@ -389,14 +414,39 @@ def main() -> int:
                 "shellSession": shell_session,
             },
             "checks": {
-                "offlineTemplate": True,
-                "cacheDigestsVerified": True,
-                "ptyLinesComplete": True,
-                "shellDetachResume": True,
-                "noUnsupportedSyscalls": True,
-                "noHostPaths": True,
+                "offlineTemplate": python_run["status"] == "exited"
+                and python_run["exitCode"] == 0
+                and python_run["stdout"] == PYTHON_STDOUT
+                and not python_run["unsupportedSyscalls"],
+                "cacheDigestsVerified": cache_digests_verified,
+                "ptyLinesComplete": not missing_lines
+                and output_bytes > 0
+                and pty_run["exitCode"] == 0,
+                "shellDetachResume": shell_session["detached"]
+                and shell_session["resumedExit"] == 0
+                and shell_session["resumedLineObserved"]
+                and shell_session["sessionRemoved"],
+                "noUnsupportedSyscalls": python_run["unsupportedSyscalls"] == [],
+                "noHostPaths": False,
             },
         }
+        serialized = json.dumps(payload)
+        leaked_fragments = h.find_host_path_fragments(serialized)
+        runtime_paths = {
+            str(work),
+            str(rootfs),
+            str(store),
+            str(shell_root),
+            str(shell_store),
+            tempfile.gettempdir(),
+        }
+        leaked_runtime = sorted(path for path in runtime_paths if path and path in serialized)
+        no_host_paths = not leaked_fragments and not leaked_runtime
+        require(
+            no_host_paths,
+            f"raw payload leaks host paths: fragments={leaked_fragments} runtime={leaked_runtime}",
+        )
+        payload["checks"]["noHostPaths"] = no_host_paths
         h.validate_payload(payload)
         RAW.parent.mkdir(parents=True, exist_ok=True)
         RAW.write_text(json.dumps(payload, indent=2, sort_keys=False) + "\n", encoding="utf-8")

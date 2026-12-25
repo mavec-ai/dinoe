@@ -964,6 +964,47 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
     }
   });
 
+  test("ttyRead clamps absurd maxBytes and async run returns pty_wait", async () => {
+    const tool = await guest("ptytool");
+    const transport = {
+      connect: async () => {
+        throw new Error("unexpected TCP connect");
+      },
+      send: async () => {
+        throw new Error("unexpected TCP send");
+      },
+      recv: async () => {
+        throw new Error("unexpected TCP recv");
+      },
+      shutdownWrite: async () => {
+        throw new Error("unexpected TCP shutdown");
+      },
+      close: async () => {},
+    };
+    const sandbox = await Sandbox.builder()
+      .program(tool)
+      .programName("/bin/ptytool")
+      .arg("host")
+      .attachTty(24, 80)
+      .create();
+    try {
+      // Async pumped run with a transport must return pty_wait instead of
+      // spinning on the terminal wait.
+      const prompt = await sandbox.run({ networkTransport: transport });
+      expect(prompt.status).toBe("pty_wait");
+      expect(prompt.steps).toBeGreaterThan(0);
+      // A huge logical maxBytes only allocates/returns at most 64 KiB.
+      const huge = sandbox.ttyRead(0xffff_ffff);
+      expect(new TextDecoder().decode(huge)).toContain("ready tty=1 rows=24 cols=80");
+      expect(sandbox.ttyWrite("exit\n")).toBe(5);
+      const done = await sandbox.run({ networkTransport: transport });
+      expect(done.status).toBe("exited");
+      expect(done.exitCode).toBe(0);
+    } finally {
+      sandbox.close();
+    }
+  });
+
   test("tty methods reject sandboxes without a terminal", async () => {
     const hello = await guest("hello");
     const sandbox = await Sandbox.builder().program(hello).create();
@@ -971,7 +1012,8 @@ describe("Dinoe TypeScript SDK over WebAssembly", () => {
       expect(() => sandbox.ttyWrite("x")).toThrow(/terminal/);
       expect(() => sandbox.ttyCloseInput()).toThrow(/terminal/);
       expect(() => sandbox.ttyResize(10, 10)).toThrow(/terminal/);
-      expect(sandbox.ttyRead().length).toBe(0);
+      expect(() => sandbox.ttyRead()).toThrow(/terminal/);
+      expect(() => sandbox.ttyRead(0)).toThrow(/terminal/);
     } finally {
       sandbox.close();
     }
