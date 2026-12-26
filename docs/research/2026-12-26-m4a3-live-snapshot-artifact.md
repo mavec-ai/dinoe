@@ -271,19 +271,22 @@ remain pending.
 ### 3.4 Clean-tree measured evidence and local gate matrix (Task 9 local phase)
 
 Measured on 2026-12-26 from a clean tree at
-`ebfe8610644271f86a39f2c723e242c5e3f94464` (raw JSON records `git_dirty:false`,
-`timestamp_utc:2026-12-26T02:56:05Z`), host macOS-27.3.1-arm64 (Apple M3,
-aarch64). Timings are single-host wall-clock measurements, not portable
-performance claims; x86_64 Miri and fresh reviews/CI delivery remain pending.
+`3228c1d4110c0119e9ed2c0e9aba985886293a68` (raw evidence commit `e7198a9`;
+raw JSON records `git_dirty:false`, `timestamp_utc:2026-12-26T03:24:31Z`), host
+macOS-27.3.1-arm64 (Apple M3, aarch64). This refreshes the evidence after the
+review fix wave (`3228c1d`: reject non-tty MCP snapshot imports and docs truth
+fixes) and supersedes the earlier pre-fix raw values. Timings are single-host
+wall-clock measurements, not portable performance claims; x86_64 Miri and fresh
+review closure/CI delivery remain pending.
 
-- **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,152 bytes,
-  sha256 `11375d9f7f4577ceea20f695f341f604ab91aa79be606ecd9701c9c706fd8745`)
+- **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,134 bytes,
+  sha256 `d72cee884caba735a7486f935638e0f92356fc70740c66653b5541d0f4daa378`)
   validated by `python3 -m unittest bench/test_m4a3.py -v` (**6 tests pass**);
   all 8 checks true: `artifactFormatValid`, `cliWasmByteEqual`,
   `cliWasmTtyParity`, `forkIndependent`, `mcpParity`, `invalidRejected`,
   `noHostPaths`, `abiSurface`.
 - **Release artifacts:** CLI `dinoe 0.20.0` **6,735,904 bytes**, sha256
-  `9591fc7b50b5172f29959a91760ff5c479dfc1bdbaff9d9a8021acf09f71a4cc`;
+  `1aaf80b1982dac848b9a7e9af8a5d35ce1226833890228009a9eb7aabbd243d8`;
   release WASM **2,149,076 bytes**, sha256
   `c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24` (**0 imports,
   82 exports = 79 functions + memory + 2 globals**, ABI 11); embedded
@@ -294,31 +297,31 @@ performance claims; x86_64 Miri and fresh reviews/CI delivery remain pending.
 - **Artifact and CLI workflow:** `.dinoesnap` **1,076,257 bytes** (format 1,
   kind `live-machine`, snapshot v17; snapshot payload 1,076,122 bytes, manifest
   79 bytes), sha256 `71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a`,
-  identical to the stored `session.dinoesnap`. CLI create 19.0807 ms; shell
-  detach 11.8465 ms; export median 20.8955 ms (runs 16.8137/20.8955/21.1774);
-  inspect median 7.5992 ms (6.9829/7.5992/7.6385, `authenticated:false`); tty
-  restore median 6.8903 ms (6.7413/6.8903/6.9753) with identical
-  `ts-ok\r\nline:ts-ok\r\n> ` output; import 19.8185 ms (sandbox count 2);
-  fork 29.2288 ms (sandbox count 3, source unchanged);
+  identical to the stored `session.dinoesnap`. CLI create 15.2432 ms; shell
+  detach 11.9969 ms; export median 16.8617 ms (runs 17.9818/16.5633/16.8617);
+  inspect median 6.9238 ms (7.1125/6.9238/6.793, `authenticated:false`); tty
+  restore median 7.0005 ms (6.7021/7.0005/7.059) with identical
+  `ts-ok\r\nline:ts-ok\r\n> ` output; import 15.7639 ms (sandbox count 2);
+  fork 24.442 ms (sandbox count 3, source unchanged);
   corrupt/foreign inspect exit 1 `invalid_snapshot` with
   `artifact SHA-256 integrity check failed` / `artifact magic must be DINOSNAP`.
-- **TS/WASM parity:** restore median 6.592 ms (5.8914/6.592/12.5628),
-  snapshot median 11.6462 ms (11.4864/11.6462/24.3615), byte-equal to the CLI
+- **TS/WASM parity:** restore median 6.2289 ms (9.3272/6.2289/5.373),
+  snapshot median 11.3945 ms (15.8586/11.3945/11.118), byte-equal to the CLI
   artifact (`71f6c846…`, 1,076,257 bytes); fork baseline byte-equal, branches
-  independent (0.0597 ms median over 2 runs); after tty input `ts-ok\n`, TS
+  independent (0.0548 ms median over 2 runs); after tty input `ts-ok\n`, TS
   final artifact 1,076,257 bytes sha256
   `ecdd330b7524248ed68aba7e8f8e30963ddea2c76a9b66e8d52bf55ec83819b6`,
-  CLI re-import/re-export byte-equal (import 21.6947 ms, export 20.5412 ms).
+  CLI re-import/re-export byte-equal (import 18.0083 ms, export 17.884 ms).
   Non-tty `echo.elf` artifact 1,060,166 bytes (snapshot 1,060,031, manifest 79),
   sha256 `a17fb504a570ef24d171f35903b214aa50a24468971b247835414bd17e23a58c`,
   restore/re-snapshot byte-equal, `stdout:"echo:hello\n"`, CLI JSON restore
-  median 6.9623 ms (6.9528/6.9623/7.716), deterministic 44 steps, status
+  median 7.1448 ms (7.625/7.1448/6.9187), deterministic 44 steps, status
   `exited`, exit 0, no unsupported syscalls.
 - **MCP parity:** 16 tools; chunked import of the 1,076,257-byte artifact in
-  524,288-byte chunks = 3 chunks, total 1,076,257 bytes, median 8.9448 ms
-  (8.9357/8.9448/9.6063), format 1/snapshot v17, `sandbox:null`; restored
-  session `mcp-ok\nexit\n` exited 0 with 29 output bytes, median 0.052 ms
-  (0.0502/0.052/0.0815); abort reports released with
+  524,288-byte chunks = 3 chunks, total 1,076,257 bytes, median 8.6952 ms
+  (9.32/8.6952/8.6348), format 1/snapshot v17, `sandbox:null`; restored
+  session `mcp-ok\nexit\n` exited 0 with 29 output bytes, median 0.0473 ms
+  (0.0894/0.0473/0.0404); abort reports released with
   `unknown transfer "t4"`; invalid artifact import finish returns `isError:true`
   `invalid snapshot artifact: artifact magic must be DINOSNAP` and consumes the
   transfer (`unknown transfer "t5"`).
@@ -327,14 +330,14 @@ performance claims; x86_64 Miri and fresh reviews/CI delivery remain pending.
   globals), ABI 11; `check-unsafe-policy.sh` and `check-fuzz-sha2-soft.py`
   clean (1 fingerprint); workspace + fuzz `cargo fmt --check`; workspace,
   wasm32 and fuzz `cargo clippy -D warnings`; `cargo +1.87.0 check --workspace
-  --all-targets --locked`; `cargo test --workspace --locked` **638 passed, 0
+  --all-targets --locked`; `cargo test --workspace --locked` **639 passed, 0
   failed, 0 ignored** across 84 test-result suites (72 test binaries + 12
   doc-test suites; the previously noted host-network UDP flake did not recur
   and no reruns were needed); Bun 1.3.14 `typecheck` clean and `bun test`
-  **110 passed / 6 files** (9,501 `expect()` calls, 2.55 s); Python unittest
+  **110 passed / 6 files** (9,501 `expect()` calls, 4.05 s); Python unittest
   **46 passed** (`test_gap_probes` 28, `test_m4a1_dx` 8, `test_m4a2` 4,
-  `test_m4a3` 6), plus validator `test_m4a3.py` 6 passed; `cargo deny` root and
-  fuzz **advisories/bans/licenses/sources ok**; local aarch64 Miri
+  `test_m4a3` 6, 0.175 s), plus validator `test_m4a3.py` 6 passed; `cargo deny`
+  root and fuzz **advisories/bans/licenses/sources ok**; local aarch64 Miri
   (`cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`)
   **11 passed, 0 failed, 2 ignored** of 13 (test harness reported 95.97 s; the
   two ignored 1 MiB success roundtrips remain covered natively); fuzz smoke

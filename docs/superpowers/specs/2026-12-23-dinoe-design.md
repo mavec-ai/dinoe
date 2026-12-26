@@ -4297,12 +4297,14 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   parity, MCP 16 tools/chunks/offsets/bounds/abort/ephemeral lifecycle, audit
   malformed corpus, fuzz snapshot mode 2 + seeds and Miri.
 - **Local measured verification (2026-12-26, clean tree at
-  `ebfe8610644271f86a39f2c723e242c5e3f94464`, macOS-27.3.1-arm64 Apple M3):**
+  `3228c1d4110c0119e9ed2c0e9aba985886293a68`, evidence commit `e7198a9`,
+  macOS-27.3.1-arm64 Apple M3; refreshed after review fix wave):**
   `bench/run_m4a3_live_snapshot.py` wrote validated
-  `bench/results/raw/m4a3_live_snapshot.json` (`git_dirty:false`,
-  `timestamp_utc:2026-12-26T02:56:05Z`; all 8 checks true; validator
-  `test_m4a3.py` 6/6). Release CLI `dinoe 0.20.0` **6,735,904 bytes** sha256
-  `9591fc7b50b5172f29959a91760ff5c479dfc1bdbaff9d9a8021acf09f71a4cc`; release
+  `bench/results/raw/m4a3_live_snapshot.json` (15,134 bytes sha256
+  `d72cee88…`; `git_dirty:false`, `timestamp_utc:2026-12-26T03:24:31Z`; all 8
+  checks true; validator `test_m4a3.py` 6/6). Release CLI `dinoe 0.20.0`
+  **6,735,904 bytes** sha256
+  `1aaf80b1982dac848b9a7e9af8a5d35ce1226833890228009a9eb7aabbd243d8`; release
   WASM **2,149,076 bytes** sha256
   `c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24` (ABI 11,
   0 imports, 82 exports = 79 functions + memory + 2 globals), matched byte-for-byte
@@ -4312,23 +4314,24 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   `71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a` (format 1,
   live-machine, snapshot v17; 1,076,122 payload + 79 manifest), identical to
   stored `session.dinoesnap`; CLI export/inspect/tty-restore medians
-  20.8955/7.5992/6.8903 ms, import 19.8185 ms, fork 29.2288 ms with source
+  16.8617/6.9238/7.0005 ms, import 15.7639 ms, fork 24.442 ms with source
   unchanged; corrupt/foreign inspect exit 1 `invalid_snapshot` with exact
-  SHA-256/magic messages. TS restore/snapshot medians 6.592/11.6462 ms byte-equal
+  SHA-256/magic messages. TS restore/snapshot medians 6.2289/11.3945 ms byte-equal
   to the CLI artifact; fork branches independent; post-input TS artifact 1,076,257
   bytes sha256 `ecdd330b…` re-imported/re-exported byte-equal by CLI; non-tty
   echo artifact 1,060,166 bytes sha256 `a17fb504…` with deterministic 44-step CLI
-  restore (median 6.9623 ms, `echo:hello\n`). MCP 16 tools; 3 chunks of 524,288
-  bytes for 1,076,257 bytes (import median 8.9448 ms), restored session median
-  0.052 ms (`mcp-ok`, exit 0), abort and invalid-finish consumption verified.
-  Local gates all PASS: workspace **638 passed, 0 failed, 0 ignored** across 84
-  test-result suites (72 test binaries + 12 doc-test suites; baseline UDP flake
-  absent, no reruns), Bun typecheck + **110 passed / 6 files**, Python **46
-  passed** (28/8/4/6) plus validator 6, fmt/clippy workspace+wasm+fuzz/MSRV
-  1.87/deny root+fuzz/ABI/unsafe/sha2-soft clean, local aarch64 Miri **11 passed,
-  0 failed, 2 ignored of 13** (harness 95.97 s; heavy 1 MiB roundtrips ignored
-  under Miri), fuzz smoke **8/8 targets** (`FUZZ_RUNS=16`, 16 executed units each
-  = 128, no crash artifacts). Timings are single-host measurements; fresh
-  read-only review/CI delivery links (including x86_64 Miri and
-  `HEAD == origin/main`) remain pending and are recorded in the plan ledger and
-  `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
+  restore (median 7.1448 ms, `echo:hello\n`). MCP 16 tools; 3 chunks of 524,288
+  bytes for 1,076,257 bytes (import median 8.6952 ms), restored session median
+  0.0473 ms (`mcp-ok`, exit 0), abort and invalid-finish consumption verified;
+  non-tty MCP import rejection is covered by the MCP snapshot regression test.
+  Local gates all PASS: workspace **639
+  passed, 0 failed, 0 ignored** across 84 test-result suites (72 test binaries + 12
+  doc-test suites; baseline UDP flake absent, no reruns), Bun typecheck + **110
+  passed / 6 files**, Python **46 passed** (28/8/4/6) plus validator 6,
+  fmt/clippy workspace+wasm+fuzz/MSRV 1.87/deny root+fuzz/ABI/unsafe/sha2-soft
+  clean, local aarch64 Miri **11 passed, 0 failed, 2 ignored of 13** (harness
+  95.97 s; heavy 1 MiB roundtrips ignored under Miri), fuzz smoke **8/8 targets**
+  (`FUZZ_RUNS=16`, 16 executed units each = 128, no crash artifacts). Timings are
+  single-host measurements; fresh review closure/CI delivery links (including
+  x86_64 Miri and `HEAD == origin/main`) remain pending and are recorded in the
+  plan ledger and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.

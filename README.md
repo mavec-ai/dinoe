@@ -29,9 +29,9 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > transports, offline pinned templates/cached images, `doctor` diagnostics,
 > **131** AArch64 syscalls, `DINOEFS` v3, sandbox manifest 2 and image
 > manifest/index 1 unchanged. Workspace/SDK **0.20.0**. Clean-tree M4a3
-> measured evidence is `bench/results/raw/m4a3_live_snapshot.json` (`ebfe861`,
-> 0.20.0, `2026-12-26T02:56:05Z`, all 8 checks true); fresh read-only review
-> and CI closure remain pending. Prior measured M4a2 evidence remains
+> measured evidence is `bench/results/raw/m4a3_live_snapshot.json` (`3228c1d`,
+> evidence commit `e7198a9`, 0.20.0, `2026-12-26T03:24:31Z`, all 8 checks true);
+> fresh read-only review closure and CI remain pending. Prior measured M4a2 evidence remains
 > `bench/results/raw/m4a2_templates.json` (`7f7da54`, 0.19.0)
 > and `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`. M4a3 research:
 > `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`; plan/ledger:
@@ -665,41 +665,44 @@ bun test
 
 ### Verified locally
 
-- **M4a3 (0.20.0) local verification (clean tree at `ebfe861`, 2026-12-26, macOS
+- **M4a3 (0.20.0) local verification (clean tree at `3228c1d`, 2026-12-26, macOS
   27.3.1 arm64 Apple M3):** `cargo fmt --all --check` and fuzz-workspace fmt clean;
   `scripts/check-unsafe-policy.sh`, `scripts/check-fuzz-sha2-soft.py` (1 fingerprint),
   native/wasm/fuzz clippy `-D warnings`, `cargo-deny` root+fuzz policies and
   `cargo +1.87.0 check --workspace --all-targets --locked` clean. `cargo test
-  --workspace --locked` — **638 tests pass / 84 test-result suites (72 test binaries
+  --workspace --locked` — **639 tests pass / 84 test-result suites (72 test binaries
   + 12 doc-test suites), 0 failed, 0 ignored** (the baseline host-network UDP flake
   did not recur; no reruns). Bun 1.3.14 SDK embed, `typecheck` clean, **110 tests /
-  6 files pass** (9,501 `expect()` calls); Python `test_gap_probes` + `test_m4a1_dx`
-  + `test_m4a2` + `test_m4a3` **46 tests pass** (28/8/4/6) and validator
-  `test_m4a3.py` **6 pass**. Local aarch64 Miri (`nightly-2026-07-02`, `dinoe-wasm
-  --lib`) **11 passed, 0 failed, 2 ignored of 13** (harness 95.97 s; heavy 1 MiB
-  success roundtrips ignored under Miri; the x86_64 CI Miri job remains pending);
-  cargo-fuzz smoke **8/8 targets** (`FUZZ_RUNS=16`, 16 executed units each = 128,
-  no crash artifacts). Release CLI `dinoe 0.20.0` (**6,735,904 bytes**, sha256
-  `9591fc7b50b5172f29959a91760ff5c479dfc1bdbaff9d9a8021acf09f71a4cc`); release WASM
+  6 files pass** (9,501 `expect()` calls, 4.05 s); Python `test_gap_probes` +
+  `test_m4a1_dx` + `test_m4a2` + `test_m4a3` **46 tests pass** (28/8/4/6, 0.175 s)
+  and validator `test_m4a3.py` **6 pass**. Local aarch64 Miri (`nightly-2026-07-02`,
+  `dinoe-wasm --lib`) **11 passed, 0 failed, 2 ignored of 13** (harness 95.97 s;
+  heavy 1 MiB success roundtrips ignored under Miri; the x86_64 CI Miri job remains
+  pending); cargo-fuzz smoke **8/8 targets** (`FUZZ_RUNS=16`, 16 executed units each
+  = 128, no crash artifacts). Release CLI `dinoe 0.20.0` (**6,735,904 bytes**, sha256
+  `1aaf80b1982dac848b9a7e9af8a5d35ce1226833890228009a9eb7aabbd243d8`); release WASM
   **2,149,076 bytes**, sha256
   `c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24`, **0 imports / 82
   exports** (79 functions + memory + 2 globals; ABI 11); embedded TS
   `wasm.generated.ts` (2,865,652 bytes, sha256
   `11d059b9ba2c7f922ddd6f0dc34f4277052ce84cc1e2ffd1cbf02261ab61488e`) and SDK WASM
   copy match release bytes/sha256. Clean-tree `bench/results/raw/m4a3_live_snapshot.json`
-  (`git_head ebfe861`, `git_dirty:false`, `2026-12-26T02:56:05Z`, all 8 checks true)
-  records `.dinoesnap` **1,076,257 bytes** sha256
+  (`git_head 3228c1d`, evidence commit `e7198a9`, `git_dirty:false`,
+  `2026-12-26T03:24:31Z`, all 8 checks true; raw 15,134 bytes sha256
+  `d72cee884caba735a7486f935638e0f92356fc70740c66653b5541d0f4daa378`) records
+  `.dinoesnap` **1,076,257 bytes** sha256
   `71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a` (format 1,
   kind `live-machine`, snapshot v17; 1,076,122 payload + 79 manifest), identical to
-  the stored `session.dinoesnap`; CLI export median 20.8955 ms / inspect 7.5992 ms /
-  tty restore 6.8903 ms / import 19.8185 ms / fork 29.2288 ms (source unchanged);
-  TS restore median 6.592 ms / snapshot 11.6462 ms byte-equal to the CLI artifact;
+  the stored `session.dinoesnap`; CLI export median 16.8617 ms / inspect 6.9238 ms /
+  tty restore 7.0005 ms / import 15.7639 ms / fork 24.442 ms (source unchanged);
+  TS restore median 6.2289 ms / snapshot 11.3945 ms byte-equal to the CLI artifact;
   non-tty `echo.elf` artifact 1,060,166 bytes sha256
   `a17fb504a570ef24d171f35903b214aa50a24468971b247835414bd17e23a58c` with
-  deterministic 44-step CLI restore (median 6.9623 ms); MCP 16 tools, 3×512 KiB
-  chunks for 1,076,257 bytes (import median 8.9448 ms, restored session 0.052 ms)
-  plus corrupt/foreign/invalid-transfer rejections. Fresh read-only reviews and CI
-  closure remain pending; timings are single-host measurements. Full details:
+  deterministic 44-step CLI restore (median 7.1448 ms); MCP 16 tools, 3×512 KiB
+  chunks for 1,076,257 bytes (import median 8.6952 ms, restored session 0.0473 ms)
+  plus corrupt/foreign/invalid-transfer rejections; non-tty MCP import rejection
+  is covered by the new MCP snapshot regression test. Fresh read-only review
+  closure and CI remain pending; timings are single-host measurements. Full details:
   `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
 - **M4a2 (0.19.0) local verification (review-hardened commit `7f7da54`):**
   `cargo fmt --all --check` and fuzz-workspace fmt clean; `scripts/check-unsafe-policy.sh`,

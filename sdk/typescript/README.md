@@ -22,8 +22,8 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > precedence; `LocalSandboxStore` API is unchanged and interoperates with CLI format v1
 > `session.dinoesnap` artifacts and legacy raw v17 sessions. Local full gates and
 > clean-tree measured evidence are recorded at `bench/results/raw/m4a3_live_snapshot.json`
-> (raw `git_head ebfe861`, docs/evidence commit `8b4fac7`, `2026-12-26T02:56:05Z`);
-> fresh read-only reviews, push/CI and x86_64 Miri remain pending.
+> (raw `git_head 3228c1d`, evidence commit `e7198a9`, `2026-12-26T03:24:31Z`);
+> fresh review closure, push/CI and x86_64 Miri remain pending.
 >
 > **Previously — M4a2 scope (SDK/engine 0.19.0, WASM ABI v10, 78 exports, snapshot
 > v17):** adds
