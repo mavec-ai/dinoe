@@ -1,6 +1,6 @@
 # M4a3 — Live `.dinoesnap` artifact end-to-end
 
-**Status:** implemented in workspace/SDK 0.20.0; local full gates and clean-tree measured evidence recorded (`bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 3228c1d`, evidence commit `e7198a9`, `2026-12-26T03:24:31Z`); fresh review closure, push/CI and x86_64 Miri remain pending (see `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`)
+**Status:** implemented in workspace/SDK 0.20.0; local full gates and clean-tree measured evidence recorded (`bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 3228c1d`, evidence commit `e7198a9`, `2026-12-26T03:24:31Z`); fresh reviews A/B and the final whole-branch review completed with minor fixes, while scoped re-review, push/CI and x86_64 Miri remain pending (see `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`)
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` §5.3 and
 §6; `docs/superpowers/specs/2026-12-23-dinoe-design.md` roadmap §8 and M4a2
 addendum §30.
@@ -175,10 +175,12 @@ globals = 82 exports):
   (bounded by `MAX_ARTIFACT_BYTES`); caller allocates exact length.
 - `dinoe_sandbox_load_snapshot(handle, ptr, len) -> i32`: valid only on a
   fresh, unmodified builder handle; validates/copies the artifact and turns
-  the handle into `Built` with the restored sandbox. Detailed errors are
-  stored in the handle error slot (readable before close); invalid
-  data/lease/phase precedence is tested, including pointer/null/oversize
-  checks before mutation.
+  the handle into `Built` with the restored sandbox. Non-fresh-builder and
+  decode/restore failures store/overwrite the handle error slot (readable before
+  close); precheck rejections (invalid handle/wrong phase/null pointer/oversize)
+  return negative codes without writing the slot (prior error untouched), and
+  success clears the slot. Invalid data/phase precedence is tested, including
+  pointer/null/oversize checks before mutation.
 - `dinoe_sandbox_step_limit(handle) -> f64`: restored/stored instruction
   budget for host-side runtime loops, `-1` when unavailable.
 

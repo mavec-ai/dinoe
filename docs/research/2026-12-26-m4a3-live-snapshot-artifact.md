@@ -2,7 +2,9 @@
 
 **Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured
 evidence and the full local gate matrix are recorded below (2026-12-26). Fresh
-read-only reviews and CI closure remain pending (final ledger/plan below).
+branch reviews A/B and the final whole-branch review completed with the four
+minor pre-push fixes applied; scoped re-review, push/CI closure and
+`HEAD == origin/main` remain pending for controller closure (§3.5).
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md`.
 **Design spec:** `docs/superpowers/specs/2026-12-23-dinoe-design.md` §31.
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` §5.3/§6 and
@@ -119,11 +121,14 @@ WASM ABI bumps **10 → 11** (snapshot wire stays v17) with **0 imports** and
 - `dinoe_sandbox_load_snapshot(handle, ptr, len) -> i32`
 - `dinoe_sandbox_step_limit(handle) -> f64`
 
-New exports follow precheck-then-copy discipline: invalid handles, wrong
-phase, non-fresh builder, null pointers, oversize input and encode/decode
-failures return typed negative codes and store descriptive handle errors; the
-first error sticks until close; success clears stale error; documented
-precedence is covered by WASM audit tests and locally by aarch64 Miri
+New exports follow precheck-then-copy discipline: invalid handle, wrong phase,
+non-fresh builder, null pointer, oversize input and encode/decode failures
+return typed negative codes. Precheck rejections (invalid handle, wrong phase,
+null pointer, oversize input) do not write the handle error slot and leave any
+prior slot error untouched; non-fresh-builder rejection, encode failures and
+decode/restore failures store/overwrite the descriptive error slot; successful
+snapshot/load calls clear the slot. Documented precedence is covered by WASM
+audit tests and locally by aarch64 Miri
 (pointer/phase/error paths; heavy 1 MiB success roundtrips are ignored under
 Miri; local result 11 passed, 0 failed, 2 ignored of 13), while the x86_64
 (and full x86_64+aarch64 CI) Miri matrix remains pending.
@@ -265,8 +270,9 @@ bench/test_m4a3.py -v` (6 passed). The Task 8 commit subject is
 `docs: document M4a3 live snapshot artifacts and prepare 0.20.0` (`c2258af`)
 plus its review-fix follow-up `docs: correct M4a3 review findings` (`ebfe861`).
 The Task 8 quick-gate counts above were superseded by the full local gate matrix
-and clean-tree evidence recorded below; fresh read-only reviews and CI closure
-remain pending.
+and clean-tree evidence recorded below. Fresh reviews A/B and the final
+whole-branch review are recorded in §3.5; scoped re-review and CI closure remain
+pending.
 
 ### 3.4 Clean-tree measured evidence and local gate matrix (Task 9 local phase)
 
@@ -276,8 +282,8 @@ raw JSON records `git_dirty:false`, `timestamp_utc:2026-12-26T03:24:31Z`), host
 macOS-27.3.1-arm64 (Apple M3, aarch64). This refreshes the evidence after the
 review fix wave (`3228c1d`: reject non-tty MCP snapshot imports and docs truth
 fixes) and supersedes the earlier pre-fix raw values. Timings are single-host
-wall-clock measurements, not portable performance claims; x86_64 Miri and fresh
-review closure/CI delivery remain pending.
+wall-clock measurements, not portable performance claims; x86_64 Miri, scoped
+re-review and CI delivery remain pending.
 
 - **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,134 bytes,
   sha256 `d72cee884caba735a7486f935638e0f92356fc70740c66653b5541d0f4daa378`)
@@ -344,6 +350,25 @@ review closure/CI delivery remain pending.
   `FUZZ_RUNS=16` **8/8 targets** (`elf`, `cpu`, `network`, `snapshot`,
   `fsimage`, `oci_layer`, `mcp`, `sandbox`), 16 executed units per target =
   128, no crash artifacts.
-- **Pending:** fresh read-only reviews, push/CI (including x86_64+aarch64 Miri
-  runners and `HEAD == origin/main`) remain Task 9 Steps 5–7 and are not claimed
-  here.
+- **Pending:** scoped re-review, push/CI (including x86_64+aarch64 Miri runners
+  and `HEAD == origin/main`) remain pending for controller closure and are not
+  claimed here.
+
+### 3.5 Fresh reviews and final whole-branch review
+
+- Fresh branch review A: clean.
+- Fresh branch review B: one Important functional gap (MCP snapshot import
+  accepted non-tty artifacts, creating unusable sessions) plus docs-truth
+  minors; fixed in `3228c1d` with a non-tty import regression test and doc
+  corrections, then full gates and clean-tree evidence refreshed (`e7198a9`) and
+  measured docs updated (`a1ae6ce`).
+- Task 9 local-phase review fix round: stale "clean-tree evidence pending"
+  wording and plan wording corrected in `b671b62`.
+- Final whole-branch review: no Critical/Important findings; four minor pre-push
+  fixes applied in the final review-fix commit — accurate WASM error-slot
+  wording, quickstart wording deduplication, `sandbox_session_close` tool
+  description documenting restored-session `save:true` rejection, and this
+  review-closure record. Full gates and clean-tree evidence were rerun after
+  these fixes.
+- Scoped re-review, push, green CI and final `HEAD == origin/main` remain pending
+  for controller closure and are not claimed here.

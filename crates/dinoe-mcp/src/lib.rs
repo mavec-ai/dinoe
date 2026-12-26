@@ -1236,7 +1236,7 @@ fn tool_definitions() -> Vec<Value> {
     }));
     tools.push(json!({
         "name": "sandbox_session_close",
-        "description": "Close an in-memory session; save=true first persists the current guest filesystem image to the named sandbox (live process state is discarded).",
+        "description": "Close an in-memory session; save=true first persists the current guest filesystem image to the named sandbox (live process state is discarded). Restored ephemeral sessions reject save:true and only close with save:false or omitted.",
         "inputSchema": {
             "type": "object",
             "properties": {

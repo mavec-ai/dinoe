@@ -22,7 +22,7 @@
   live `.dinoesnap` format/trust/bounds, CLI/TS/MCP behavior, remaining gaps and
   verification/evidence ledger (local gates and clean-tree measured evidence
   recorded at `bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 3228c1d`,
-  evidence commit `e7198a9`; fresh review closure/CI/x86_64 Miri pending).
+  evidence commit `e7198a9`; fresh reviews completed, scoped re-review/CI/x86_64 Miri pending).
 - [M4a3 plan/ledger](docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md):
   implementation plan, status (`implemented; local gates and clean-tree evidence
   recorded, fresh review/CI pending`) and commit/evidence ledger.

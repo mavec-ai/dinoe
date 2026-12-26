@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2 and M4a3 implemented (workspace/SDK 0.20.0; M4a3 clean-tree local evidence recorded, fresh read-only review and CI pending), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), and §31 the authoritative M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), which supersedes the M4a3 gaps while preserving the clean-room/default-deny/determinism boundaries.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2 and M4a3 implemented (workspace/SDK 0.20.0; M4a3 clean-tree local evidence recorded, fresh reviews A/B + final whole-branch review completed with minor fixes, scoped re-review and CI pending), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), and §31 the authoritative M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), which supersedes the M4a3 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -4087,8 +4087,9 @@ MSRV 1.87 unchanged. Research/evidence:
 
 **Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured evidence
 and the full local gate matrix are recorded below (§31.6) at
-`bench/results/raw/m4a3_live_snapshot.json`, while fresh read-only reviews and CI
-closure remain pending (see
+`bench/results/raw/m4a3_live_snapshot.json`; fresh branch reviews A/B and the
+final whole-branch review completed with four minor fixes applied, while scoped
+re-review, push/CI closure and `HEAD == origin/main` remain pending (see
 `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and
 `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`). This addendum
 supersedes the M4a3 gaps left open by §29/§30.
@@ -4212,9 +4213,11 @@ exports (allowlist 79 functions + memory + 2 globals = **82 exports**):
 `dinoe_sandbox_snapshot_copy(handle, dst, cap) -> i32` (bounded by
 `MAX_ARTIFACT_BYTES`; null pointer/phase/invalid-handle precedence tested),
 `dinoe_sandbox_load_snapshot(handle, ptr, len) -> i32` (only on fresh unmodified
-builder handle, validates/restores artifact and transitions to `Built`, errors
-stored in handle slot) and `dinoe_sandbox_step_limit(handle) -> f64` (`-1` when
-unavailable). `dinoe-cli` doctor reports `wasmAbi: 11`; `scripts/check-wasm-abi.py`
+builder handle, validates/restores artifact and transitions to `Built`;
+non-fresh-builder and decode/restore failures store/overwrite the handle error
+slot, precheck rejections like invalid handle/wrong phase/null pointer/oversize
+do not touch it, and success clears it) and `dinoe_sandbox_step_limit(handle) ->
+f64` (`-1` when unavailable). `dinoe-cli` doctor reports `wasmAbi: 11`; `scripts/check-wasm-abi.py`
 checks ABI 11 and the exact 82-export allowlist.
 
 TypeScript `@mavec/dinoe` exports `SNAPSHOT_ARTIFACT_FORMAT = 1`,
@@ -4332,6 +4335,8 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   clean, local aarch64 Miri **11 passed, 0 failed, 2 ignored of 13** (harness
   95.97 s; heavy 1 MiB roundtrips ignored under Miri), fuzz smoke **8/8 targets**
   (`FUZZ_RUNS=16`, 16 executed units each = 128, no crash artifacts). Timings are
-  single-host measurements; fresh review closure/CI delivery links (including
-  x86_64 Miri and `HEAD == origin/main`) remain pending and are recorded in the
-  plan ledger and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
+  single-host measurements; fresh reviews A/B and the final whole-branch review
+  completed with four minor fixes applied; scoped re-review/CI delivery links
+  (including x86_64 Miri and `HEAD == origin/main`) remain pending and are
+  recorded in the plan ledger and
+  `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
