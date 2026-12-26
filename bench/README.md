@@ -97,6 +97,26 @@ engines.
   (using logical `<tmp>/...` labels only). Artifact `sha256` fields are the
   `.dinoesnap` trailer digest over header+manifest+payload (matching
   `snapshot inspect/export`), not a whole-file hash.
+- `m4b1_harness.py` — pure validation helpers for M4b1 cached-template access
+  evidence: metadata/ABI/embedded WASM checks, cache/CLI, MCP and TS image
+  parity, overlay and template Python output/500M-budget checks, rejection
+  message checks, host-path leak scanning and exact payload schema validation;
+  unit tests in `test_m4b1.py`.
+- `m4b1_ts_probe.ts` — Bun probe importing `sdk/typescript/src/control.ts` and
+  `index.ts`; lists/inspects/gets the cached image read-only, creates
+  `ts-py` plus an `/opt/m4b1-dir` + `/etc/m4b1` + `/opt/m4b1-link` overlay
+  sandbox from the shared cache, executes cached `/usr/local/bin/python3` via
+  `LocalSandboxStore.exec` with the default template budget, captures
+  missing/invalid image rejection messages, and emits JSON to stdout.
+- `run_m4b1_template_access.py` — M4b1 evidence runner: requires a clean git
+  tree and exact release CLI `dinoe 0.21.0`, validates release WASM ABI 11
+  (0 imports, 82 exports, 79 functions) and that the TS SDK embedded module
+  matches the release WASM before Docker work; exports the pinned
+  `python:3.11-alpine3.22` arm64 rootfs host-side, pulls it once with
+  `dinoe pull py:3.11 --rootfs`, validates cache files/digests, then runs
+  CLI, MCP and TypeScript cached create/overlay/Python exec/rejection checks
+  against the same store, verifies the cache stays byte-identical, and writes
+  `results/raw/m4b1_template_access.json` only after every check passes.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
   engines (including agent workloads), writes `results/summary.json` and
   `results/summary.md`.
@@ -156,6 +176,12 @@ python3 bench/run_m4a2_templates.py
 # 0.20.0, ABI 11 release WASM, built TS SDK embedded module, and Bun)
 python3 -m unittest bench/test_m4a3.py -v
 python3 bench/run_m4a3_live_snapshot.py
+
+# M4b1 cached-template access evidence (needs clean tree, release CLI 0.21.0,
+# ABI 11 release WASM, built TS SDK embedded module, Bun, and the pinned
+# Docker arm64 python:3.11-alpine3.22 image)
+python3 -m unittest bench/test_m4b1.py -v
+python3 bench/run_m4b1_template_access.py
 ```
 
 Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
