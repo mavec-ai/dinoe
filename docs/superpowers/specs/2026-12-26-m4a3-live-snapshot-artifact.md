@@ -19,7 +19,8 @@ In scope:
 - New pure `.dinoesnap` artifact format wrapping the existing core snapshot
   v17 payload, with bounded metadata and SHA-256 integrity.
 - Core/store session interoperability, including reading M4a2 raw session
-  snapshots during migration.
+  snapshots for legacy compatibility (rewritten as v1 on next session save;
+  export wraps without mutating the stored file; import accepts only v1).
 - CLI `dinoe snapshot export|inspect|import|fork|restore`.
 - TypeScript `Sandbox.snapshot()` / `Sandbox.restore()` over WASM ABI 11,
   with snapshot/restore validated across native and WASM.
@@ -108,8 +109,12 @@ for newly saved sessions (`save_session` encodes an artifact around the live
 sandbox, bounded by `MAX_ARTIFACT_BYTES`). Reading accepts both:
 
 - v1 artifact bytes (preferred), and
-- legacy M4a2 raw core snapshot v17 bytes (migrated on next save/export or
-  import into the store).
+- legacy M4a2 raw core snapshot v17 bytes for read compatibility (resume/
+  doctor/export/fork). Only the next `save_session` rewrites the stored
+  `session.dinoesnap` as v1; `snapshot export` returns a v1 wrapper for a legacy
+  file without mutating it, `snapshot fork` creates a v1 destination without
+  modifying the source file, and `snapshot import` accepts only v1 artifacts
+  (legacy raw v17 import is rejected as invalid).
 
 `resume_session`, `finish_session`, `doctor` session checks and export/fork
 use one validated loader. Invalid/truncated/foreign session files keep
@@ -143,10 +148,14 @@ sync, rename; no-clobber unless `--force`). `snapshot restore` never mutates
 the store; `import`/`fork` are the durable paths. Exit codes follow existing
 run/exec conventions (guest status, 124 step limit, 1 typed CLI error).
 
-Artifact/session error kinds and hints are explicit (`not_found` for missing
-session/sandbox, `already_exists`, `invalid_input` for bad file/builder state,
-`snaplimit`/`invalid_snapshot` mapped to existing CLI error categories with
-concise messages; no host paths in artifact metadata).
+Artifact/session error kinds and hints are explicit: `not_found` for missing
+session/sandbox (missing live session includes a `dinoe shell NAME` hint),
+`conflict` for existing destinations, `invalid_snapshot` for malformed/
+truncated/trailing/foreign/non-tty artifact or session inputs and validation/
+restore failures, `invalid_input` for bad CLI/builder/tty-JSON states,
+`limit_exceeded` for bound violations where applicable, and `io`/`not_found` for
+host file I/O errors, with concise messages and no host paths in artifact
+metadata.
 
 ## 5. TypeScript/WASM contract (ABI 11)
 
@@ -258,9 +267,11 @@ impossible.
   back temp directories; single-writer/no-cross-process-lock limitation
   stays documented.
 - **FFI/unsafe:** only `dinoe-wasm` has unsafe; new pointer/phase/error
-  checks follow existing precheck-then-copy discipline, Miri on x86_64 and
-  aarch64 stays green, `scripts/check-wasm-abi.py` expects ABI 11 and the
-  exact 82-export allowlist.
+  checks follow existing precheck-then-copy discipline. Local aarch64 Miri
+  passed pointer/phase/error coverage (heavy 1 MiB success roundtrips ignored
+  under Miri); the full x86_64+aarch64 final CI Miri matrix remains pending
+  Task 9. `scripts/check-wasm-abi.py` expects ABI 11 and the exact 82-export
+  allowlist.
 
 ## 8. Verification and delivery plan
 
@@ -277,7 +288,7 @@ Implementation follows the repo's test-first/guardrail workflow:
 - **CLI tests:** export/inspect/import/fork/restore happy paths, scripted TTY
   restore, JSON non-tty restore, missing session, non-tty import rejection,
   destination exists/`--force`, atomic failure leaves old destination/store
-  unchanged, legacy raw session migration, corrupt session doctor behavior,
+  unchanged, legacy raw session read compatibility/next-save rewrite, corrupt session doctor behavior,
   conflict guards unchanged, cross-language artifact restore and exact export
   size/version parity.
 - **TS tests:** snapshot/restore/tty/fork roundtrips, wrong-phase/null/oversize

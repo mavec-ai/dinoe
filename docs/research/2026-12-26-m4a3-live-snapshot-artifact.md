@@ -62,14 +62,18 @@ Core adds `Sandbox::step_limit()` and `Sandbox::init_credentials()` (and
 store manifest defaults. Raw `Sandbox::snapshot()`/`restore()` keep their v17
 contract; portable APIs speak `.dinoesnap`.
 
-### 2.2 Store session compatibility and migration
+### 2.2 Store session compatibility and legacy read handling
 
 `<store>/sandboxes/<name>/session.dinoesnap` is written as a format v1 artifact
 for new saves. Loading accepts both v1 artifacts (preferred) and legacy M4a2 raw
-core v17 bytes, migrating on next save/export/import. `resume_session`,
-`finish_session`, `doctor` session checks, export and fork share one validated
-loader; corrupt/truncated/foreign files remain `corrupt_store` diagnostics and
-block `exec`/`snap`/current-FS `fork`. The raw snapshot payload cap stays
+core v17 bytes for read compatibility; only the next `save_session` rewrites the
+stored session as v1. `export_live` reads legacy bytes and returns a v1 wrapper
+without mutating the stored file; `snapshot import` accepts only v1 artifacts
+(raw legacy import is rejected); `fork_live` creates a v1 destination and leaves
+the source stored file untouched. `resume_session`, `finish_session`, `doctor`
+session checks, export and fork share one validated loader; corrupt/truncated/
+foreign files remain `corrupt_store` diagnostics and block `exec`/`snap`/
+current-FS `fork`. The raw snapshot payload cap stays
 384 MiB; artifact storage adds bounded envelope overhead only.
 
 Store `export_live`, `import_live` and `fork_live` are validated live operations:
@@ -115,7 +119,9 @@ New exports follow precheck-then-copy discipline: invalid handles, wrong
 phase, non-fresh builder, null pointers, oversize input and encode/decode
 failures return typed negative codes and store descriptive handle errors; the
 first error sticks until close; success clears stale error; documented
-precedence is covered by WASM audit tests and Miri on x86_64/aarch64.
+precedence is covered by WASM audit tests and locally by aarch64 Miri
+(pointer/phase/error paths; heavy 1 MiB success roundtrips are ignored under
+Miri), while the full x86_64+aarch64 final CI Miri matrix is pending Task 9.
 `scripts/check-wasm-abi.py` enforces the exact ABI 11 export allowlist and
 counts; `doctor` reports `wasmAbi: 11`.
 
@@ -200,13 +206,13 @@ because zero pending input is required.
   manifest exactness, all malformed/truncation/trailing/bad-magic/format/flags/
   version/manifest/digest/length/oversize failures, live-network rejection,
   state fidelity.
-- Store tests: session wrapper roundtrip, legacy raw v17 migration, export/
+- Store tests: session wrapper roundtrip, legacy raw v17 read compatibility/next-save rewrite, export/
   import/fork, tty/non-tty rejection, transactional failure behavior, corrupt
   markers/doctor.
 - CLI tests: export/inspect/import/fork/restore happy paths, JSON fields/
   trust notice, `--force`/conflict, corrupt/truncated/foreign files, missing
   session hints, scripted tty restore, non-tty JSON restore and `--max-steps`,
-  legacy migration, cross-language artifact parity.
+  legacy raw read compatibility (export does not mutate stored file), cross-language artifact parity.
 - WASM/TS tests: ABI 11 counts, pointer/phase/null/oversize/error precedence,
   snapshot/restore roundtrip, tty/fork/non-tty parity, live-network rejection,
   corrupted/foreign inputs, cross-language CLI artifact byte equality,
@@ -216,8 +222,10 @@ because zero pending input is required.
   invalid-artifact cleanup, transfer/session/reserved-byte caps, restored
   session save:true rejection and lifecycle.
 - Audit/fuzz/Miri: malformed artifact corpus, fuzz snapshot mode 2 with
-  `artifact_hello.snapshot` seed and MCP `snapshot_transfer.jsonl` seed, Miri
-  coverage of new WASM FFI tests on x86_64 and aarch64.
+  `artifact_hello.snapshot` seed and MCP `snapshot_transfer.jsonl` seed; local
+  aarch64 Miri passed pointer/phase/error coverage for the new WASM FFI tests
+  (heavy success roundtrips ignored under Miri), with full x86_64+aarch64 final
+  CI evidence pending Task 9.
 
 ### 3.2 Implementation commits (Tasks 1–7)
 

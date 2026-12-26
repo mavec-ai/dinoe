@@ -59,8 +59,9 @@ runner with a host-side image cache and no daemon or account.
   `dinoe shell NAME [--program GUEST] [--rows N --cols N]` (default `/bin/sh -i`;
   `HOME=/tmp` and fixed guest PATH defaults). Ctrl-] (`0x1d`) detaches and
   atomically saves the full live machine to
-  `<store>/sandboxes/<name>/session.dinoesnap` (max 384 MiB); rerun
-  `dinoe shell NAME` to resume. Guest exit writes `fs.dinoefs` (removing the
+  `<store>/sandboxes/<name>/session.dinoesnap` as a format v1 artifact (raw
+  snapshot v17 payload `<=384 MiB`; wrapped artifact max `MAX_ARTIFACT_BYTES =
+  384 MiB + 24 + 64 KiB + 32`); rerun `dinoe shell NAME` to resume. Guest exit writes `fs.dinoefs` (removing the
   detached marker before committing the synced image rename, best-effort
   restoring the session on rename failure) and returns the guest code; step
   limit saves a resumable snapshot (124); timers/deadlines advance even while a
@@ -69,7 +70,10 @@ runner with a host-side image cache and no daemon or account.
   bounded (host input closes in scripts/MCP; MCP clears its queue and returns a
   typed error, then stays usable for output/close). `session.dinoesnap` is a
   portable `.dinoesnap` format v1 artifact (snapshot v17; raw payload max
-  384 MiB); legacy raw v17 sessions load and migrate on save/export.
+  384 MiB). Legacy raw v17 session files still load for resume/doctor/export/
+  fork and are rewritten as v1 only on the next session save (`save_session`);
+  `snapshot export` returns a v1 wrapper without modifying the stored file, and
+  `snapshot import` accepts only v1 artifacts.
 - Portable live `.dinoesnap` artifacts (format 1, snapshot v17, **distinct from
   filesystem `dinoe snap`/`fork`**):
   - `dinoe snapshot export NAME FILE [--force] [--json]` — export a detached
@@ -116,7 +120,9 @@ runner with a host-side image cache and no daemon or account.
   `{"status":"error","error":{"kind":"...","message":"...","hint":"..."}}`
   with nothing on stderr and exit 1. Kinds: `invalid_input`, `not_found`,
   `conflict`, `corrupt_store`, `limit_exceeded`, `io`, `policy`,
-  `invalid_image`, `execution`, `internal`.
+  `invalid_image`, `invalid_snapshot`, `execution`, `internal`.
+  `invalid_snapshot` means malformed/truncated/foreign/non-tty artifact or
+  session input or validation/restore failure; never restore untrusted files.
 - Follow the hint instead of retrying blindly. Common fixes: `dinoe pull` for a
   missing cached image; `dinoe ls`/`create` for missing sandboxes; a larger
   `--max-steps` for step limits; explicit `--registry-allow` hosts for registry

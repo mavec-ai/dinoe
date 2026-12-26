@@ -56,10 +56,14 @@
   tty artifacts driven by host terminal driver and reject `--json`, non-tty
   return normal run/exec result/exit codes; default budget = restored
   `step_limit`). Distinct from filesystem `dinoe snap`/`fork`.
-- Store `session.dinoesnap` uses artifact format 1 (legacy raw v17 sessions load
-  and migrate on next save/export/import); `doctor`/resume/export/fork/import use
-  one validated loader, corrupt sessions stay `corrupt_store` issues; store
-  import/fork use temp-dir + rename transactions. `dinoe shell` detach/resume
+- Store `session.dinoesnap` uses artifact format 1; legacy raw v17 session files
+  remain readable for resume/doctor/export/fork and are rewritten as v1 only on
+  the next session save (`save_session`). `snapshot export` returns a v1 wrapper
+  for a legacy session without mutating the stored file, `snapshot fork` creates
+  a v1 destination leaving the source file unchanged, and `snapshot import`
+  accepts only v1 artifacts. `doctor`/resume/export/fork/import use one validated
+  loader, corrupt sessions stay `corrupt_store` issues; store import/fork use
+  temp-dir + rename transactions. `dinoe shell` detach/resume
   unchanged (Ctrl-] saves, guest exit commits `fs.dinoefs`, step-limit resumable).
 - WASM **ABI 11** remains zero-import with **82 exports** (79 functions + memory
   + `__data_end`/`__heap_base`). New exports:
@@ -95,7 +99,8 @@
   including validated `store.sessions`, per-reference cache health and
   deterministic issues. Runtime errors in `--json` commands emit one JSON
   object (`status: "error"`, `error: {kind, message, hint?}`) to stdout with no
-  stderr and exit 1 (including `invalid_snapshot` for artifact/session errors).
+  stderr and exit 1 (kind `invalid_snapshot` covers malformed/truncated/
+  foreign/non-tty artifact or session inputs and validation/restore failures).
 - Implemented AArch64 ABI: 131 syscalls, including `flock(32)` (validated
   advisory no-op), synthetic `statfs(43)`/`fstatfs(44)` and the bounded
   PTY/termios `ioctl` surface. `DINOEFS` v3, sandbox manifest format 2 and

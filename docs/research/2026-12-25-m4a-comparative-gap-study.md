@@ -24,7 +24,8 @@
 > artifact slice is implemented (pending clean-tree evidence/review); see §11,
 > spec §31 and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
 > CLI `snapshot export|inspect|import|fork|restore`, store session wrapper
-> with legacy raw v17 migration, TS/WASM ABI 11 `snapshot()`/`Sandbox.restore()`
+> with legacy raw v17 read compatibility (rewritten on next session save; export
+> does not mutate the stored file; import accepts only v1), TS/WASM ABI 11 `snapshot()`/`Sandbox.restore()`
 > and chunked 16-tool MCP snapshot transfer now exist. Artifacts are
 > unauthenticated trusted-local blobs (SHA-256 integrity, not authentication),
 > live network state snapshots and optional authenticated envelopes remain
@@ -624,7 +625,7 @@ Delivered in 0.20.0:
   SHA-256 + manifest/core validation detect corruption and malformed/unsupported
   input but do not authenticate origin. No HMAC/signature/key management exists;
   untrusted artifacts must not be restored.
-- **Store/CLI:** `session.dinoesnap` uses format 1 with legacy raw v17 migration;
+- **Store/CLI:** `session.dinoesnap` uses format 1 with legacy raw v17 read compatibility (rewritten on next session save; export does not mutate the stored file; import accepts only v1);
   `dinoe snapshot export|inspect|import|fork|restore` (atomic bounded file I/O,
   JSON metadata without host paths, trusted-local notice, transactional store
   import/fork, tty or non-tty restore paths).

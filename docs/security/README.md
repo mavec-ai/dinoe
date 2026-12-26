@@ -24,8 +24,11 @@ back into ad-hoc patching.
   signature or key management authenticates origin. They contain no host paths,
   timestamps, hostnames, PIDs, OS or tool versions. Restored state is validated
   by `Sandbox::restore`; `inspect`/`export --json` mark `authenticated:false`.
-  Detached `session.dinoesnap` files use the same artifact wrapper (legacy raw
-  v17 snapshots load and migrate on save/export); finalization removes the
+  Detached `session.dinoesnap` files use the same artifact wrapper; legacy raw
+  v17 snapshots remain readable for resume/export/fork/doctor and are rewritten
+  as v1 only on the next session save (`save_session`; `snapshot export` returns
+  a v1 wrapper without mutating the stored file and `snapshot import` accepts
+  only v1 artifacts). Finalization removes the
   detached marker before committing the synced image rename (best-effort
   snapshot restore on failure) so stale sessions cannot overwrite newer state.
   MCP snapshot transfers restore only validated artifacts into ephemeral

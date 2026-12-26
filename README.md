@@ -16,7 +16,9 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > six bounded chunked MCP tools (**16 tools total**, raw chunks up to 512 KiB,
 > at most 4 active transfers and 4 live sessions, reserved bytes capped at
 > `MAX_ARTIFACT_BYTES`). Named-store detached sessions use the artifact wrapper
-> (`session.dinoesnap`) and read/migrate legacy raw v17 snapshots; `.dinoesnap`
+> (`session.dinoesnap`) and read legacy raw v17 snapshots (rewritten as v1 on the next
+> session save; export returns a v1 wrapper without mutating the stored file, import
+> accepts only v1 artifacts); `.dinoesnap`
 > files are **unauthenticated trusted-local blobs** (canonical manifest + SHA-256
 > trailer detect corruption; core validation rejects malformed/unsupported live
 > network state; no HMAC or signature authenticates origin — never restore
@@ -238,8 +240,10 @@ bun test
   `rustix` raw-mode host handling, resize detection and scripted line/control staging;
   `dinoe shell NAME` persists exact live sessions across invocations via atomic
   `session.dinoesnap` `.dinoesnap` artifacts (format v1 wrapping snapshot v17; Ctrl-]
-  detaches, guest exit commits `fs.dinoefs`, legacy raw v17 sessions migrate on next
-  save/export, corrupt sessions are typed `corrupt_store` and reported by `doctor`);
+  detaches, guest exit commits `fs.dinoefs`, legacy raw v17 sessions remain readable
+  and are rewritten as v1 on the next session save—export returns a v1 wrapper without
+  modifying the stored file and import accepts only v1 artifacts—corrupt sessions are
+  typed `corrupt_store` and reported by `doctor`);
   TS SDK `attachTty`/`tty*` over WASM ABI 11; MCP 16-tool surface includes bounded
   pull-polled `sandbox_session_*` and chunked snapshot tools (1 MiB input, 16 MiB
   output/call, 10M steps/call, 4 live sessions, 4 active transfers, 512 KiB chunks).
@@ -250,7 +254,7 @@ bun test
   (`--json` metadata/results, atomic file writes, `--force` overwrite guard, ephemeral
   restore with `--max-steps`, tty artifacts driven through the host terminal or
   rejected for `--json`); named-store `session.dinoesnap` wrapper with legacy raw v17
-  migration and transactional import/fork; TS `Sandbox#snapshot()` /
+  read compatibility (rewrite on next session save) and transactional import/fork; TS `Sandbox#snapshot()` /
   `Sandbox.restore()` plus `SNAPSHOT_ARTIFACT_FORMAT = 1` / `SNAPSHOT_VERSION = 17`
   over WASM ABI 11; MCP chunked export/import/abort tools restoring ephemeral unbound
   sessions (reject `save:true`, pending queued input blocks export). Artifacts are
@@ -574,10 +578,13 @@ bun test
   deterministic machine, and atomically persists guest filesystem writes for every terminal
   `RunStatus`; `snap`/`fork` checkpoint and clone filesystem images; `ls`/`rm` manage named
   sandboxes. Writes use temp-file/dir + atomic rename; snapshots use exclusive hard-link
-  creation. The MCP server exposes ten tools: `sandbox_create`/`sandbox_exec`/
-  `sandbox_fork`/`sandbox_ls`/`sandbox_rm`/`sandbox_snap` plus bounded in-memory
+  creation. The MCP server exposes sixteen tools: `sandbox_create`/`sandbox_exec`/
+  `sandbox_fork`/`sandbox_ls`/`sandbox_rm`/`sandbox_snap`, bounded in-memory
   `sandbox_session_start`/`sandbox_session_send`/`sandbox_session_resize`/
-  `sandbox_session_close` (pull-polled PTY sessions; see below) over newline-delimited
+  `sandbox_session_close` (pull-polled PTY sessions), and chunked snapshot
+  `sandbox_session_snapshot_start`/`sandbox_snapshot_export_read`/
+  `sandbox_snapshot_import_start`/`sandbox_snapshot_import_write`/
+  `sandbox_snapshot_import_finish`/`sandbox_snapshot_transfer_abort` (see below) over newline-delimited
   stdio for both legacy MCP clients (`initialize`, versions
   `2025-11-25`/`2025-06-18`) and modern stateless `2026-07-28` clients (`_meta`,
   `server/discover`, `resultType`, `ttlMs`/`cacheScope`). MCP tools never read host paths;
@@ -602,7 +609,7 @@ bun test
 - **CLI (`dinoe`)** — `run` (byte-accurate stdio, `--file`/`--rootfs`/`--device` preloading
   with host/mode/char-device support, cached-image target resolution with fixed guest PATH
   lookup, env/stdin/seed/limits, base64 JSON reports, shell-style fault exit codes), plus
-  global `--store` and `pull`/`image ls|rm`/`doctor`/`create`/`exec`/`shell`/`snap`/`fork`/`ls`/`rm`/`mcp`
+  global `--store` and `pull`/`image ls|rm`/`doctor`/`create`/`exec`/`shell`/`snapshot`/`snap`/`fork`/`ls`/`rm`/`mcp`
   verbs with typed human/JSON errors and actionable hints. `run --tty`/`exec --tty` stream
   host-attached PTY sessions (scripted stdin is staged one line/control byte per turn;
   interactive stdin uses safe raw-mode handling, polled resize and immediate output);
@@ -1030,8 +1037,9 @@ JSON mode (`--json`) writes exactly one object to stdout and no diagnostics to s
 Host/configuration failures instead emit `{"status":"error","error":{"kind":"...",
 "message":"...","hint":"..."}}` on stdout with empty stderr and exit 1. Kinds are
 `invalid_input`, `not_found`, `conflict`, `corrupt_store`, `limit_exceeded`, `io`,
-`policy`, `invalid_image`, `execution` and `internal`; human mode adds a `dinoe: hint:`
-line. `stdout`/`stderr` are base64 so binary output is never corrupted by lossy text
+`policy`, `invalid_image`, `invalid_snapshot`, `execution` and `internal`; human mode
+adds a `dinoe: hint:` line. `invalid_snapshot` covers malformed/truncated/foreign/
+non-tty artifact or session inputs and artifact/session validation or restore failures. `stdout`/`stderr` are base64 so binary output is never corrupted by lossy text
 conversion. With `--net-allow`/`--net-allow-udp`/`--net-allow-tcp-inbound`/
 `--net-allow-udp-inbound` rules, `dinoe run` drives
 `dinoe-net`'s `HostTransport` pump automatically (TCP+UDP); without any network transport
@@ -1074,7 +1082,7 @@ in human mode and emit structured JSON with `--json`.
 |---|---|
 | `dinoe create NAME [--oci DIR [--oci-ref REF] \| --oci-image REF [--registry-allow HOST[:PORT]]... [--registry-allow-insecure-loopback-http] [--registry-loopback-http-endpoint] [--registry-require-digest] \| --rootfs DIR] [--file GUEST=HOST]... [--dir GUEST]... [--symlink GUEST=TARGET]... [--device GUEST=MAJOR:MINOR[:OCTAL_MODE]]... [--uid U32] [--gid U32] [--group GID]... [--seed U64] [--json]` | Build and atomically persist a named sandbox filesystem image from a local OCI layout, a host-side pulled OCI registry image (`linux/arm64`, filesystem layers only), or a host rootfs directory, plus extra preloads. `--oci`/`--oci-image`/`--rootfs` are mutually exclusive; `--oci-ref` requires `--oci`; `--registry-allow` (repeatable exact `host[:port]`, including token/redirect hosts) requires `--oci-image`; loopback plain HTTP is opt-in (`--registry-allow-insecure-loopback-http`); using HTTP for the initial loopback registry endpoint also requires `--registry-loopback-http-endpoint`; `--registry-require-digest` requires `@sha256:...`. Host rootfs/`--file` mode bits are preserved; extra dirs/files/devices/symlinks apply in that order and standard `/dev` defaults fill only missing paths; `--uid`/`--gid`/`--group` persist the initial identity in manifest format 2 (defaults 1000/1000/empty; at most 64 groups). |
 | `dinoe exec NAME [--stdin TEXT \| --stdin-file PATH] [--tty [--rows N --cols N]] [--env KEY=VALUE]... [--seed U64] [--uid U32] [--gid U32] [--group GID]... [--max-steps N] [--max-output-bytes BYTES] [--json] PROGRAM [ARGS]...` | Resolve `PROGRAM` (guest path) in the sandbox filesystem, run a fresh guest pid 1 with that image, forward output/exit code like `run`, and persist resulting guest filesystem writes. `--uid`/`--gid`/`--group` override the stored identity for this call only (any `--group` replaces the stored list); `--seed` overrides the manifest seed for this call only. `--tty` attaches a host-controlled PTY and streams terminal I/O (rejects `--json`/`--max-output-bytes`; CLI default max steps 500M). |
-| `dinoe shell NAME [--program GUEST] [--env KEY=VALUE]... [--rows N --cols N] [--max-steps N] [ARGS]...` | Start or resume a durable interactive host-attached PTY session for a named sandbox (`/bin/sh -i` default, fixed `PATH` plus `HOME=/tmp` unless `--env` overrides). Ctrl-] (`0x1d`) detaches and atomically saves the full live machine as a portable `.dinoesnap` artifact at `<store>/sandboxes/<name>/session.dinoesnap` (format 1, raw payload max 384 MiB); rerun `dinoe shell NAME` to resume exact processes/fds/clock/RNG/PTY state (legacy raw v17 session files still load and migrate on next save/export). Guest exit validates/writes `fs.dinoefs`, removes the session snapshot and returns the guest exit code; `step_limit` saves a resumable snapshot (124); faults/deadlocks keep prior persisted state. New-session options/args are rejected while resuming. |
+| `dinoe shell NAME [--program GUEST] [--env KEY=VALUE]... [--rows N --cols N] [--max-steps N] [ARGS]...` | Start or resume a durable interactive host-attached PTY session for a named sandbox (`/bin/sh -i` default, fixed `PATH` plus `HOME=/tmp` unless `--env` overrides). Ctrl-] (`0x1d`) detaches and atomically saves the full live machine as a portable `.dinoesnap` artifact at `<store>/sandboxes/<name>/session.dinoesnap` (format 1, raw payload max 384 MiB; max artifact `MAX_ARTIFACT_BYTES = 384 MiB + 24 + 64 KiB + 32`); rerun `dinoe shell NAME` to resume exact processes/fds/clock/RNG/PTY state (legacy raw v17 session files still load and are rewritten as v1 on the next session save; `snapshot export` returns a v1 wrapper without modifying the stored file, while `snapshot import` accepts only v1 artifacts). Guest exit validates/writes `fs.dinoefs`, removes the session snapshot and returns the guest exit code; `step_limit` saves a resumable snapshot (124); faults/deadlocks keep prior persisted state. New-session options/args are rejected while resuming. |
 | `dinoe snapshot export NAME FILE [--force] [--json]` | Validate a named sandbox's detached live session and atomically write a portable `.dinoesnap` artifact to `FILE` (refuses an existing file unless `--force`; parent directory must exist). `--json` emits `{sandbox, formatVersion:1, kind:"live-machine", snapshotVersion:17, snapshotBytes, artifactBytes, sha256}` without host paths. Missing detached session is `not_found` with a `dinoe shell NAME` hint. |
 | `dinoe snapshot inspect FILE [--json]` | Bounded read, envelope/integrity + full restore validation, and metadata output (JSON includes `authenticated:false`; human output prints the unauthenticated trusted-local notice). Never writes state or the store. |
 | `dinoe snapshot import FILE NAME [--json]` | Validate a tty-attached artifact and transactionally create a new named sandbox `NAME` whose stored session is the exact artifact (paused; resume with `dinoe shell NAME`). Rejects existing names and non-tty artifacts; host-derived manifest identity/seed defaults do not alter the live machine state. |
@@ -1098,8 +1106,11 @@ named filesystem snapshots and `ls`/`rm` remain available. `.dinoesnap` artifact
 (canonical manifest + SHA-256 trailer) plus full core snapshot validation detects
 corruption/truncation/malformed/unsupported state (including rejecting live host-mediated
 network state), but does **not** authenticate origin; never restore untrusted artifacts.
-Legacy raw v17 `session.dinoesnap` files are accepted for migration (rewritten as format v1
-on next save/export), and corrupt session files block resume and are reported by `doctor`.
+Legacy raw v17 `session.dinoesnap` files remain readable by resume/doctor/export/fork and are
+rewritten as format v1 only on the next session save (`save_session`); `snapshot export`
+returns a v1 wrapper for a legacy session without mutating the stored file, `snapshot fork`
+creates a v1 destination without modifying the source file, and `snapshot import` accepts
+only v1 artifacts. Corrupt session files block resume and are reported by `doctor`.
 The store remains single-writer per sandbox (no cross-process lock; overlapping
 `shell`/`exec`/`snap`/`fork`/snapshot writers must be serialized externally). `dinoe
 snapshot` operates on live machine state, distinct from filesystem `dinoe snap`/`fork`
@@ -1208,23 +1219,29 @@ const base = await Sandbox.builder()
   .maxSteps(1_000_000)
   .create();
 
-const left = base.fork();
-const right = base.fork();
-left.replaceStdin("left\n");
-right.replaceStdin("right\n");
+const owned: Sandbox[] = [base];
+try {
+  const left = base.fork();
+  owned.push(left);
+  const right = base.fork();
+  owned.push(right);
+  left.replaceStdin("left\n");
+  right.replaceStdin("right\n");
+  const a = await left.run();   // { status: "exited", exitCode: 0, steps, stdout: Uint8Array, ... }
+  const b = await right.run();
+  new TextDecoder().decode(a.stdout);   // "echo:left\n"
+  new TextDecoder().decode(b.stdout);   // "echo:right\n"
 
-const a = await left.run();   // { status: "exited", exitCode: 0, steps, stdout: Uint8Array, ... }
-const b = await right.run();
-new TextDecoder().decode(a.stdout);   // "echo:left\n"
-new TextDecoder().decode(b.stdout);   // "echo:right\n"
-left.close(); right.close(); base.close();
-
-// Live .dinoesnap artifacts (WASM ABI 11, artifact format 1, snapshot v17)
-const artifact = base.snapshot();            // Uint8Array starting with "DINOSNAP"
-const restored = await Sandbox.restore(artifact);
-const branch = restored.fork();              // independent live branch
-const restoredRun = await restored.run();
-restored.close(); branch.close();
+  // Live .dinoesnap artifacts (WASM ABI 11, artifact format 1, snapshot v17)
+  const artifact = base.snapshot();            // Uint8Array starting with "DINOSNAP"
+  const restored = await Sandbox.restore(artifact);
+  owned.push(restored);
+  const branch = restored.fork();              // independent live branch
+  owned.push(branch);
+  await restored.run();
+} finally {
+  for (const sandbox of owned.reverse()) sandbox.close();
+}
 
 // Or one-shot:
 const result = await Sandbox.run({ program: echo, stdin: "hi\n" });
@@ -1455,7 +1472,8 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   terminal I/O lives in the CLI/embedder driver (`rustix` safe termios/poll) and no host
   terminal descriptor enters the engine. Session snapshots (`session.dinoesnap`) are
   `.dinoesnap` format v1 artifacts wrapping the max 384 MiB raw core snapshot v17 (legacy
-  raw v17 accepted for migration): canonical manifest + SHA-256 trailer + full core
+  raw v17 accepted for read compatibility and rewritten on next session save): canonical
+  manifest + SHA-256 trailer + full core
   validation (with FNV-1a-64 inside the raw snapshot) detect corruption only, not
   authentication. Live `.dinoesnap` files are **unauthenticated trusted-local blobs** —
   no HMAC/signature/key management exists, and untrusted artifacts must not be restored.
@@ -1577,7 +1595,7 @@ TS tty API and bounded MCP session tools; snapshot v17 adds PTY/ctty/max_ptys st
 M4a3 (0.20.0) adds live `.dinoesnap` artifacts end-to-end: pure `dinoe-artifact` format
 v1 codec (canonical manifest + SHA-256 trailer around snapshot v17, raw payload max
 384 MiB), CLI `snapshot export|inspect|import|fork|restore`, store `session.dinoesnap`
-wrapper with legacy raw v17 migration and transactional import/fork, WASM **ABI 11**
+wrapper with legacy raw v17 read compatibility and transactional import/fork, WASM **ABI 11**
 (0 imports, 82 exports/79 functions) + TypeScript `Sandbox#snapshot()`/
 `Sandbox.restore()` and exported format constants, and six bounded chunked MCP snapshot
 tools (16 tools total, 512 KiB chunks, 4 active transfers, 4 live sessions, non-durable
@@ -1653,12 +1671,20 @@ Intentional M2b2 deviations and limits:
   hard caps of 10,000,000 `maxSteps` and 16 MiB `maxOutputBytes` (no wall-clock timeout or
   cancellation for `sandbox_exec`). Tool order is fixed/deterministic; messages are
   newline-delimited and capped at 32 MiB; EOF exits cleanly; unknown notifications are
-  ignored. M4a2 adds ten-tool surface with four bounded in-memory pull-polled PTY session
-  tools (`sandbox_session_start/send/resize/close`; 4 sessions, 1 MiB input, 16 MiB
-  output/call, 10M steps/call, output status `pty_wait`/`step_limit`/`output_limit`;
-  `close {save:true}` persists filesystem; guest exit/fault/deadlock persists and retires;
-  non-durable across server restarts; live sessions block conflicting
-  `exec`/`snap`/`fork`). Tools never expose host filesystem paths (`sandbox_create` accepts
+  ignored. M4a2 added the four bounded in-memory pull-polled PTY session tools
+  (`sandbox_session_start/send/resize/close`; 4 sessions, 1 MiB input, 16 MiB output/call,
+  10M steps/call, output status `pty_wait`/`step_limit`/`output_limit`; `close {save:true}`
+  persists filesystem; guest exit/fault/deadlock persists and retires; non-durable across
+  server restarts; live sessions block conflicting `exec`/`snap`/`fork`). M4a3 brings the
+  surface to sixteen tools with six bounded chunked snapshot transfer tools
+  (`sandbox_session_snapshot_start`, `sandbox_snapshot_export_read`,
+  `sandbox_snapshot_import_start/write/finish`, `sandbox_snapshot_transfer_abort`):
+  canonical standard-base64 raw chunks up to 512 KiB, at most 4 active transfers and 4
+  live sessions, reserved transfer bytes capped at `MAX_ARTIFACT_BYTES`, the 32 MiB
+  JSON-RPC line bound unchanged, export blocked while queued input is pending, restored
+  sessions ephemeral/unbound (`sandbox:null`) and rejecting `close {save:true}`, invalid
+  imports consuming the transfer, all sessions/transfers in-memory non-durable. Tools
+  never expose host filesystem paths (`sandbox_create` accepts
   inline UTF-8/base64 files/dirs/symlinks only); host-rootfs creation remains a CLI/SDK
   operation sharing the same store. MCP does not expose file read/write/list tools or
   arbitrary host access.
@@ -2321,7 +2347,7 @@ Intentional M3b OCI-import deviations and limits:
 
 M4a3 (0.20.0) is implemented (pending clean-tree evidence and fresh review): live
 `.dinoesnap` artifacts end-to-end (format v1 codec around snapshot v17, CLI
-`snapshot export|inspect|import|fork|restore`, store wrapper/legacy migration,
+`snapshot export|inspect|import|fork|restore`, store wrapper/legacy read compatibility,
 WASM ABI 11 + TS `snapshot()`/`Sandbox.restore()`, chunked MCP snapshot tools/16 tools
 total). M4a2 (0.19.0) template-capable bounded defaults/full offline Python templates,
 deterministic PTY/devpts/termios, host-attached sessions, CLI `--tty`/durable `shell`,

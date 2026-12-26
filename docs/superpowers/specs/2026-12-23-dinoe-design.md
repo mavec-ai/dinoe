@@ -444,7 +444,8 @@ Ordered after M0, each as its own design + plan:
   - **Future networking and capabilities (later):** UDP `listen`/`accept` if ever added,
      DNS/hostname policy, raw/ICMP sockets or further transports (no raw host passthrough);
      each remaining slice gets its own design/plan.
-6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
+6. **M4 — Platform:** CLI/TS/WASM/MCP live-machine snapshot artifacts (`.dinoesnap`)
+   delivered in 0.20.0 (M4a3; artifact format 1, snapshot v17, WASM ABI 11; see §31), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
 7. **Hardening:** fuzz ELF loader, syscall paths, interpreter decoder; differential tests vs
@@ -4145,7 +4146,12 @@ network state cannot be exported/restored.
 `<store>/sandboxes/<name>/session.dinoesnap` is written as a format v1 artifact
 for newly saved sessions (`save_session` wraps the live sandbox; bounded by
 `MAX_ARTIFACT_BYTES`). Reading accepts both v1 artifacts (preferred) and legacy
-M4a2 raw core snapshot v17 bytes, rewritten as v1 on next save/export/import.
+M4a2 raw core snapshot v17 bytes for read compatibility: resume/doctor/export/
+fork can read legacy files, but only the next `save_session` rewrites the stored
+file as v1. `export_live` returns a v1 wrapper for a legacy session without
+mutating the stored file; `import_live` accepts only v1 artifacts (legacy raw
+v17 import is rejected); `fork_live` installs the destination as v1 while
+leaving the source file unchanged.
 `resume_session`/`finish_session`/`doctor` validation and `export_live`/
 `fork_live` use one validated loader; corrupt/truncated/foreign session files
 remain typed `corrupt_store` diagnostics and block `exec`/`snap`/current-FS
@@ -4264,7 +4270,10 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   host paths/timestamps/OS enter artifacts; no new host network/filesystem access
   exists in engine/TS/MCP; CLI file writes are atomic and bounded; store import/
   fork transactions roll back temp directories. FFI adds only audited null/
-  phase/handle/oversize precedence in `dinoe-wasm`; Miri x86_64+aarch64 covers it.
+  phase/handle/oversize precedence in `dinoe-wasm`; local aarch64 Miri covers
+  pointer/phase/error paths (heavy 1 MiB success roundtrips are ignored under
+  Miri), while full x86_64+aarch64 final CI Miri evidence remains pending
+  Task 9.
 - **Known limits:** artifacts are unauthenticated trusted-local blobs (no HMAC/
   signature/key management); snapshots with live host-mediated network state are
   rejected; no x86-64, online guest package provisioning/DNS/TLS gateway or
@@ -4274,7 +4283,7 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
 - **Verification:** unit/integration tests cover deterministic encode/restore/
   re-encode, malformed/oversize/header/manifest/digest/version/trailing failures,
   state fidelity (PTY/credentials/timers/fds/cwd), live-network rejection, store
-  legacy migration/atomicity, CLI export/inspect/import/fork/restore/TTY/JSON/
+  legacy read compatibility/next-save rewrite/atomicity, CLI export/inspect/import/fork/restore/TTY/JSON/
   errors, WASM ABI 11 pointer/phase/roundtrip and TS snapshot/restore/cross-host
   parity, MCP 16 tools/chunks/offsets/bounds/abort/ephemeral lifecycle, audit
   malformed corpus, fuzz snapshot mode 2 + seeds and Miri. Clean-tree raw

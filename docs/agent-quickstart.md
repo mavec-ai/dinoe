@@ -127,8 +127,10 @@ printf 'hello\nexit\n' | ./target/release/dinoe run --tty guest/fixtures/ptytool
   restore, polls for input, detects window-size changes and flushes output
   immediately. EOF closes guest terminal input.
 - Ctrl-] (`0x1d`) detaches only in `dinoe shell`: it atomically writes the
-  complete live snapshot to `<store>/sandboxes/<name>/session.dinoesnap`
-  (max 384 MiB). Rerun `dinoe shell <name>` to resume exact processes, fds,
+  complete live snapshot to `<store>/sandboxes/<name>/session.dinoesnap` as a
+  format v1 artifact (raw snapshot v17 payload `<=384 MiB`; wrapped artifact max
+  `MAX_ARTIFACT_BYTES = 384 MiB + 24 + 64 KiB + 32`). Rerun `dinoe shell <name>`
+  to resume exact processes, fds,
   clock, RNG and PTY state; new-session options are rejected while resuming.
   Guest exit validates/encodes `fs.dinoefs`, prepares a synced temp image,
   removes the session marker before committing the image rename (best-effort
@@ -137,8 +139,11 @@ printf 'hello\nexit\n' | ./target/release/dinoe run --tty guest/fixtures/ptytool
   state. Pending virtual timers/deadlines advance before a `pty_wait`, so
   background timers still fire while a shell waits for host input.
   `session.dinoesnap` is a portable `.dinoesnap` **format v1** artifact (wrapped
-  core snapshot v17; raw payload max 384 MiB); legacy raw v17 sessions load and
-  migrate on next save/export. Artifacts are **unauthenticated trusted-local
+  core snapshot v17; raw payload max 384 MiB). Legacy raw v17 session files
+  still load for resume/doctor/export/fork and are rewritten as v1 only on the
+  next session save (`save_session`); `snapshot export` returns a v1 wrapper
+  without modifying the stored file, and `snapshot import` accepts only v1
+  artifacts. Artifacts are **unauthenticated trusted-local
   blobs** (canonical manifest + SHA-256 trailer + core validation detect
   corruption/malformed/live-network state, not origin); never restore untrusted
   files.
@@ -225,7 +230,8 @@ stdout, nothing on stderr, and exit code 1:
 ```
 
 Stable error kinds: `invalid_input`, `not_found`, `conflict`, `corrupt_store`,
-`limit_exceeded`, `io`, `policy`, `invalid_image`, `execution`, `internal`.
+`limit_exceeded`, `io`, `policy`, `invalid_image`, `invalid_snapshot`,
+`execution`, `internal`.
 Human mode writes `dinoe: <message>` followed by `dinoe: hint: <hint>` when a
 hint is available. Clap usage errors remain plain text with exit code 2. Guest
 outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
@@ -272,7 +278,7 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
 | Symptom | Action |
 |---|---|
 | `not found in cache` | Run `dinoe image ls --json`; cache the image with `dinoe pull` or fix the reference tag. |
-| `invalid_snapshot` | Treat `.dinoesnap` as trusted-local; inspect with `dinoe snapshot inspect FILE --json`, use `snapshot restore`/`export` for non-tty/ttys respectively, or recreate the artifact from a live session. |
+| `invalid_snapshot` | The `.dinoesnap` file failed validation/restore or is not accepted for that operation (malformed/truncated/foreign/non-tty import/corrupt/live-network state). Inspect it with `dinoe snapshot inspect FILE --json`; recreate a corrupt/foreign artifact from a trusted local live session with `snapshot export`, or use ephemeral `snapshot restore FILE` for non-tty artifacts instead of durable `snapshot import`. Never restore untrusted artifacts. |
 | `policy` / `OCI registry policy` | Add every registry/token/redirect host with `--registry-allow HOST[:PORT]`; loopback HTTP requires explicit loopback flags. |
 | Guest command not found | Pass an absolute guest path or set `--env PATH=/guest/dir`. |
 | Step limit (exit 124) | Rerun with a larger `--max-steps` or simplify the command. |
