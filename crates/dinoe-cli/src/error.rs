@@ -2,6 +2,7 @@
 
 use std::io::{self, Write};
 
+use dinoe_artifact::ArtifactError;
 use dinoe_control::ControlError;
 use dinoe_core::Error as CoreError;
 use dinoe_oci::OciError;
@@ -124,6 +125,13 @@ impl CliError {
             ),
             ControlError::Core(err) => Self::from_core(err),
         }
+    }
+
+    pub(crate) fn from_artifact(err: ArtifactError) -> Self {
+        let message = err.to_string();
+        Self::new("invalid_snapshot", message).with_hint(
+            "treat .dinoesnap files as trusted-local artifacts: SHA-256 detects corruption but does not authenticate origin, so do not restore untrusted artifacts",
+        )
     }
 
     pub(crate) fn from_oci(err: OciError) -> Self {
