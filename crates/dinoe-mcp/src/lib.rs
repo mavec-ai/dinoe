@@ -13,10 +13,11 @@ use std::io::{BufRead, Write};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
+use dinoe_artifact::{ARTIFACT_FORMAT_VERSION, MAX_ARTIFACT_BYTES, encode, restore};
 use dinoe_control::{ExecOptions, IdentityOverrides, SandboxIdentity, SandboxInfo, SandboxStore};
 use dinoe_core::{
     DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, FilesystemImage, Limits, RunResult, RunStatus,
-    Sandbox,
+    SNAPSHOT_VERSION, Sandbox,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -34,7 +35,7 @@ pub const LEGACY_LATEST: &str = "2025-11-25";
 const SERVER_NAME: &str = "dinoe";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SUPPORTED_VERSIONS: [&str; 1] = [MODERN_VERSION];
-const TOOL_NAMES: [&str; 10] = [
+const TOOL_NAMES: [&str; 16] = [
     "sandbox_create",
     "sandbox_exec",
     "sandbox_fork",
@@ -45,6 +46,12 @@ const TOOL_NAMES: [&str; 10] = [
     "sandbox_session_send",
     "sandbox_session_resize",
     "sandbox_session_close",
+    "sandbox_session_snapshot_start",
+    "sandbox_snapshot_export_read",
+    "sandbox_snapshot_import_start",
+    "sandbox_snapshot_import_write",
+    "sandbox_snapshot_import_finish",
+    "sandbox_snapshot_transfer_abort",
 ];
 /// Hard ceiling on model-supplied `maxSteps` in `sandbox_exec`.
 pub const MAX_TOOL_STEPS: u64 = 10_000_000;
@@ -60,6 +67,11 @@ pub const MAX_SESSION_PENDING_INPUT_BYTES: usize = MAX_SESSION_INPUT_BYTES;
 pub const MAX_SESSION_ARGS: usize = 256;
 /// Maximum concurrent in-memory PTY sessions per MCP server.
 pub const MAX_TOOL_SESSIONS: usize = 4;
+/// Maximum decoded bytes in one snapshot transfer chunk (512 KiB).
+pub const MAX_TRANSFER_CHUNK_BYTES: usize = 512 * 1024;
+/// Maximum concurrent in-memory snapshot transfers per MCP server.
+pub const MAX_TOOL_TRANSFERS: usize = 4;
+const MAX_TRANSFER_RESERVED_BYTES: usize = dinoe_artifact::MAX_ARTIFACT_BYTES;
 const SESSION_RUN_SLICE_STEPS: u64 = 100_000;
 const CACHE_TTL_MS: u64 = 60_000;
 const CACHE_SCOPE: &str = "public";
@@ -151,6 +163,8 @@ pub struct McpServer {
     legacy_initialized: bool,
     sessions: BTreeMap<String, McpSession>,
     next_session_id: u64,
+    transfers: BTreeMap<String, Transfer>,
+    next_transfer_id: u64,
 }
 
 impl McpServer {
@@ -162,6 +176,8 @@ impl McpServer {
             legacy_initialized: false,
             sessions: BTreeMap::new(),
             next_session_id: 1,
+            transfers: BTreeMap::new(),
+            next_transfer_id: 1,
         }
     }
 
@@ -353,6 +369,18 @@ impl McpServer {
             "sandbox_session_send" => self.tool_sandbox_session_send(&args_value),
             "sandbox_session_resize" => self.tool_sandbox_session_resize(&args_value),
             "sandbox_session_close" => self.tool_sandbox_session_close(&args_value),
+            "sandbox_session_snapshot_start" => {
+                self.tool_sandbox_session_snapshot_start(&args_value)
+            }
+            "sandbox_snapshot_export_read" => self.tool_sandbox_snapshot_export_read(&args_value),
+            "sandbox_snapshot_import_start" => self.tool_sandbox_snapshot_import_start(&args_value),
+            "sandbox_snapshot_import_write" => self.tool_sandbox_snapshot_import_write(&args_value),
+            "sandbox_snapshot_import_finish" => {
+                self.tool_sandbox_snapshot_import_finish(&args_value)
+            }
+            "sandbox_snapshot_transfer_abort" => {
+                self.tool_sandbox_snapshot_transfer_abort(&args_value)
+            }
             other => {
                 return Err(RpcError::new(
                     INVALID_PARAMS,
@@ -422,8 +450,27 @@ impl McpServer {
     fn live_session_for(&self, name: &str) -> Option<&str> {
         self.sessions
             .values()
-            .find(|session| session.sandbox_name == name)
+            .find(|session| session.sandbox_name.as_deref() == Some(name))
             .map(|session| session.id.as_str())
+    }
+
+    fn reserved_transfer_bytes(&self) -> usize {
+        self.transfers
+            .values()
+            .map(Transfer::total_bytes)
+            .fold(0usize, |total, bytes| total.saturating_add(bytes))
+    }
+
+    fn next_transfer_id(&mut self) -> String {
+        let id = format!("t{}", self.next_transfer_id);
+        self.next_transfer_id = self.next_transfer_id.wrapping_add(1).max(1);
+        id
+    }
+
+    fn take_transfer(&mut self, transfer_id: &str) -> Result<Transfer, String> {
+        self.transfers
+            .remove(transfer_id)
+            .ok_or_else(|| format!("unknown transfer {transfer_id:?}"))
     }
 
     fn tool_sandbox_exec(&self, args: &Value) -> Result<Value, String> {
@@ -519,17 +566,18 @@ impl McpServer {
         self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
         let mut session = McpSession {
             id: id.clone(),
-            sandbox_name: args.name.clone(),
+            sandbox_name: Some(args.name.clone()),
             sandbox,
             pending_input: VecDeque::new(),
         };
         let outcome = run_session(&mut session, max_steps)?;
-        let value = session_result_value(&id, &args.name, &session, &outcome);
+        let value = session_result_value(&id, Some(&args.name), &session, &outcome);
         if outcome.status.is_terminal() {
-            let name = session.sandbox_name.clone();
-            self.store
-                .finish_session(&name, &session.sandbox)
-                .map_err(|err| tool_control_error(&err))?;
+            if let Some(name) = session.sandbox_name.as_deref() {
+                self.store
+                    .finish_session(name, &session.sandbox)
+                    .map_err(|err| tool_control_error(&err))?;
+            }
         } else {
             self.sessions.insert(id, session);
         }
@@ -561,13 +609,20 @@ impl McpServer {
                 return Err(err);
             }
         };
-        let value = session_result_value(&session.id, &session.sandbox_name, &session, &outcome);
+        let value = session_result_value(
+            &session.id,
+            session.sandbox_name.as_deref(),
+            &session,
+            &outcome,
+        );
         if outcome.status.is_terminal() {
-            let name = session.sandbox_name.clone();
-            if let Err(err) = self.store.finish_session(&name, &session.sandbox) {
-                self.sessions.insert(args.session_id, session);
-                return Err(tool_control_error(&err));
+            if let Some(name) = session.sandbox_name.clone() {
+                if let Err(err) = self.store.finish_session(&name, &session.sandbox) {
+                    self.sessions.insert(args.session_id, session);
+                    return Err(tool_control_error(&err));
+                }
             }
+            // Unbound restored sessions are discarded on terminal outcomes.
         } else {
             self.sessions.insert(args.session_id, session);
         }
@@ -598,10 +653,15 @@ impl McpServer {
         };
         let saved = args.save.unwrap_or(false);
         if saved {
-            if let Err(err) = self
-                .store
-                .finish_session(&session.sandbox_name, &session.sandbox)
-            {
+            let Some(name) = session.sandbox_name.clone() else {
+                let message = format!(
+                    "cannot save restored ephemeral session {:?}: it is not bound to a sandbox; use save:false to close",
+                    args.session_id
+                );
+                self.sessions.insert(args.session_id, session);
+                return Err(message);
+            };
+            if let Err(err) = self.store.finish_session(&name, &session.sandbox) {
                 self.sessions.insert(args.session_id, session);
                 return Err(tool_control_error(&err));
             }
@@ -612,6 +672,244 @@ impl McpServer {
             "closed": true,
             "saved": saved,
         }))
+    }
+
+    fn tool_sandbox_session_snapshot_start(&mut self, args: &Value) -> Result<Value, String> {
+        let args: SessionSnapshotStartArgs = parse_tool_args(args)?;
+        let Some(session) = self.sessions.get(&args.session_id) else {
+            return Err(format!("unknown session {:?}", args.session_id));
+        };
+        if !session.pending_input.is_empty() {
+            return Err(format!(
+                "session {:?} has {} bytes of pending queued input; drain pending input with sandbox_session_send before exporting a snapshot",
+                args.session_id,
+                session.pending_input.len()
+            ));
+        }
+        let bytes =
+            encode(&session.sandbox).map_err(|err| format!("snapshot encode failed: {err}"))?;
+        if self.transfers.len() >= MAX_TOOL_TRANSFERS {
+            return Err(format!(
+                "at most {MAX_TOOL_TRANSFERS} active transfers are allowed; abort one first"
+            ));
+        }
+        let reserved = self.reserved_transfer_bytes();
+        if reserved.saturating_add(bytes.len()) > MAX_TRANSFER_RESERVED_BYTES {
+            return Err(format!(
+                "reserved transfer bytes would exceed limit of {MAX_TRANSFER_RESERVED_BYTES}; abort a transfer first"
+            ));
+        }
+        let total_bytes = bytes.len();
+        let transfer_id = self.next_transfer_id();
+        self.transfers
+            .insert(transfer_id.clone(), Transfer::Export { bytes });
+        Ok(json!({
+            "transferId": transfer_id,
+            "totalBytes": total_bytes,
+            "chunkBytes": MAX_TRANSFER_CHUNK_BYTES,
+            "formatVersion": ARTIFACT_FORMAT_VERSION,
+            "snapshotVersion": SNAPSHOT_VERSION,
+        }))
+    }
+
+    fn tool_sandbox_snapshot_export_read(&mut self, args: &Value) -> Result<Value, String> {
+        let args: ExportReadArgs = parse_tool_args(args)?;
+        let max_bytes = match args.max_bytes {
+            None => MAX_TRANSFER_CHUNK_BYTES,
+            Some(value) => {
+                if value == 0 || value > MAX_TRANSFER_CHUNK_BYTES as u64 {
+                    return Err(format!(
+                        "maxBytes must be between 1 and {MAX_TRANSFER_CHUNK_BYTES} inclusive"
+                    ));
+                }
+                usize::try_from(value)
+                    .map_err(|_| format!("maxBytes exceeds {MAX_TRANSFER_CHUNK_BYTES}"))?
+            }
+        };
+        let Some(transfer) = self.transfers.get(&args.transfer_id) else {
+            return Err(format!("unknown transfer {:?}", args.transfer_id));
+        };
+        let Transfer::Export { bytes } = transfer else {
+            return Err(format!(
+                "transfer {:?} is not an export transfer",
+                args.transfer_id
+            ));
+        };
+        let total_bytes = bytes.len();
+        let offset = usize::try_from(args.offset).map_err(|_| {
+            format!(
+                "offset {} is out of bounds for export transfer of {total_bytes} bytes",
+                args.offset
+            )
+        })?;
+        if offset >= total_bytes {
+            return Err(format!(
+                "offset {offset} is out of bounds for export transfer of {total_bytes} bytes (must be < totalBytes)"
+            ));
+        }
+        let len = max_bytes.min(total_bytes - offset);
+        let next_offset = offset + len;
+        let data = BASE64.encode(&bytes[offset..next_offset]);
+        let done = next_offset == total_bytes;
+        if done {
+            self.transfers.remove(&args.transfer_id);
+        }
+        Ok(json!({
+            "transferId": args.transfer_id,
+            "offset": offset,
+            "bytes": len,
+            "nextOffset": next_offset,
+            "totalBytes": total_bytes,
+            "data": data,
+            "done": done,
+        }))
+    }
+
+    fn tool_sandbox_snapshot_import_start(&mut self, args: &Value) -> Result<Value, String> {
+        let args: ImportStartArgs = parse_tool_args(args)?;
+        let total_bytes = usize::try_from(args.total_bytes).map_err(|_| {
+            format!(
+                "totalBytes must be between 1 and {MAX_ARTIFACT_BYTES} inclusive for a transfer"
+            )
+        })?;
+        if total_bytes == 0 || total_bytes > MAX_ARTIFACT_BYTES {
+            return Err(format!(
+                "totalBytes must be between 1 and {MAX_ARTIFACT_BYTES} inclusive for a transfer"
+            ));
+        }
+        if self.transfers.len() >= MAX_TOOL_TRANSFERS {
+            return Err(format!(
+                "at most {MAX_TOOL_TRANSFERS} active transfers are allowed; abort one first"
+            ));
+        }
+        let reserved = self.reserved_transfer_bytes();
+        if reserved.saturating_add(total_bytes) > MAX_TRANSFER_RESERVED_BYTES {
+            return Err(format!(
+                "reserved transfer bytes would exceed limit of {MAX_TRANSFER_RESERVED_BYTES}; abort a transfer first"
+            ));
+        }
+        let transfer_id = self.next_transfer_id();
+        self.transfers.insert(
+            transfer_id.clone(),
+            Transfer::Import {
+                total_bytes,
+                received: Vec::new(),
+            },
+        );
+        Ok(json!({
+            "transferId": transfer_id,
+            "totalBytes": total_bytes,
+            "chunkBytes": MAX_TRANSFER_CHUNK_BYTES,
+        }))
+    }
+
+    fn tool_sandbox_snapshot_import_write(&mut self, args: &Value) -> Result<Value, String> {
+        let args: ImportWriteArgs = parse_tool_args(args)?;
+        let Some(transfer) = self.transfers.get_mut(&args.transfer_id) else {
+            return Err(format!("unknown transfer {:?}", args.transfer_id));
+        };
+        let Transfer::Import {
+            total_bytes,
+            received,
+        } = transfer
+        else {
+            return Err(format!(
+                "transfer {:?} is not an import transfer",
+                args.transfer_id
+            ));
+        };
+        let offset = usize::try_from(args.offset).map_err(|_| {
+            format!(
+                "offset {} does not match expected transfer offset {}",
+                args.offset,
+                received.len()
+            )
+        })?;
+        if offset != received.len() {
+            return Err(format!(
+                "offset mismatch for import transfer: expected {}, got {offset}",
+                received.len()
+            ));
+        }
+        let chunk = decode_transfer_chunk(&args.data)?;
+        let new_len = received
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| format!("import transfer exceeds declared totalBytes {total_bytes}"))?;
+        if new_len > *total_bytes {
+            return Err(format!(
+                "import transfer chunk exceeds declared totalBytes {} (received {} + {} bytes)",
+                *total_bytes,
+                received.len(),
+                chunk.len()
+            ));
+        }
+        received.extend_from_slice(&chunk);
+        Ok(json!({
+            "transferId": args.transfer_id,
+            "receivedBytes": received.len(),
+            "totalBytes": *total_bytes,
+        }))
+    }
+
+    fn tool_sandbox_snapshot_import_finish(&mut self, args: &Value) -> Result<Value, String> {
+        let args: ImportFinishArgs = parse_tool_args(args)?;
+        let (total_bytes, received_bytes) = match self.transfers.get(&args.transfer_id) {
+            None => return Err(format!("unknown transfer {:?}", args.transfer_id)),
+            Some(Transfer::Export { .. }) => {
+                return Err(format!(
+                    "transfer {:?} is not an import transfer",
+                    args.transfer_id
+                ));
+            }
+            Some(Transfer::Import {
+                total_bytes,
+                received,
+            }) => (*total_bytes, received.len()),
+        };
+        if received_bytes != total_bytes {
+            return Err(format!(
+                "import transfer {:?} is incomplete: received {received_bytes} of {total_bytes} totalBytes",
+                args.transfer_id
+            ));
+        }
+        if self.sessions.len() >= MAX_TOOL_SESSIONS {
+            return Err(format!(
+                "at most {MAX_TOOL_SESSIONS} live sessions are allowed; close one first"
+            ));
+        }
+        let transfer = self.take_transfer(&args.transfer_id)?;
+        let Transfer::Import { received, .. } = transfer else {
+            return Err(format!(
+                "transfer {:?} is not an import transfer",
+                args.transfer_id
+            ));
+        };
+        let sandbox =
+            restore(&received).map_err(|err| format!("invalid snapshot artifact: {err}"))?;
+        let id = format!("s{}", self.next_session_id);
+        self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
+        self.sessions.insert(
+            id.clone(),
+            McpSession {
+                id: id.clone(),
+                sandbox_name: None,
+                sandbox,
+                pending_input: VecDeque::new(),
+            },
+        );
+        Ok(json!({
+            "sessionId": id,
+            "sandbox": Value::Null,
+            "formatVersion": ARTIFACT_FORMAT_VERSION,
+            "snapshotVersion": SNAPSHOT_VERSION,
+        }))
+    }
+
+    fn tool_sandbox_snapshot_transfer_abort(&mut self, args: &Value) -> Result<Value, String> {
+        let args: TransferAbortArgs = parse_tool_args(args)?;
+        let _ = self.take_transfer(&args.transfer_id)?;
+        Ok(json!({"transferId": args.transfer_id, "aborted": true}))
     }
 
     fn tool_sandbox_fork(&self, args: &Value) -> Result<Value, String> {
@@ -641,7 +939,7 @@ impl McpServer {
             .rm(&args.name)
             .map_err(|err| tool_control_error(&err))?;
         self.sessions
-            .retain(|_, session| session.sandbox_name != args.name);
+            .retain(|_, session| session.sandbox_name.as_deref() != Some(args.name.as_str()));
         Ok(json!({"name": args.name, "removed": true}))
     }
 
@@ -943,6 +1241,82 @@ fn tool_definitions() -> Vec<Value> {
             "additionalProperties": false
         }
     }));
+    tools.push(json!({
+        "name": "sandbox_session_snapshot_start",
+        "description": "Encode a live in-memory session as a versioned .dinoesnap artifact and open a bounded chunked export transfer; requires zero pending queued input.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "sessionId": {"type": "string", "description": "Live session id"}
+            },
+            "required": ["sessionId"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_snapshot_export_read",
+        "description": "Read the next base64 chunk of an export transfer at offset; removes the transfer when the final byte is returned.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "transferId": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0, "maximum": MAX_ARTIFACT_BYTES},
+                "maxBytes": {"type": "integer", "minimum": 1, "maximum": MAX_TRANSFER_CHUNK_BYTES, "description": "Maximum decoded bytes to return (default 512 KiB)."}
+            },
+            "required": ["transferId", "offset"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_snapshot_import_start",
+        "description": "Open a bounded chunked import transfer reserving totalBytes without preallocating storage.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "totalBytes": {"type": "integer", "minimum": 1, "maximum": MAX_ARTIFACT_BYTES}
+            },
+            "required": ["totalBytes"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_snapshot_import_write",
+        "description": "Append one canonical standard-base64 chunk (at most 512 KiB decoded) to an import transfer at the exact received offset.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "transferId": {"type": "string"},
+                "offset": {"type": "integer", "minimum": 0, "maximum": MAX_ARTIFACT_BYTES},
+                "data": {"type": "string", "description": "Canonical standard base64 chunk (1..=512 KiB decoded)"}
+            },
+            "required": ["transferId", "offset", "data"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_snapshot_import_finish",
+        "description": "Validate and restore a completed import transfer into an ephemeral unbound session (sandbox:null).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "transferId": {"type": "string"}
+            },
+            "required": ["transferId"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "sandbox_snapshot_transfer_abort",
+        "description": "Abort and remove an export or import snapshot transfer.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "transferId": {"type": "string"}
+            },
+            "required": ["transferId"],
+            "additionalProperties": false
+        }
+    }));
     debug_assert_eq!(tools.len(), TOOL_NAMES.len());
     tools
 }
@@ -989,9 +1363,28 @@ fn fault_kind_name(kind: FaultKind) -> &'static str {
 
 struct McpSession {
     id: String,
-    sandbox_name: String,
+    sandbox_name: Option<String>,
     sandbox: Sandbox,
     pending_input: VecDeque<u8>,
+}
+
+enum Transfer {
+    Export {
+        bytes: Vec<u8>,
+    },
+    Import {
+        total_bytes: usize,
+        received: Vec<u8>,
+    },
+}
+
+impl Transfer {
+    fn total_bytes(&self) -> usize {
+        match self {
+            Self::Export { bytes } => bytes.len(),
+            Self::Import { total_bytes, .. } => *total_bytes,
+        }
+    }
 }
 
 enum SessionStatus {
@@ -1213,7 +1606,7 @@ fn run_session(session: &mut McpSession, max_steps: u64) -> Result<SessionOutcom
 
 fn session_result_value(
     id: &str,
-    sandbox: &str,
+    sandbox: Option<&str>,
     session: &McpSession,
     outcome: &SessionOutcome,
 ) -> Value {
@@ -1264,6 +1657,74 @@ fn decode_session_input(input: Option<&str>, encoding: Option<&str>) -> Result<V
             "unsupported input encoding {other:?}; expected \"utf8\" or \"base64\""
         )),
     }
+}
+
+fn decode_transfer_chunk(data: &str) -> Result<Vec<u8>, String> {
+    let max_encoded = MAX_TRANSFER_CHUNK_BYTES.div_ceil(3).saturating_mul(4);
+    if data.is_empty() {
+        return Err("base64 transfer chunk must not be empty".to_string());
+    }
+    if data.len() > max_encoded {
+        return Err(format!(
+            "base64 transfer chunk exceeds {MAX_TRANSFER_CHUNK_BYTES} decoded bytes"
+        ));
+    }
+    let bytes = BASE64
+        .decode(data)
+        .map_err(|err| format!("invalid base64 transfer chunk: {err}"))?;
+    if bytes.is_empty() {
+        return Err("base64 transfer chunk must not be empty".to_string());
+    }
+    if bytes.len() > MAX_TRANSFER_CHUNK_BYTES {
+        return Err(format!(
+            "base64 transfer chunk exceeds {MAX_TRANSFER_CHUNK_BYTES} decoded bytes"
+        ));
+    }
+    if BASE64.encode(&bytes) != data {
+        return Err("invalid base64 transfer chunk: must be canonical standard base64".to_string());
+    }
+    Ok(bytes)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct SessionSnapshotStartArgs {
+    session_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ExportReadArgs {
+    transfer_id: String,
+    offset: u64,
+    #[serde(default)]
+    max_bytes: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ImportStartArgs {
+    total_bytes: u64,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ImportWriteArgs {
+    transfer_id: String,
+    offset: u64,
+    data: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct ImportFinishArgs {
+    transfer_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+struct TransferAbortArgs {
+    transfer_id: String,
 }
 
 #[derive(Debug, Deserialize)]

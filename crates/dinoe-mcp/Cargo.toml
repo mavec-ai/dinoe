@@ -10,6 +10,7 @@ description = "Dual-era MCP stdio server exposing the Dinoe named-sandbox contro
 
 [dependencies]
 base64 = { workspace = true }
+dinoe-artifact = { workspace = true }
 dinoe-control = { workspace = true }
 dinoe-core = { workspace = true }
 serde = { workspace = true }
