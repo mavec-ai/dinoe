@@ -9,6 +9,7 @@ publish = false
 description = "Deterministic Phase 0 fuzz/property/malformed-input audit harness for Dinoe."
 
 [dev-dependencies]
+dinoe-artifact = { workspace = true }
 dinoe-core = { workspace = true }
 dinoe-cpu = { workspace = true }
 dinoe-elf = { workspace = true }

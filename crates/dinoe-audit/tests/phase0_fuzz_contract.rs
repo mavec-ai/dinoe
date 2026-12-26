@@ -10,6 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dinoe_artifact::ArtifactError;
 use dinoe_control::SandboxStore;
 use dinoe_core::{FilesystemImage, Limits, RunStatus, Sandbox};
 use dinoe_cpu::{CpuError, CpuState};
@@ -29,6 +30,7 @@ use serde_json::Value;
 use std::io::Write;
 
 const HELLO_ELF: &[u8] = include_bytes!("../../../guest/fixtures/hello.elf");
+const ECHO_ELF: &[u8] = include_bytes!("../../../guest/fixtures/echo.elf");
 const TAR_MEDIA: &str = "application/vnd.oci.image.layer.v1.tar";
 const GZIP_MEDIA: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 
@@ -744,6 +746,424 @@ fn oci_reference_and_layer_parsers_never_panic_on_hostile_input() {
         "OCI fuzz panics/transaction failures:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn artifact_decoder_rejects_malformed_inputs_deterministically() {
+    let mut sandbox = Sandbox::builder()
+        .program(ECHO_ELF.to_vec())
+        .program_name("/echo")
+        .stdin(b"artifact\n")
+        .max_steps(100_000)
+        .build()
+        .expect("build echo sandbox");
+    let result = sandbox.run();
+    assert!(matches!(result.status, RunStatus::Exited(0)));
+    assert_eq!(result.stdout, b"echo:artifact\n");
+
+    let artifact = dinoe_artifact::encode(&sandbox).expect("encode echo artifact");
+    assert!(artifact.starts_with(b"DINOSNAP"));
+    let manifest_len =
+        u32::from_le_bytes(artifact[12..16].try_into().expect("manifest len")) as usize;
+    let snapshot_len =
+        u64::from_le_bytes(artifact[16..24].try_into().expect("snapshot len")) as usize;
+    const HEADER_LEN: usize = 24;
+    const TRAILER_LEN: usize = 32;
+    let manifest_start = HEADER_LEN;
+    let manifest_end = manifest_start + manifest_len;
+    let payload_end = manifest_end + snapshot_len;
+    assert_eq!(artifact.len(), payload_end + TRAILER_LEN);
+
+    let info = dinoe_artifact::inspect(&artifact).expect("inspect valid artifact");
+    assert_eq!(info.manifest.format, 1);
+    assert_eq!(info.manifest.snapshot_version, 17);
+    assert_eq!(info.manifest.snapshot_bytes, snapshot_len as u64);
+    assert_eq!(info.artifact_bytes, artifact.len());
+    dinoe_artifact::validate(&artifact).expect("validate valid artifact");
+    let restored = dinoe_artifact::restore(&artifact).expect("restore valid artifact");
+    assert_eq!(restored.stdout(), b"echo:artifact\n");
+
+    // Every truncation (header, manifest, payload, trailer boundaries) fails
+    // closed as Truncated deterministically without panicking on any entry point.
+    for repeat in 0..2 {
+        for len in 0..artifact.len() {
+            let candidate = &artifact[..len];
+            assert!(
+                matches!(
+                    dinoe_artifact::inspect(candidate),
+                    Err(dinoe_artifact::ArtifactError::Truncated)
+                ),
+                "inspect accepted truncation at {len} (repeat {repeat})"
+            );
+            assert!(
+                matches!(
+                    dinoe_artifact::validate(candidate),
+                    Err(dinoe_artifact::ArtifactError::Truncated)
+                ),
+                "validate accepted truncation at {len} (repeat {repeat})"
+            );
+            assert!(
+                matches!(
+                    dinoe_artifact::restore(candidate),
+                    Err(dinoe_artifact::ArtifactError::Truncated)
+                ),
+                "restore accepted truncation at {len} (repeat {repeat})"
+            );
+        }
+    }
+    let mut boundary_lengths = vec![
+        0,
+        1,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        15,
+        16,
+        23,
+        24,
+        55,
+        56,
+        manifest_start,
+        manifest_start + 1,
+        manifest_end - 1,
+        manifest_end,
+        manifest_end + 1,
+        payload_end - 1,
+        payload_end,
+        payload_end + 1,
+        artifact.len() - TRAILER_LEN,
+        artifact.len() - 1,
+    ];
+    boundary_lengths.retain(|&len| len < artifact.len());
+    boundary_lengths.sort_unstable();
+    boundary_lengths.dedup();
+    for len in boundary_lengths {
+        assert_artifact_rejected(
+            &format!("boundary truncation {len}"),
+            &artifact[..len],
+            Some(ArtifactErrorKind::Truncated),
+        );
+    }
+
+    // Bit flips across every header byte, every manifest and trailer byte, and
+    // payload header/boundary/spread positions all fail closed deterministically.
+    for offset in 0..HEADER_LEN {
+        for mask in [0x01u8, 0x80u8] {
+            let mut candidate = artifact.clone();
+            candidate[offset] ^= mask;
+            assert_artifact_rejected(
+                &format!("header bit flip at {offset} mask {mask:#x}"),
+                &candidate,
+                None,
+            );
+        }
+    }
+    for offset in manifest_start..manifest_end {
+        let mask = if offset % 2 == 0 { 0x01u8 } else { 0x80u8 };
+        let mut candidate = artifact.clone();
+        candidate[offset] ^= mask;
+        assert_artifact_rejected(
+            &format!("manifest bit flip at {offset}"),
+            &candidate,
+            Some(ArtifactErrorKind::Integrity),
+        );
+    }
+    let mut payload_probes = vec![
+        manifest_end,
+        manifest_end + 1,
+        manifest_end + 8,
+        manifest_end + 9,
+        manifest_end + snapshot_len / 2,
+        payload_end - 1,
+    ];
+    for index in 1..32usize {
+        payload_probes.push(manifest_end + snapshot_len * index / 32);
+    }
+    payload_probes.retain(|&offset| offset >= manifest_end && offset < payload_end);
+    payload_probes.sort_unstable();
+    payload_probes.dedup();
+    for offset in payload_probes {
+        let mask = if offset % 2 == 0 { 0x01u8 } else { 0x80u8 };
+        let mut candidate = artifact.clone();
+        candidate[offset] ^= mask;
+        assert_artifact_rejected(
+            &format!("payload bit flip at {offset}"),
+            &candidate,
+            Some(ArtifactErrorKind::Integrity),
+        );
+    }
+    for offset in payload_end..artifact.len() {
+        let mask = if offset % 2 == 0 { 0x01u8 } else { 0x80u8 };
+        let mut candidate = artifact.clone();
+        candidate[offset] ^= mask;
+        assert_artifact_rejected(
+            &format!("trailer bit flip at {offset}"),
+            &candidate,
+            Some(ArtifactErrorKind::Integrity),
+        );
+    }
+
+    // Header structure and length fields reject unknown formats/flags and
+    // out-of-range lengths with typed errors.
+    let mut unknown_format = artifact.clone();
+    unknown_format[8..10].copy_from_slice(&2u16.to_le_bytes());
+    assert_artifact_rejected(
+        "unknown format",
+        &unknown_format,
+        Some(ArtifactErrorKind::UnsupportedFormat),
+    );
+
+    let mut unknown_flags = artifact.clone();
+    unknown_flags[10..12].copy_from_slice(&1u16.to_le_bytes());
+    assert_artifact_rejected(
+        "unknown flags",
+        &unknown_flags,
+        Some(ArtifactErrorKind::UnsupportedFlags),
+    );
+
+    let mut bad_magic = artifact.clone();
+    bad_magic[0] = b'X';
+    assert_artifact_rejected("bad magic", &bad_magic, Some(ArtifactErrorKind::BadMagic));
+
+    for (label, offset, value, expected) in [
+        (
+            "zero manifest length",
+            12usize,
+            vec![0u8, 0, 0, 0],
+            ArtifactErrorKind::InvalidManifestLength,
+        ),
+        (
+            "oversize manifest length",
+            12,
+            (65_537u32).to_le_bytes().to_vec(),
+            ArtifactErrorKind::InvalidManifestLength,
+        ),
+        (
+            "zero snapshot length",
+            16,
+            0u64.to_le_bytes().to_vec(),
+            ArtifactErrorKind::InvalidSnapshotLength,
+        ),
+        (
+            "oversize snapshot length",
+            16,
+            (384u64 * 1024 * 1024 + 1).to_le_bytes().to_vec(),
+            ArtifactErrorKind::InvalidSnapshotLength,
+        ),
+        (
+            "u64 max snapshot length",
+            16,
+            u64::MAX.to_le_bytes().to_vec(),
+            ArtifactErrorKind::InvalidSnapshotLength,
+        ),
+    ] {
+        let mut candidate = artifact.clone();
+        candidate[offset..offset + value.len()].copy_from_slice(&value);
+        assert_artifact_rejected(label, &candidate, Some(expected));
+    }
+
+    // Digest mismatch and trailing bytes.
+    let mut bad_digest = artifact.clone();
+    let last = bad_digest.len() - 1;
+    bad_digest[last] ^= 0x01;
+    assert_artifact_rejected(
+        "bad trailer digest",
+        &bad_digest,
+        Some(ArtifactErrorKind::Integrity),
+    );
+
+    let mut trailing = artifact.clone();
+    trailing.extend_from_slice(b"trailing");
+    assert_artifact_rejected(
+        "trailing bytes",
+        &trailing,
+        Some(ArtifactErrorKind::TrailingBytes),
+    );
+
+    // Manifest semantic failures with a recomputed valid SHA-256 trailer so
+    // decoding reaches manifest validation.
+    let manifest_bytes = artifact[manifest_start..manifest_end].to_vec();
+    let payload_bytes = artifact[manifest_end..payload_end].to_vec();
+    let rebuild = |manifest: &[u8]| -> Vec<u8> {
+        let mut out =
+            Vec::with_capacity(HEADER_LEN + manifest.len() + payload_bytes.len() + TRAILER_LEN);
+        out.extend_from_slice(&artifact[..8]);
+        out.extend_from_slice(&artifact[8..12]);
+        out.extend_from_slice(&(manifest.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(payload_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(manifest);
+        out.extend_from_slice(&payload_bytes);
+        out.resize(out.len() + TRAILER_LEN, 0);
+        refresh_artifact_digest(&mut out);
+        out
+    };
+
+    let manifest_text = String::from_utf8(manifest_bytes.clone()).expect("manifest UTF-8");
+    assert!(
+        manifest_text.contains(&format!("\"snapshotBytes\":{snapshot_len}")),
+        "unexpected manifest: {manifest_text}"
+    );
+
+    let mut spaced_manifest = Vec::with_capacity(manifest_bytes.len() + 1);
+    spaced_manifest.push(b' ');
+    spaced_manifest.extend_from_slice(&manifest_bytes);
+    assert_artifact_rejected(
+        "noncanonical manifest whitespace",
+        &rebuild(&spaced_manifest),
+        Some(ArtifactErrorKind::InvalidManifest),
+    );
+
+    let mut unknown_manifest = manifest_bytes.clone();
+    assert_eq!(unknown_manifest.pop(), Some(b'}'));
+    unknown_manifest.extend_from_slice(br#","hostPath":"/tmp"}"#);
+    assert_artifact_rejected(
+        "unknown manifest field",
+        &rebuild(&unknown_manifest),
+        Some(ArtifactErrorKind::InvalidManifest),
+    );
+
+    let snapshot_bytes_key = format!("\"snapshotBytes\":{snapshot_len}");
+    let mismatched_snapshot = manifest_text.replacen(&snapshot_bytes_key, "\"snapshotBytes\":1", 1);
+    assert_ne!(mismatched_snapshot, manifest_text);
+    assert_artifact_rejected(
+        "manifest snapshotBytes mismatch",
+        &rebuild(mismatched_snapshot.as_bytes()),
+        Some(ArtifactErrorKind::InvalidManifest),
+    );
+
+    let wrong_manifest_format = manifest_text.replacen("\"format\":1", "\"format\":2", 1);
+    assert_ne!(wrong_manifest_format, manifest_text);
+    assert_artifact_rejected(
+        "manifest format mismatch",
+        &rebuild(wrong_manifest_format.as_bytes()),
+        Some(ArtifactErrorKind::UnsupportedFormat),
+    );
+
+    let wrong_snapshot_version =
+        manifest_text.replacen("\"snapshotVersion\":17", "\"snapshotVersion\":18", 1);
+    assert_ne!(wrong_snapshot_version, manifest_text);
+    assert_artifact_rejected(
+        "manifest snapshotVersion mismatch",
+        &rebuild(wrong_snapshot_version.as_bytes()),
+        Some(ArtifactErrorKind::SnapshotVersion),
+    );
+
+    // Core payload failures reached only after envelope + digest validation.
+    let mut payload_bad_magic = artifact.clone();
+    payload_bad_magic[manifest_end] = b'X';
+    refresh_artifact_digest(&mut payload_bad_magic);
+    assert_artifact_rejected(
+        "payload bad magic",
+        &payload_bad_magic,
+        Some(ArtifactErrorKind::Snapshot),
+    );
+
+    let mut payload_bad_version = artifact.clone();
+    payload_bad_version[manifest_end + 8..manifest_end + 10].copy_from_slice(&18u16.to_le_bytes());
+    refresh_artifact_digest(&mut payload_bad_version);
+    assert_artifact_rejected(
+        "payload unsupported version",
+        &payload_bad_version,
+        Some(ArtifactErrorKind::SnapshotVersion),
+    );
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactErrorKind {
+    TooLarge,
+    Truncated,
+    TrailingBytes,
+    BadMagic,
+    UnsupportedFormat,
+    UnsupportedFlags,
+    InvalidManifestLength,
+    InvalidManifest,
+    InvalidSnapshotLength,
+    Integrity,
+    SnapshotVersion,
+    Snapshot,
+}
+
+fn artifact_error_kind(err: &ArtifactError) -> ArtifactErrorKind {
+    match err {
+        ArtifactError::TooLarge => ArtifactErrorKind::TooLarge,
+        ArtifactError::Truncated => ArtifactErrorKind::Truncated,
+        ArtifactError::TrailingBytes => ArtifactErrorKind::TrailingBytes,
+        ArtifactError::BadMagic => ArtifactErrorKind::BadMagic,
+        ArtifactError::UnsupportedFormat(_) => ArtifactErrorKind::UnsupportedFormat,
+        ArtifactError::UnsupportedFlags(_) => ArtifactErrorKind::UnsupportedFlags,
+        ArtifactError::InvalidManifestLength(_) => ArtifactErrorKind::InvalidManifestLength,
+        ArtifactError::InvalidManifest(_) => ArtifactErrorKind::InvalidManifest,
+        ArtifactError::InvalidSnapshotLength(_) => ArtifactErrorKind::InvalidSnapshotLength,
+        ArtifactError::Integrity => ArtifactErrorKind::Integrity,
+        ArtifactError::SnapshotVersion { .. } => ArtifactErrorKind::SnapshotVersion,
+        ArtifactError::Snapshot(_) => ArtifactErrorKind::Snapshot,
+    }
+}
+
+type ArtifactCallOutcome = (ArtifactErrorKind, String);
+type ArtifactOutcomes = (
+    ArtifactCallOutcome,
+    ArtifactCallOutcome,
+    ArtifactCallOutcome,
+);
+
+fn artifact_reject_outcomes(bytes: &[u8]) -> Result<ArtifactOutcomes, String> {
+    let inspect = match dinoe_artifact::inspect(bytes) {
+        Ok(info) => return Err(format!("inspect accepted malformed artifact: {info:?}")),
+        Err(err) => (artifact_error_kind(&err), format!("{err:?}")),
+    };
+    let validate = match dinoe_artifact::validate(bytes) {
+        Ok(info) => return Err(format!("validate accepted malformed artifact: {info:?}")),
+        Err(err) => (artifact_error_kind(&err), format!("{err:?}")),
+    };
+    let restore = match dinoe_artifact::restore(bytes) {
+        Ok(_) => return Err("restore accepted malformed artifact".to_string()),
+        Err(err) => (artifact_error_kind(&err), format!("{err:?}")),
+    };
+    Ok((inspect, validate, restore))
+}
+
+fn assert_artifact_rejected(label: &str, bytes: &[u8], expected: Option<ArtifactErrorKind>) {
+    let first = match artifact_reject_outcomes(bytes) {
+        Ok(outcomes) => outcomes,
+        Err(message) => panic!("{label}: {message}"),
+    };
+    for (call, (kind, text)) in [
+        ("inspect", &first.0),
+        ("validate", &first.1),
+        ("restore", &first.2),
+    ] {
+        if let Some(expected) = expected {
+            assert_eq!(
+                *kind, expected,
+                "{label}: {call} returned wrong typed error variant: {text}"
+            );
+        }
+    }
+    let second = match artifact_reject_outcomes(bytes) {
+        Ok(outcomes) => outcomes,
+        Err(message) => panic!("{label}: {message} on repeat"),
+    };
+    assert_eq!(first, second, "{label}: outcome changed on repeat");
+}
+
+fn refresh_artifact_digest(bytes: &mut [u8]) {
+    let split = bytes.len().checked_sub(32).expect("artifact has trailer");
+    let digest = decode_sha256_hex(&sha256_hex(&bytes[..split]));
+    bytes[split..].copy_from_slice(&digest);
+}
+
+fn decode_sha256_hex(text: &str) -> [u8; 32] {
+    assert_eq!(text.len(), 64, "SHA-256 hex length");
+    let mut out = [0u8; 32];
+    for (index, byte) in out.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).expect("SHA-256 hex");
+    }
+    out
 }
 
 #[test]

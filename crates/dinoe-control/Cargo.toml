@@ -9,6 +9,7 @@ authors.workspace = true
 description = "Daemonless named-sandbox store and control plane for Dinoe."
 
 [dependencies]
+dinoe-artifact = { workspace = true }
 dinoe-core = { workspace = true }
 dinoe-oci = { workspace = true, features = ["registry"] }
 serde = { workspace = true }

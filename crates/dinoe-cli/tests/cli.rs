@@ -258,7 +258,7 @@ fn invalid_inputs_fail_cleanly_with_exit_one() {
 fn version_and_help_are_available() {
     let out = dinoe(&["--version"]);
     assert!(out.status.success());
-    assert_eq!(stdout(&out), "dinoe 0.19.0\n");
+    assert_eq!(stdout(&out), "dinoe 0.20.0\n");
     let out = dinoe(&["run", "--help"]);
     assert!(out.status.success());
     let help = stdout(&out);

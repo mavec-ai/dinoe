@@ -20,6 +20,21 @@
 > DNS/TLS gateway or hostname allowlist), live `.dinoesnap` artifact APIs
 > beyond CLI `shell`, and x86-64 remain future work.
 >
+> **Post-M4a3 update (2026-12-26, Dinoe 0.20.0):** the M4a3 live `.dinoesnap`
+> artifact slice is implemented with local full gates and clean-tree measured
+> evidence recorded at `bench/results/raw/m4a3_live_snapshot.json` (raw
+> `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`);
+> reviews closed (scoped re-review PASS on `a1ae6ce..9652421`); push, green CI,
+> x86_64 Miri and `HEAD == origin/main` remain pending; see §11,
+> spec §31 and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
+> CLI `snapshot export|inspect|import|fork|restore`, store session wrapper
+> with legacy raw v17 read compatibility (rewritten on next session save; export
+> does not mutate the stored file; import accepts only v1), TS/WASM ABI 11 `snapshot()`/`Sandbox.restore()`
+> and chunked 16-tool MCP snapshot transfer now exist. Artifacts are
+> unauthenticated trusted-local blobs (SHA-256 integrity, not authentication),
+> live network state snapshots and optional authenticated envelopes remain
+> future work; online guest package install and x86-64 remain open.
+>
 > **Post-M4a1 update (2026-12-26, Dinoe 0.18.0):** see §9 and
 > `docs/research/2026-12-25-m4a1-image-cache-compat.md` for the cached-image
 > run/doctor/typed-error slice (`apk` reached unsupported 39/40; package
@@ -596,3 +611,51 @@ boundaries:
   serialized externally. Delivery `5cb7d4b` passed GitHub Actions CI run
   `51859939979`
   (https://github.com/mavec-ai/dinoe/actions/runs/51859939979) across all jobs.
+
+## 11. Post-M4a3 update (0.20.0, 2026-12-26)
+
+M4a3 closes the live snapshot gap identified in §5.3 while preserving the
+historical 0.17.0 matrix and the 0.18.0/M4a1 and 0.19.0/M4a2 records above.
+Delivered in 0.20.0:
+
+- **Versioned `.dinoesnap` format 1:** pure safe-Rust `dinoe-artifact` crate
+  wrapping exact core snapshot v17 bytes in a canonical binary envelope
+  (`DINOSNAP`, format 1, flags 0, bounded manifest/snapshot lengths, canonical
+  compact JSON manifest, raw payload, 32-byte SHA-256 trailer), max artifact
+  `MAX_ARTIFACT_BYTES` (384 MiB raw payload + 65,592 bounded overhead), typed
+  fail-closed validation, no host paths/timestamps/OS, deterministic cross-host
+  encoding. Live host-mediated network state remains rejected by core validation.
+- **Trust boundary:** artifacts are **unauthenticated trusted-local blobs**;
+  SHA-256 + manifest/core validation detect corruption and malformed/unsupported
+  input but do not authenticate origin. No HMAC/signature/key management exists;
+  untrusted artifacts must not be restored.
+- **Store/CLI:** `session.dinoesnap` uses format 1 with legacy raw v17 read compatibility (rewritten on next session save; export does not mutate the stored file; import accepts only v1);
+  `dinoe snapshot export|inspect|import|fork|restore` (atomic bounded file I/O,
+  JSON metadata without host paths, trusted-local notice, transactional store
+  import/fork, tty or non-tty restore paths).
+- **TS/WASM:** WASM ABI 11 (0 imports, 82 exports = 79 functions + memory + 2
+  globals), `Sandbox#snapshot()` / `Sandbox.restore()`,
+  `SNAPSHOT_ARTIFACT_FORMAT = 1` / `SNAPSHOT_VERSION = 17`, restored tty/state/
+  step-limit support and cross-language artifact parity.
+- **MCP:** 16 tools total including six bounded chunked snapshot transfer tools
+  (512 KiB raw chunks, 4 active transfers, 4 live sessions, reserved bytes max
+  `MAX_ARTIFACT_BYTES`); restores ephemeral unbound sessions from tty-attached
+  artifacts (non-tty imports rejected and consume the transfer), rejects pending
+  queued input on export, rejects `save:true` on restored sessions and consumes
+  invalid artifact transfers. Sessions/transfers remain in-memory/non-durable.
+
+**Remaining gaps after M4a3:** optional authenticated snapshot envelopes
+(HMAC/signatures/key management); live host-mediated network state snapshots;
+online guest package provisioning (`apk add` still lacks `mount`/`umount2`,
+DNS/TLS/SNI gateway and hostname allowlist; offline pinned templates remain the
+provisioning path); full PTY/job-control parity; x86-64/KVM/HVF; raw/ICMP and
+UDP server `listen`/`accept`; private registry credentials; capability sets/user
+namespaces/ACLs/xattrs; MCP/TS image-cache APIs; OCI runtime config application;
+cross-process store locking (stores remain single-writer with external
+serialization required); daemon/remote backends. Clean-tree M4a3 local full
+gates and measured evidence are recorded in
+`bench/results/raw/m4a3_live_snapshot.json` (raw `git_head 1a17531`,
+evidence commit `d882029`, `2026-12-26T03:45:21Z`), the M4a3 research note
+and the plan ledger; reviews closed (scoped re-review PASS on
+`a1ae6ce..9652421`), while push, green CI, x86_64 Miri and `HEAD == origin/main`
+remain pending.

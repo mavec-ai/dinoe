@@ -59,15 +59,59 @@ runner with a host-side image cache and no daemon or account.
   `dinoe shell NAME [--program GUEST] [--rows N --cols N]` (default `/bin/sh -i`;
   `HOME=/tmp` and fixed guest PATH defaults). Ctrl-] (`0x1d`) detaches and
   atomically saves the full live machine to
-  `<store>/sandboxes/<name>/session.dinoesnap` (max 384 MiB); rerun
-  `dinoe shell NAME` to resume. Guest exit writes `fs.dinoefs` (removing the
+  `<store>/sandboxes/<name>/session.dinoesnap` as a format v1 artifact (raw
+  snapshot v17 payload `<=384 MiB`; wrapped artifact max `MAX_ARTIFACT_BYTES =
+  384 MiB + 24 + 64 KiB + 32`); rerun `dinoe shell NAME` to resume. Guest exit writes `fs.dinoefs` (removing the
   detached marker before committing the synced image rename, best-effort
   restoring the session on rename failure) and returns the guest code; step
   limit saves a resumable snapshot (124); timers/deadlines advance even while a
   shell waits on host input. While detached, `exec`/`snap`/`fork` reject with a
   `conflict` hint; resume or use `dinoe rm NAME`. Canonical lines >64 KiB are
   bounded (host input closes in scripts/MCP; MCP clears its queue and returns a
-  typed error, then stays usable for output/close).
+  typed error, then stays usable for output/close). `session.dinoesnap` is a
+  portable `.dinoesnap` format v1 artifact (snapshot v17; raw payload max
+  384 MiB). Legacy raw v17 session files still load for resume/doctor/export/
+  fork and are rewritten as v1 only on the next session save (`save_session`);
+  `snapshot export` returns a v1 wrapper without modifying the stored file, and
+  `snapshot import` accepts only v1 artifacts.
+- Portable live `.dinoesnap` artifacts (format 1, snapshot v17, **distinct from
+  filesystem `dinoe snap`/`fork`**):
+  - `dinoe snapshot export NAME FILE [--force] [--json]` — export a detached
+    live session; `--json` metadata includes `formatVersion:1`,
+    `snapshotVersion:17`, sizes and trailer `sha256` (no host paths); missing
+    session is `not_found` with a `dinoe shell NAME` hint; `--force` is required
+    to replace an existing destination.
+  - `dinoe snapshot inspect FILE [--json]` — validate envelope + full restore
+    and print metadata/`authenticated:false` plus the trusted-local notice
+    without writing state.
+  - `dinoe snapshot import FILE NAME [--json]` — tty-attached artifact only;
+    transactionally creates named sandbox `NAME` with paused stored session
+    (resume with `dinoe shell NAME`). Existing names/non-tty artifacts rejected.
+  - `dinoe snapshot fork SOURCE NAME [--json]` — transactionally clone a
+    detached live session into independent detached `NAME`; source paused and
+    untouched.
+  - `dinoe snapshot restore FILE [--max-steps N] [--json]` — ephemeral (never
+    mutates the store). Tty artifacts use the host terminal driver (`--json`
+    rejected); non-tty emit normal run/exec result/exit codes (`--json`
+    supported). Default budget is restored `step_limit`.
+  - **Trusted-local warning:** `.dinoesnap` files are unauthenticated blobs.
+    SHA-256 + canonical manifest + core validation detect corruption/malformed/
+    live-network state, not origin/tampering by a re-hashing writer. Never
+    restore artifacts you did not create locally.
+  - TypeScript: `const bytes = sandbox.snapshot(); const restored = await
+    Sandbox.restore(bytes);` (WASM ABI 11, 0 imports, 82 exports = 79 functions +
+    memory + 2 globals; `SNAPSHOT_ARTIFACT_FORMAT = 1`, `SNAPSHOT_VERSION = 17`).
+    Invalid/oversize/foreign/live-network input throws `DinoeError`; restored
+    sandboxes support run/runSteps/fork/tty/filesystemImage/network where state
+    permits. MCP has 16 tools total, including chunked
+    `sandbox_session_snapshot_start` / `sandbox_snapshot_export_read` /
+    `sandbox_snapshot_import_start|write|finish` /
+    `sandbox_snapshot_transfer_abort` (512 KiB canonical base64 raw chunks, 4
+    active transfers, 4 live sessions, reserved bytes max `MAX_ARTIFACT_BYTES`,
+    ephemeral unbound restored sessions require a tty-attached artifact and
+    reject `save:true`, non-tty import finish is rejected and consumes the
+    transfer, pending queued input blocks export, invalid imports consume the
+    transfer; non-durable).
 
 ## Interpret results and errors
 
@@ -78,7 +122,10 @@ runner with a host-side image cache and no daemon or account.
   `{"status":"error","error":{"kind":"...","message":"...","hint":"..."}}`
   with nothing on stderr and exit 1. Kinds: `invalid_input`, `not_found`,
   `conflict`, `corrupt_store`, `limit_exceeded`, `io`, `policy`,
-  `invalid_image`, `execution`, `internal`.
+  `invalid_image`, `invalid_snapshot`, `execution`, `internal`.
+  `invalid_snapshot` means malformed/truncated/foreign/non-tty artifact-file
+  input or artifact decode/import/restore failure; corrupt stored session
+  markers are `corrupt_store`; never restore untrusted files.
 - Follow the hint instead of retrying blindly. Common fixes: `dinoe pull` for a
   missing cached image; `dinoe ls`/`create` for missing sandboxes; a larger
   `--max-steps` for step limits; explicit `--registry-allow` hosts for registry
@@ -97,19 +144,23 @@ runner with a host-side image cache and no daemon or account.
   timing or SIGHUP-on-hangup; `/dev/pts` nodes are synthetic and cannot be
   guest-mutated. Host terminal bytes cross only as explicit API calls.
 - Do not claim or rely on online guest package installation (`apk add` still
-  fails on unsupported `mount`/`umount2`; no guest DNS/TLS gateway), live
-  `.dinoesnap` CLI/TS/WASM/MCP artifact APIs beyond CLI `shell`, MCP session
-  durability across server restarts (MCP sessions are bounded in memory),
-  x86-64 guests, or OCI runtime config application
-  (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`; cached runs default to
-  `/bin/sh` plus an explicit command).
-- Session snapshots (`session.dinoesnap`) are trusted local artifacts with
-  FNV-1a corruption detection, not authentication. Caches/stores are
-  single-writer per store/sandbox with no cross-process lock: serialize
-  overlapping `shell`/`exec`/`snap`/`fork` or control-plane writers externally.
-  Never treat snapshots as secure transport or locks. MCP sessions are
-  in-memory/non-durable; `args` max 256, queued input 1 MiB, output 16 MiB per
-  call. Encoded image cap is 384 MiB with metadata headroom.
+  fails on unsupported `mount`/`umount2`; no guest DNS/TLS gateway),
+  authenticated `.dinoesnap` envelopes (no HMAC/signature/key management),
+  snapshots of live host-mediated network state, MCP session/transfer durability
+  across server restarts (bounded in memory), x86-64 guests, or OCI runtime
+  config application (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`; cached runs
+  default to `/bin/sh` plus an explicit command).
+- Session snapshots (`session.dinoesnap`) and live `.dinoesnap` artifacts
+  (format 1) are **unauthenticated trusted-local blobs**: canonical manifest +
+  SHA-256 trailer + core validation (with FNV-1a inside the raw snapshot)
+  detect corruption, not authentication. Caches/stores are single-writer per
+  store/sandbox with no cross-process lock: serialize overlapping
+  `shell`/`exec`/`snap`/`fork`/snapshot or control-plane writers externally.
+  Never treat snapshots as secure transport or locks. MCP sessions/transfers
+  are in-memory/non-durable; `args` max 256, queued input 1 MiB, output 16 MiB
+  per call, raw snapshot chunks max 512 KiB, 4 active transfers, 4 live
+  sessions. Encoded image cap is 384 MiB with metadata headroom; artifact max is
+  `MAX_ARTIFACT_BYTES` (384 MiB raw payload + 65,592 bounded overhead).
 - `flock` is advisory and does not exclude other guest processes; `statfs`/
   `fstatfs` report deterministic synthetic statistics derived from sandbox
   limits, not host filesystem capacity.

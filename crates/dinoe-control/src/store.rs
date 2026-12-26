@@ -3,6 +3,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use dinoe_artifact::{ARTIFACT_MAGIC, ArtifactError};
 use dinoe_core::{FilesystemImage, Limits, MAX_ENCODED_FILESYSTEM_BYTES, RunResult, Sandbox};
 use serde::Deserialize;
 
@@ -12,8 +13,8 @@ use crate::fsutil::{
 };
 use crate::{
     ControlError, ExecOptions, IMAGE_FILE, IdentityOverrides, MANIFEST_FILE, MANIFEST_FORMAT,
-    MAX_MANIFEST_BYTES, MAX_SESSION_SNAPSHOT_BYTES, NameKind, SANDBOXES_DIR, SESSION_FILE,
-    SNAPSHOTS_DIR, SandboxIdentity, SandboxInfo, validate_name,
+    MAX_MANIFEST_BYTES, MAX_SESSION_ARTIFACT_BYTES, MAX_SESSION_SNAPSHOT_BYTES, NameKind,
+    SANDBOXES_DIR, SESSION_FILE, SNAPSHOTS_DIR, SandboxIdentity, SandboxInfo, validate_name,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,16 +632,7 @@ impl SandboxStore {
         }
     }
 
-    /// Resume a detached live session snapshot, if present. The snapshot is
-    /// bounded, must be a regular file and is validated by
-    /// [`Sandbox::restore`] plus the PTY attachment invariant.
-    ///
-    /// # Errors
-    ///
-    /// Returns missing sandbox/manifest, corruption or store I/O errors.
-    pub fn resume_session(&self, name: &str) -> Result<Option<Sandbox>, ControlError> {
-        validate_name(NameKind::Sandbox, name)?;
-        self.read_manifest(name)?;
+    fn read_session_file(&self, name: &str) -> Result<Option<Vec<u8>>, ControlError> {
         let path = self.session_path(name)?;
         let meta = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -652,7 +644,7 @@ impl SandboxStore {
                 "session snapshot for sandbox {name:?} is not a regular file"
             )));
         }
-        let bytes = match read_bounded(&path, MAX_SESSION_SNAPSHOT_BYTES) {
+        let bytes = match read_bounded(&path, MAX_SESSION_ARTIFACT_BYTES) {
             Ok(bytes) => bytes,
             Err(BoundedReadError::NotFound) => return Ok(None),
             Err(BoundedReadError::NotRegular) => {
@@ -662,24 +654,176 @@ impl SandboxStore {
             }
             Err(BoundedReadError::TooLarge) => {
                 return Err(ControlError::CorruptStore(format!(
-                    "session snapshot for sandbox {name:?} exceeds {MAX_SESSION_SNAPSHOT_BYTES} bytes"
+                    "session snapshot for sandbox {name:?} exceeds {MAX_SESSION_ARTIFACT_BYTES} bytes"
                 )));
             }
             Err(BoundedReadError::Io(source)) => {
                 return Err(ControlError::StoreIo { path, source });
             }
         };
-        let sandbox = Sandbox::restore(&bytes).map_err(|err| {
-            ControlError::CorruptStore(format!(
-                "invalid session snapshot for sandbox {name:?}: {err}"
-            ))
-        })?;
-        if !sandbox.has_tty() {
-            return Err(ControlError::CorruptStore(format!(
-                "session snapshot for sandbox {name:?} has no host-attached terminal"
-            )));
-        }
+        Ok(Some(bytes))
+    }
+
+    /// Resume a detached live session snapshot, if present. Both wrapped
+    /// `.dinoesnap` artifacts and legacy raw v17 snapshots are accepted; the
+    /// snapshot is bounded, must be a regular file, fully validated, and
+    /// carry a host-attached terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns missing sandbox/manifest, corruption or store I/O errors.
+    pub fn resume_session(&self, name: &str) -> Result<Option<Sandbox>, ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.read_manifest(name)?;
+        let Some(bytes) = self.read_session_file(name)? else {
+            return Ok(None);
+        };
+        let (sandbox, _) = decode_session(name, &bytes)?;
         Ok(Some(sandbox))
+    }
+
+    /// Export a sandbox's detached live session as a validated `.dinoesnap`
+    /// artifact. Legacy raw v17 session files are encoded without modifying
+    /// the stored file.
+    ///
+    /// # Errors
+    ///
+    /// Returns name/manifest errors, [`ControlError::NoLiveSession`] when the
+    /// sandbox has no detached live session, corrupt-store errors when the
+    /// stored session is invalid, or artifact encoding errors.
+    pub fn export_live(&self, name: &str) -> Result<Vec<u8>, ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.read_manifest(name)?;
+        let Some(bytes) = self.read_session_file(name)? else {
+            return Err(ControlError::NoLiveSession(name.to_string()));
+        };
+        let (sandbox, is_artifact) = decode_session(name, &bytes)?;
+        let artifact = if is_artifact {
+            bytes
+        } else {
+            encode_session_artifact(name, &sandbox)?
+        };
+        dinoe_artifact::validate(&artifact).map_err(|err| invalid_session_snapshot(name, err))?;
+        Ok(artifact)
+    }
+
+    /// Import a validated tty-attached live snapshot artifact as a new named
+    /// sandbox with a paused detached live session and manifest identity
+    /// derived from the restored init process.
+    ///
+    /// # Errors
+    ///
+    /// Returns name/manifest/identity/limit/store errors,
+    /// [`ControlError::AlreadyExists`], or
+    /// [`ControlError::InvalidArtifact`] when the artifact is malformed or
+    /// has no host-attached terminal.
+    pub fn import_live(&self, name: &str, artifact: &[u8]) -> Result<SandboxInfo, ControlError> {
+        validate_name(NameKind::Sandbox, name)?;
+        self.install_live_artifact(name, artifact)
+    }
+
+    /// Fork the detached live session of `source` into a new named sandbox.
+    /// The source sandbox and its paused session remain untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns name/manifest/store errors, [`ControlError::NoLiveSession`]
+    /// when `source` has no detached live session, corrupt-store errors when
+    /// the source session is invalid, or [`ControlError::AlreadyExists`].
+    pub fn fork_live(&self, source: &str, name: &str) -> Result<SandboxInfo, ControlError> {
+        validate_name(NameKind::Sandbox, source)?;
+        validate_name(NameKind::Sandbox, name)?;
+        let artifact = self.export_live(source)?;
+        self.install_live_artifact(name, &artifact)
+    }
+
+    fn install_live_artifact(
+        &self,
+        name: &str,
+        artifact: &[u8],
+    ) -> Result<SandboxInfo, ControlError> {
+        let sandbox = dinoe_artifact::restore(artifact)
+            .map_err(|err| ControlError::InvalidArtifact(err.to_string()))?;
+        if !sandbox.has_tty() {
+            return Err(ControlError::InvalidArtifact(
+                "artifact has no host-attached terminal; use `dinoe snapshot restore` for ephemeral non-tty machines".to_string(),
+            ));
+        }
+        let mut identity = match sandbox.init_credentials() {
+            Some(credentials) => SandboxIdentity {
+                uid: credentials.uid,
+                gid: credentials.gid,
+                groups: credentials.groups,
+            },
+            None => SandboxIdentity::default(),
+        };
+        identity.groups.sort_unstable();
+        identity.validate()?;
+        let image = sandbox.filesystem_image();
+        image.validate(&Limits::default()).map_err(map_core)?;
+        let image_bytes = image.encode().map_err(map_core)?;
+        let seed = dinoe_core::DEFAULT_SEED;
+        let sandboxes = self.sandboxes_dir();
+        if !real_dir_state(&sandboxes, "sandboxes directory")? {
+            fs::create_dir_all(&sandboxes).map_err(|source| ControlError::StoreIo {
+                path: sandboxes.clone(),
+                source,
+            })?;
+            if !real_dir_state(&sandboxes, "sandboxes directory")? {
+                return Err(ControlError::CorruptStore(format!(
+                    "sandboxes directory {} is not a real directory",
+                    sandboxes.display()
+                )));
+            }
+        }
+        let dest = sandboxes.join(name);
+        match fs::symlink_metadata(&dest) {
+            Ok(_) => return Err(ControlError::AlreadyExists(name.to_string())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(source) => {
+                return Err(ControlError::StoreIo { path: dest, source });
+            }
+        }
+        let temp = unique_temp_path(&sandboxes).map_err(|source| ControlError::StoreIo {
+            path: sandboxes.clone(),
+            source,
+        })?;
+        fs::create_dir(&temp).map_err(|source| ControlError::StoreIo {
+            path: temp.clone(),
+            source,
+        })?;
+        let result = (|| -> Result<(), ControlError> {
+            let manifest = manifest_bytes(name, seed, &identity);
+            write_new_file(&temp.join(MANIFEST_FILE), &manifest)?;
+            write_new_file(&temp.join(IMAGE_FILE), &image_bytes)?;
+            fs::create_dir(temp.join(SNAPSHOTS_DIR)).map_err(|source| ControlError::StoreIo {
+                path: temp.join(SNAPSHOTS_DIR),
+                source,
+            })?;
+            write_new_file(&temp.join(SESSION_FILE), artifact)?;
+            match fs::rename(&temp, &dest) {
+                Ok(()) => Ok(()),
+                Err(source) => {
+                    if dest.exists() {
+                        Err(ControlError::AlreadyExists(name.to_string()))
+                    } else {
+                        Err(ControlError::StoreIo {
+                            path: dest.clone(),
+                            source,
+                        })
+                    }
+                }
+            }
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&temp);
+        }
+        result?;
+        Ok(SandboxInfo {
+            name: name.to_string(),
+            seed,
+            snapshots: Vec::new(),
+        })
     }
 
     /// Build a fresh host-attached terminal session from the sandbox's
@@ -773,12 +917,7 @@ impl SandboxStore {
                 )));
             }
         }
-        let bytes = sandbox.snapshot().map_err(map_core)?;
-        if bytes.len() > MAX_SESSION_SNAPSHOT_BYTES {
-            return Err(ControlError::LimitExceeded(format!(
-                "session snapshot for sandbox {name:?} exceeds {MAX_SESSION_SNAPSHOT_BYTES} bytes"
-            )));
-        }
+        let bytes = encode_session_artifact(name, sandbox)?;
         atomic_write_replace(&path, &bytes).map_err(|source| ControlError::StoreIo { path, source })
     }
 
@@ -990,6 +1129,45 @@ fn parse_manifest_seed(raw: &str) -> Option<u64> {
         return None;
     }
     Some(seed)
+}
+
+fn decode_session(name: &str, bytes: &[u8]) -> Result<(Sandbox, bool), ControlError> {
+    let (sandbox, is_artifact) = if bytes.starts_with(ARTIFACT_MAGIC) {
+        let sandbox =
+            dinoe_artifact::restore(bytes).map_err(|err| invalid_session_snapshot(name, err))?;
+        (sandbox, true)
+    } else if bytes.len() <= MAX_SESSION_SNAPSHOT_BYTES {
+        let sandbox = Sandbox::restore(bytes).map_err(|err| invalid_session_snapshot(name, err))?;
+        (sandbox, false)
+    } else {
+        return Err(invalid_session_snapshot(
+            name,
+            format!("legacy snapshot exceeds {MAX_SESSION_SNAPSHOT_BYTES} bytes"),
+        ));
+    };
+    if !sandbox.has_tty() {
+        return Err(ControlError::CorruptStore(format!(
+            "session snapshot for sandbox {name:?} has no host-attached terminal"
+        )));
+    }
+    Ok((sandbox, is_artifact))
+}
+
+fn invalid_session_snapshot(name: &str, err: impl std::fmt::Display) -> ControlError {
+    ControlError::CorruptStore(format!(
+        "invalid session snapshot for sandbox {name:?}: {err}"
+    ))
+}
+
+fn encode_session_artifact(name: &str, sandbox: &Sandbox) -> Result<Vec<u8>, ControlError> {
+    match dinoe_artifact::encode(sandbox) {
+        Ok(bytes) => Ok(bytes),
+        Err(ArtifactError::Snapshot(err)) => Err(map_core(err)),
+        Err(ArtifactError::TooLarge) => Err(ControlError::LimitExceeded(format!(
+            "session snapshot for sandbox {name:?} exceeds {MAX_SESSION_SNAPSHOT_BYTES} bytes"
+        ))),
+        Err(err) => Err(ControlError::InvalidArtifact(err.to_string())),
+    }
 }
 
 fn map_core(err: dinoe_core::Error) -> ControlError {

@@ -649,6 +649,28 @@ fn run_ok_exit(sandbox: &mut Sandbox, code: i32) -> dinoe_core::RunResult {
 }
 
 #[test]
+fn sandbox_exposes_snapshot_step_limit_and_init_credentials() {
+    let sb = Sandbox::builder()
+        .program(ECHO)
+        .max_steps(123_456)
+        .uid(7)
+        .gid(8)
+        .groups([10, 9])
+        .build()
+        .unwrap();
+    assert_eq!(sb.step_limit(), 123_456);
+    let creds = sb.init_credentials().unwrap();
+    assert_eq!((creds.uid, creds.gid), (7, 8));
+    assert_eq!(creds.groups, vec![9, 10]);
+
+    let restored = Sandbox::restore(&sb.snapshot().unwrap()).unwrap();
+    assert_eq!(restored.step_limit(), 123_456);
+    let restored_creds = restored.init_credentials().unwrap();
+    assert_eq!((restored_creds.uid, restored_creds.gid), (7, 8));
+    assert_eq!(restored_creds.groups, vec![9, 10]);
+}
+
+#[test]
 fn m1_guest_exercises_simd_fp_atomics_vfs_and_auxv() {
     let mut sb = Sandbox::builder()
         .program(M1)

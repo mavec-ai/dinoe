@@ -12,21 +12,28 @@ workspace build.
 | `elf` | Static and PIE ELF64 loader (`load_elf_bounded`, `load_elf_dyn_bounded`) page budgets, truncation, transactional failures | Raw ELF bytes, ≤ 512 KiB, 64-page budget | 128 KiB |
 | `cpu` | AArch64 decoder/executor (`CpuState::step`) | Code bytes (≤ 256 bytes executed, ≤ 512 total) with mapped code/data/stack and seeded registers; ≤ 32 instructions | 512 B |
 | `network` | Network request/completion codecs (`decode_requests`, `decode_completion`) | Raw codec bytes, ≤ 16 KiB; both decoders called | 8 KiB |
-| `snapshot` | Snapshot restore (`Sandbox::restore`) header/checksum, postcard decode, `validate_machine`, bounded resume; live guest-page snapshots | Byte 0 = `0`: raw restore of rest; `1`: wraps rest in valid v17 header + FNV-1a so postcard/validation run; other: raw `restore`; harness cap ≤ 4 MiB; seeds include a 1,060,032-byte live snapshot | 1,200,000 B |
+| `snapshot` | Snapshot restore (`Sandbox::restore`) and live `.dinoesnap` artifact parsing (`dinoe_artifact::inspect`/`restore`) envelope/checksum, postcard decode, `validate_machine`, bounded resume; live guest-page snapshots | Byte 0 = `0`: raw restore of rest; `1`: wraps rest in valid v17 header + FNV-1a so postcard/validation run; `2`: `dinoe_artifact::inspect(rest)` then `restore(rest)`; other: raw `restore`; harness cap ≤ 4 MiB; seeds include a 1,060,032-byte live snapshot and a 1,060,157-byte `artifact_hello.snapshot` (`0x02` + valid `hello.elf` artifact) | 1,200,000 B |
 | `fsimage` | `FilesystemImage` envelope decoder | Raw bytes, ≤ 4 MiB; seeds include a 36,421-byte image with 32 regular files across 8 directories (plus default devices/symlinks/dirs) | 64 KiB |
 | `oci_layer` | OCI layer decompression/tar/diff_id/application (`apply_oci_layer`) | Byte 0 selects tar/gzip/zstd; digest computed over the expected uncompressed tar (using the same flate2/ruzstd caps) so valid tar, gzip, and zstd layers reach tar parsing/application; invalid compressed blobs still exercise decompression failure; ≤ 64 KiB | 64 KiB |
-| `mcp` | MCP JSON-RPC line handling (`McpServer::handle_line`) with isolated per-input temporary store cleanup | UTF-8 newline-separated sequence (≤ 16 lines, e.g. legacy initialize→initialized→tools or modern `_meta`), ≤ 64 KiB | 16 KiB |
+| `mcp` | MCP JSON-RPC line handling (`McpServer::handle_line`) with isolated per-input temporary store cleanup | UTF-8 newline-separated sequence (≤ 16 lines, e.g. legacy initialize→initialized→tools or modern `_meta`), ≤ 64 KiB; includes `snapshot_transfer.jsonl` exercising snapshot import transfer start/write/finish-invalid/abort lifecycle and error parsers | 16 KiB |
 | `sandbox` | Full ELF build + bounded guest execution (`Sandbox::builder`, `run_steps`) with small deterministic resource limits | Raw ELF bytes, ≤ 512 KiB, 512 guest pages / 8 processes / 16 threads / 64 files / 5,000 steps | 128 KiB |
 
 The harness caps in `src/lib.rs` are hard safety bounds for direct calls and
 seeds; `run.sh` sets per-target `-max_len` values tailored to each input class.
-`snapshot` includes a 1,060,032-byte live snapshot seed (guest stack/pages) and
-allows 1.2 MB inputs; `fsimage` includes a 36 KB image and allows 64 KiB;
-`elf`/`sandbox` allow 128 KiB; `mcp` allows 16 KiB; `network` 8 KiB. Production
-limits for `FilesystemImage` (384 MiB encoded cap) and MCP lines (32 MiB) are still above
-the fuzzer caps to keep continuous-campaign throughput reasonable; add a
-separate slower target or raise `max_len_for` if a format change needs larger
-inputs, and record the tradeoff here.
+`snapshot` includes a 1,060,032-byte live snapshot seed (guest stack/pages), a
+1,060,157-byte `artifact_hello.snapshot` seed (byte `0x02` + `.dinoesnap`
+artifact), and allows 1.2 MB inputs; `fsimage` includes a 36 KB image and
+allows 64 KiB; `elf`/`sandbox` allow 128 KiB; `mcp` allows 16 KiB; `network`
+8 KiB. Production limits for `FilesystemImage` (384 MiB encoded cap) and MCP
+lines (32 MiB) are still above the fuzzer caps to keep continuous-campaign
+throughput reasonable; add a separate slower target or raise `max_len_for` if
+a format change needs larger inputs, and record the tradeoff here. Valid live
+snapshot artifacts exceed the 64 KiB `mcp` harness cap (and its 16 KiB
+`-max_len`), so `fuzz/seeds/mcp/snapshot_transfer.jsonl` exercises the
+base64/transfer lifecycle and error parsers with an invalid artifact; valid
+artifact decoding/restoration is covered by deterministic/native tests
+(`dinoe-audit`, native `dinoe-wasm` tests), Miri covers pointer/phase/error
+paths, and bench covers core snapshot encode/restore.
 
 Shared bounds and setup live once in `src/lib.rs`; `fuzz_targets/*.rs` are thin
 `fuzz_target!` wrappers. Panics/aborts are intentionally not caught: libFuzzer

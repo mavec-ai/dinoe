@@ -625,7 +625,11 @@ impl Kernel {
     /// Credentials used for TGID-directed permission checks: the live leader
     /// thread, else the leader credentials retained at exit (for a live group
     /// whose leader exited or a zombie process), else another group thread.
-    pub(crate) fn process_credentials(&self, tgid: u64) -> Option<Credentials> {
+    ///
+    /// This is the authoritative credential summary for the init process
+    /// when restoring a live snapshot into a named sandbox manifest.
+    #[must_use]
+    pub fn process_credentials(&self, tgid: u64) -> Option<Credentials> {
         if let Some(thread) = self.threads.get(&tgid) {
             return Some(thread.credentials.clone());
         }

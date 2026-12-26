@@ -149,7 +149,7 @@ fn legacy_handshake_tools_errors_and_notifications() {
     assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
     assert_eq!(init["result"]["capabilities"]["tools"], json!({}));
     assert_eq!(init["result"]["serverInfo"]["name"], "dinoe");
-    assert_eq!(init["result"]["serverInfo"]["version"], "0.19.0");
+    assert_eq!(init["result"]["serverInfo"]["version"], "0.20.0");
     assert!(init["result"].get("resultType").is_none());
 
     // The previous initialize failed, then succeeded; tools now work.
@@ -171,7 +171,13 @@ fn legacy_handshake_tools_errors_and_notifications() {
             "sandbox_session_start",
             "sandbox_session_send",
             "sandbox_session_resize",
-            "sandbox_session_close"
+            "sandbox_session_close",
+            "sandbox_session_snapshot_start",
+            "sandbox_snapshot_export_read",
+            "sandbox_snapshot_import_start",
+            "sandbox_snapshot_import_write",
+            "sandbox_snapshot_import_finish",
+            "sandbox_snapshot_transfer_abort"
         ]
     );
     for tool in tools {
@@ -323,7 +329,7 @@ fn modern_discover_tools_lifecycle_and_validation() {
     assert_eq!(list["result"]["cacheScope"], "public");
     assert_eq!(
         list["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["version"],
-        "0.19.0"
+        "0.20.0"
     );
     let names: Vec<&str> = list["result"]["tools"]
         .as_array()
@@ -343,7 +349,13 @@ fn modern_discover_tools_lifecycle_and_validation() {
             "sandbox_session_start",
             "sandbox_session_send",
             "sandbox_session_resize",
-            "sandbox_session_close"
+            "sandbox_session_close",
+            "sandbox_session_snapshot_start",
+            "sandbox_snapshot_export_read",
+            "sandbox_snapshot_import_start",
+            "sandbox_snapshot_import_write",
+            "sandbox_snapshot_import_finish",
+            "sandbox_snapshot_transfer_abort"
         ]
     );
     // Deterministic list order across repeated calls.
@@ -618,7 +630,7 @@ fn dual_era_server_can_serve_both_legacy_and_modern_clients() {
     legacy_initialize(&mut server, "2025-06-18");
     let legacy_list = request(&mut server, 2, "tools/list", json!({}));
     assert!(legacy_list["result"].get("resultType").is_none());
-    assert_eq!(legacy_list["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(legacy_list["result"]["tools"].as_array().unwrap().len(), 16);
     let modern_list = modern_request(&mut server, 3, "tools/list", json!({}));
     assert_eq!(modern_list["result"]["resultType"], "complete");
     assert_eq!(modern_list["result"]["ttlMs"], 60000);
@@ -703,7 +715,7 @@ fn legacy_requests_with_meta_are_served_as_legacy() {
         "tools/list",
         json!({"_meta": {"progressToken": "p1", "custom/key": 1}}),
     );
-    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 10);
+    assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 16);
     assert!(list["result"].get("resultType").is_none());
 
     let ping = request(

@@ -58,8 +58,8 @@ engines.
 - `m4a2_harness.py` — pure validation helpers for M4a2 template/PTY evidence
   (run-report decoding, 50-line PTY output checks, shell detach/resume checks,
   payload leak/schema validation); unit tests in `test_m4a2.py`.
-- `run_m4a2_templates.py` — M4a2 evidence runner: requires a clean git tree,
-  release `dinoe` 0.19.0, release WASM ABI 10 and the pinned
+- `run_m4a2_templates.py` — historical M4a2 evidence runner: requires a clean
+  git tree, release `dinoe` 0.19.0, release WASM ABI 10 and the pinned
   `python:3.11-alpine3.22` arm64 image; exports the image rootfs host-side,
   pulls it into a temporary cache with `dinoe pull --rootfs`, verifies
   manifest/blob SHA-256 digests and `doctor --json`, times 5 cached offline
@@ -67,12 +67,43 @@ engines.
   50-line scripted `dinoe run --tty` session (3 runs), and verifies durable
   `dinoe shell` detach/resume (session snapshot roundtrip and removal on exit),
   writing `results/raw/m4a2_templates.json`.
+- `m4a3_harness.py` — pure validation helpers for M4a3 live `.dinoesnap`
+  artifact evidence: `.dinoesnap` envelope/manifest/trailer validation,
+  duration summaries, host-path leak scanning, and exact payload schema checks
+  for metadata/ABI surface, CLI workflow, TS/WASM parity, MCP parity and
+  derived checks; unit tests in `test_m4a3.py`.
+- `m4a3_ts_probe.ts` — Bun helper importing `sdk/typescript/src/index.ts`; run
+  from the repo root by the M4a3 runner. Restores the CLI `.dinoesnap` artifact
+  through WASM, verifies byte-identical re-snapshot (3 timed runs), drives
+  restored tty input/output (`ts-ok`, `fork-a`, `fork-b`), checks independent
+  restored forks and then exits each fork cleanly (`exit`, status `exited`,
+  exit code 0), records restore/snapshot/fork timings and corrupt/foreign
+  restore rejection messages, writes a final tty artifact, and covers a
+  non-tty `echo.elf` snapshot/restore/re-snapshot/run parity path.
+- `run_m4a3_live_snapshot.py` — M4a3 evidence runner: requires a clean git tree
+  and exact release CLI `dinoe 0.20.0`, validates release WASM ABI 11 with 0
+  imports and 82 exports (79 functions) via `scripts/check-wasm-abi.py`,
+  verifies the TS SDK embedded module (`sdk/typescript/src/wasm.generated.ts`
+  decoded `WASM_BASE64` plus `WASM_BYTES`/`WASM_SHA256` constants and the
+  `sdk/typescript/dinoe_wasm.wasm` copy) is byte-identical to the release WASM
+  before running the Bun probe, and records those hashes/bytes under
+  `metadata.wasm.embedded`; builds an isolated temp rootfs with `ptytool.elf`
+  as `/bin/sh`, exercises CLI `create`/`shell` detach/`snapshot
+  export|inspect|restore|import|fork` plus corrupt/foreign rejection codes,
+  runs the Bun TS probe and CLI re-import/export + non-tty restore parity
+  checks, drives MCP stdio legacy initialize plus chunked snapshot import/
+  restore session/abort/invalid rejection, checks all evidence invariants and
+  writes `results/raw/m4a3_live_snapshot.json` only after every check passes
+  (using logical `<tmp>/...` labels only). Artifact `sha256` fields are the
+  `.dinoesnap` trailer digest over header+manifest+payload (matching
+  `snapshot inspect/export`), not a whole-file hash.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
   engines (including agent workloads), writes `results/summary.json` and
   `results/summary.md`.
 - `results/raw/` — raw per-iteration/evidence JSON (including
-  `agent_workloads.json`, `gap_probes.json`, `m4a1_dx.json` and
-  `m4a2_templates.json`); `results/summary.*` — aggregated benchmark tables.
+  `agent_workloads.json`, `gap_probes.json`, `m4a1_dx.json`,
+  `m4a2_templates.json` and `m4a3_live_snapshot.json`); `results/summary.*` —
+  aggregated benchmark tables.
 
 ## Reproduce
 
@@ -120,6 +151,11 @@ python3 bench/run_m4a1_dx.py
 # release CLI/WASM, Docker arm64 python:3.11-alpine3.22 at the pinned digest)
 python3 -m unittest bench/test_m4a2.py -v
 python3 bench/run_m4a2_templates.py
+
+# M4a3 live .dinoesnap artifact evidence (needs clean tree, release CLI
+# 0.20.0, ABI 11 release WASM, built TS SDK embedded module, and Bun)
+python3 -m unittest bench/test_m4a3.py -v
+python3 bench/run_m4a3_live_snapshot.py
 ```
 
 Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
@@ -247,15 +283,35 @@ Container images pinned in raw JSON metadata:
   observations, host paths are scanned with expanded patterns, and the
   scripted `--tty` entry contains only measured fields (no fabricated
   step/status/unsupported-syscall markers because CLI `--tty` has no JSON
-  report). Measured 2026-12-25 22:25 UTC on clean tree `7f7da54` (review-hardened
-  0.19.0 release CLI `8da60df7…` 6,569,824 bytes, ABI 10 WASM `86dafa87…`
-  1,652,199 bytes): pull 338.72 ms; cached offline `python3 -S` 5-run median
-  1282.3631 ms (55,781,537 steps, no unsupported syscalls, stdout
-  `py-ok (3, 11)`); 50-line scripted PTY 3-run median 2.886 ms (867 bytes,
-  all lines present, exit 0); `dinoe shell` detach wrote a 1,076,122-byte
-  snapshot and resume exited 0 removing it. Raw evidence:
-  `results/raw/m4a2_templates.json`; analysis:
+  report). Historical measured 2026-12-25 22:25 UTC on clean tree `7f7da54`
+  (review-hardened 0.19.0 release CLI `8da60df7…` 6,569,824 bytes, ABI 10 WASM
+  `86dafa87…` 1,652,199 bytes; preserved as historical 0.19.0 evidence): pull
+  338.72 ms; cached offline `python3 -S` 5-run median 1282.3631 ms (55,781,537
+  steps, no unsupported syscalls, stdout `py-ok (3, 11)`); 50-line scripted PTY
+  3-run median 2.886 ms (867 bytes, all lines present, exit 0); `dinoe shell`
+  detach wrote a 1,076,122-byte raw snapshot and resume exited 0 removing it.
+  Raw evidence: `results/raw/m4a2_templates.json`; analysis:
   `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`.
+- M4a3 live snapshot artifact evidence (`run_m4a3_live_snapshot.py`/
+  `m4a3_harness.py`/`m4a3_ts_probe.ts`): the runner requires a clean git tree,
+  `dinoe 0.20.0`, release WASM ABI 11 with 0 imports / 82 exports (79
+  functions), and a byte-identical TS SDK embedded WASM module (decoded
+  `wasm.generated.ts` constants/base64 plus `dinoe_wasm.wasm`) before running
+  the probe, then records metadata (git head/dirty, CLI/WASM/embedded-module/
+  fixture/script/harness/TS probe SHA-256 and bytes), CLI workflow timings and
+  artifact metadata, TS/WASM restore/snapshot/fork byte equality (including
+  clean fork exits) and deterministic tty and non-tty outputs, CLI re-import/
+  export exact-byte retention, and MCP chunked import/session/abort/
+  invalid-artifact checks with chunk counts and timings. `checks` (`artifactFormatValid`, `cliWasmByteEqual`,
+  `cliWasmTtyParity`, `forkIndependent`, `mcpParity`, `invalidRejected`,
+  `noHostPaths`, `abiSurface`) must all be true; host paths are rejected and
+  replaced by logical `<tmp>/...` labels. `.dinoesnap` `sha256` values are the
+  artifact trailer digest (header+manifest+payload), matching
+  `dinoe snapshot inspect/export`. Raw evidence:
+  `results/raw/m4a3_live_snapshot.json` (clean-tree local run/measurements
+  recorded at raw `git_head 1a17531`, evidence commit `d882029`,
+  `2026-12-26T03:45:21Z`; reviews closed, push/CI pending; only measured values
+  are recorded here).
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

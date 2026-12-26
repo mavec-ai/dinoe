@@ -44,7 +44,13 @@ pub const SNAPSHOTS_DIR: &str = "snapshots";
 /// Detached live-session snapshot file name inside each sandbox directory.
 pub const SESSION_FILE: &str = "session.dinoesnap";
 /// Maximum bounded size of a detached live-session snapshot file.
+///
+/// Legacy raw v17 snapshots remain bounded by this raw payload limit; wrapped
+/// session artifacts may additionally carry the bounded envelope overhead (see
+/// [`MAX_SESSION_ARTIFACT_BYTES`]).
 pub const MAX_SESSION_SNAPSHOT_BYTES: usize = 384 * 1024 * 1024;
+/// Maximum bounded size of a detached live-session `.dinoesnap` artifact file.
+pub const MAX_SESSION_ARTIFACT_BYTES: usize = dinoe_artifact::MAX_ARTIFACT_BYTES;
 /// Directory under the store root holding cached images.
 pub const IMAGES_DIR: &str = "images";
 /// Image reference index file name inside the image store directory.
@@ -134,6 +140,13 @@ pub enum ControlError {
         "sandbox {0:?} has a detached session that must be resumed or removed before this operation"
     )]
     SessionActive(String),
+    /// Sandbox does not have a detached live session snapshot.
+    #[error("sandbox {0:?} has no detached live session")]
+    NoLiveSession(String),
+    /// Live snapshot artifact is malformed, incompatible, or cannot be
+    /// imported into a named sandbox.
+    #[error("invalid live snapshot artifact: {0}")]
+    InvalidArtifact(String),
     /// Snapshot already exists.
     #[error("snapshot {snapshot:?} already exists in sandbox {sandbox:?}")]
     SnapshotExists {

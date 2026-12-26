@@ -2,7 +2,7 @@
 """Verify the release Dinoe WASM ABI surface without third-party packages.
 
 Checks the binary magic/version, 0 imports, and the exact expected export
-allowlist (75 C functions + memory + __data_end + __heap_base = 78 exports).
+allowlist (79 C functions + memory + __data_end + __heap_base = 82 exports).
 Update EXPECTED_EXPORTS deliberately when the ABI is versioned.
 """
 
@@ -60,6 +60,7 @@ EXPECTED_EXPORTS = {
     "dinoe_sandbox_filesystem_copy",
     "dinoe_sandbox_filesystem_len",
     "dinoe_sandbox_fork",
+    "dinoe_sandbox_load_snapshot",
     "dinoe_sandbox_network_complete",
     "dinoe_sandbox_network_pending_copy",
     "dinoe_sandbox_network_pending_len",
@@ -76,8 +77,11 @@ EXPECTED_EXPORTS = {
     "dinoe_sandbox_set_seed",
     "dinoe_sandbox_set_stdin",
     "dinoe_sandbox_set_uid",
+    "dinoe_sandbox_snapshot_copy",
+    "dinoe_sandbox_snapshot_len",
     "dinoe_sandbox_stderr_copy",
     "dinoe_sandbox_stderr_len",
+    "dinoe_sandbox_step_limit",
     "dinoe_sandbox_stdout_copy",
     "dinoe_sandbox_stdout_len",
     "dinoe_sandbox_steps",
@@ -147,15 +151,15 @@ def inspect(path: Path) -> dict[str, int]:
         raise ValueError(f"export mismatch: missing={missing} unexpected={unexpected}")
     kinds = dict(exports)
     functions = [name for name, kind in exports if kind == 0]
-    if len(functions) != 75 or len(exports) != 78:
+    if len(functions) != 79 or len(exports) != 82:
         raise ValueError(
-            f"expected 75 function exports + 3 non-function exports, got {len(functions)}/{len(exports)}"
+            f"expected 79 function exports + 3 non-function exports, got {len(functions)}/{len(exports)}"
         )
     if kinds.get("memory") != 2 or kinds.get("__data_end") != 3 or kinds.get("__heap_base") != 3:
         raise ValueError("unexpected non-function export kinds")
-    # The exact export surface above is ABI v10 (75 functions + memory + 2 globals).
+    # The exact export surface above is ABI v11 (79 functions + memory + 2 globals).
     return {
-        "abi": 10,
+        "abi": 11,
         "imports": imports,
         "exports": len(exports),
         "functions": len(functions),

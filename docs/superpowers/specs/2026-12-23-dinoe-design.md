@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1 and M4a2 implemented and verified (0.19.0), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), and §30 the authoritative M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), which supersedes the M4a2 gaps while preserving the clean-room/default-deny/determinism boundaries.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2 and M4a3 implemented (workspace/SDK 0.20.0; M4a3 clean-tree local evidence recorded; reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); push/CI and x86_64 Miri pending), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), and §31 the authoritative M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), which supersedes the M4a3 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -444,7 +444,8 @@ Ordered after M0, each as its own design + plan:
   - **Future networking and capabilities (later):** UDP `listen`/`accept` if ever added,
      DNS/hostname policy, raw/ICMP sockets or further transports (no raw host passthrough);
      each remaining slice gets its own design/plan.
-6. **M4 — Platform:** CLI live-machine snapshot artifacts (`.dinoesnap`), daemon/remote
+6. **M4 — Platform:** CLI/TS/WASM/MCP live-machine snapshot artifacts (`.dinoesnap`)
+   delivered in 0.20.0 (M4a3; artifact format 1, snapshot v17, WASM ABI 11; see §31), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
 7. **Hardening:** fuzz ELF loader, syscall paths, interpreter decoder; differential tests vs
@@ -3809,9 +3810,9 @@ is added, preserving snapshot v15.
   snapshot fields/host exposure/unsafe code.
 - **Known limits:** no MCP/TS image-cache API in M4a1; OCI runtime
   config/entrypoint not applied (default `/bin/sh`); no multi-process `flock`
-  exclusion; `statfs` is synthetic; PTY/sessions, package/network provisioning
-  and live `.dinoesnap` CLI/MCP artifacts remain M4a2/M4a3; x86-64 remains
-  future. Refreshed gap battery: `apk` now hits unsupported `[39,40]`
+  exclusion; `statfs` is synthetic; at M4a1 PTY/sessions, package/network
+  provisioning and live `.dinoesnap` CLI/TS/WASM/MCP artifacts were future work
+  (M4a2/M4a3; both delivered in §30/§31); x86-64 remains future. Refreshed gap battery: `apk` now hits unsupported `[39,40]`
   (`umount2`/`mount`) and reports the non-repository package warning rather
   than lock failure; no package mirror/network was added.
 - **Verification:** added image-cache/control tests, ABI/kernel/core/CLI
@@ -3820,7 +3821,7 @@ is added, preserving snapshot v15.
   full workspace/MSRV/clippy/deny/Miri/fuzz/WASM ABI/Bun gates and CI run
   records are in the plan ledger and research note.
 
-## 30. M4a2 addendum — offline pinned templates, deterministic PTY and sessions (authoritative; implemented in 0.19.0)
+## 30. M4a2 addendum — offline pinned templates, deterministic PTY and sessions (historical 0.19.0; implemented; current behavior in §31)
 
 **Version matrix:** workspace/SDK **0.19.0**; snapshot **v17** (v16 added PTY
 table, `Process.ctty`, `Limits.max_ptys`, PTY block reasons/fd entries/
@@ -4057,8 +4058,8 @@ MSRV 1.87 unchanged. Research/evidence:
   in-memory/non-durable and output/input/step bounded; CLI one-shot `--tty`
   has no JSON report and rejects network flags. `mremap(216)` remains
   unsupported (Python records it but completes). No MCP/TS image-cache API;
-  OCI runtime config still ignored; live `.dinoesnap` CLI/MCP artifacts remain
-  M4a3; x86-64 remains M4b.
+  OCI runtime config still ignored; at M4a2 live `.dinoesnap` CLI/TS/WASM/MCP
+  artifacts were future M4a3 work (delivered in §31); x86-64 remains M4b.
 - Verification: `bench/results/raw/m4a2_templates.json` (clean-tree
   `git_head 7f7da54` after review-hardening commits `a9701e3`/`7f7da54`) records pinned Python
   template pull 338.72 ms, cached offline `python3 -S` 5-run median 1282.3631
@@ -4080,3 +4081,264 @@ MSRV 1.87 unchanged. Research/evidence:
   `8da60df735b0d43513d32133b0f067ad3ad14781a96c35712b87520074e38212`, Bun
   **106 tests / 5 files**, Python **40 tests**. Review/CI delivery links are
   recorded in the plan ledger and research note.
+
+
+## 31. M4a3 addendum — live `.dinoesnap` artifacts across CLI, WASM ABI 11 and MCP (authoritative; implemented in 0.20.0)
+
+**Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured evidence
+and the full local gate matrix are recorded below (§31.6) at
+`bench/results/raw/m4a3_live_snapshot.json`; reviews are closed (fresh A/B,
+final whole-branch with four minor fixes, scoped re-review PASS on
+`a1ae6ce..9652421`), while push/CI closure, x86_64 Miri and
+`HEAD == origin/main` remain pending (see
+`docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and
+`docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`). This addendum
+supersedes the M4a3 gaps left open by §29/§30.
+
+**Version matrix:** workspace/SDK **0.20.0**; `.dinoesnap` artifact format **1**;
+core snapshot wire **v17 unchanged** (v16 and earlier rejected); WASM ABI **11**
+(**0 imports, 82 exports** = 79 C functions + memory + `__data_end`/`__heap_base`);
+`DINOEFS` **v3**, sandbox manifest **2**, image manifest/index **1** and **131**
+AArch64 syscalls unchanged; MCP **16** tools with the **32 MiB** JSON-RPC line
+bound unchanged.
+
+### 31.1 `.dinoesnap` artifact format version 1
+
+A pure, host-I/O-free `dinoe-artifact` crate (`#![forbid(unsafe_code)]`, no
+dependency beyond `dinoe-core`/serde/serde_json/sha2/thiserror) wraps the exact
+core snapshot v17 bytes in a deterministic envelope; CLI, store, MCP and WASM
+share it. All integers little-endian; no host paths, hostnames, timestamps, PIDs,
+OS or tool versions enter the artifact; equivalent machine states encode
+byte-identically (native/WASM) and restore→re-encode is stable.
+
+| Field | Size | Rule |
+|---|---:|---|
+| magic | 8 | `DINOSNAP` (distinct from raw snapshot magic `DINOESNP`) |
+| format | 2 | `1`; unknown format versions rejected explicitly |
+| flags | 2 | `0`; any nonzero bit rejected |
+| manifest length | 4 | `1..=65536` (`MAX_MANIFEST_BYTES`) |
+| snapshot length | 8 | `1..=384 MiB` (`MAX_SNAPSHOT_BYTES`) |
+| manifest | manifest length | canonical compact UTF-8 JSON, exact field order |
+| payload | snapshot length | raw core snapshot v17 bytes |
+| sha256 | 32 | SHA-256 over all preceding artifact bytes |
+
+Canonical manifest JSON is exactly
+`{"format":1,"kind":"live-machine","snapshotVersion":17,"snapshotBytes":N}`.
+Maximum artifact size is `MAX_SNAPSHOT_BYTES + 24 + 65536 + 32` (`384 MiB +
+65,592`); lengths use checked arithmetic and validate before slicing/allocating.
+Magic, format, flags, exact total (short → truncated, extra → trailing bytes),
+manifest length, canonical JSON (re-encode byte equality; unknown/missing/
+duplicate fields rejected), manifest `format`/`kind`/`snapshotVersion`/
+`snapshotBytes`, inner snapshot magic/version and SHA-256 trailer all fail
+closed with typed `ArtifactError`s. `inspect` validates the envelope/integrity;
+`validate` adds full `Sandbox::restore` validation; `restore` returns a restored
+sandbox; `encode` rejects payloads above 384 MiB and live host-mediated network
+state (core validation). Core `Sandbox::snapshot()`/`restore()` retain their raw
+v17 contract; portable APIs speak `.dinoesnap`. Core also exposes
+`Sandbox::step_limit()` and `Sandbox::init_credentials()` for consumers.
+
+**Trust:** artifacts are **unauthenticated trusted-local blobs**. SHA-256 detects
+corruption only; canonical manifest + core FNV/structural validation reject
+malformed/noncanonical/unsupported/truncated/trailing/live-network state, but
+neither authenticates origin. There is no HMAC, signature, key management or
+secret in the artifact; untrusted artifacts must not be restored. Optional
+authenticated envelopes remain separate future design. Live host-mediated
+network state cannot be exported/restored.
+
+### 31.2 Store compatibility and migration
+
+`<store>/sandboxes/<name>/session.dinoesnap` is written as a format v1 artifact
+for newly saved sessions (`save_session` wraps the live sandbox; bounded by
+`MAX_ARTIFACT_BYTES`). Reading accepts both v1 artifacts (preferred) and legacy
+M4a2 raw core snapshot v17 bytes for read compatibility: resume/doctor/export/
+fork can read legacy files, but only the next `save_session` rewrites the stored
+file as v1. `export_live` returns a v1 wrapper for a legacy session without
+mutating the stored file; `import_live` accepts only v1 artifacts (legacy raw
+v17 import is rejected); `fork_live` installs the destination as v1 while
+leaving the source file unchanged.
+`resume_session`, `doctor` session checks, `export_live` and `fork_live` use one
+validated loader; `finish_session` validates/encodes the passed sandbox's
+filesystem image into `fs.dinoefs`, removes the detached session marker and
+renames the image into place; `import_live` validates artifacts via
+`dinoe_artifact::restore` directly. Corrupt/truncated/foreign session files
+remain typed `corrupt_store` diagnostics and block `exec`/`snap`/current-FS
+`fork`. Raw snapshot payload cap stays 384 MiB; artifact storage adds only the
+bounded envelope overhead. `export_live` requires a detached session and tty;
+`import_live` requires a tty-attached artifact (non-tty rejected with an
+ephemeral-restore hint), derives manifest identity from `init_credentials()` with
+`DEFAULT_SEED`, and commits store metadata/fs/session via temp-directory + rename
+so source/destination are never mutated on failure. `fork_live` validates/
+exports the source then transactionally installs an independent destination
+with exact artifact bytes, leaving the source paused/untouched. Existing
+destinations are rejected before writes.
+
+### 31.3 CLI contract
+
+`dinoe snapshot` is a top-level group distinct from filesystem `dinoe snap NAME
+SNAPSHOT`:
+
+- `dinoe snapshot export NAME FILE [--force] [--json]` — validate/read the named
+  sandbox's detached live session and atomically write the portable artifact;
+  refuses existing `FILE` unless `--force`; `--json` emits
+  `{sandbox, formatVersion, kind, snapshotVersion, snapshotBytes, artifactBytes,
+  sha256}` without host paths. Missing session → `not_found` with `dinoe shell
+  NAME` hint.
+- `dinoe snapshot inspect FILE [--json]` — bounded read, envelope + full
+  restore validation, metadata plus explicit unauthenticated/trusted-local
+  notice (`authenticated:false` in JSON); never writes state.
+- `dinoe snapshot import FILE NAME [--json]` — validate tty-attached artifact and
+  transactionally create named sandbox `NAME` with paused stored session;
+  rejects existing `NAME`/non-tty artifacts.
+- `dinoe snapshot fork SOURCE NAME [--json]` — clone validated detached live
+  session of `SOURCE` into new detached independent sandbox `NAME`; source
+  paused/untouched; rejects existing `NAME`.
+- `dinoe snapshot restore FILE [--max-steps N] [--json]` — ephemeral restore
+  without store writes. Tty artifacts use the existing host terminal driver
+  (`--json` rejected); non-tty artifacts run to a stop and emit the normal
+  `run`/`exec` result/exit codes (124 step limit, guest status, 1 typed error).
+  Default budget is restored `step_limit`, overridable by `--max-steps`.
+
+CLI reads are bounded by `MAX_ARTIFACT_BYTES` and regular-file guarded; writes
+are atomic temp+sync+rename/hard-link with no-clobber unless `--force`.
+Artifact-file decode/validation/import/restore errors and non-tty durable import
+rejection map to `invalid_snapshot` with trusted-local hints; corrupt stored
+session markers remain `corrupt_store`, missing sessions/sandboxes are `not_found`
+and existing destinations `conflict`; typed `--json` errors follow existing
+`{status:"error",error:{kind,message,hint}}` conventions.
+
+### 31.4 WASM ABI 11 and TypeScript SDK
+
+WASM ABI bumps 10 → 11 (snapshot wire stays v17) with four new no-import C
+exports (allowlist 79 functions + memory + 2 globals = **82 exports**):
+`dinoe_sandbox_snapshot_len(handle) -> i32`,
+`dinoe_sandbox_snapshot_copy(handle, dst, cap) -> i32` (bounded by
+`MAX_ARTIFACT_BYTES`; null pointer/phase/invalid-handle precedence tested),
+`dinoe_sandbox_load_snapshot(handle, ptr, len) -> i32` (only on fresh unmodified
+builder handle, validates/restores artifact and transitions to `Built`;
+non-fresh-builder and decode/restore failures store/overwrite the handle error
+slot, precheck rejections like invalid handle/wrong phase/null pointer/oversize
+do not touch it, and success clears it) and `dinoe_sandbox_step_limit(handle) ->
+f64` (`-1` when unavailable). `dinoe-cli` doctor reports `wasmAbi: 11`; `scripts/check-wasm-abi.py`
+checks ABI 11 and the exact 82-export allowlist.
+
+TypeScript `@mavec/dinoe` exports `SNAPSHOT_ARTIFACT_FORMAT = 1`,
+`SNAPSHOT_VERSION = 17`, adds `Sandbox#snapshot(): Uint8Array` (copied
+`.dinoesnap` artifact; typed `DinoeError` on failure/live network state) and
+`static async Sandbox.restore(snapshot: Uint8Array | ArrayBuffer):
+Promise<Sandbox>` (validates artifact and returns independent sandbox with
+restored tty/status/state and embedded step limit; malformed/truncated/oversize/
+foreign input throws `DinoeError`). Restored sandboxes support existing
+operations (`run`, `runSteps`, `fork`, `filesystemImage`, `tty*`, network runtime
+where state permits); `fork()` yields independent branches. `LocalSandboxStore`
+API is unchanged (interoperates with CLI v1 artifacts and legacy raw v17);
+one-shot `Sandbox.run()` still does not attach tty or expose snapshot.
+
+### 31.5 MCP chunked snapshot tools
+
+MCP (dual-era JSON-RPC, 32 MiB line bound unchanged) grows 10 → **16 tools**,
+with strict `deny_unknown_fields` schemas and canonical standard-base64 chunks:
+
+1. `sandbox_session_snapshot_start {sessionId}` — require live session with zero
+   pending queued input (else actionable error), encode `.dinoesnap`, allocate
+   export transfer, return `{transferId,totalBytes,chunkBytes,formatVersion,
+   snapshotVersion}`.
+2. `sandbox_snapshot_export_read {transferId,offset,maxBytes?}` — export-only;
+   `maxBytes` default 512 KiB (`MAX_TRANSFER_CHUNK_BYTES`), must be
+   `1..=512 KiB`; returns `{transferId,offset,bytes,nextOffset,totalBytes,data,
+   done}`; final byte removes transfer.
+3. `sandbox_snapshot_import_start {totalBytes}` — `1..=MAX_ARTIFACT_BYTES`,
+   reserves declared bytes without preallocation, returns `{transferId,
+   totalBytes,chunkBytes}`.
+4. `sandbox_snapshot_import_write {transferId,offset,data}` — import-only; exact
+   `offset == receivedBytes`; strict canonical base64 decoded `1..=512 KiB`;
+   never exceeds declared total; returns `{transferId,receivedBytes,
+   totalBytes}`.
+5. `sandbox_snapshot_import_finish {transferId}` — requires exact declared length
+   and fewer than `MAX_TOOL_SESSIONS = 4` live sessions (otherwise transfer
+   retained); consumes transfer, validates/restores artifact, requires a
+   tty-attached artifact (non-tty artifact consumes transfer and fails with a
+   `dinoe snapshot restore` hint without creating a session), creates ephemeral
+   unbound session (`sandbox:null`) and returns `{sessionId,sandbox:null,
+   formatVersion,snapshotVersion}`; invalid artifact consumes transfer and fails
+   descriptively.
+6. `sandbox_snapshot_transfer_abort {transferId}` — removes an export or import
+   transfer and reports `{transferId,aborted:true}`.
+
+Bounds: at most 4 active transfers (`MAX_TOOL_TRANSFERS`) and 4 live sessions;
+reserved transfer bytes (export sizes + import declared totals) capped at
+`MAX_ARTIFACT_BYTES`; base64 chunks raw max 512 KiB; all sessions/transfers are
+in-memory/non-durable across restarts. Restored unbound sessions require a
+tty-attached artifact (non-tty import finish is rejected and consumes the
+transfer) and work with `session_send`/`resize`/`close`; terminal outcomes
+discard them; `session_close {save:true}` on a restored/unbound session fails
+closed (save:false/omitted closes). Export rejects pending queued input, so no queued host input is silently
+lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
+
+### 31.6 Threat delta, limits and verification
+
+- **Threat delta:** new host input is `.dinoesnap` bytes from files, store
+  sessions, WASM FFI buffers and MCP base64 chunks; all parsers/codecs are pure
+  safe Rust with bounded reads, checked arithmetic, canonical manifest equality,
+  SHA-256 trailer, core restore validation and typed fail-closed errors. No
+  host paths/timestamps/OS enter artifacts; no new host network/filesystem access
+  exists in engine/TS/MCP; CLI file writes are atomic and bounded; store import/
+  fork transactions roll back temp directories. FFI adds only audited null/
+  phase/handle/oversize precedence in `dinoe-wasm`; local aarch64 Miri covers
+  pointer/phase/error paths (heavy 1 MiB success roundtrips are ignored under
+  Miri; local result 11 passed, 0 failed, 2 ignored of 13), while the x86_64
+  (and full x86_64+aarch64 CI) Miri matrix remains pending.
+- **Known limits:** artifacts are unauthenticated trusted-local blobs (no HMAC/
+  signature/key management); snapshots with live host-mediated network state are
+  rejected; no x86-64, online guest package provisioning/DNS/TLS gateway or
+  cross-process store lock (single-writer external serialization required); MCP
+  sessions/transfers non-durable; PTY subset, OCI runtime config, private
+  registry auth and MCP/TS image-cache APIs remain as documented in §30/README.
+- **Verification:** unit/integration tests cover deterministic encode/restore/
+  re-encode, malformed/oversize/header/manifest/digest/version/trailing failures,
+  state fidelity (PTY/credentials/timers/fds/cwd), live-network rejection, store
+  legacy read compatibility/next-save rewrite/atomicity, CLI export/inspect/import/fork/restore/TTY/JSON/
+  errors, WASM ABI 11 pointer/phase/roundtrip and TS snapshot/restore/cross-host
+  parity, MCP 16 tools/chunks/offsets/bounds/abort/ephemeral lifecycle, audit
+  malformed corpus, fuzz snapshot mode 2 + seeds and Miri.
+- **Local measured verification (2026-12-26, clean tree at
+  `1a17531003d0f5ddb8415932859304ac2ae4281c`, evidence commit `d882029`,
+  macOS-27.3.1-arm64 Apple M3; refreshed after final whole-branch review fixes):**
+  `bench/run_m4a3_live_snapshot.py` wrote validated
+  `bench/results/raw/m4a3_live_snapshot.json` (15,150 bytes sha256
+  `411ecf01…`; `git_dirty:false`, `timestamp_utc:2026-12-26T03:45:21Z`; all 8
+  checks true; validator `test_m4a3.py` 6/6). Release CLI `dinoe 0.20.0`
+  **6,735,904 bytes** sha256
+  `efb514f96725321f9a18217ef8d11bb773eeded514a7d72283def4b07a59df1b`; release
+  WASM **2,149,076 bytes** sha256
+  `c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24` (ABI 11,
+  0 imports, 82 exports = 79 functions + memory + 2 globals), matched byte-for-byte
+  by the TS SDK embedded module (2,865,652-byte `wasm.generated.ts`, sha256
+  `11d059b9ba2c7f922ddd6f0dc34f4277052ce84cc1e2ffd1cbf02261ab61488e`) and
+  `dinoe_wasm.wasm` copy. CLI `.dinoesnap` **1,076,257 bytes** sha256
+  `71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a` (format 1,
+  live-machine, snapshot v17; 1,076,122 payload + 79 manifest), identical to
+  stored `session.dinoesnap`; CLI export/inspect/tty-restore medians
+  18.3007/6.8761/6.7756 ms, import 17.6396 ms, fork 24.2445 ms with source
+  unchanged; corrupt/foreign inspect exit 1 `invalid_snapshot` with exact
+  SHA-256/magic messages. TS restore/snapshot medians 6.4173/11.4905 ms byte-equal
+  to the CLI artifact; fork branches independent; post-input TS artifact 1,076,257
+  bytes sha256 `ecdd330b…` re-imported/re-exported byte-equal by CLI; non-tty
+  echo artifact 1,060,166 bytes sha256 `a17fb504…` with deterministic 44-step CLI
+  restore (median 6.8197 ms, `echo:hello\n`). MCP 16 tools; 3 chunks of 524,288
+  bytes for 1,076,257 bytes (import median 8.8235 ms), restored session median
+  0.047 ms (`mcp-ok`, exit 0), abort and invalid-finish consumption verified;
+  non-tty MCP import rejection is covered by the MCP snapshot regression test.
+  Local gates all PASS: workspace **639
+  passed, 0 failed, 0 ignored** across 84 test-result suites (72 test binaries + 12
+  doc-test suites; baseline UDP flake absent, no reruns), Bun typecheck + **110
+  passed / 6 files**, Python **46 passed** (test_gap_probes 28, test_m4a1_dx 8,
+  test_m4a2 4, test_m4a3 validator 6),
+  fmt/clippy workspace+wasm+fuzz/MSRV 1.87/deny root+fuzz/ABI/unsafe/sha2-soft
+  clean, local aarch64 Miri **11 passed, 0 failed, 2 ignored of 13** (harness
+  95.97 s; heavy 1 MiB roundtrips ignored under Miri), fuzz smoke **8/8 targets**
+  (`FUZZ_RUNS=16`, 16 executed units each = 128, no crash artifacts). Timings are
+  single-host measurements; reviews are closed (fresh A/B, final whole-branch
+  with four minor fixes, scoped re-review PASS on `a1ae6ce..9652421`); push/CI
+  delivery links, x86_64 Miri and `HEAD == origin/main` remain pending and are
+  recorded in the plan ledger and
+  `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.

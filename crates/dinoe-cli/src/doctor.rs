@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::error::CliError;
 
 /// WASM ABI version exposed by the current SDK/engine boundary.
-const WASM_ABI_VERSION: u32 = 10;
+const WASM_ABI_VERSION: u32 = 11;
 
 /// Report deterministic local capabilities and store/cache health.
 #[derive(Debug, Parser)]

@@ -37,6 +37,7 @@ use error::CliError;
 mod doctor;
 mod error;
 mod images;
+mod snapshot;
 mod tty;
 
 /// Exit code used when the guest exhausts its instruction budget.
@@ -91,6 +92,8 @@ enum Command {
     Shell(ShellArgs),
     /// Create or list immutable filesystem snapshots of a named sandbox
     Snap(SnapArgs),
+    /// Manage portable live .dinoesnap artifacts (distinct from filesystem `snap` snapshots)
+    Snapshot(snapshot::SnapshotArgs),
     /// Create a new named sandbox from another sandbox or snapshot
     Fork(ForkArgs),
     /// List named sandboxes
@@ -417,6 +420,7 @@ impl Command {
             Self::Exec(args) => args.json,
             Self::Shell(_) => false,
             Self::Snap(args) => args.json,
+            Self::Snapshot(args) => args.json_requested(),
             Self::Fork(args) => args.json,
             Self::Ls(args) => args.json,
             Self::Rm(args) => args.json,
@@ -442,6 +446,7 @@ fn main() -> ExitCode {
         Command::Exec(args) => exec(args, store_dir.as_deref()),
         Command::Shell(args) => shell(args, store_dir.as_deref()),
         Command::Snap(args) => snap(args, store_dir.as_deref()),
+        Command::Snapshot(args) => snapshot::run(args, store_dir.as_deref()),
         Command::Fork(args) => fork(args, store_dir.as_deref()),
         Command::Ls(args) => ls(args, store_dir.as_deref()),
         Command::Rm(args) => rm(args, store_dir.as_deref()),
@@ -483,7 +488,7 @@ pub(crate) fn resolve_store(cli_store: Option<&Path>) -> Result<PathBuf, CliErro
     ))
 }
 
-fn open_store(cli_store: Option<&Path>) -> Result<SandboxStore, CliError> {
+pub(crate) fn open_store(cli_store: Option<&Path>) -> Result<SandboxStore, CliError> {
     Ok(SandboxStore::new(resolve_store(cli_store)?))
 }
 
@@ -701,7 +706,7 @@ fn run_tty_built(
     emit_tty_outcome(&outcome)
 }
 
-fn emit_tty_outcome(outcome: &tty::TtyOutcome) -> Result<u8, CliError> {
+pub(crate) fn emit_tty_outcome(outcome: &tty::TtyOutcome) -> Result<u8, CliError> {
     if !matches!(outcome.status, RunStatus::Exited(_)) {
         let result = RunResult {
             status: outcome.status.clone(),
@@ -1074,7 +1079,7 @@ fn host_read_error(what: &str, err: std::io::Error) -> CliError {
 /// before opening them (so e.g. `/dev/zero` cannot block or exhaust memory),
 /// verifies the opened descriptor is still a regular file, and reads at most
 /// `max_bytes + 1` bytes so growing files are detected without unbounded reads.
-fn read_regular_file_bounded(
+pub(crate) fn read_regular_file_bounded(
     path: &Path,
     what: &str,
     max_bytes: u64,
@@ -1306,7 +1311,7 @@ fn program_name_for(program: &Path, rootfs: Option<&Path>) -> String {
     program.to_string_lossy().into_owned()
 }
 
-fn emit_result(result: &RunResult, json: bool) -> Result<(), CliError> {
+pub(crate) fn emit_result(result: &RunResult, json: bool) -> Result<(), CliError> {
     if json {
         emit_json(result)
     } else {
@@ -1440,7 +1445,7 @@ fn exit_code_for_status(status: &RunStatus) -> u8 {
     }
 }
 
-fn exit_code_for(result: &RunResult) -> u8 {
+pub(crate) fn exit_code_for(result: &RunResult) -> u8 {
     exit_code_for_status(&result.status)
 }
 
