@@ -5,8 +5,12 @@ deterministic user-space kernel and no daemon. This guide covers the M4a3
 workflow (0.20.0): cache a pinned image or prepared template, run commands or a
 host-attached terminal, keep a durable interactive shell, export/import/restore/
 fork portable live `.dinoesnap` artifacts, inspect diagnostics, and handle errors
-without exposing host files or relaxed network defaults. M4a3 clean-tree evidence
-and fresh review are pending; prior measured M4a2 evidence remains linked below.
+without exposing host files or relaxed network defaults. M4a3 local full gates
+and clean-tree measured evidence are recorded at
+`bench/results/raw/m4a3_live_snapshot.json` (raw `git_head ebfe861`,
+docs/evidence commit `8b4fac7`, `2026-12-26T02:56:05Z`); fresh read-only
+reviews, push, green CI and x86_64 Miri remain pending. Prior measured M4a2
+evidence remains linked below.
 
 ## 1. Build and check capabilities
 

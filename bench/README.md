@@ -308,8 +308,10 @@ Container images pinned in raw JSON metadata:
   replaced by logical `<tmp>/...` labels. `.dinoesnap` `sha256` values are the
   artifact trailer digest (header+manifest+payload), matching
   `dinoe snapshot inspect/export`. Raw evidence:
-  `results/raw/m4a3_live_snapshot.json` (clean-tree run/measurements pending
-  Task 9; no unmeasured values are recorded here).
+  `results/raw/m4a3_live_snapshot.json` (clean-tree local run/measurements
+  recorded at raw `git_head ebfe861`, docs/evidence commit `8b4fac7`,
+  `2026-12-26T02:56:05Z`; fresh reviews/CI pending; only measured values are
+  recorded here).
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

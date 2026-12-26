@@ -24,15 +24,16 @@
 | 6. Fuzz/audit seeds + Miri coverage | `97128e4`, `98d63a1` | implemented and locally tested |
 | 7. M4a3 evidence runner + validator tests | `7a2ac8d`, `2468421` | implemented; validator unit tests pass; clean-tree runner evidence recorded in Task 9 |
 | 8. Release 0.20.0 metadata/docs/spec/security/ledger | `c2258af`, `ebfe861` | implemented; quick gates recorded below; superseded by Task 9 local gates/evidence |
-| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | local phase commit (this commit: raw evidence + measured docs) | **local phase complete** — full gates PASS and clean-tree raw evidence recorded at `bench/results/raw/m4a3_live_snapshot.json`; fresh read-only reviews, push/CI closure and `HEAD == origin/main` remain pending |
+| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | `8b4fac7` + docs fix follow-up | **local phase complete** — full gates PASS and clean-tree raw evidence recorded at `bench/results/raw/m4a3_live_snapshot.json`; fresh read-only reviews, push/CI closure and `HEAD == origin/main` remain pending |
 
 **Task 8 quick gates:** PASS — `cargo fmt --all -- --check` and fuzz-workspace
 fmt; `cargo clippy --workspace --all-targets --locked -- -D warnings`;
 `cargo test --workspace --locked` (638 passed, 0 failed, 0 ignored);
 `(cd sdk/typescript && bun run typecheck && bun test)` (110 passed / 6 files);
-`python3 -m unittest bench/test_m4a3.py -v` (6 passed). Full gate matrix,
-clean-tree measured evidence, fresh review rounds and CI closure remained Task 9
-at Task 8 time and are recorded below as completed (local phase) on a clean tree.
+`python3 -m unittest bench/test_m4a3.py -v` (6 passed). Full gate matrix and
+clean-tree measured evidence were run/recorded on a clean tree in the Task 9
+local phase (below); fresh read-only review rounds, push and CI closure remain
+pending.
 
 **Task 9 local phase measured evidence (2026-12-26, clean tree at
 `ebfe8610644271f86a39f2c723e242c5e3f94464`, macOS 27.3.1 arm64 Apple M3):**
@@ -645,7 +646,7 @@ Use `m4a3_harness.validate_payload`; run `python3 -m unittest bench/test_m4a3.py
 - [ ] **Step 3: Run validator tests**
 
 Run: `python3 -m unittest bench/test_m4a3.py -v && python3 -m py_compile bench/m4a3_harness.py bench/run_m4a3_live_snapshot.py`  
-Expected: tests PASS; py_compile clean. Runner not executed until clean-tree build in Task 9.
+Expected: tests PASS; py_compile clean. Runner execution was deferred to the Task 9 clean-tree build/evidence step (now executed; see Task 9 local phase above).
 
 - [ ] **Step 4: Commit**
 
@@ -682,7 +683,7 @@ git commit -m "bench: add M4a3 live snapshot evidence runner and validator"
   - Research note initial structure with measured fields to fill after raw evidence; do not insert unmeasured numbers.
   - Security docs trust-model/residual risks/DoD version line (ABI 11/82 exports) and MCP transfer bounds.
   - Agent quickstart/skill/llms/TS README show `dinoe snapshot export/import/restore/fork`, `Sandbox.snapshot()/restore()`, MCP chunk flow and warnings.
-  - Plan status `implemented, pending clean-tree evidence/review` and commit ledger placeholders.
+  - Plan status placeholder and commit ledger placeholders (updated by Task 9 evidence).
 - [ ] **Step 3: Run fmt/clippy/typecheck/tests quick gates**
 
 Run:

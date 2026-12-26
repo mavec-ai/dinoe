@@ -20,8 +20,10 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > `dinoe_sandbox_snapshot_copy`, `dinoe_sandbox_load_snapshot`,
 > `dinoe_sandbox_step_limit`) enforce pointer/null/phase/fresh-builder/oversize/error
 > precedence; `LocalSandboxStore` API is unchanged and interoperates with CLI format v1
-> `session.dinoesnap` artifacts and legacy raw v17 sessions. Clean-tree M4a3 measured
-> evidence/fresh review are pending.
+> `session.dinoesnap` artifacts and legacy raw v17 sessions. Local full gates and
+> clean-tree measured evidence are recorded at `bench/results/raw/m4a3_live_snapshot.json`
+> (raw `git_head ebfe861`, docs/evidence commit `8b4fac7`, `2026-12-26T02:56:05Z`);
+> fresh read-only reviews, push/CI and x86_64 Miri remain pending.
 >
 > **Previously — M4a2 scope (SDK/engine 0.19.0, WASM ABI v10, 78 exports, snapshot
 > v17):** adds

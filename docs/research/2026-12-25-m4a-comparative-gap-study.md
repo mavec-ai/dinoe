@@ -21,7 +21,10 @@
 > beyond CLI `shell`, and x86-64 remain future work.
 >
 > **Post-M4a3 update (2026-12-26, Dinoe 0.20.0):** the M4a3 live `.dinoesnap`
-> artifact slice is implemented (pending clean-tree evidence/review); see §11,
+> artifact slice is implemented with local full gates and clean-tree measured
+> evidence recorded at `bench/results/raw/m4a3_live_snapshot.json` (raw
+> `git_head ebfe861`, docs/evidence commit `8b4fac7`, `2026-12-26T02:56:05Z`);
+> fresh read-only reviews, push, green CI and x86_64 Miri remain pending; see §11,
 > spec §31 and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
 > CLI `snapshot export|inspect|import|fork|restore`, store session wrapper
 > with legacy raw v17 read compatibility (rewritten on next session save; export
@@ -647,7 +650,9 @@ provisioning path); full PTY/job-control parity; x86-64/KVM/HVF; raw/ICMP and
 UDP server `listen`/`accept`; private registry credentials; capability sets/user
 namespaces/ACLs/xattrs; MCP/TS image-cache APIs; OCI runtime config application;
 cross-process store locking (stores remain single-writer with external
-serialization required); daemon/remote backends. Clean-tree M4a3 measured
-evidence and fresh read-only review are pending and belong in
-`bench/results/raw/m4a3_live_snapshot.json`, the M4a3 research note and the plan
-ledger.
+serialization required); daemon/remote backends. Clean-tree M4a3 local full
+gates and measured evidence are recorded in
+`bench/results/raw/m4a3_live_snapshot.json` (raw `git_head ebfe861`,
+docs/evidence commit `8b4fac7`, `2026-12-26T02:56:05Z`), the M4a3 research note
+and the plan ledger; fresh read-only review rounds, push, green CI and x86_64
+Miri remain pending.
