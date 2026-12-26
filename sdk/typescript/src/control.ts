@@ -31,6 +31,18 @@ import {
   type RunResult,
 } from "./index";
 import {
+  asDinoeError,
+  DinoeControlError,
+  decodeStrictUtf8,
+  errno,
+  hasDuplicateTopLevelKey,
+  hasNonIntegerJsonNumber,
+  readBounded,
+  readHandleBounded,
+  realDirState,
+} from "./host-io";
+import { LocalImageCache } from "./image-cache";
+import {
   MAX_OCI_BLOB_BYTES,
   MAX_OCI_DESCRIPTORS,
   MAX_OCI_INDEX_DEPTH,
@@ -42,6 +54,13 @@ import {
   type RegistryPolicy,
 } from "./oci-registry";
 
+export { LocalImageCache };
+export type {
+  CachedImage,
+  CachedImageInfo,
+  ImageProvenance,
+  ImageSource,
+} from "./image-cache";
 export type { RegistryPolicy } from "./oci-registry";
 
 const MANIFEST_FORMAT = 2;
@@ -59,8 +78,14 @@ const SESSION_FILE = "session.dinoesnap";
 const MAX_U64 = (1n << 64n) - 1n;
 
 const encoder = new TextEncoder();
-const decoder = new TextDecoder("utf-8", { fatal: true });
 let tempCounter = 0;
+
+/**
+ * Default guest instruction budget for named-store execution (`create`/`exec`
+ * default step limit), matching the CLI and MCP template budget. The core
+ * engine and `Sandbox` API default (`DEFAULT_MAX_STEPS`) stays 10,000,000.
+ */
+export const TEMPLATE_DEFAULT_MAX_STEPS = 500_000_000;
 
 /** Summary returned by control-plane operations (seed is a decimal string). */
 export interface SandboxInfo {
@@ -78,18 +103,25 @@ export interface SandboxIdentity {
 
 /** Options for {@link LocalSandboxStore.create}. */
 export interface CreateOptions {
+  /**
+   * Validated cached image reference loaded read-only from the shared store
+   * cache (never pulls). Mutually exclusive with rootfs, ociLayout, ociRef,
+   * ociImage and registryPolicy.
+   */
+  image?: string;
   /** Host directory tree to preload as the initial guest filesystem. */
   rootfs?: string;
   /**
    * Local OCI image layout directory to import (linux/arm64, filesystem only).
-   * Mutually exclusive with {@link rootfs}.
+   * Mutually exclusive with {@link image} and {@link rootfs}.
    */
   ociLayout?: string;
   /** OCI top-level reference annotation or manifest digest (requires ociLayout). */
   ociRef?: string;
   /**
    * OCI image reference to pull from an explicitly allowlisted registry
-   * (linux/arm64, filesystem only). Mutually exclusive with rootfs/ociLayout/ociRef.
+   * (linux/arm64, filesystem only). Mutually exclusive with
+   * image/rootfs/ociLayout/ociRef.
    */
   ociImage?: string;
   /** Required explicit network policy for {@link ociImage}. */
@@ -125,7 +157,7 @@ export interface ExecOptions {
   gid?: number;
   /** Per-call replacement supplementary group IDs (not persisted). */
   groups?: readonly number[];
-  /** Instruction budget for this run. */
+  /** Instruction budget for this run (default 500,000,000 template budget). */
   maxSteps?: number;
   /** Combined stdout+stderr capture budget in bytes for this run. */
   maxOutputBytes?: number;
@@ -135,42 +167,6 @@ export interface ExecOptions {
 export interface ForkOptions {
   /** Fork from this immutable snapshot instead of the current state. */
   snapshot?: string;
-}
-
-class DinoeControlError extends DinoeError {}
-
-function asDinoeError(error: unknown): DinoeError {
-  if (error instanceof DinoeError) return error;
-  if (error instanceof Error) return new DinoeControlError(error.message);
-  return new DinoeControlError(String(error));
-}
-
-function errno(error: unknown): string | undefined {
-  return typeof error === "object" && error !== null && "code" in error
-    ? String((error as { code?: unknown }).code)
-    : undefined;
-}
-
-async function realDirState(path: string, label: string): Promise<boolean> {
-  let st;
-  try {
-    st = await lstat(path);
-  } catch (error) {
-    if (errno(error) === "ENOENT") return false;
-    throw error;
-  }
-  if (!st.isDirectory()) {
-    throw new DinoeControlError(`corrupt store: ${label} ${path} is not a real directory`);
-  }
-  return true;
-}
-
-function decodeStrictUtf8(bytes: Uint8Array, message: string): string {
-  try {
-    return decoder.decode(bytes);
-  } catch {
-    throw new DinoeControlError(message);
-  }
 }
 
 function validateName(kind: "sandbox" | "snapshot", name: string): void {
@@ -262,94 +258,6 @@ function invalidManifest(name: string, message: string): DinoeControlError {
 interface ParsedManifest {
   seed: bigint;
   identity: SandboxIdentity;
-}
-
-function hasDuplicateTopLevelKey(text: string): boolean {
-  let depth = 0;
-  let i = 0;
-  const keys = new Set<string>();
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '"') {
-      let j = i + 1;
-      let escaped = false;
-      while (j < text.length) {
-        const c = text[j];
-        if (escaped) {
-          escaped = false;
-          j += 1;
-          continue;
-        }
-        if (c === "\\") {
-          escaped = true;
-          j += 1;
-          continue;
-        }
-        if (c === '"') break;
-        j += 1;
-      }
-      if (j >= text.length) return false;
-      let k = j + 1;
-      while (k < text.length && /\s/.test(text[k] ?? "")) k += 1;
-      if (depth === 1 && text[k] === ":") {
-        let decoded: string;
-        try {
-          decoded = JSON.parse(text.slice(i, j + 1)) as string;
-        } catch {
-          return false;
-        }
-        if (keys.has(decoded)) return true;
-        keys.add(decoded);
-      }
-      i = j + 1;
-      continue;
-    }
-    if (ch === "{" || ch === "[") depth += 1;
-    else if (ch === "}" || ch === "]") depth -= 1;
-    i += 1;
-  }
-  return false;
-}
-
-function hasNonIntegerJsonNumber(text: string): boolean {
-  let i = 0;
-  while (i < text.length) {
-    const ch = text[i];
-    if (ch === '"') {
-      let j = i + 1;
-      let escaped = false;
-      while (j < text.length) {
-        const c = text[j];
-        if (escaped) {
-          escaped = false;
-          j += 1;
-          continue;
-        }
-        if (c === "\\") {
-          escaped = true;
-          j += 1;
-          continue;
-        }
-        if (c === '"') {
-          j += 1;
-          break;
-        }
-        j += 1;
-      }
-      i = j;
-      continue;
-    }
-    if (ch === "-" || (ch !== undefined && ch >= "0" && ch <= "9")) {
-      let j = i + 1;
-      while (j < text.length && /[0-9eE+.\-]/.test(text[j] ?? "")) j += 1;
-      const token = text.slice(i, j);
-      if (!/^-?(0|[1-9][0-9]*)$/.test(token)) return true;
-      i = j;
-      continue;
-    }
-    i += 1;
-  }
-  return false;
 }
 
 function parseManifest(bytes: Uint8Array, name: string): ParsedManifest {
@@ -528,66 +436,6 @@ async function exclusiveWrite(path: string, bytes: Uint8Array): Promise<boolean>
     } catch {
       // ignore cleanup failure
     }
-  }
-}
-
-type BoundedRead =
-  | { kind: "ok"; data: Uint8Array }
-  | { kind: "missing" }
-  | { kind: "not-regular" }
-  | { kind: "too-large" };
-
-async function readHandleBounded(
-  handle: FileHandle,
-  max: number,
-): Promise<Uint8Array | undefined> {
-  // Returns undefined when the file grows beyond `max` while being read.
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  const chunkSize = Math.min(64 * 1024, max + 1);
-  const buffer = new Uint8Array(chunkSize);
-  for (;;) {
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
-    if (bytesRead === 0) break;
-    total += bytesRead;
-    if (total > max) return undefined;
-    chunks.push(buffer.slice(0, bytesRead));
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const chunk of chunks) {
-    out.set(chunk, offset);
-    offset += chunk.length;
-  }
-  return out;
-}
-
-async function readBounded(path: string, max: number): Promise<BoundedRead> {
-  let st;
-  try {
-    st = await lstat(path);
-  } catch (error) {
-    if (errno(error) === "ENOENT") return { kind: "missing" };
-    throw error;
-  }
-  if (!st.isFile()) return { kind: "not-regular" };
-  if (st.size > max) return { kind: "too-large" };
-  let handle;
-  try {
-    handle = await open(path, "r");
-  } catch (error) {
-    if (errno(error) === "ENOENT") return { kind: "missing" };
-    throw error;
-  }
-  try {
-    const fst = await handle.stat();
-    if (!fst.isFile()) return { kind: "not-regular" };
-    if (fst.size > max) return { kind: "too-large" };
-    const data = await readHandleBounded(handle, max);
-    if (data === undefined) return { kind: "too-large" };
-    return { kind: "ok", data };
-  } finally {
-    await handle.close();
   }
 }
 
@@ -1415,7 +1263,26 @@ async function applyOciRegistry(
   );
 }
 
-async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
+async function buildImage(
+  options: CreateOptions,
+  storeRoot: string,
+): Promise<FilesystemImage> {
+  if (options.image !== undefined) {
+    if (typeof options.image !== "string") {
+      throw new DinoeControlError("image must be a string");
+    }
+    if (
+      options.rootfs !== undefined ||
+      options.ociLayout !== undefined ||
+      options.ociRef !== undefined ||
+      options.ociImage !== undefined ||
+      options.registryPolicy !== undefined
+    ) {
+      throw new DinoeControlError(
+        "options image and rootfs/ociLayout/ociRef/ociImage/registryPolicy are mutually exclusive",
+      );
+    }
+  }
   if (options.rootfs !== undefined && options.ociLayout !== undefined) {
     throw new DinoeControlError("options rootfs and ociLayout are mutually exclusive");
   }
@@ -1448,7 +1315,12 @@ async function buildImage(options: CreateOptions): Promise<FilesystemImage> {
     throw new DinoeControlError("ociRef must be a string");
   }
   const tree = options.rootfs !== undefined ? await collectRootfs(options.rootfs) : undefined;
-  const image = await FilesystemImage.createEmpty();
+  let image: FilesystemImage;
+  if (options.image !== undefined) {
+    image = (await new LocalImageCache(storeRoot).get(options.image)).image;
+  } else {
+    image = await FilesystemImage.createEmpty();
+  }
   try {
     if (tree) {
       image.addDir("/", tree.rootMode);
@@ -1523,7 +1395,9 @@ export class LocalSandboxStore {
   }
 
   async #readManifest(name: string): Promise<ParsedManifest> {
-    if (!(await realDirState(this.#sandboxesDir(), "sandboxes directory"))) {
+    if (
+      !(await realDirState(this.#sandboxesDir(), "sandboxes directory", "corrupt store: "))
+    ) {
       throw new DinoeControlError(`sandbox ${JSON.stringify(name)} not found`);
     }
     const dir = this.#sandboxDir(name);
@@ -1550,7 +1424,13 @@ export class LocalSandboxStore {
 
   async #readSnapshotNames(name: string): Promise<string[]> {
     const dir = join(this.#sandboxDir(name), SNAPSHOTS_DIR);
-    if (!(await realDirState(dir, `snapshots directory for sandbox ${JSON.stringify(name)}`))) {
+    if (
+      !(await realDirState(
+        dir,
+        `snapshots directory for sandbox ${JSON.stringify(name)}`,
+        "corrupt store: ",
+      ))
+    ) {
       return [];
     }
     let entries;
@@ -1673,6 +1553,7 @@ export class LocalSandboxStore {
       !(await realDirState(
         snapshotsDir,
         `snapshots directory for sandbox ${JSON.stringify(name)}`,
+        "corrupt store: ",
       ))
     ) {
       throw new DinoeControlError(
@@ -1714,9 +1595,9 @@ export class LocalSandboxStore {
     const seed = manifest.seed;
     validateName("sandbox", name);
     const sandboxes = this.#sandboxesDir();
-    if (!(await realDirState(sandboxes, "sandboxes directory"))) {
+    if (!(await realDirState(sandboxes, "sandboxes directory", "corrupt store: "))) {
       await mkdir(sandboxes, { recursive: true });
-      if (!(await realDirState(sandboxes, "sandboxes directory"))) {
+      if (!(await realDirState(sandboxes, "sandboxes directory", "corrupt store: "))) {
         throw new DinoeControlError(
           `corrupt store: sandboxes directory ${sandboxes} is not a real directory`,
         );
@@ -1784,7 +1665,7 @@ export class LocalSandboxStore {
         options.gid === undefined ? 1000 : options.gid,
         options.groups === undefined ? [] : options.groups,
       );
-      const image = await buildImage(options);
+      const image = await buildImage(options, this.#root);
       try {
         return await this.#createWithImage(name, image.toBytes(), { seed, identity });
       } finally {
@@ -1836,7 +1717,7 @@ export class LocalSandboxStore {
         for (const [key, value] of Object.entries(options.env)) builder = builder.env(key, value);
       }
       if (options.stdin !== undefined) builder = builder.stdin(options.stdin);
-      if (options.maxSteps !== undefined) builder = builder.maxSteps(options.maxSteps);
+      builder = builder.maxSteps(options.maxSteps ?? TEMPLATE_DEFAULT_MAX_STEPS);
       if (options.maxOutputBytes !== undefined) {
         builder = builder.maxOutputBytes(options.maxOutputBytes);
       }
@@ -1874,6 +1755,7 @@ export class LocalSandboxStore {
         !(await realDirState(
           dir,
           `snapshots directory for sandbox ${JSON.stringify(name)}`,
+          "corrupt store: ",
         ))
       ) {
         await mkdir(dir);
@@ -1881,6 +1763,7 @@ export class LocalSandboxStore {
           !(await realDirState(
             dir,
             `snapshots directory for sandbox ${JSON.stringify(name)}`,
+            "corrupt store: ",
           ))
         ) {
           throw new DinoeControlError(
@@ -1936,7 +1819,7 @@ export class LocalSandboxStore {
   async ls(): Promise<SandboxInfo[]> {
     try {
       const dir = this.#sandboxesDir();
-      if (!(await realDirState(dir, "sandboxes directory"))) return [];
+      if (!(await realDirState(dir, "sandboxes directory", "corrupt store: "))) return [];
       let entries;
       try {
         entries = await readdir(dir, { withFileTypes: true });
@@ -1971,7 +1854,9 @@ export class LocalSandboxStore {
   async rm(name: string): Promise<void> {
     try {
       validateName("sandbox", name);
-      if (!(await realDirState(this.#sandboxesDir(), "sandboxes directory"))) {
+      if (
+        !(await realDirState(this.#sandboxesDir(), "sandboxes directory", "corrupt store: "))
+      ) {
         throw new DinoeControlError(`sandbox ${JSON.stringify(name)} not found`);
       }
       const dir = this.#sandboxDir(name);

@@ -1,0 +1,461 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-12-26T12:42:26Z",
+    "host": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "cpu_brand": "Apple M3"
+    },
+    "git_head": "55f221c5a84e7f892e910eb3fd6823b8e499ecf4",
+    "git_dirty": false,
+    "dinoe": {
+      "version": "dinoe 0.21.0",
+      "sha256": "e86cdcb0d6a4425115bb3c65acbeea16c30b0c6f7b24cfde898fff849130cc5d",
+      "bytes": 6735936
+    },
+    "wasm": {
+      "sha256": "099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598",
+      "bytes": 2149076,
+      "abi": 11,
+      "imports": 0,
+      "exports": 82,
+      "functions": 79,
+      "embedded": {
+        "path": "sdk/typescript/src/wasm.generated.ts",
+        "sha256": "940c290bca1953751855835cd9ebc6b25ab363cb21c470380ddb1906eb73a5e0",
+        "bytes": 2865652,
+        "module_sha256": "099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598",
+        "module_bytes": 2149076,
+        "constants_sha256": "099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598",
+        "constants_bytes": 2149076,
+        "sdk_wasm_path": "sdk/typescript/dinoe_wasm.wasm",
+        "sdk_wasm_sha256": "099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598",
+        "sdk_wasm_bytes": 2149076,
+        "matches_release": true
+      }
+    },
+    "echo_fixture": {
+      "path": "guest/fixtures/echo.elf",
+      "sha256": "9c317fd6a52ff39e64dca7c0ddfcb2ca8308e5f12bf7929cbadb2bac2fa906d8",
+      "bytes": 1888
+    },
+    "abi_fixture": {
+      "path": "guest/fixtures/abi.elf",
+      "sha256": "a022133fdc92118c3b30374d8744e84789c941f14a0d91f4648f3d6e6c88f520",
+      "bytes": 8808
+    },
+    "abi_script": {
+      "path": "scripts/check-wasm-abi.py",
+      "sha256": "f8994748e4674de8ffff7baf403eb0265200489eff209cbcbeefa467b393c5e1",
+      "bytes": 6282
+    },
+    "script": {
+      "path": "bench/run_m4b1_template_access.py",
+      "sha256": "080e048359ef34adcfa7d5c0c214cbca8e517ee69a51becd103c9717ec3b64b8",
+      "bytes": 60247
+    },
+    "harness": {
+      "path": "bench/m4b1_harness.py",
+      "sha256": "4e08177ac7e0262d7ce085da18d655ebb71e8de993f3e76735e57f5a4589d6ec",
+      "bytes": 35143
+    },
+    "ts_probe": {
+      "path": "bench/m4b1_ts_probe.ts",
+      "sha256": "7adc6b3e768b526e18a2b608d63d87faceed770506ecb606ebb902308a04a7f3",
+      "bytes": 6773
+    },
+    "template": {
+      "source": "python:3.11-alpine3.22",
+      "repo_digest": "python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489",
+      "reference": "docker.io/library/py:3.11",
+      "manifest_digest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+      "rootfs_digest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+      "architecture": "linux/arm64",
+      "provenance": {
+        "source": "rootfs"
+      }
+    }
+  },
+  "cliCache": {
+    "pull": {
+      "command": "dinoe --store <store> pull py:3.11 --rootfs <rootfs> --json",
+      "durationsMs": [
+        462.8341
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 462.8341,
+        "medianMs": 462.8341,
+        "maxMs": 462.8341
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "info": {
+        "reference": "docker.io/library/py:3.11",
+        "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+        "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+        "architecture": "linux/arm64",
+        "provenance": {
+          "source": "rootfs"
+        }
+      }
+    },
+    "cache": {
+      "refsBytes": 146,
+      "refsSha256": "499cc3323340f0b5814b523097e7cfd42986f1fa8f226964b87b2db866933851",
+      "manifestBytes": 157,
+      "manifestSha256": "719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+      "blobBytes": 58782471,
+      "blobSha256": "17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+      "totalBytes": 58782774,
+      "refCount": 1,
+      "refsValid": true,
+      "digestsVerified": true,
+      "blobVersion": 3,
+      "unchanged": true
+    },
+    "createBase": {
+      "command": "dinoe --store <store> create cli-py --image py:3.11 --json",
+      "durationsMs": [
+        484.5871
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 484.5871,
+        "medianMs": 484.5871,
+        "maxMs": 484.5871
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "sandbox": "cli-py",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "fsSha256": "17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+      "fsBytes": 58782471
+    },
+    "createOverlay": {
+      "command": "dinoe --store <store> create cli-overlay --image py:3.11 --dir /opt/m4b1-dir --file /etc/m4b1=<tmp>/overlay-m4b1.txt --symlink /opt/m4b1-link=/etc/m4b1 --json",
+      "durationsMs": [
+        516.4089
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 516.4089,
+        "medianMs": 516.4089,
+        "maxMs": 516.4089
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "sandbox": "cli-overlay",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "fsSha256": "56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66",
+      "fsBytes": 58782701
+    },
+    "execPython": {
+      "command": "dinoe --store <store> exec --json cli-py /usr/local/bin/python3 -- -S -c '<python-stdlib-probe>'",
+      "durationsMs": [
+        1323.8389
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 1323.8389,
+        "medianMs": 1323.8389,
+        "maxMs": 1323.8389
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "status": "exited",
+      "guestExitCode": 0,
+      "stdout": "py-ok (3, 11)\n",
+      "stderrOutput": "",
+      "steps": 55776036,
+      "unsupportedSyscalls": [],
+      "defaultMaxSteps": 500000000
+    },
+    "rejections": {
+      "missingImage": {
+        "command": "dinoe --store <store> create cli-missing --image m4b1-missing --json",
+        "exitCode": 1,
+        "stderr": "",
+        "status": "error",
+        "errorKind": "not_found",
+        "message": "image \"docker.io/library/m4b1-missing:latest\" not found in cache",
+        "hint": "pull the image with `dinoe pull docker.io/library/m4b1-missing:latest --rootfs <DIR>` or `--oci <DIR>` (or an allowlisted registry), or list cached images with `dinoe image ls`",
+        "sandboxCreated": false
+      },
+      "invalidImage": {
+        "command": "dinoe --store <store> create cli-invalid --image https://example.test/a --json",
+        "exitCode": 1,
+        "stderr": "",
+        "status": "error",
+        "errorKind": "invalid_input",
+        "message": "invalid image reference \"https://example.test/a\": reference must not include a URL scheme; pass host/repository[:tag][@digest]",
+        "hint": "image references use registry/repository[:tag][@sha256:...]; provenance must be bounded printable metadata without host paths",
+        "sandboxCreated": false
+      }
+    }
+  },
+  "mcpAccess": {
+    "command": "dinoe --store <store> mcp",
+    "toolCount": 17,
+    "imageLs": {
+      "command": "tools/call image_ls {}",
+      "durationsMs": [
+        0.1754,
+        0.112,
+        0.0942
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 0.0942,
+        "medianMs": 0.112,
+        "maxMs": 0.1754
+      },
+      "images": [
+        {
+          "architecture": "linux/arm64",
+          "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+          "provenance": {
+            "source": "rootfs"
+          },
+          "reference": "docker.io/library/py:3.11",
+          "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9"
+        }
+      ]
+    },
+    "createBase": {
+      "command": "tools/call sandbox_create {\"name\":\"mcp-py\",\"image\":\"py:3.11\"}",
+      "durationsMs": [
+        507.15
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 507.15,
+        "medianMs": 507.15,
+        "maxMs": 507.15
+      },
+      "sandbox": "mcp-py",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "fsSha256": "17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+      "fsBytes": 58782471
+    },
+    "createOverlay": {
+      "command": "tools/call sandbox_create {\"name\":\"mcp-overlay\",\"image\":\"py:3.11\",\"dirs\":[\"/opt/m4b1-dir\"],\"files\":[{\"path\":\"/etc/m4b1\",\"content\":\"overlay-m4b1\\n\"}],\"symlinks\":[{\"path\":\"/opt/m4b1-link\",\"target\":\"/etc/m4b1\"}]}",
+      "durationsMs": [
+        431.6421
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 431.6421,
+        "medianMs": 431.6421,
+        "maxMs": 431.6421
+      },
+      "sandbox": "mcp-overlay",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "fsSha256": "56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66",
+      "fsBytes": 58782701
+    },
+    "execPython": {
+      "command": "tools/call sandbox_exec {\"name\":\"mcp-py\",\"program\":\"/usr/local/bin/python3\",\"args\":[\"-S\",\"-c\",\"<python-stdlib-probe>\"]}",
+      "durationsMs": [
+        1323.3244
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 1323.3244,
+        "medianMs": 1323.3244,
+        "maxMs": 1323.3244
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "stdout": "py-ok (3, 11)\n",
+      "stderrOutput": "",
+      "steps": 55776036,
+      "unsupportedSyscalls": [],
+      "maxStepsSchemaMaximum": 500000000
+    },
+    "rejections": {
+      "missingImage": {
+        "tool": "sandbox_create",
+        "arguments": {
+          "name": "mcp-missing",
+          "image": "m4b1-missing"
+        },
+        "isError": true,
+        "message": "image \"docker.io/library/m4b1-missing:latest\" not found in cache; list cached images with `image_ls` or pull host-side with `dinoe pull docker.io/library/m4b1-missing:latest`",
+        "sandboxCreated": false
+      },
+      "invalidImage": {
+        "tool": "sandbox_create",
+        "arguments": {
+          "name": "mcp-invalid",
+          "image": "https://example.test/a"
+        },
+        "isError": true,
+        "message": "invalid image reference \"https://example.test/a\": reference must not include a URL scheme; pass host/repository[:tag][@digest]",
+        "sandboxCreated": false
+      }
+    }
+  },
+  "tsAccess": {
+    "command": "bun bench/m4b1_ts_probe.ts --store <store> --image py:3.11",
+    "exitCode": 0,
+    "stderr": "",
+    "cache": {
+      "list": {
+        "command": "LocalImageCache.list()",
+        "durationsMs": [
+          7.5818,
+          0.3887,
+          1.2305
+        ],
+        "summary": {
+          "runs": 3,
+          "minMs": 0.3887,
+          "medianMs": 1.2305,
+          "maxMs": 7.5818
+        },
+        "images": [
+          {
+            "reference": "docker.io/library/py:3.11",
+            "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+            "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+            "architecture": "linux/arm64",
+            "provenance": {
+              "source": "rootfs"
+            }
+          }
+        ]
+      },
+      "info": {
+        "command": "LocalImageCache.info(\"py:3.11\")",
+        "durationsMs": [
+          1.055,
+          0.2891,
+          2.891
+        ],
+        "summary": {
+          "runs": 3,
+          "minMs": 0.2891,
+          "medianMs": 1.055,
+          "maxMs": 2.891
+        },
+        "info": {
+          "reference": "docker.io/library/py:3.11",
+          "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+          "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+          "architecture": "linux/arm64",
+          "provenance": {
+            "source": "rootfs"
+          }
+        }
+      },
+      "get": {
+        "command": "LocalImageCache.get(\"py:3.11\")",
+        "durationsMs": [
+          568.0308,
+          493.1577,
+          477.8813
+        ],
+        "summary": {
+          "runs": 3,
+          "minMs": 477.8813,
+          "medianMs": 493.1577,
+          "maxMs": 568.0308
+        },
+        "info": {
+          "reference": "docker.io/library/py:3.11",
+          "manifestDigest": "sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747",
+          "rootfsDigest": "sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+          "architecture": "linux/arm64",
+          "provenance": {
+            "source": "rootfs"
+          }
+        },
+        "bytes": 58782471,
+        "sha256": "17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9"
+      }
+    },
+    "createBase": {
+      "command": "LocalSandboxStore.create(\"ts-py\", { image: \"py:3.11\" })",
+      "durationsMs": [
+        547.8791
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 547.8791,
+        "medianMs": 547.8791,
+        "maxMs": 547.8791
+      },
+      "sandbox": "ts-py",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "fsSha256": "17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9",
+      "fsBytes": 58782471
+    },
+    "createOverlay": {
+      "command": "LocalSandboxStore.create(\"ts-overlay\", { image: \"py:3.11\", dirs: [\"/opt/m4b1-dir\"], files: { \"/etc/m4b1\": \"overlay-m4b1\\n\" }, symlinks: { \"/opt/m4b1-link\": \"/etc/m4b1\" } })",
+      "durationsMs": [
+        569.0733
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 569.0733,
+        "medianMs": 569.0733,
+        "maxMs": 569.0733
+      },
+      "sandbox": "ts-overlay",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "fsSha256": "56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66",
+      "fsBytes": 58782701
+    },
+    "execPython": {
+      "command": "LocalSandboxStore.exec(\"ts-py\", \"/usr/local/bin/python3\", { args: [\"-S\", \"-c\", \"<python-stdlib-probe>\"] })",
+      "durationsMs": [
+        1974.2762
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 1974.2762,
+        "medianMs": 1974.2762,
+        "maxMs": 1974.2762
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "stdout": "py-ok (3, 11)\n",
+      "stderrOutput": "",
+      "steps": 55776036,
+      "unsupportedSyscalls": [],
+      "templateDefaultMaxSteps": 500000000,
+      "coreDefaultMaxSteps": 10000000
+    },
+    "rejections": {
+      "missingImage": {
+        "operation": "LocalSandboxStore.create(\"ts-missing\", { image: \"m4b1-missing\" })",
+        "message": "image \"docker.io/library/m4b1-missing:latest\" not found in cache",
+        "sandboxCreated": false
+      },
+      "invalidImage": {
+        "operation": "LocalSandboxStore.create(\"ts-invalid\", { image: \"https://example.test/a\" })",
+        "message": "invalid OCI image reference: reference must not include a URL scheme; pass host/repository[:tag][@digest]",
+        "sandboxCreated": false
+      }
+    }
+  },
+  "checks": {
+    "cacheReadOnly": true,
+    "cliCacheParity": true,
+    "mcpImageParity": true,
+    "tsImageParity": true,
+    "overlayParity": true,
+    "templatePythonParity": true,
+    "templateBudget": true,
+    "invalidRejected": true,
+    "noHostPaths": true,
+    "abiSurface": true
+  }
+}

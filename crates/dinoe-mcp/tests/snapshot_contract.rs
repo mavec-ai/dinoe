@@ -719,7 +719,7 @@ fn snapshot_transfer_bounds_invalid_artifacts_and_session_limit() {
     let fifth_session = finish_import(&mut server, &pending_finish_id);
     assert_eq!(fifth_session, "s5");
 
-    // All 16 tools are exposed with strict schemas and explicit maxima.
+    // All 17 tools are exposed with strict schemas and explicit maxima.
     let list = request(&mut server, 9, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools
@@ -745,9 +745,10 @@ fn snapshot_transfer_bounds_invalid_artifacts_and_session_limit() {
             "sandbox_snapshot_import_write",
             "sandbox_snapshot_import_finish",
             "sandbox_snapshot_transfer_abort",
+            "image_ls",
         ]
     );
-    assert_eq!(tools.len(), 16);
+    assert_eq!(tools.len(), 17);
     for tool in tools {
         assert_eq!(tool["inputSchema"]["type"], "object");
         assert_eq!(

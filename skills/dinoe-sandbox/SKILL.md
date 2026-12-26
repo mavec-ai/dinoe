@@ -1,6 +1,6 @@
 ---
 name: dinoe-sandbox
-description: Run shell commands, offline templates, host-attached terminals and durable interactive shell sessions inside locally cached Linux/arm64 images with the Dinoe CLI, inspect deterministic diagnostics with doctor, and respect default-deny network and isolation boundaries. Use for isolated AArch64 Linux command execution, template runs, PTY sessions or Dinoe image-cache workflows.
+description: Run shell commands, offline templates, host-attached terminals and durable interactive shell sessions inside locally cached Linux/arm64 images with the Dinoe CLI, create named sandboxes from read-only cached images, inspect deterministic diagnostics with doctor, and respect default-deny network and isolation boundaries. Use for isolated AArch64 Linux command execution, template runs, PTY sessions or Dinoe image-cache workflows.
 ---
 
 # Dinoe sandbox workflow
@@ -51,6 +51,33 @@ runner with a host-side image cache and no daemon or account.
   entries) fit the bounded template defaults and run with no network flags;
   CLI `--max-steps` defaults to 500M. Do not try online `apk add` (unsupported
   `mount`/`umount2`, no guest DNS/TLS).
+- Named sandboxes from the cache (M4b1, read-only cache):
+  `./target/release/dinoe --store ./.dinoe create pybox --image py:3.11
+  --dir /opt/work` then `dinoe --store ./.dinoe exec pybox /usr/local/bin/python3
+  -- -S -c '...'`. `--image` never pulls and conflicts with
+  `--rootfs`/`--oci`/`--oci-image`/registry flags; missing/invalid/corrupt cache
+  refs are typed errors and create no sandbox. With no overlays the stored
+  `fs.dinoefs` equals the cached canonical blob bytes; cache files are never
+  modified by create/exec/MCP/TS. Only host `dinoe pull` writes/pulls images
+  (`image rm`/best-effort prune removes entries). M4b1 Task 6 clean-tree
+  evidence (`bench/results/raw/m4b1_template_access.json`, evidence commit
+  `54e4a24`, all 10 checks true) and full local gates passed; cached Python
+  runs `py-ok (3, 11)` in 55,776,036 steps across CLI/MCP/TS under the 500M
+  template budget; fresh read-only reviews A/B and the final whole-branch
+  review are complete (Ready to merge, no Critical/Important; docs wording
+  cleanup applied); scoped re-review, merge/push and CI closure remain pending
+  controller closure.
+- MCP (17 tools) exposes read-only `image_ls` and `sandbox_create` accepts an
+  optional cached `image` plus inline overlays; MCP accepts no host paths and
+  MCP cache metadata/errors omit store paths. TS cache metadata omits store
+  paths and TS errors follow existing local-store conventions (can include
+  resolved cache/store paths); TS constructors still take a local store
+  directory and existing `rootfs`/`ociLayout` options remain host-path inputs.
+  TypeScript `@mavec/dinoe/control` exposes read-only `LocalImageCache`
+  (`list`/`info`/`get`; close `get()`'s `FilesystemImage`) and
+  `LocalSandboxStore.create({ image })`; `LocalSandboxStore.exec` defaults to
+  the 500M `TEMPLATE_DEFAULT_MAX_STEPS` template budget (core `Sandbox` stays
+  10M).
 - Host-attached terminals: `dinoe run --tty` / `dinoe exec --tty` (optional
   `--rows/--cols`) stream PTY I/O. Scripted stdin is staged line/control-byte at
   a time; interactive stdin uses raw mode + resize handling. `--tty` conflicts
@@ -103,7 +130,8 @@ runner with a host-side image cache and no daemon or account.
     memory + 2 globals; `SNAPSHOT_ARTIFACT_FORMAT = 1`, `SNAPSHOT_VERSION = 17`).
     Invalid/oversize/foreign/live-network input throws `DinoeError`; restored
     sandboxes support run/runSteps/fork/tty/filesystemImage/network where state
-    permits. MCP has 16 tools total, including chunked
+    permits. MCP has 17 tools total, including read-only `image_ls`/cached
+    `sandbox_create {image}` and chunked
     `sandbox_session_snapshot_start` / `sandbox_snapshot_export_read` /
     `sandbox_snapshot_import_start|write|finish` /
     `sandbox_snapshot_transfer_abort` (512 KiB canonical base64 raw chunks, 4
@@ -127,9 +155,12 @@ runner with a host-side image cache and no daemon or account.
   input or artifact decode/import/restore failure; corrupt stored session
   markers are `corrupt_store`; never restore untrusted files.
 - Follow the hint instead of retrying blindly. Common fixes: `dinoe pull` for a
-  missing cached image; `dinoe ls`/`create` for missing sandboxes; a larger
-  `--max-steps` for step limits; explicit `--registry-allow` hosts for registry
-  policy errors; `dinoe doctor --json` for corrupt stores.
+  missing cached image (MCP hints at `image_ls` or host-side `dinoe pull`);
+  `dinoe ls`/`create` for missing sandboxes; a larger `--max-steps` for step
+  limits; explicit `--registry-allow` hosts for registry policy errors;
+  `dinoe doctor --json` for corrupt stores; `corrupt image store`/`image cache
+  is corrupt` -> list/inspect with `doctor`/`image ls`, remove the bad ref with
+  `dinoe image rm` and re-pull host-side.
 
 ## Guardrails
 
@@ -146,10 +177,12 @@ runner with a host-side image cache and no daemon or account.
 - Do not claim or rely on online guest package installation (`apk add` still
   fails on unsupported `mount`/`umount2`; no guest DNS/TLS gateway),
   authenticated `.dinoesnap` envelopes (no HMAC/signature/key management),
-  snapshots of live host-mediated network state, MCP session/transfer durability
-  across server restarts (bounded in memory), x86-64 guests, or OCI runtime
-  config application (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`; cached runs
-  default to `/bin/sh` plus an explicit command).
+  snapshots of live host-mediated network state, MCP/TS cache writes or image
+  pulling (M4b1 cache access is read-only; use host CLI `dinoe pull`),
+  MCP session/transfer durability across server restarts (bounded in memory),
+  x86-64 guests, or OCI runtime config application (`Entrypoint`/`Cmd`/`Env`/
+  `WorkingDir`/`User`; cached runs default to `/bin/sh` plus an explicit
+  command).
 - Session snapshots (`session.dinoesnap`) and live `.dinoesnap` artifacts
   (format 1) are **unauthenticated trusted-local blobs**: canonical manifest +
   SHA-256 trailer + core validation (with FNV-1a inside the raw snapshot)
@@ -159,7 +192,8 @@ runner with a host-side image cache and no daemon or account.
   Never treat snapshots as secure transport or locks. MCP sessions/transfers
   are in-memory/non-durable; `args` max 256, queued input 1 MiB, output 16 MiB
   per call, raw snapshot chunks max 512 KiB, 4 active transfers, 4 live
-  sessions. Encoded image cap is 384 MiB with metadata headroom; artifact max is
+  sessions; the shared CLI/MCP/TS store template step budget is 500M while the
+  core/SDK default stays 10M. Encoded image cap is 384 MiB with metadata headroom; artifact max is
   `MAX_ARTIFACT_BYTES` (384 MiB raw payload + 65,592 bounded overhead).
 - `flock` is advisory and does not exclude other guest processes; `statfs`/
   `fstatfs` report deterministic synthetic statistics derived from sandbox

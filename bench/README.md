@@ -97,6 +97,26 @@ engines.
   (using logical `<tmp>/...` labels only). Artifact `sha256` fields are the
   `.dinoesnap` trailer digest over header+manifest+payload (matching
   `snapshot inspect/export`), not a whole-file hash.
+- `m4b1_harness.py` — pure validation helpers for M4b1 cached-template access
+  evidence: metadata/ABI/embedded WASM checks, cache/CLI, MCP and TS image
+  parity, overlay and template Python output/500M-budget checks, rejection
+  message checks, host-path leak scanning and exact payload schema validation;
+  unit tests in `test_m4b1.py`.
+- `m4b1_ts_probe.ts` — Bun probe importing `sdk/typescript/src/control.ts` and
+  `index.ts`; lists/inspects/gets the cached image read-only, creates
+  `ts-py` plus an `/opt/m4b1-dir` + `/etc/m4b1` + `/opt/m4b1-link` overlay
+  sandbox from the shared cache, executes cached `/usr/local/bin/python3` via
+  `LocalSandboxStore.exec` with the default template budget, captures
+  missing/invalid image rejection messages, and emits JSON to stdout.
+- `run_m4b1_template_access.py` — M4b1 evidence runner: requires a clean git
+  tree and exact release CLI `dinoe 0.21.0`, validates release WASM ABI 11
+  (0 imports, 82 exports, 79 functions) and that the TS SDK embedded module
+  matches the release WASM before Docker work; exports the pinned
+  `python:3.11-alpine3.22` arm64 rootfs host-side, pulls it once with
+  `dinoe pull py:3.11 --rootfs`, validates cache files/digests, then runs
+  CLI, MCP and TypeScript cached create/overlay/Python exec/rejection checks
+  against the same store, verifies the cache stays byte-identical, and writes
+  `results/raw/m4b1_template_access.json` only after every check passes.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
   engines (including agent workloads), writes `results/summary.json` and
   `results/summary.md`.
@@ -156,6 +176,12 @@ python3 bench/run_m4a2_templates.py
 # 0.20.0, ABI 11 release WASM, built TS SDK embedded module, and Bun)
 python3 -m unittest bench/test_m4a3.py -v
 python3 bench/run_m4a3_live_snapshot.py
+
+# M4b1 cached-template access evidence (needs clean tree, release CLI 0.21.0,
+# ABI 11 release WASM, built TS SDK embedded module, Bun, and the pinned
+# Docker arm64 python:3.11-alpine3.22 image)
+python3 -m unittest bench/test_m4b1.py -v
+python3 bench/run_m4b1_template_access.py
 ```
 
 Pinned comparator inputs fetched under git-ignored `target/phase0/engines/`:
@@ -312,6 +338,42 @@ Container images pinned in raw JSON metadata:
   recorded at raw `git_head 1a17531`, evidence commit `d882029`,
   `2026-12-26T03:45:21Z`; reviews closed, merged to `main` as `dd26410` with
   green CI run `51933113775`; only measured values are recorded here).
+- M4b1 cached-template access evidence (`run_m4b1_template_access.py`/
+  `m4b1_harness.py`/`m4b1_ts_probe.ts`): the runner requires a clean git tree,
+  exact release CLI `dinoe 0.21.0`, release WASM ABI 11 with 0 imports / 82
+  exports (79 functions), and a byte-identical TS SDK embedded WASM module
+  before Docker work; exports the pinned `python:3.11-alpine3.22` rootfs
+  host-side, pulls it once with `dinoe pull py:3.11 --rootfs`, then exercises
+  CLI/TS/MCP read-only cache access, cached create/overlay parity against the
+  same store, and cached Python execution (`python3 -S -c ...` -> `py-ok
+  (3, 11)`) under the shared 500,000,000-step template budget, plus
+  missing/invalid image rejection and host-path leak checks (corrupt-cache
+  rejection is covered by deterministic CLI/MCP/TS tests, not this raw
+  runner). `checks`
+  (`cacheReadOnly`, `cliCacheParity`, `mcpImageParity`, `tsImageParity`,
+  `overlayParity`, `templatePythonParity`, `templateBudget`, `invalidRejected`,
+  `noHostPaths`, `abiSurface`) must all be true; host paths are rejected.
+  **Status: measured and recorded (0.21.0, Task 6, run 2026-12-26):**
+  `results/raw/m4b1_template_access.json` is 15,311 bytes sha256
+  `674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`,
+  recorded from a clean tree at raw `git_head 55f221c` (evidence commit
+  `54e4a24`, timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path
+  leaks, all 10 checks true). Pinned `python:3.11-alpine3.22` was pulled once via
+  CLI (462.8341 ms); cache stayed unchanged (blob 58,782,471 bytes sha256
+  `17fe6c…e37d9`). CLI create base 484.5871 ms / overlay 516.4089 ms / Python
+  exec 1323.8389 ms; MCP (17 tools) `image_ls` median 0.112 ms / create 507.15 ms /
+  overlay 431.6421 ms / exec 1323.3244 ms; TS list/info/get medians
+  1.2305/1.055/493.1577 ms, create 547.8791 ms / overlay 569.0733 ms / exec
+  1974.2762 ms. All surfaces matched base (58,782,471 bytes) and overlay
+  (58,782,701 bytes sha256 `56e8…4f66`) `fs.dinoefs`, `py-ok (3, 11)\n` stdout
+  and 55,776,036 steps under 500M defaults/schema max (TS core default 10M).
+  Full local gates PASS (workspace 643 tests/85 suites, Bun 115 tests/7 files,
+  Python 56 tests incl 10 validator, Miri 11/0/2 of 13 aarch64+x86_64, fuzz
+  smoke 8/8 targets / 128 inputs, cargo-deny root+fuzz, MSRV 1.87, ABI/unsafe/
+  sha2 checks); fresh read-only reviews A/B and the final whole-branch review
+  are complete (Ready to merge; docs wording cleanup applied); scoped
+  re-review, merge/push and CI closure pending controller closure. Historical
+  M4a1/M4a2/M4a3 raw evidence remains unchanged.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

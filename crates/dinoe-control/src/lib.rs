@@ -33,6 +33,9 @@ pub const MANIFEST_FORMAT: u32 = 2;
 pub const MAX_SUPPLEMENTARY_GROUPS: usize = dinoe_core::MAX_SUPPLEMENTARY_GROUPS;
 /// Maximum length of sandbox and snapshot names.
 pub const MAX_NAME_LEN: usize = 64;
+/// Bounded template execution budget used by CLI defaults, MCP cap/default and
+/// TypeScript store default. Core/SDK defaults stay 10,000,000.
+pub const TEMPLATE_DEFAULT_STEP_LIMIT: u64 = 500_000_000;
 /// Directory under the store root holding named sandboxes.
 pub const SANDBOXES_DIR: &str = "sandboxes";
 /// Manifest file name inside each sandbox directory.

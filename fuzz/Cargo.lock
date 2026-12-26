@@ -102,14 +102,14 @@ dependencies = [
 
 [[package]]
 name = "dinoe-abi"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "serde",
 ]
 
 [[package]]
 name = "dinoe-artifact"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-core",
  "serde",
@@ -120,7 +120,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-control"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-artifact",
  "dinoe-core",
@@ -133,7 +133,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-core"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -147,7 +147,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-cpu"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -157,7 +157,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-elf"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-mem",
@@ -184,7 +184,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-kernel"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-abi",
  "dinoe-cpu",
@@ -195,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-mcp"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "base64",
  "dinoe-artifact",
@@ -208,7 +208,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-mem"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-abi",
  "serde",
@@ -217,7 +217,7 @@ dependencies = [
 
 [[package]]
 name = "dinoe-oci"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "dinoe-core",
  "dinoe-kernel",
