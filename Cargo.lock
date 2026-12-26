@@ -304,6 +304,7 @@ dependencies = [
 name = "dinoe-control"
 version = "0.19.0"
 dependencies = [
+ "dinoe-artifact",
  "dinoe-core",
  "dinoe-oci",
  "libc",

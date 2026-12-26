@@ -59,6 +59,12 @@ impl CliError {
             ControlError::SessionActive(name) => Self::new("conflict", message).with_hint(format!(
                 "resume the session with `dinoe shell {name}` or remove the sandbox with `dinoe rm {name}`"
             )),
+            ControlError::NoLiveSession(name) => Self::new("not_found", message).with_hint(format!(
+                "start a live session with `dinoe shell {name}` and detach it to persist the live session before exporting or forking"
+            )),
+            ControlError::InvalidArtifact(_) => Self::new("invalid_snapshot", message).with_hint(
+                "treat .dinoesnap files as trusted-local artifacts: SHA-256 detects corruption but does not authenticate origin, so do not restore untrusted artifacts",
+            ),
             ControlError::NotFound(_) => Self::new("not_found", message).with_hint(
                 "list sandboxes with `dinoe ls`, or create one with `dinoe create <name> ...`",
             ),

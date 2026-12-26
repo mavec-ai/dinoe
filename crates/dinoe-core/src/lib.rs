@@ -2016,6 +2016,19 @@ impl Sandbox {
         Error::Terminal(format!("{err:?}"))
     }
 
+    /// Instruction budget used by [`Sandbox::run`] for this sandbox.
+    #[must_use]
+    pub fn step_limit(&self) -> u64 {
+        self.step_limit
+    }
+
+    /// Credentials of the guest init process (PID 1), including the leader
+    /// credentials retained if it has exited.
+    #[must_use]
+    pub fn init_credentials(&self) -> Option<Credentials> {
+        self.state.kernel.process_credentials(GUEST_PID)
+    }
+
     /// True when this sandbox has a host-attached terminal session.
     #[must_use]
     pub fn has_tty(&self) -> bool {
