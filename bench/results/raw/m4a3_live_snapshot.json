@@ -1,16 +1,16 @@
 {
   "metadata": {
-    "timestamp_utc": "2026-12-26T03:24:31Z",
+    "timestamp_utc": "2026-12-26T03:45:21Z",
     "host": {
       "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
       "machine": "arm64",
       "cpu_brand": "Apple M3"
     },
-    "git_head": "3228c1d4110c0119e9ed2c0e9aba985886293a68",
+    "git_head": "1a17531003d0f5ddb8415932859304ac2ae4281c",
     "git_dirty": false,
     "dinoe": {
       "version": "dinoe 0.20.0",
-      "sha256": "1aaf80b1982dac848b9a7e9af8a5d35ce1226833890228009a9eb7aabbd243d8",
+      "sha256": "efb514f96725321f9a18217ef8d11bb773eeded514a7d72283def4b07a59df1b",
       "bytes": 6735904
     },
     "wasm": {
@@ -69,13 +69,13 @@
     "create": {
       "command": "dinoe --store <store> create box --rootfs <rootfs> --json",
       "durationsMs": [
-        15.2432
+        17.1997
       ],
       "summary": {
         "runs": 1,
-        "minMs": 15.2432,
-        "medianMs": 15.2432,
-        "maxMs": 15.2432
+        "minMs": 17.1997,
+        "medianMs": 17.1997,
+        "maxMs": 17.1997
       },
       "exitCode": 0,
       "stderr": "",
@@ -87,13 +87,13 @@
       "command": "dinoe --store <store> shell box --rows 24 --cols 80",
       "inputLabel": "cli-ok\\n<detach>",
       "durationsMs": [
-        11.9969
+        10.7471
       ],
       "summary": {
         "runs": 1,
-        "minMs": 11.9969,
-        "medianMs": 11.9969,
-        "maxMs": 11.9969
+        "minMs": 10.7471,
+        "medianMs": 10.7471,
+        "maxMs": 10.7471
       },
       "exitCode": 0,
       "stderr": "dinoe: detached; resume with `dinoe shell box`\n",
@@ -115,15 +115,15 @@
     "inspect": {
       "command": "dinoe snapshot inspect <tmp>/cli.dinoesnap --json",
       "durationsMs": [
-        7.1125,
-        6.9238,
-        6.793
+        7.2511,
+        6.8761,
+        6.7998
       ],
       "summary": {
         "runs": 3,
-        "minMs": 6.793,
-        "medianMs": 6.9238,
-        "maxMs": 7.1125
+        "minMs": 6.7998,
+        "medianMs": 6.8761,
+        "maxMs": 7.2511
       },
       "exitCode": 0,
       "stderr": "",
@@ -138,15 +138,15 @@
     "export": {
       "command": "dinoe --store <store> snapshot export box <tmp>/cli.dinoesnap --force --json",
       "durationsMs": [
-        17.9818,
-        16.5633,
-        16.8617
+        18.376,
+        17.3073,
+        18.3007
       ],
       "summary": {
         "runs": 3,
-        "minMs": 16.5633,
-        "medianMs": 16.8617,
-        "maxMs": 17.9818
+        "minMs": 17.3073,
+        "medianMs": 18.3007,
+        "maxMs": 18.376
       },
       "exitCode": 0,
       "stderr": "",
@@ -162,15 +162,15 @@
       "command": "dinoe snapshot restore <tmp>/cli.dinoesnap",
       "input": "ts-ok\n",
       "durationsMs": [
-        6.7021,
-        7.0005,
-        7.059
+        6.8772,
+        6.7756,
+        6.7309
       ],
       "summary": {
         "runs": 3,
-        "minMs": 6.7021,
-        "medianMs": 7.0005,
-        "maxMs": 7.059
+        "minMs": 6.7309,
+        "medianMs": 6.7756,
+        "maxMs": 6.8772
       },
       "exitCode": 0,
       "exitCodes": [
@@ -189,13 +189,13 @@
     "import": {
       "command": "dinoe --store <store> snapshot import <tmp>/cli.dinoesnap imported --json",
       "durationsMs": [
-        15.7639
+        17.6396
       ],
       "summary": {
         "runs": 1,
-        "minMs": 15.7639,
-        "medianMs": 15.7639,
-        "maxMs": 15.7639
+        "minMs": 17.6396,
+        "medianMs": 17.6396,
+        "maxMs": 17.6396
       },
       "exitCode": 0,
       "stderr": "",
@@ -213,13 +213,13 @@
     "fork": {
       "command": "dinoe --store <store> snapshot fork imported forked --json",
       "durationsMs": [
-        24.442
+        24.2445
       ],
       "summary": {
         "runs": 1,
-        "minMs": 24.442,
-        "medianMs": 24.442,
-        "maxMs": 24.442
+        "minMs": 24.2445,
+        "medianMs": 24.2445,
+        "maxMs": 24.2445
       },
       "exitCode": 0,
       "stderr": "",
@@ -264,15 +264,15 @@
     },
     "restore": {
       "durationsMs": [
-        9.3272,
-        6.2289,
-        5.373
+        8.7326,
+        6.4173,
+        5.4434
       ],
       "summary": {
         "runs": 3,
-        "minMs": 5.373,
-        "medianMs": 6.2289,
-        "maxMs": 9.3272
+        "minMs": 5.4434,
+        "medianMs": 6.4173,
+        "maxMs": 8.7326
       },
       "byteEqual": true,
       "snapshotBytes": 1076257,
@@ -280,15 +280,15 @@
     },
     "snapshot": {
       "durationsMs": [
-        15.8586,
-        11.3945,
-        11.118
+        16.5667,
+        11.4905,
+        11.2845
       ],
       "summary": {
         "runs": 3,
-        "minMs": 11.118,
-        "medianMs": 11.3945,
-        "maxMs": 15.8586
+        "minMs": 11.2845,
+        "medianMs": 11.4905,
+        "maxMs": 16.5667
       },
       "bytes": 1076257,
       "sha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a",
@@ -302,14 +302,14 @@
     },
     "fork": {
       "durationsMs": [
-        0.0753,
-        0.0343
+        0.079,
+        0.0351
       ],
       "summary": {
         "runs": 2,
-        "minMs": 0.0343,
-        "medianMs": 0.0548,
-        "maxMs": 0.0753
+        "minMs": 0.0351,
+        "medianMs": 0.0571,
+        "maxMs": 0.079
       },
       "baselineByteEqual": true,
       "independent": true,
@@ -373,15 +373,15 @@
       "cliRestore": {
         "command": "dinoe snapshot restore <tmp>/ts-nontty.dinoesnap --json",
         "durationsMs": [
-          7.625,
-          7.1448,
-          6.9187
+          7.6506,
+          6.8197,
+          6.7788
         ],
         "summary": {
           "runs": 3,
-          "minMs": 6.9187,
-          "medianMs": 7.1448,
-          "maxMs": 7.625
+          "minMs": 6.7788,
+          "medianMs": 6.8197,
+          "maxMs": 7.6506
         },
         "exitCode": 0,
         "exitCodes": [
@@ -415,13 +415,13 @@
       "import": {
         "command": "dinoe --store <store> snapshot import <tmp>/ts-final.dinoesnap ts-imported --json",
         "durationsMs": [
-          18.0083
+          16.0802
         ],
         "summary": {
           "runs": 1,
-          "minMs": 18.0083,
-          "medianMs": 18.0083,
-          "maxMs": 18.0083
+          "minMs": 16.0802,
+          "medianMs": 16.0802,
+          "maxMs": 16.0802
         },
         "exitCode": 0,
         "stderr": "",
@@ -435,13 +435,13 @@
       "export": {
         "command": "dinoe --store <store> snapshot export ts-imported <tmp>/ts-reexport.dinoesnap --force --json",
         "durationsMs": [
-          17.884
+          18.0902
         ],
         "summary": {
           "runs": 1,
-          "minMs": 17.884,
-          "medianMs": 17.884,
-          "maxMs": 17.884
+          "minMs": 18.0902,
+          "medianMs": 18.0902,
+          "maxMs": 18.0902
         },
         "exitCode": 0,
         "stderr": "",
@@ -468,15 +468,15 @@
       "chunkBytes": 524288,
       "chunkCount": 3,
       "durationsMs": [
-        9.32,
-        8.6952,
-        8.6348
+        9.5019,
+        8.8235,
+        8.7783
       ],
       "summary": {
         "runs": 3,
-        "minMs": 8.6348,
-        "medianMs": 8.6952,
-        "maxMs": 9.32
+        "minMs": 8.7783,
+        "medianMs": 8.8235,
+        "maxMs": 9.5019
       },
       "formatVersion": 1,
       "snapshotVersion": 17,
@@ -485,15 +485,15 @@
     "session": {
       "input": "mcp-ok\nexit\n",
       "durationsMs": [
-        0.0894,
-        0.0473,
-        0.0404
+        0.0995,
+        0.047,
+        0.0402
       ],
       "summary": {
         "runs": 3,
-        "minMs": 0.0404,
-        "medianMs": 0.0473,
-        "maxMs": 0.0894
+        "minMs": 0.0402,
+        "medianMs": 0.047,
+        "maxMs": 0.0995
       },
       "status": "exited",
       "exitCode": 0,
