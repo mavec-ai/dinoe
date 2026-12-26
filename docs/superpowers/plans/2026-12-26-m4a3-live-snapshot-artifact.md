@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-26-m4a3-live-snapshot-artifact.md`
 
-**Status:** implemented; local gates and clean-tree measured evidence recorded (workspace/SDK **0.20.0**, clean tree at `1a17531`, evidence commit `d882029`); fresh reviews A/B and final whole-branch review completed with four minor fixes applied; scoped re-review, push/CI closure and `HEAD == origin/main` pending
+**Status:** implemented; local gates and clean-tree measured evidence recorded (workspace/SDK **0.20.0**, clean tree at `1a17531`, evidence commit `d882029`); reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); push/CI delivery and `HEAD == origin/main` pending
 
 **Delivery ledger:**
 
@@ -24,7 +24,7 @@
 | 6. Fuzz/audit seeds + Miri coverage | `97128e4`, `98d63a1` | implemented and locally tested |
 | 7. M4a3 evidence runner + validator tests | `7a2ac8d`, `2468421` | implemented; validator unit tests pass; clean-tree runner evidence recorded in Task 9 |
 | 8. Release 0.20.0 metadata/docs/spec/security/ledger | `c2258af`, `ebfe861` | implemented; quick gates recorded below; superseded by Task 9 local gates/evidence |
-| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | `8b4fac7`, `b671b62`, `3228c1d`, `e7198a9`, `a1ae6ce`, `1a17531`, `d882029` + measured docs update | **local phase complete; fresh reviews A/B and final whole-branch review completed; 4 minor fixes applied** — full gates PASS and clean-tree raw evidence recorded at `bench/results/raw/m4a3_live_snapshot.json`; scoped re-review, push/CI closure and `HEAD == origin/main` remain pending |
+| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | `8b4fac7`, `b671b62`, `3228c1d`, `e7198a9`, `a1ae6ce`, `1a17531`, `d882029`, `9652421` | **local phase complete; reviews closed** — fresh A/B, final whole-branch review and scoped re-review PASS on `a1ae6ce..9652421`; full gates PASS and clean-tree raw evidence recorded at `bench/results/raw/m4a3_live_snapshot.json`; push/CI closure and `HEAD == origin/main` remain pending |
 
 **Task 8 quick gates:** PASS — `cargo fmt --all -- --check` and fuzz-workspace
 fmt; `cargo clippy --workspace --all-targets --locked -- -D warnings`;
@@ -33,8 +33,8 @@ fmt; `cargo clippy --workspace --all-targets --locked -- -D warnings`;
 `python3 -m unittest bench/test_m4a3.py -v` (6 passed). Full gate matrix and
 clean-tree measured evidence were run/recorded on a clean tree in the Task 9
 local phase (below); fresh reviews A/B and the final whole-branch review
-completed with four minor fixes, while scoped re-review, push and CI closure
-remain pending.
+completed with four minor fixes and scoped re-review PASS on
+`a1ae6ce..9652421` (reviews closed), while push and CI closure remain pending.
 
 **Task 9 local phase measured evidence (2026-12-26, clean tree at
 `1a17531003d0f5ddb8415932859304ac2ae4281c`, evidence commit `d882029`, macOS
@@ -69,9 +69,10 @@ fmt/clippy workspace+wasm+fuzz/MSRV 1.87/deny root+fuzz/ABI/unsafe/sha2-soft
 clean, local aarch64 Miri **11 passed, 0 failed, 2 ignored of 13** (harness
 95.97 s; heavy 1 MiB roundtrips ignored under Miri), fuzz smoke **8/8 targets**
 (`FUZZ_RUNS=16`, 16 executed units each = 128, no crash artifacts). Timings are
-single-host measurements; fresh reviews A/B and the final whole-branch review
-completed with four minor fixes applied; scoped re-review and CI (including x86_64
-Miri, push, `HEAD == origin/main`) remain pending for controller closure.
+single-host measurements; reviews closed (fresh A/B, final whole-branch review
+with four minor fixes, scoped re-review PASS on `a1ae6ce..9652421`); push, CI
+(including x86_64 Miri) and `HEAD == origin/main` remain pending for controller
+closure.
 
 ## Global Constraints
 
@@ -762,14 +763,15 @@ python3 -m unittest bench/test_m4a3.py -v
 ```
 Expected: runner exits 0 and writes `bench/results/raw/m4a3_live_snapshot.json` with `git_dirty:false`, all checks true; validator passes on raw JSON.
 - [x] **Step 4: Fill measured evidence into docs and plan ledger** (release hashes/sizes, artifact sizes/sha/timings, CLI/WASM/MCP parity results, gate counts, evidence path); update plan status. Commit evidence/docs.
-- [ ] **Step 5: Fresh read-only reviews**
+- [x] **Step 5: Fresh read-only reviews**
   - Completed: fresh branch reviews A/B (A clean; B one Important MCP non-tty
     import gap plus docs-truth minors fixed in `3228c1d`) and final whole-branch
     review (no Critical/Important; four minor pre-push fixes applied in
     `1a17531`). Full gates and clean-tree evidence rerun after code changes
-    (`d882029`).
-  - Pending for controller closure: scoped re-review and recorded review
-    closure.
+    (`d882029`, measured docs `9652421`).
+  - Closure: scoped re-review PASS on `a1ae6ce..9652421`; all actionable
+    findings were fixed with regression tests/evidence refresh and review
+    closure is recorded.
   - Run at least two fresh independent read-only reviews over the implementation commit(s): one focused on format/decoder/trust/determinism/FFI/MCP bounds, one on CLI/store migration/transactions/interop/tests/docs truth. Record findings; fix every actionable blocker/high/medium/low with failing regression test first; rerun full gates and clean-tree evidence after code changes (commit code before raw runner); record review closure.
 - [ ] **Step 6: Push and verify CI**
   - Push `main`; wait for GitHub Actions CI (MSRV, rust-and-sdk, dependency-policy, Miri x86_64 + aarch64, fuzz-smoke) green; record run URL/id/time and final `HEAD == origin/main`, clean tree, evidence commit/git head relationship. Fix and repeat if CI finds anything.

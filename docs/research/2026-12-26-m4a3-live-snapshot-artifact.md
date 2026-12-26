@@ -1,10 +1,11 @@
 # M4a3 research record — live `.dinoesnap` artifacts across CLI, WASM and MCP
 
 **Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured
-evidence and the full local gate matrix are recorded below (2026-12-26). Fresh
-branch reviews A/B and the final whole-branch review completed with the four
-minor pre-push fixes applied; scoped re-review, push/CI closure and
-`HEAD == origin/main` remain pending for controller closure (§3.5).
+evidence and the full local gate matrix are recorded below (2026-12-26). Reviews
+are closed: fresh branch reviews A/B, final whole-branch review (no
+Critical/Important; four minor pre-push fixes) and scoped re-review PASS on
+`a1ae6ce..9652421` (§3.5). Push, CI closure, x86_64 Miri and
+`HEAD == origin/main` remain pending for controller closure.
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md`.
 **Design spec:** `docs/superpowers/specs/2026-12-23-dinoe-design.md` §31.
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` §5.3/§6 and
@@ -271,8 +272,8 @@ bench/test_m4a3.py -v` (6 passed). The Task 8 commit subject is
 plus its review-fix follow-up `docs: correct M4a3 review findings` (`ebfe861`).
 The Task 8 quick-gate counts above were superseded by the full local gate matrix
 and clean-tree evidence recorded below. Fresh reviews A/B and the final
-whole-branch review are recorded in §3.5; scoped re-review and CI closure remain
-pending.
+whole-branch review and scoped re-review PASS are recorded in §3.5 (reviews
+closed); push and CI closure remain pending.
 
 ### 3.4 Clean-tree measured evidence and local gate matrix (Task 9 local phase)
 
@@ -283,7 +284,8 @@ macOS-27.3.1-arm64 (Apple M3, aarch64). This refreshes the evidence after the
 final whole-branch review fixes (`1a17531`: MCP close description, WASM
 error-slot wording, quickstart wording and review-closure records) and supersedes
 earlier raw values. Timings are single-host wall-clock measurements, not portable
-performance claims; x86_64 Miri, scoped re-review and CI delivery remain pending.
+performance claims; x86_64 Miri, push, CI delivery and `HEAD == origin/main`
+remain pending.
 
 - **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,150 bytes,
   sha256 `411ecf0162c75bdb70b663f8de9136842706c1a2990c0d9bd5d8a3eac079d4cd`)
@@ -350,9 +352,9 @@ performance claims; x86_64 Miri, scoped re-review and CI delivery remain pending
   `FUZZ_RUNS=16` **8/8 targets** (`elf`, `cpu`, `network`, `snapshot`,
   `fsimage`, `oci_layer`, `mcp`, `sandbox`), 16 executed units per target =
   128, no crash artifacts.
-- **Pending:** scoped re-review, push/CI (including x86_64+aarch64 Miri runners
-  and `HEAD == origin/main`) remain pending for controller closure and are not
-  claimed here.
+- **Pending:** push/CI (including x86_64+aarch64 Miri runners) and
+  `HEAD == origin/main` remain pending for controller closure and are not claimed
+  here; scoped re-review PASS is recorded in §3.5.
 
 ### 3.5 Fresh reviews and final whole-branch review
 
@@ -365,10 +367,14 @@ performance claims; x86_64 Miri, scoped re-review and CI delivery remain pending
 - Task 9 local-phase review fix round: stale "clean-tree evidence pending"
   wording and plan wording corrected in `b671b62`.
 - Final whole-branch review: no Critical/Important findings; four minor pre-push
-  fixes applied in `1a17531` — accurate WASM error-slot wording, quickstart
-  wording deduplication, `sandbox_session_close` tool description documenting
-  restored-session `save:true` rejection, and this review-closure record. Full
-  gates and clean-tree evidence were rerun after these fixes (`d882029`, measured
-  docs follow-up).
-- Scoped re-review, push, green CI and final `HEAD == origin/main` remain pending
-  for controller closure and are not claimed here.
+  fixes applied in final code commit `1a17531` — accurate WASM error-slot
+  wording, quickstart wording deduplication, `sandbox_session_close` tool
+  description documenting restored-session `save:true` rejection, and this
+  review-closure record. Full gates and clean-tree evidence were rerun after
+  these fixes: refreshed raw evidence commit `d882029`
+  (`bench/results/raw/m4a3_live_snapshot.json`, `git_head "1a17531"`,
+  `timestamp_utc "2026-12-26T03:45:21Z"`, all 8 checks true) and measured docs
+  commit `9652421`.
+- Scoped re-review: **PASS on `a1ae6ce..9652421`**; reviews are closed.
+- Push, green CI, x86_64 Miri and final `HEAD == origin/main` remain pending for
+  controller closure and are not claimed here.

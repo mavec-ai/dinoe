@@ -31,8 +31,9 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > manifest/index 1 unchanged. Workspace/SDK **0.20.0**. Clean-tree M4a3
 > measured evidence is `bench/results/raw/m4a3_live_snapshot.json` (`1a17531`,
 > evidence commit `d882029`, 0.20.0, `2026-12-26T03:45:21Z`, all 8 checks true);
-> fresh reviews A/B and the final whole-branch review completed with minor fixes
-> applied; scoped re-review/CI closure remain pending. Prior measured M4a2 evidence remains
+> reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on
+> `a1ae6ce..9652421`); push/CI closure, x86_64 Miri and `HEAD == origin/main`
+> remain pending. Prior measured M4a2 evidence remains
 > `bench/results/raw/m4a2_templates.json` (`7f7da54`, 0.19.0)
 > and `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`. M4a3 research:
 > `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`; plan/ledger:
@@ -702,9 +703,10 @@ bun test
   deterministic 44-step CLI restore (median 6.8197 ms); MCP 16 tools, 3×512 KiB
   chunks for 1,076,257 bytes (import median 8.8235 ms, restored session 0.047 ms)
   plus corrupt/foreign/invalid-transfer rejections; non-tty MCP import rejection
-  is covered by the new MCP snapshot regression test. Fresh reviews A/B and the
-  final whole-branch review completed with minor fixes; scoped re-review and CI
-  closure remain pending; timings are single-host measurements. Full details:
+  is covered by the new MCP snapshot regression test. Reviews are closed (fresh
+  A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); push, CI
+  closure, x86_64 Miri and `HEAD == origin/main` remain pending; timings are
+  single-host measurements. Full details:
   `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
 - **M4a2 (0.19.0) local verification (review-hardened commit `7f7da54`):**
   `cargo fmt --all --check` and fuzz-workspace fmt clean; `scripts/check-unsafe-policy.sh`,
@@ -2395,8 +2397,8 @@ Intentional M3b OCI-import deviations and limits:
 ## Milestone roadmap (M3h and beyond)
 
 M4a3 (0.20.0) is implemented with clean-tree measured evidence recorded at
-`bench/results/raw/m4a3_live_snapshot.json` (fresh read-only review and CI
-closure pending): live
+`bench/results/raw/m4a3_live_snapshot.json` (reviews closed; push/CI closure
+pending): live
 `.dinoesnap` artifacts end-to-end (format v1 codec around snapshot v17, CLI
 `snapshot export|inspect|import|fork|restore`, store wrapper/legacy read compatibility,
 WASM ABI 11 + TS `snapshot()`/`Sandbox.restore()`, chunked MCP snapshot tools/16 tools
@@ -2468,7 +2470,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 - [`docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`](docs/research/2026-12-26-m4a3-live-snapshot-artifact.md)
   — M4a3 live `.dinoesnap` artifact research record: format/trust/bounds, CLI/TS/MCP
   behavior, remaining gaps and verification/evidence ledger (clean-tree local evidence
-  recorded; fresh reviews completed, scoped re-review/CI pending).
+  recorded; reviews closed, push/CI pending).
 - [`docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md`](docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md)
   — M4a3 implementation plan and status/commit/evidence ledger.
 - [`docs/research/2026-12-25-m4a1-image-cache-compat.md`](docs/research/2026-12-25-m4a1-image-cache-compat.md)

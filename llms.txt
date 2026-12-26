@@ -22,10 +22,10 @@
   live `.dinoesnap` format/trust/bounds, CLI/TS/MCP behavior, remaining gaps and
   verification/evidence ledger (local gates and clean-tree measured evidence
   recorded at `bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 1a17531`,
-  evidence commit `d882029`; fresh reviews completed, scoped re-review/CI/x86_64 Miri pending).
+  evidence commit `d882029`; reviews closed, push/CI/x86_64 Miri pending).
 - [M4a3 plan/ledger](docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md):
   implementation plan, status (`implemented; local gates and clean-tree evidence
-  recorded, fresh reviews completed, scoped re-review/CI pending`) and commit/evidence ledger.
+  recorded, reviews closed, push/CI pending`) and commit/evidence ledger.
 - [M4a2 research record](docs/research/2026-12-26-m4a2-templates-pty-sessions.md):
   offline template limits, CPU SIMD compatibility, PTY/session design, threat
   model, raw evidence and verification ledger (historical 0.19.0).

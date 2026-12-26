@@ -1,6 +1,6 @@
 # M4a3 — Live `.dinoesnap` artifact end-to-end
 
-**Status:** implemented in workspace/SDK 0.20.0; local full gates and clean-tree measured evidence recorded (`bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`); fresh reviews A/B and the final whole-branch review completed with minor fixes, while scoped re-review, push/CI and x86_64 Miri remain pending (see `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`)
+**Status:** implemented in workspace/SDK 0.20.0; local full gates and clean-tree measured evidence recorded (`bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`); reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`), while push/CI, x86_64 Miri and `HEAD == origin/main` remain pending (see `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`)
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` §5.3 and
 §6; `docs/superpowers/specs/2026-12-23-dinoe-design.md` roadmap §8 and M4a2
 addendum §30.

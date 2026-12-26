@@ -23,8 +23,8 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > `session.dinoesnap` artifacts and legacy raw v17 sessions. Local full gates and
 > clean-tree measured evidence are recorded at `bench/results/raw/m4a3_live_snapshot.json`
 > (raw `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`);
-> fresh reviews A/B and the final whole-branch review completed with minor fixes;
-> scoped re-review, push/CI and x86_64 Miri remain pending.
+> reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on
+> `a1ae6ce..9652421`); push/CI, x86_64 Miri and `HEAD == origin/main` remain pending.
 >
 > **Previously — M4a2 scope (SDK/engine 0.19.0, WASM ABI v10, 78 exports, snapshot
 > v17):** adds
