@@ -116,10 +116,13 @@ sandbox, bounded by `MAX_ARTIFACT_BYTES`). Reading accepts both:
   modifying the source file, and `snapshot import` accepts only v1 artifacts
   (legacy raw v17 import is rejected as invalid).
 
-`resume_session`, `finish_session`, `doctor` session checks and export/fork
-use one validated loader. Invalid/truncated/foreign session files keep
-returning the existing corrupt-store diagnostics and still block
-`exec`/`snap`/current-FS `fork`. The public `MAX_SESSION_SNAPSHOT_BYTES`
+`resume_session`, `doctor` session checks, `export_live` and `fork_live` use one
+validated loader. `finish_session` validates/encodes the passed sandbox's
+filesystem image into `fs.dinoefs`, removes the detached session marker and
+renames the image into place; store `import_live` validates artifacts via
+`dinoe_artifact::restore` directly (then rejects non-tty for durable import).
+Invalid/truncated/foreign session files keep returning the existing corrupt-store
+diagnostics and still block `exec`/`snap`/current-FS `fork`. The public `MAX_SESSION_SNAPSHOT_BYTES`
 (raw payload cap) remains 384 MiB; new artifact storage adds only the bounded
 envelope overhead. TS `LocalSandboxStore` guard behavior is unchanged.
 
@@ -151,8 +154,9 @@ run/exec conventions (guest status, 124 step limit, 1 typed CLI error).
 Artifact/session error kinds and hints are explicit: `not_found` for missing
 session/sandbox (missing live session includes a `dinoe shell NAME` hint),
 `conflict` for existing destinations, `invalid_snapshot` for malformed/
-truncated/trailing/foreign/non-tty artifact or session inputs and validation/
-restore failures, `invalid_input` for bad CLI/builder/tty-JSON states,
+truncated/trailing/foreign/non-tty artifact-file inputs, artifact decode/import/
+restore validation failures, and non-tty durable import rejection; corrupt stored
+session markers remain `corrupt_store`; `invalid_input` for bad CLI/builder/tty-JSON states,
 `limit_exceeded` for bound violations where applicable, and `io`/`not_found` for
 host file I/O errors, with concise messages and no host paths in artifact
 metadata.
@@ -221,19 +225,23 @@ and explicit maxima), base64 standard encoding without ambient host paths:
    return `{transferId, receivedBytes, totalBytes}`.
 5. `sandbox_snapshot_import_finish {transferId}` — require exact total
    length, validate/restore artifact, reject when four live sessions already
-   exist (transfer retained for retry), otherwise create an ephemeral live
-   session (`sandbox: null`) and return `{sessionId, sandbox: null,
-   formatVersion, snapshotVersion}`. Invalid artifacts consume/remove the
-   transfer and return a descriptive error; restored session participates in
-   the existing `MAX_TOOL_SESSIONS = 4` limit.
+   exist (transfer retained for retry), require a tty-attached artifact (a
+   non-tty artifact consumes/removes the transfer and returns a descriptive
+   error with a `dinoe snapshot restore` hint without creating a session),
+   otherwise create an ephemeral live session (`sandbox: null`) and return
+   `{sessionId, sandbox: null, formatVersion, snapshotVersion}`. Invalid
+   artifacts likewise consume/remove the transfer and return a descriptive
+   error; restored session participates in the existing `MAX_TOOL_SESSIONS = 4`
+   limit.
 6. `sandbox_snapshot_transfer_abort {transferId}` — remove either an export
    or import transfer and report `{transferId, aborted: true}`.
 
 Transfer bounds: at most 4 active transfers and at most
 `MAX_ARTIFACT_BYTES` total reserved bytes (export artifact size plus declared
 import totals) per server. Sessions/transfers are in-memory, non-durable
-across MCP server restarts. Restored ephemeral sessions work with
-`sandbox_session_send`/`resize`/`close`; terminal outcomes simply discard
+across MCP server restarts. Restored ephemeral sessions require a tty-attached
+artifact (non-tty import finish is rejected and consumes the transfer) and work
+with `sandbox_session_send`/`resize`/`close`; terminal outcomes simply discard
 them. `sandbox_session_close` with `save: true` on a restored/unbound
 session fails closed with a clear error (`save:false`/omitted closes).
 `session_result_value` keeps `sandbox` as the bound name for existing

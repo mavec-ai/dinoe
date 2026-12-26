@@ -70,10 +70,13 @@ core v17 bytes for read compatibility; only the next `save_session` rewrites the
 stored session as v1. `export_live` reads legacy bytes and returns a v1 wrapper
 without mutating the stored file; `snapshot import` accepts only v1 artifacts
 (raw legacy import is rejected); `fork_live` creates a v1 destination and leaves
-the source stored file untouched. `resume_session`, `finish_session`, `doctor`
-session checks, export and fork share one validated loader; corrupt/truncated/
-foreign files remain `corrupt_store` diagnostics and block `exec`/`snap`/
-current-FS `fork`. The raw snapshot payload cap stays
+the source stored file untouched. `resume_session`, `doctor` session checks,
+`export_live` and `fork_live` share one validated loader; `finish_session`
+validates/encodes the passed sandbox's filesystem image into `fs.dinoefs`,
+removes the detached session marker and renames the image into place; store
+`import_live` validates the artifact via `dinoe_artifact::restore` directly
+(then rejects non-tty for durable import). Corrupt/truncated/foreign files remain
+`corrupt_store` diagnostics and block `exec`/`snap`/current-FS `fork`. The raw snapshot payload cap stays
 384 MiB; artifact storage adds bounded envelope overhead only.
 
 Store `export_live`, `import_live` and `fork_live` are validated live operations:
@@ -101,9 +104,10 @@ NAME SNAPSHOT`:
 
 CLI reads are bounded by `MAX_ARTIFACT_BYTES` and reject non-regular files; file
 writes are atomic (temp + sync + rename/hard-link, no-clobber without `--force`).
-Malformed/corrupt/non-tty artifact/session errors map to typed `invalid_snapshot`
-with trusted-local warnings, missing sessions to `not_found`, existing
-destinations to `conflict`.
+Malformed/truncated/foreign/non-tty artifact-file inputs and artifact decode/
+import/restore validation failures map to typed `invalid_snapshot` with
+trusted-local warnings; corrupt stored session markers remain `corrupt_store`;
+missing sessions map to `not_found` and existing destinations to `conflict`.
 
 ### 2.4 WASM ABI 11 and TypeScript SDK
 
@@ -160,9 +164,10 @@ MCP grows **10 → 16 tools** on its existing dual-era JSON-RPC protocol with th
   offset, strict canonical standard base64, decoded chunk `1..=512 KiB`, never
   exceeds declared total.
 - `sandbox_snapshot_import_finish {transferId}` — requires exact total and fewer
-  than 4 live sessions (else transfer retained); validates/restores artifact into
-  an ephemeral unbound session (`sandbox: null`); invalid artifact consumes the
-  transfer and returns a descriptive error.
+  than 4 live sessions (else transfer retained); validates/restores a
+  tty-attached artifact into an ephemeral unbound session (`sandbox: null`);
+  non-tty or invalid artifacts consume the transfer and return a descriptive
+  error (non-tty hint: use `dinoe snapshot restore`), without creating a session.
 - `sandbox_snapshot_transfer_abort {transferId}` — removes either transfer type
   and reports `{transferId, aborted: true}`.
 
@@ -170,11 +175,12 @@ Limits: max 4 active transfers (`MAX_TOOL_TRANSFERS`), max 4 live sessions
 (`MAX_TOOL_SESSIONS`), raw chunks max `MAX_TRANSFER_CHUNK_BYTES = 512 KiB`,
 reserved bytes (export sizes + import declared totals) max `MAX_ARTIFACT_BYTES`,
 strict argument schemas with unknown fields rejected, all sessions/transfers
-in-memory/non-durable across server restarts. Restored sessions work with
-`session_send`/`resize`/`close`; terminal outcomes discard them; `close
-{save:true}` on a restored/unbound session fails closed (`save:false` closes);
-bound-session behavior unchanged. Export never silently drops queued input
-because zero pending input is required.
+in-memory/non-durable across server restarts. Restored sessions require a
+tty-attached artifact (non-tty import finish is rejected and consumes the
+transfer) and work with `session_send`/`resize`/`close`; terminal outcomes discard
+them; `close {save:true}` on a restored/unbound session fails closed (`save:false`
+closes); bound-session behavior unchanged. Export never silently drops queued
+input because zero pending input is required.
 
 ### 2.6 Determinism, trust and remaining gaps
 
@@ -207,21 +213,27 @@ because zero pending input is required.
   manifest exactness, all malformed/truncation/trailing/bad-magic/format/flags/
   version/manifest/digest/length/oversize failures, live-network rejection,
   state fidelity.
-- Store tests: session wrapper roundtrip, legacy raw v17 read compatibility/next-save rewrite, export/
+- Store tests: session wrapper roundtrip, legacy raw v17 read compatibility/
+  next-save rewrite, legacy export non-mutation of the stored file, export/
   import/fork, tty/non-tty rejection, transactional failure behavior, corrupt
   markers/doctor.
 - CLI tests: export/inspect/import/fork/restore happy paths, JSON fields/
-  trust notice, `--force`/conflict, corrupt/truncated/foreign files, missing
-  session hints, scripted tty restore, non-tty JSON restore and `--max-steps`,
-  legacy raw read compatibility (export does not mutate stored file), cross-language artifact parity.
+  trust notice, `--force`/conflict, corrupt/truncated/foreign artifact files,
+  missing session hints, scripted tty restore, non-tty JSON restore and
+  `--max-steps`, legacy raw v17 session resume/doctor/next-save rewrap via shell
+  detach (the CLI test does not test cross-language parity or legacy-export
+  non-mutation).
 - WASM/TS tests: ABI 11 counts, pointer/phase/null/oversize/error precedence,
   snapshot/restore roundtrip, tty/fork/non-tty parity, live-network rejection,
-  corrupted/foreign inputs, cross-language CLI artifact byte equality,
-  `LocalSandboxStore` compatibility.
+  corrupted/foreign inputs, `LocalSandboxStore` compatibility; cross-language
+  CLI artifact restore/re-encode/import/restore parity is covered by
+  `sdk/typescript/test/snapshot.test.ts` (when the CLI binary is present) and the
+  clean-tree evidence runner (`bench/run_m4a3_live_snapshot.py`).
 - MCP tests: 16-tool list/schema count, chunked export/import parity, exact
   offsets/chunk bounds, `done` auto-release, abort, pending-input block,
-  invalid-artifact cleanup, transfer/session/reserved-byte caps, restored
-  session save:true rejection and lifecycle.
+  invalid-artifact cleanup, non-tty artifact import rejection consuming the
+  transfer without inserting a session, transfer/session/reserved-byte caps,
+  restored session save:true rejection and lifecycle.
 - Audit/fuzz/Miri: malformed artifact corpus, fuzz snapshot mode 2 with
   `artifact_hello.snapshot` seed and MCP `snapshot_transfer.jsonl` seed; local
   aarch64 Miri passed pointer/phase/error coverage for the new WASM FFI tests

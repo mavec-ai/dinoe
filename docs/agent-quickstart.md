@@ -172,9 +172,11 @@ printf 'hello\nexit\n' | ./target/release/dinoe run --tty guest/fixtures/ptytool
   `sandbox_snapshot_import_start`/`write`/`finish`,
   `sandbox_snapshot_transfer_abort`): canonical base64 raw chunks up to 512 KiB,
   at most 4 active transfers, reserved bytes capped at `MAX_ARTIFACT_BYTES`,
-  restored sessions ephemeral/unbound (`sandbox:null`, `save:true` rejected),
-  export blocked while queued input is pending, invalid imports consume the
-  transfer; the 32 MiB JSON-RPC line bound is unchanged. The TS SDK exposes
+  restored sessions ephemeral/unbound (`sandbox:null`, `save:true` rejected) and
+  require tty-attached artifacts (non-tty import finish rejected and consumes the
+  transfer; use `dinoe snapshot restore` for non-tty snapshots), export blocked
+  while queued input is pending, invalid imports consume the transfer; the 32 MiB
+  JSON-RPC line bound is unchanged. The TS SDK exposes
   `attachTty` and `ttyWrite/ttyRead/ttyCloseInput/ttyResize` (`ttyRead` drains at
   most 64 KiB per call and all tty methods throw without a tty; async network
   runs return `"pty_wait"`; `LocalSandboxStore` also rejects
@@ -282,7 +284,7 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
 | Symptom | Action |
 |---|---|
 | `not found in cache` | Run `dinoe image ls --json`; cache the image with `dinoe pull` or fix the reference tag. |
-| `invalid_snapshot` | The `.dinoesnap` file failed validation/restore or is not accepted for that operation (malformed/truncated/foreign/non-tty import/corrupt/live-network state). Inspect it with `dinoe snapshot inspect FILE --json`; recreate a corrupt/foreign artifact from a trusted local live session with `snapshot export`, or use ephemeral `snapshot restore FILE` for non-tty artifacts instead of durable `snapshot import`. Never restore untrusted artifacts. |
+| `invalid_snapshot` | The `.dinoesnap` artifact file failed validation/restore or is not accepted for that operation (malformed/truncated/foreign/non-tty import/live-network state). Inspect it with `dinoe snapshot inspect FILE --json`; recreate a corrupt/foreign artifact from a trusted local live session with `snapshot export`, or use ephemeral `snapshot restore FILE` for non-tty artifacts instead of durable `snapshot import`. Corrupt stored `session.dinoesnap` markers are `corrupt_store`; never restore untrusted artifacts. |
 | `policy` / `OCI registry policy` | Add every registry/token/redirect host with `--registry-allow HOST[:PORT]`; loopback HTTP requires explicit loopback flags. |
 | Guest command not found | Pass an absolute guest path or set `--env PATH=/guest/dir`. |
 | Step limit (exit 124) | Rerun with a larger `--max-steps` or simplify the command. |

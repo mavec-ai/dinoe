@@ -259,7 +259,8 @@ bun test
   read compatibility (rewrite on next session save) and transactional import/fork; TS `Sandbox#snapshot()` /
   `Sandbox.restore()` plus `SNAPSHOT_ARTIFACT_FORMAT = 1` / `SNAPSHOT_VERSION = 17`
   over WASM ABI 11; MCP chunked export/import/abort tools restoring ephemeral unbound
-  sessions (reject `save:true`, pending queued input blocks export). Artifacts are
+  sessions from tty-attached artifacts (non-tty imports rejected and consume the
+  transfer, reject `save:true`, pending queued input blocks export). Artifacts are
   **unauthenticated trusted-local blobs**: SHA-256 detects corruption only, and live
   host-mediated network state is rejected by core snapshot validation.
 - **Guest processes, pipes and signals** — `clone`/fork creates a child process with a
@@ -1077,7 +1078,8 @@ Host/configuration failures instead emit `{"status":"error","error":{"kind":"...
 `invalid_input`, `not_found`, `conflict`, `corrupt_store`, `limit_exceeded`, `io`,
 `policy`, `invalid_image`, `invalid_snapshot`, `execution` and `internal`; human mode
 adds a `dinoe: hint:` line. `invalid_snapshot` covers malformed/truncated/foreign/
-non-tty artifact or session inputs and artifact/session validation or restore failures. `stdout`/`stderr` are base64 so binary output is never corrupted by lossy text
+non-tty artifact-file inputs and artifact decode/import/restore validation failures;
+corrupt stored session markers remain `corrupt_store`. `stdout`/`stderr` are base64 so binary output is never corrupted by lossy text
 conversion. With `--net-allow`/`--net-allow-udp`/`--net-allow-tcp-inbound`/
 `--net-allow-udp-inbound` rules, `dinoe run` drives
 `dinoe-net`'s `HostTransport` pump automatically (TCP+UDP); without any network transport
@@ -1590,8 +1592,9 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   transfer totals 1..=`MAX_ARTIFACT_BYTES`, reserved transfer bytes capped at
   `MAX_ARTIFACT_BYTES`, exact offset/order checks, export blocked while queued input is
   pending, abort cleanup, and restored unbound sessions that reject `close {save:true}`;
-  no host paths/timestamps appear in artifacts, and malformed/invalid artifacts fail
-  closed (invalid imports consume the transfer). The interpreter is not constant-time;
+  non-tty or malformed/invalid imports fail closed and consume the transfer, and
+  restored MCP sessions require a tty-attached artifact. No host paths/timestamps appear
+  in artifacts. The interpreter is not constant-time;
   deterministic RNG is not for secrets. Phase 0 (2026-12-25) added three independent read-only code audits plus
   two independent re-reviews, deterministic fuzz corpora, Miri over the WASM FFI
   boundary, `cargo-deny` dependency policy, and coverage-guided libFuzzer targets
@@ -1637,7 +1640,8 @@ wrapper with legacy raw v17 read compatibility and transactional import/fork, WA
 (0 imports, 82 exports/79 functions) + TypeScript `Sandbox#snapshot()`/
 `Sandbox.restore()` and exported format constants, and six bounded chunked MCP snapshot
 tools (16 tools total, 512 KiB chunks, 4 active transfers, 4 live sessions, non-durable
-ephemeral restored sessions). Artifacts are **unauthenticated trusted-local blobs**
+ephemeral restored sessions from tty-attached artifacts; non-tty imports rejected and
+consume the transfer). Artifacts are **unauthenticated trusted-local blobs**
 (SHA-256 detects corruption, not origin; live network state rejected; no HMAC/signature/
 key management), and no host paths/timestamps/OS enter artifacts. There is no
 cross-process store lock, so overlapping `shell`/`exec`/`snap`/`fork` or control-plane
@@ -1721,7 +1725,9 @@ Intentional M2b2 deviations and limits:
   live sessions, reserved transfer bytes capped at `MAX_ARTIFACT_BYTES`, the 32 MiB
   JSON-RPC line bound unchanged, export blocked while queued input is pending, restored
   sessions ephemeral/unbound (`sandbox:null`) and rejecting `close {save:true}`, invalid
-  imports consuming the transfer, all sessions/transfers in-memory non-durable. Tools
+  or non-tty imports rejected and consuming the transfer (restored sessions require a
+  tty-attached artifact; use `dinoe snapshot restore` for non-tty snapshots), all
+  sessions/transfers in-memory non-durable. Tools
   never expose host filesystem paths (`sandbox_create` accepts
   inline UTF-8/base64 files/dirs/symlinks only); host-rootfs creation remains a CLI/SDK
   operation sharing the same store. MCP does not expose file read/write/list tools or

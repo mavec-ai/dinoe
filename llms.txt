@@ -63,9 +63,11 @@
   the next session save (`save_session`). `snapshot export` returns a v1 wrapper
   for a legacy session without mutating the stored file, `snapshot fork` creates
   a v1 destination leaving the source file unchanged, and `snapshot import`
-  accepts only v1 artifacts. `doctor`/resume/export/fork/import use one validated
-  loader, corrupt sessions stay `corrupt_store` issues; store import/fork use
-  temp-dir + rename transactions. `dinoe shell` detach/resume
+  accepts only v1 artifacts. `doctor`/resume/export/fork use one validated loader;
+  `finish_session` validates/encodes the passed sandbox filesystem image, removes the
+  detached marker and renames the image; store import validates via
+  `dinoe_artifact::restore`; corrupt sessions stay `corrupt_store` issues; store
+  import/fork use temp-dir + rename transactions. `dinoe shell` detach/resume
   unchanged (Ctrl-] saves, guest exit commits `fs.dinoefs`, step-limit resumable).
 - WASM **ABI 11** remains zero-import with **82 exports** (79 functions + memory
   + `__data_end`/`__heap_base`). New exports:
@@ -83,9 +85,11 @@
   `sandbox_snapshot_transfer_abort`). 32 MiB JSON-RPC line bound unchanged;
   canonical standard-base64 chunks `1..=512 KiB` raw, max 4 active transfers,
   max 4 live sessions, reserved bytes max `MAX_ARTIFACT_BYTES`; export requires
-  zero pending queued input; import finish restores an ephemeral unbound session
-  (`sandbox:null`), rejects `save:true` on restored sessions, consumes invalid
-  artifact transfers; sessions/transfers are in-memory/non-durable.
+  zero pending queued input; import finish requires a tty-attached artifact and
+  restores an ephemeral unbound session (`sandbox:null`), rejects non-tty artifacts
+  (consumes the transfer; use `dinoe snapshot restore` for non-tty), rejects
+  `save:true` on restored sessions, consumes invalid artifact transfers;
+  sessions/transfers are in-memory/non-durable.
 - Existing capabilities remain: offline pinned templates run with bounded
   template-profile defaults (`128 MiB` guest pages/filesystem, `32 MiB` max
   file, `16,384` files, `16` PTYs, `384 MiB` encoded image cap with metadata
@@ -102,7 +106,8 @@
   deterministic issues. Runtime errors in `--json` commands emit one JSON
   object (`status: "error"`, `error: {kind, message, hint?}`) to stdout with no
   stderr and exit 1 (kind `invalid_snapshot` covers malformed/truncated/
-  foreign/non-tty artifact or session inputs and validation/restore failures).
+  foreign/non-tty artifact-file inputs and artifact decode/import/restore failures;
+  corrupt stored session markers remain `corrupt_store`).
 - Implemented AArch64 ABI: 131 syscalls, including `flock(32)` (validated
   advisory no-op), synthetic `statfs(43)`/`fstatfs(44)` and the bounded
   PTY/termios `ioctl` surface. `DINOEFS` v3, sandbox manifest format 2 and

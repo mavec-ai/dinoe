@@ -23,7 +23,8 @@ back into ad-hoc patching.
   truncated/trailing/oversize/unsupported/live-network state, but no HMAC,
   signature or key management authenticates origin. They contain no host paths,
   timestamps, hostnames, PIDs, OS or tool versions. Restored state is validated
-  by `Sandbox::restore`; `inspect`/`export --json` mark `authenticated:false`.
+  by `Sandbox::restore`; `inspect --json` marks `authenticated:false` (snapshot
+  export JSON metadata has no `authenticated` field).
   Detached `session.dinoesnap` files use the same artifact wrapper; legacy raw
   v17 snapshots remain readable for resume/export/fork/doctor and are rewritten
   as v1 only on the next session save (`save_session`; `snapshot export` returns
@@ -31,12 +32,14 @@ back into ad-hoc patching.
   only v1 artifacts). Finalization removes the
   detached marker before committing the synced image rename (best-effort
   snapshot restore on failure) so stale sessions cannot overwrite newer state.
-  MCP snapshot transfers restore only validated artifacts into ephemeral
-  in-memory sessions (non-durable), block export while queued input is pending,
-  reject `close {save:true}` on unbound restored sessions, consume invalid
-  imports, and cap 4 active transfers + 4 live sessions + reserved bytes at
-  `MAX_ARTIFACT_BYTES` with raw chunks `1..=512 KiB` (32 MiB line bound
-  unchanged). The store remains single-writer per sandbox with no cross-process
+  MCP snapshot transfers validate tty-attached artifacts and restore only those
+  into ephemeral in-memory sessions (non-durable), block export while queued
+  input is pending, reject `close {save:true}` on unbound restored sessions,
+  reject non-tty artifact imports and consume the transfer (use `dinoe snapshot
+  restore` for non-tty snapshots), consume invalid imports, and cap 4 active
+  transfers + 4 live sessions + reserved bytes at `MAX_ARTIFACT_BYTES` with raw
+  chunks `1..=512 KiB` (32 MiB line bound unchanged). The store remains
+  single-writer per sandbox with no cross-process
   lock; overlapping writers can race and must be serialized externally.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
 - **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal

@@ -234,6 +234,15 @@ fn import_artifact(server: &mut McpServer, artifact: &[u8]) -> String {
     finish_import(server, &transfer_id)
 }
 
+fn non_tty_artifact() -> Vec<u8> {
+    let echo = Sandbox::builder()
+        .program(fixture("echo"))
+        .stdin(b"hello\n".to_vec())
+        .build()
+        .unwrap();
+    dinoe_artifact::encode(&echo).unwrap()
+}
+
 fn small_valid_artifact() -> Vec<u8> {
     let mut sandbox = Sandbox::builder()
         .program(fixture("ptytool"))
@@ -463,6 +472,63 @@ fn chunked_snapshot_roundtrip_pending_input_and_ephemeral_lifecycle() {
     ));
     assert_eq!(closed_bound["sandbox"], "pty");
     assert_eq!(closed_bound["closed"], true);
+}
+
+#[test]
+fn snapshot_import_rejects_non_tty_artifacts_and_consumes_transfer() {
+    let (_temp, _store, mut server) = setup();
+    legacy_initialize(&mut server);
+
+    let existing_session = start_session(&mut server);
+    assert_eq!(existing_session, "s1");
+
+    let non_tty = non_tty_artifact();
+    let transfer_id = start_import(&mut server, non_tty.len());
+    write_import_chunks(&mut server, &transfer_id, &non_tty, 0);
+    let rejected = call_tool(
+        &mut server,
+        "sandbox_snapshot_import_finish",
+        json!({"transferId": transfer_id}),
+    );
+    let message = tool_error_text(&rejected);
+    assert!(message.contains("terminal"), "{message}");
+    assert!(message.contains("tty-attached"), "{message}");
+    assert!(message.contains("snapshot restore"), "{message}");
+
+    // The rejected non-tty transfer was consumed: neither abort nor retry finds it.
+    let abort = call_tool(
+        &mut server,
+        "sandbox_snapshot_transfer_abort",
+        json!({"transferId": transfer_id}),
+    );
+    assert!(tool_error_text(&abort).contains("transfer"));
+    let retry = call_tool(
+        &mut server,
+        "sandbox_snapshot_import_finish",
+        json!({"transferId": transfer_id}),
+    );
+    assert!(tool_error_text(&retry).contains("transfer"));
+
+    // The existing tty session is still live and usable.
+    let existing_send = tool_result_structured(&call_tool(
+        &mut server,
+        "sandbox_session_send",
+        json!({"sessionId": existing_session, "input": "still\n", "steps": 1_000_000}),
+    ));
+    assert_eq!(existing_send["sandbox"], "pty");
+    let output = BASE64
+        .decode(existing_send["output"].as_str().unwrap())
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&output).contains("line:still"),
+        "{output:?}"
+    );
+
+    // No failed-import session was inserted and no session id was consumed:
+    // the next valid tty import is still s2.
+    let valid = small_valid_artifact();
+    let imported = import_artifact(&mut server, &valid);
+    assert_eq!(imported, "s2");
 }
 
 #[test]

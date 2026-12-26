@@ -108,8 +108,10 @@ runner with a host-side image cache and no daemon or account.
     `sandbox_snapshot_import_start|write|finish` /
     `sandbox_snapshot_transfer_abort` (512 KiB canonical base64 raw chunks, 4
     active transfers, 4 live sessions, reserved bytes max `MAX_ARTIFACT_BYTES`,
-    ephemeral unbound restored sessions reject `save:true`, pending queued input
-    blocks export, invalid imports consume the transfer; non-durable).
+    ephemeral unbound restored sessions require a tty-attached artifact and
+    reject `save:true`, non-tty import finish is rejected and consumes the
+    transfer, pending queued input blocks export, invalid imports consume the
+    transfer; non-durable).
 
 ## Interpret results and errors
 
@@ -121,8 +123,9 @@ runner with a host-side image cache and no daemon or account.
   with nothing on stderr and exit 1. Kinds: `invalid_input`, `not_found`,
   `conflict`, `corrupt_store`, `limit_exceeded`, `io`, `policy`,
   `invalid_image`, `invalid_snapshot`, `execution`, `internal`.
-  `invalid_snapshot` means malformed/truncated/foreign/non-tty artifact or
-  session input or validation/restore failure; never restore untrusted files.
+  `invalid_snapshot` means malformed/truncated/foreign/non-tty artifact-file
+  input or artifact decode/import/restore failure; corrupt stored session
+  markers are `corrupt_store`; never restore untrusted files.
 - Follow the hint instead of retrying blindly. Common fixes: `dinoe pull` for a
   missing cached image; `dinoe ls`/`create` for missing sandboxes; a larger
   `--max-steps` for step limits; explicit `--registry-allow` hosts for registry

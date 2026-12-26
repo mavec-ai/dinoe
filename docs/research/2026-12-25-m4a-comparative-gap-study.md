@@ -638,7 +638,8 @@ Delivered in 0.20.0:
   step-limit support and cross-language artifact parity.
 - **MCP:** 16 tools total including six bounded chunked snapshot transfer tools
   (512 KiB raw chunks, 4 active transfers, 4 live sessions, reserved bytes max
-  `MAX_ARTIFACT_BYTES`); restores ephemeral unbound sessions, rejects pending
+  `MAX_ARTIFACT_BYTES`); restores ephemeral unbound sessions from tty-attached
+  artifacts (non-tty imports rejected and consume the transfer), rejects pending
   queued input on export, rejects `save:true` on restored sessions and consumes
   invalid artifact transfers. Sessions/transfers remain in-memory/non-durable.
 

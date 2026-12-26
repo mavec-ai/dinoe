@@ -887,6 +887,12 @@ impl McpServer {
         };
         let sandbox =
             restore(&received).map_err(|err| format!("invalid snapshot artifact: {err}"))?;
+        if !sandbox.has_tty() {
+            return Err(
+                "invalid snapshot artifact: artifact has no host-attached terminal; restored MCP sessions require a tty-attached artifact; use `dinoe snapshot restore` for a non-tty snapshot"
+                    .to_string(),
+            );
+        }
         let id = format!("s{}", self.next_session_id);
         self.next_session_id = self.next_session_id.wrapping_add(1).max(1);
         self.sessions.insert(
@@ -1295,7 +1301,7 @@ fn tool_definitions() -> Vec<Value> {
     }));
     tools.push(json!({
         "name": "sandbox_snapshot_import_finish",
-        "description": "Validate and restore a completed import transfer into an ephemeral unbound session (sandbox:null).",
+        "description": "Validate and restore a completed tty-attached import transfer into an ephemeral unbound session (sandbox:null); non-tty artifacts are rejected and consume the transfer.",
         "inputSchema": {
             "type": "object",
             "properties": {

@@ -813,9 +813,10 @@ wedging). Six bounded chunked snapshot tools bring MCP to **16 tools**: export
 `sandbox_snapshot_transfer_abort`; canonical base64 raw chunks up to 512 KiB, at most 4
 active transfers and 4 live sessions, reserved transfer bytes max
 `MAX_ARTIFACT_BYTES`, 32 MiB JSON-RPC line bound unchanged; export requires zero
-pending queued input; restored sessions are ephemeral unbound (`sandbox:null`) and
-reject `close {save:true}`; invalid import artifacts consume the transfer; sessions/
-transfers non-durable. `.dinoesnap` files/artifacts are unauthenticated trusted-local
+pending queued input; import finish requires a tty-attached artifact (non-tty artifacts
+are rejected and consume the transfer); restored sessions are ephemeral unbound
+(`sandbox:null`) and reject `close {save:true}`; invalid import artifacts consume the
+transfer; sessions/transfers non-durable. `.dinoesnap` files/artifacts are unauthenticated trusted-local
 blobs (SHA-256 integrity, not authentication). `seed` accepts `bigint`, safe integer
 `number`, or decimal/`0x` string within u64. The MCP server CLI (`dinoe mcp`) supports
 legacy MCP `2025-11-25`/`2025-06-18` and modern `2026-07-28` over newline-delimited stdio

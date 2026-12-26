@@ -4154,8 +4154,11 @@ file as v1. `export_live` returns a v1 wrapper for a legacy session without
 mutating the stored file; `import_live` accepts only v1 artifacts (legacy raw
 v17 import is rejected); `fork_live` installs the destination as v1 while
 leaving the source file unchanged.
-`resume_session`/`finish_session`/`doctor` validation and `export_live`/
-`fork_live` use one validated loader; corrupt/truncated/foreign session files
+`resume_session`, `doctor` session checks, `export_live` and `fork_live` use one
+validated loader; `finish_session` validates/encodes the passed sandbox's
+filesystem image into `fs.dinoefs`, removes the detached session marker and
+renames the image into place; `import_live` validates artifacts via
+`dinoe_artifact::restore` directly. Corrupt/truncated/foreign session files
 remain typed `corrupt_store` diagnostics and block `exec`/`snap`/current-FS
 `fork`. Raw snapshot payload cap stays 384 MiB; artifact storage adds only the
 bounded envelope overhead. `export_live` requires a detached session and tty;
@@ -4195,9 +4198,10 @@ SNAPSHOT`:
 
 CLI reads are bounded by `MAX_ARTIFACT_BYTES` and regular-file guarded; writes
 are atomic temp+sync+rename/hard-link with no-clobber unless `--force`.
-Artifact/session errors map to `invalid_snapshot` for malformed/corrupt/non-tty
-inputs with trusted-local hints, `not_found` for missing sessions/sandboxes and
-`conflict` for existing destinations; typed `--json` errors follow existing
+Artifact-file decode/validation/import/restore errors and non-tty durable import
+rejection map to `invalid_snapshot` with trusted-local hints; corrupt stored
+session markers remain `corrupt_store`, missing sessions/sandboxes are `not_found`
+and existing destinations `conflict`; typed `--json` errors follow existing
 `{status:"error",error:{kind,message,hint}}` conventions.
 
 ### 31.4 WASM ABI 11 and TypeScript SDK
@@ -4247,7 +4251,9 @@ with strict `deny_unknown_fields` schemas and canonical standard-base64 chunks:
    totalBytes}`.
 5. `sandbox_snapshot_import_finish {transferId}` — requires exact declared length
    and fewer than `MAX_TOOL_SESSIONS = 4` live sessions (otherwise transfer
-   retained); consumes transfer, validates/restores artifact, creates ephemeral
+   retained); consumes transfer, validates/restores artifact, requires a
+   tty-attached artifact (non-tty artifact consumes transfer and fails with a
+   `dinoe snapshot restore` hint without creating a session), creates ephemeral
    unbound session (`sandbox:null`) and returns `{sessionId,sandbox:null,
    formatVersion,snapshotVersion}`; invalid artifact consumes transfer and fails
    descriptively.
@@ -4257,10 +4263,11 @@ with strict `deny_unknown_fields` schemas and canonical standard-base64 chunks:
 Bounds: at most 4 active transfers (`MAX_TOOL_TRANSFERS`) and 4 live sessions;
 reserved transfer bytes (export sizes + import declared totals) capped at
 `MAX_ARTIFACT_BYTES`; base64 chunks raw max 512 KiB; all sessions/transfers are
-in-memory/non-durable across restarts. Restored unbound sessions work with
-`session_send`/`resize`/`close`; terminal outcomes discard them; `session_close
-{save:true}` on a restored/unbound session fails closed (save:false/omitted
-closes). Export rejects pending queued input, so no queued host input is silently
+in-memory/non-durable across restarts. Restored unbound sessions require a
+tty-attached artifact (non-tty import finish is rejected and consumes the
+transfer) and work with `session_send`/`resize`/`close`; terminal outcomes
+discard them; `session_close {save:true}` on a restored/unbound session fails
+closed (save:false/omitted closes). Export rejects pending queued input, so no queued host input is silently
 lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
 
 ### 31.6 Threat delta, limits and verification
