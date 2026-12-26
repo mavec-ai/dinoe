@@ -64,12 +64,18 @@ export type {
 } from "./network-types";
 
 /** ABI version expected from the embedded engine module. */
-const EXPECTED_ABI = 10;
+const EXPECTED_ABI = 11;
 const MAX_OCI_BLOB_BYTES = 64 * 1024 * 1024;
 const MAX_SUPPLEMENTARY_GROUPS = 64;
 const MAX_MODE = 0o7777;
 const MAX_DEVICE_MAJOR = 0xfff;
 const MAX_DEVICE_MINOR = 0xfffff;
+const MAX_ARTIFACT_BYTES = 384 * 1024 * 1024 + 24 + 64 * 1024 + 32;
+
+/** `.dinoesnap` artifact envelope format version. */
+export const SNAPSHOT_ARTIFACT_FORMAT = 1;
+/** Raw core snapshot wire version embedded in `.dinoesnap` artifacts. */
+export const SNAPSHOT_VERSION = 17;
 
 /** Default engine RNG seed mirrored from `dinoe_core::DEFAULT_SEED`. */
 export const DEFAULT_SEED = 15_105_088_951_066_558_465n;
@@ -315,6 +321,10 @@ interface DinoeExports {
   dinoe_sandbox_next_wait_timeout_ns(handle: number): number;
   dinoe_sandbox_expire_next_deadline(handle: number): number;
   dinoe_sandbox_fork(handle: number): number;
+  dinoe_sandbox_snapshot_len(handle: number): number;
+  dinoe_sandbox_snapshot_copy(handle: number, dst: number, cap: number): number;
+  dinoe_sandbox_load_snapshot(handle: number, ptr: number, len: number): number;
+  dinoe_sandbox_step_limit(handle: number): number;
   dinoe_sandbox_filesystem_len(handle: number): number;
   dinoe_sandbox_filesystem_copy(handle: number, dst: number, cap: number): number;
   dinoe_fsimage_new(): number;
@@ -1266,6 +1276,40 @@ export class Sandbox {
     }
   }
 
+  /**
+   * Validate a `.dinoesnap` artifact and return an independent sandbox with
+   * its restored live state, terminal and embedded step limit.
+   */
+  static async restore(snapshot: Uint8Array | ArrayBuffer): Promise<Sandbox> {
+    const bytes = toBytes(snapshot);
+    if (bytes.length > MAX_ARTIFACT_BYTES) {
+      throw new DinoeError("snapshot artifact exceeds maximum size");
+    }
+    const engine = await getEngine();
+    const ex = engine.exports;
+    const handle = ex.dinoe_sandbox_new();
+    if (handle === 0) throw new DinoeError("could not allocate a sandbox handle");
+    try {
+      const code = engine.withBytes(bytes, (ptr, len) =>
+        ex.dinoe_sandbox_load_snapshot(handle, ptr, len),
+      );
+      if (code !== 0) {
+        const message = readError(engine, handle);
+        throw new DinoeError(
+          message === "" ? `snapshot restore failed (code ${code})` : message,
+        );
+      }
+      const stepLimit = ex.dinoe_sandbox_step_limit(handle);
+      if (!Number.isFinite(stepLimit) || stepLimit < 0) {
+        throw new DinoeError("restored sandbox reported an invalid step limit");
+      }
+      return new Sandbox(engine, handle, stepLimit);
+    } catch (error) {
+      ex.dinoe_sandbox_close(handle);
+      throw error;
+    }
+  }
+
   #requireOpen(): number {
     if (this.#handle === 0) throw new DinoeError("sandbox is closed");
     return this.#handle;
@@ -1362,6 +1406,30 @@ export class Sandbox {
       throw new DinoeError(message === "" ? "fork failed" : `fork failed: ${message}`);
     }
     return new Sandbox(this.#engine, child, this.#maxSteps);
+  }
+
+  /**
+   * Export a canonical `.dinoesnap` live artifact snapshot of this sandbox.
+   * Throws `DinoeError` when the state cannot be snapshotted (for example,
+   * live host-mediated network state).
+   */
+  snapshot(): Uint8Array {
+    const handle = this.#requireOpen();
+    const ex = this.#engine.exports;
+    const len = ex.dinoe_sandbox_snapshot_len(handle);
+    if (len < 0) throw this.#resultError(handle, len, "snapshot failed");
+    if (len === 0) return new Uint8Array(0);
+    const { ptr, len: cap } = this.#engine.allocBytes(new Uint8Array(len));
+    try {
+      const copied = ex.dinoe_sandbox_snapshot_copy(handle, ptr, cap);
+      if (copied < 0) throw this.#resultError(handle, copied, "snapshot copy failed");
+      if (copied !== len) {
+        throw new DinoeError(`snapshot artifact copy truncated (${copied}/${len})`);
+      }
+      return new Uint8Array(ex.memory.buffer, ptr, len).slice();
+    } finally {
+      this.#engine.freeBytes(ptr, cap);
+    }
   }
 
   /** Export the guest filesystem as encoded image bytes. */

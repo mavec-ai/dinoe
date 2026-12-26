@@ -9,6 +9,7 @@ authors.workspace = true
 description = "WebAssembly C-ABI surface for the Dinoe sandbox engine."
 
 [dependencies]
+dinoe-artifact = { workspace = true }
 dinoe-core = { workspace = true }
 dinoe-oci = { workspace = true }
 
