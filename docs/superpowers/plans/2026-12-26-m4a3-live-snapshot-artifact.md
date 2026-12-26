@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-26-m4a3-live-snapshot-artifact.md`
 
-**Status:** implemented, pending clean-tree evidence/review (workspace/SDK **0.20.0**)
+**Status:** implemented; local gates and clean-tree measured evidence recorded (workspace/SDK **0.20.0**, clean tree at `ebfe861`); fresh read-only reviews and CI closure pending
 
 **Delivery ledger:**
 
@@ -22,18 +22,46 @@
 | 4. WASM ABI 11 + TypeScript snapshot/restore | `633e770` | implemented and locally tested |
 | 5. MCP chunked snapshot transfer tools | `6e466ae` | implemented and locally tested |
 | 6. Fuzz/audit seeds + Miri coverage | `97128e4`, `98d63a1` | implemented and locally tested |
-| 7. M4a3 evidence runner + validator tests | `7a2ac8d`, `2468421` | implemented; validator unit tests pass; runner not yet executed on clean tree |
-| 8. Release 0.20.0 metadata/docs/spec/security/ledger | `docs: document M4a3 live snapshot artifacts and prepare 0.20.0` (this Task 8 commit; ledger commit hash recorded in Task 9) | implemented; quick gates recorded below |
-| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | pending | **pending** — raw evidence (`bench/results/raw/m4a3_live_snapshot.json`), measured gate counts, review findings/closure, green CI run and `HEAD == origin/main` are intentionally not fabricated here |
+| 7. M4a3 evidence runner + validator tests | `7a2ac8d`, `2468421` | implemented; validator unit tests pass; clean-tree runner evidence recorded in Task 9 |
+| 8. Release 0.20.0 metadata/docs/spec/security/ledger | `c2258af`, `ebfe861` | implemented; quick gates recorded below; superseded by Task 9 local gates/evidence |
+| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | local phase commit (this commit: raw evidence + measured docs) | **local phase complete** — full gates PASS and clean-tree raw evidence recorded at `bench/results/raw/m4a3_live_snapshot.json`; fresh read-only reviews, push/CI closure and `HEAD == origin/main` remain pending |
 
 **Task 8 quick gates:** PASS — `cargo fmt --all -- --check` and fuzz-workspace
 fmt; `cargo clippy --workspace --all-targets --locked -- -D warnings`;
 `cargo test --workspace --locked` (638 passed, 0 failed, 0 ignored);
 `(cd sdk/typescript && bun run typecheck && bun test)` (110 passed / 6 files);
 `python3 -m unittest bench/test_m4a3.py -v` (6 passed). Full gate matrix,
-clean-tree measured evidence, fresh review rounds and CI closure remain Task 9
-(not run/fabricated here; `bench/results/raw/m4a3_live_snapshot.json` is not
-written in Task 8).
+clean-tree measured evidence, fresh review rounds and CI closure remained Task 9
+at Task 8 time and are recorded below as completed (local phase) on a clean tree.
+
+**Task 9 local phase measured evidence (2026-12-26, clean tree at
+`ebfe8610644271f86a39f2c723e242c5e3f94464`, macOS 27.3.1 arm64 Apple M3):**
+raw `bench/results/raw/m4a3_live_snapshot.json` (`git_dirty:false`,
+`timestamp_utc:2026-12-26T02:56:05Z`, all 8 checks true; validator 6/6) records
+release CLI `dinoe 0.20.0` **6,735,904 bytes** sha256
+`9591fc7b50b5172f29959a91760ff5c479dfc1bdbaff9d9a8021acf09f71a4cc`, release WASM
+**2,149,076 bytes** sha256
+`c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24` (ABI 11, 0
+imports, 82 exports = 79 functions + memory + 2 globals; embedded TS
+`wasm.generated.ts` 2,865,652 bytes sha256 `11d059b9…` matches release bytes),
+and `.dinoesnap` **1,076,257 bytes** sha256 `71f6c846…` (format 1, snapshot v17;
+1,076,122 payload + 79 manifest) identical in stored session; CLI export/inspect/
+tty-restore medians 20.8955/7.5992/6.8903 ms, import 19.8185 ms, fork 29.2288 ms
+(source unchanged); TS restore/snapshot medians 6.592/11.6462 ms byte-equal to CLI
+artifact; TS post-input artifact 1,076,257 bytes sha256 `ecdd330b…` CLI
+re-import/re-export byte-equal; non-tty echo artifact 1,060,166 bytes sha256
+`a17fb504…` with deterministic 44-step CLI restore (median 6.9623 ms); MCP 16
+tools, 3×524,288-byte chunks for 1,076,257 bytes (median 8.9448 ms), restored
+session 0.052 ms, abort/invalid-finish rejections verified. Local gates all PASS:
+workspace **638 passed / 0 failed / 0 ignored** across 84 test-result suites (72
+test binaries + 12 doc-test suites; baseline UDP flake absent, no reruns), Bun
+typecheck + **110 passed / 6 files**, Python **46 passed** (28/8/4/6) plus validator
+6, fmt/clippy workspace+wasm+fuzz/MSRV 1.87/deny root+fuzz/ABI/unsafe/sha2-soft
+clean, local aarch64 Miri **11 passed, 0 failed, 2 ignored of 13** (harness 95.97 s;
+heavy 1 MiB roundtrips ignored under Miri), fuzz smoke **8/8 targets**
+(`FUZZ_RUNS=16`, 16 executed units each = 128, no crash artifacts). Timings are
+single-host measurements; fresh read-only reviews and CI (including x86_64 Miri,
+push, `HEAD == origin/main`) remain pending Steps 5–7.
 
 ## Global Constraints
 
@@ -689,7 +717,7 @@ git commit -m "docs: document M4a3 live snapshot artifacts and prepare 0.20.0"
 - Consumes: all prior tasks, clean git tree, release builds and pinned tools.
 - Produces: measured evidence, verified gates, fresh review closure, pushed `main`.
 
-- [ ] **Step 1: Build release artifacts and run local gate matrix**
+- [x] **Step 1: Build release artifacts and run local gate matrix**
 ```bash
 cargo build --locked --release -p dinoe-cli
 cargo build --locked -p dinoe-wasm --target wasm32-unknown-unknown --release
@@ -712,8 +740,9 @@ cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib
 FUZZ_RUNS=16 ./fuzz/run.sh smoke
 ```
 Expected: all clean/PASS; record exact counts (workspace tests/suites, Bun tests/files, Python tests, Miri duration/count, fuzz targets/inputs, ABI 0 imports/82 exports/79 functions).
-- [ ] **Step 2: Commit code/docs state before evidence** (if tree dirty) so evidence can be recorded on clean commit.
-- [ ] **Step 3: Run clean-tree evidence**
+- [x] **Step 2: Commit code/docs state before evidence** (if tree dirty) so evidence can be recorded on clean commit.
+  Tree was already clean at `ebfe861` after Task 8; no code/docs fixes were required during gates.
+- [x] **Step 3: Run clean-tree evidence**
 ```bash
 cargo build --locked --release -p dinoe-cli
 cargo build --locked -p dinoe-wasm --target wasm32-unknown-unknown --release
@@ -722,7 +751,7 @@ python3 bench/run_m4a3_live_snapshot.py
 python3 -m unittest bench/test_m4a3.py -v
 ```
 Expected: runner exits 0 and writes `bench/results/raw/m4a3_live_snapshot.json` with `git_dirty:false`, all checks true; validator passes on raw JSON.
-- [ ] **Step 4: Fill measured evidence into docs and plan ledger** (release hashes/sizes, artifact sizes/sha/timings, CLI/WASM/MCP parity results, gate counts, evidence path); update plan status. Commit evidence/docs.
+- [x] **Step 4: Fill measured evidence into docs and plan ledger** (release hashes/sizes, artifact sizes/sha/timings, CLI/WASM/MCP parity results, gate counts, evidence path); update plan status. Commit evidence/docs.
 - [ ] **Step 5: Fresh read-only reviews**
   - Run at least two fresh independent read-only reviews over the implementation commit(s): one focused on format/decoder/trust/determinism/FFI/MCP bounds, one on CLI/store migration/transactions/interop/tests/docs truth. Record findings; fix every actionable blocker/high/medium/low with failing regression test first; rerun full gates and clean-tree evidence after code changes (commit code before raw runner); record review closure.
 - [ ] **Step 6: Push and verify CI**

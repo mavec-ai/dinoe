@@ -1,8 +1,8 @@
 # M4a3 research record — live `.dinoesnap` artifacts across CLI, WASM and MCP
 
 **Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured
-evidence and fresh read-only review are pending (recorded in the final ledger
-and plan below).
+evidence and the full local gate matrix are recorded below (2026-12-26). Fresh
+read-only reviews and CI closure remain pending (final ledger/plan below).
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md`.
 **Design spec:** `docs/superpowers/specs/2026-12-23-dinoe-design.md` §31.
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` §5.3/§6 and
@@ -121,7 +121,8 @@ failures return typed negative codes and store descriptive handle errors; the
 first error sticks until close; success clears stale error; documented
 precedence is covered by WASM audit tests and locally by aarch64 Miri
 (pointer/phase/error paths; heavy 1 MiB success roundtrips are ignored under
-Miri), while the full x86_64+aarch64 final CI Miri matrix is pending Task 9.
+Miri; local result 11 passed, 0 failed, 2 ignored of 13), while the x86_64
+(and full x86_64+aarch64 CI) Miri matrix remains pending.
 `scripts/check-wasm-abi.py` enforces the exact ABI 11 export allowlist and
 counts; `doctor` reports `wasmAbi: 11`.
 
@@ -224,8 +225,9 @@ because zero pending input is required.
 - Audit/fuzz/Miri: malformed artifact corpus, fuzz snapshot mode 2 with
   `artifact_hello.snapshot` seed and MCP `snapshot_transfer.jsonl` seed; local
   aarch64 Miri passed pointer/phase/error coverage for the new WASM FFI tests
-  (heavy success roundtrips ignored under Miri), with full x86_64+aarch64 final
-  CI evidence pending Task 9.
+  (**11 passed, 0 failed, 2 ignored of 13**; heavy success roundtrips ignored
+  under Miri). Local fuzz smoke passed **8/8 targets** (`FUZZ_RUNS=16`); the
+  x86_64+aarch64 CI Miri matrix remains pending (see §3.4).
 
 ### 3.2 Implementation commits (Tasks 1–7)
 
@@ -248,24 +250,85 @@ format 1. Task 8 quick local gates passed: workspace + fuzz `cargo fmt` check;
 `cargo test --workspace --locked` (638 passed, 0 failed, 0 ignored); TS
 `typecheck` + `bun test` (110 passed / 6 files); `python3 -m unittest
 bench/test_m4a3.py -v` (6 passed). The Task 8 commit subject is
-`docs: document M4a3 live snapshot artifacts and prepare 0.20.0` (commit hash
-recorded in the Task 9 delivery ledger along with final clean-tree state). Full
-gate matrix, clean-tree raw evidence, fresh reviews and CI remain Task 9.
+`docs: document M4a3 live snapshot artifacts and prepare 0.20.0` (`c2258af`)
+plus its review-fix follow-up `docs: correct M4a3 review findings` (`ebfe861`).
+The Task 8 quick-gate counts above were superseded by the full local gate matrix
+and clean-tree evidence recorded below; fresh read-only reviews and CI closure
+remain pending.
 
-### 3.4 Clean-tree measured evidence and delivery (Task 9 — pending)
+### 3.4 Clean-tree measured evidence and local gate matrix (Task 9 local phase)
 
-The following fields are intentionally left pending; only measured clean-tree
-values may be recorded here after Task 9 runs the evidence runner and full gate
-matrix.
+Measured on 2026-12-26 from a clean tree at
+`ebfe8610644271f86a39f2c723e242c5e3f94464` (raw JSON records `git_dirty:false`,
+`timestamp_utc:2026-12-26T02:56:05Z`), host macOS-27.3.1-arm64 (Apple M3,
+aarch64). Timings are single-host wall-clock measurements, not portable
+performance claims; x86_64 Miri and fresh reviews/CI delivery remain pending.
 
-- Raw evidence: `bench/results/raw/m4a3_live_snapshot.json` — **pending (Task 9,
-  clean tree)**.
-- Release CLI/WASM hashes, sizes and ABI 11 surface (0 imports / 82 exports /
-  79 functions): **pending (Task 9)**.
-- Artifact sizes, SHA-256 digests, deterministic CLI/TS/WASM/MCP outputs and
-  timings (export/inspect/import/fork/restore, TS restore/snapshot/fork, MCP
-  chunk restore) plus corrupt/foreign rejection codes: **pending (Task 9)**.
-- Full gate matrix counts (workspace/MSRV/clippy/deny/Miri x86_64+aarch64/fuzz
-  smoke/ABI/unsafe/sha2/Bun/Python): **pending (Task 9)**.
-- Fresh read-only review rounds, findings/closure, green CI run and
-  `HEAD == origin/main`: **pending (Task 9)**.
+- **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,152 bytes,
+  sha256 `11375d9f7f4577ceea20f695f341f604ab91aa79be606ecd9701c9c706fd8745`)
+  validated by `python3 -m unittest bench/test_m4a3.py -v` (**6 tests pass**);
+  all 8 checks true: `artifactFormatValid`, `cliWasmByteEqual`,
+  `cliWasmTtyParity`, `forkIndependent`, `mcpParity`, `invalidRejected`,
+  `noHostPaths`, `abiSurface`.
+- **Release artifacts:** CLI `dinoe 0.20.0` **6,735,904 bytes**, sha256
+  `9591fc7b50b5172f29959a91760ff5c479dfc1bdbaff9d9a8021acf09f71a4cc`;
+  release WASM **2,149,076 bytes**, sha256
+  `c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24` (**0 imports,
+  82 exports = 79 functions + memory + 2 globals**, ABI 11); embedded
+  `sdk/typescript/src/wasm.generated.ts` (2,865,652 bytes, sha256
+  `11d059b9ba2c7f922ddd6f0dc34f4277052ce84cc1e2ffd1cbf02261ab61488e`) and
+  `sdk/typescript/dinoe_wasm.wasm` both match the release module bytes/sha256
+  (`matches_release:true`).
+- **Artifact and CLI workflow:** `.dinoesnap` **1,076,257 bytes** (format 1,
+  kind `live-machine`, snapshot v17; snapshot payload 1,076,122 bytes, manifest
+  79 bytes), sha256 `71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a`,
+  identical to the stored `session.dinoesnap`. CLI create 19.0807 ms; shell
+  detach 11.8465 ms; export median 20.8955 ms (runs 16.8137/20.8955/21.1774);
+  inspect median 7.5992 ms (6.9829/7.5992/7.6385, `authenticated:false`); tty
+  restore median 6.8903 ms (6.7413/6.8903/6.9753) with identical
+  `ts-ok\r\nline:ts-ok\r\n> ` output; import 19.8185 ms (sandbox count 2);
+  fork 29.2288 ms (sandbox count 3, source unchanged);
+  corrupt/foreign inspect exit 1 `invalid_snapshot` with
+  `artifact SHA-256 integrity check failed` / `artifact magic must be DINOSNAP`.
+- **TS/WASM parity:** restore median 6.592 ms (5.8914/6.592/12.5628),
+  snapshot median 11.6462 ms (11.4864/11.6462/24.3615), byte-equal to the CLI
+  artifact (`71f6c846…`, 1,076,257 bytes); fork baseline byte-equal, branches
+  independent (0.0597 ms median over 2 runs); after tty input `ts-ok\n`, TS
+  final artifact 1,076,257 bytes sha256
+  `ecdd330b7524248ed68aba7e8f8e30963ddea2c76a9b66e8d52bf55ec83819b6`,
+  CLI re-import/re-export byte-equal (import 21.6947 ms, export 20.5412 ms).
+  Non-tty `echo.elf` artifact 1,060,166 bytes (snapshot 1,060,031, manifest 79),
+  sha256 `a17fb504a570ef24d171f35903b214aa50a24468971b247835414bd17e23a58c`,
+  restore/re-snapshot byte-equal, `stdout:"echo:hello\n"`, CLI JSON restore
+  median 6.9623 ms (6.9528/6.9623/7.716), deterministic 44 steps, status
+  `exited`, exit 0, no unsupported syscalls.
+- **MCP parity:** 16 tools; chunked import of the 1,076,257-byte artifact in
+  524,288-byte chunks = 3 chunks, total 1,076,257 bytes, median 8.9448 ms
+  (8.9357/8.9448/9.6063), format 1/snapshot v17, `sandbox:null`; restored
+  session `mcp-ok\nexit\n` exited 0 with 29 output bytes, median 0.052 ms
+  (0.0502/0.052/0.0815); abort reports released with
+  `unknown transfer "t4"`; invalid artifact import finish returns `isError:true`
+  `invalid snapshot artifact: artifact magic must be DINOSNAP` and consumes the
+  transfer (`unknown transfer "t5"`).
+- **Local gate matrix (all PASS):**
+  `scripts/check-wasm-abi.py` 0 imports/82 exports (79 functions + memory + 2
+  globals), ABI 11; `check-unsafe-policy.sh` and `check-fuzz-sha2-soft.py`
+  clean (1 fingerprint); workspace + fuzz `cargo fmt --check`; workspace,
+  wasm32 and fuzz `cargo clippy -D warnings`; `cargo +1.87.0 check --workspace
+  --all-targets --locked`; `cargo test --workspace --locked` **638 passed, 0
+  failed, 0 ignored** across 84 test-result suites (72 test binaries + 12
+  doc-test suites; the previously noted host-network UDP flake did not recur
+  and no reruns were needed); Bun 1.3.14 `typecheck` clean and `bun test`
+  **110 passed / 6 files** (9,501 `expect()` calls, 2.55 s); Python unittest
+  **46 passed** (`test_gap_probes` 28, `test_m4a1_dx` 8, `test_m4a2` 4,
+  `test_m4a3` 6), plus validator `test_m4a3.py` 6 passed; `cargo deny` root and
+  fuzz **advisories/bans/licenses/sources ok**; local aarch64 Miri
+  (`cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`)
+  **11 passed, 0 failed, 2 ignored** of 13 (test harness reported 95.97 s; the
+  two ignored 1 MiB success roundtrips remain covered natively); fuzz smoke
+  `FUZZ_RUNS=16` **8/8 targets** (`elf`, `cpu`, `network`, `snapshot`,
+  `fsimage`, `oci_layer`, `mcp`, `sandbox`), 16 executed units per target =
+  128, no crash artifacts.
+- **Pending:** fresh read-only reviews, push/CI (including x86_64+aarch64 Miri
+  runners and `HEAD == origin/main`) remain Task 9 Steps 5–7 and are not claimed
+  here.

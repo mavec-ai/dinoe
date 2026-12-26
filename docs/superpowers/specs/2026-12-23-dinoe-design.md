@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2 and M4a3 implemented (workspace/SDK 0.20.0; M4a3 awaiting clean-tree evidence and fresh read-only review), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), and §31 the authoritative M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), which supersedes the M4a3 gaps while preserving the clean-room/default-deny/determinism boundaries.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2 and M4a3 implemented (workspace/SDK 0.20.0; M4a3 clean-tree local evidence recorded, fresh read-only review and CI pending), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), and §31 the authoritative M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), which supersedes the M4a3 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -4085,8 +4085,10 @@ MSRV 1.87 unchanged. Research/evidence:
 
 ## 31. M4a3 addendum — live `.dinoesnap` artifacts across CLI, WASM ABI 11 and MCP (authoritative; implemented in 0.20.0)
 
-**Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured
-evidence and fresh read-only review are pending (see
+**Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured evidence
+and the full local gate matrix are recorded below (§31.6) at
+`bench/results/raw/m4a3_live_snapshot.json`, while fresh read-only reviews and CI
+closure remain pending (see
 `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and
 `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`). This addendum
 supersedes the M4a3 gaps left open by §29/§30.
@@ -4272,8 +4274,8 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   fork transactions roll back temp directories. FFI adds only audited null/
   phase/handle/oversize precedence in `dinoe-wasm`; local aarch64 Miri covers
   pointer/phase/error paths (heavy 1 MiB success roundtrips are ignored under
-  Miri), while full x86_64+aarch64 final CI Miri evidence remains pending
-  Task 9.
+  Miri; local result 11 passed, 0 failed, 2 ignored of 13), while the x86_64
+  (and full x86_64+aarch64 CI) Miri matrix remains pending.
 - **Known limits:** artifacts are unauthenticated trusted-local blobs (no HMAC/
   signature/key management); snapshots with live host-mediated network state are
   rejected; no x86-64, online guest package provisioning/DNS/TLS gateway or
@@ -4286,8 +4288,40 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   legacy read compatibility/next-save rewrite/atomicity, CLI export/inspect/import/fork/restore/TTY/JSON/
   errors, WASM ABI 11 pointer/phase/roundtrip and TS snapshot/restore/cross-host
   parity, MCP 16 tools/chunks/offsets/bounds/abort/ephemeral lifecycle, audit
-  malformed corpus, fuzz snapshot mode 2 + seeds and Miri. Clean-tree raw
-  evidence (`bench/run_m4a3_live_snapshot.py` →
-  `bench/results/raw/m4a3_live_snapshot.json`), full gate counts, fresh
-  read-only review/CI delivery links are pending and recorded in the plan ledger
-  and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
+  malformed corpus, fuzz snapshot mode 2 + seeds and Miri.
+- **Local measured verification (2026-12-26, clean tree at
+  `ebfe8610644271f86a39f2c723e242c5e3f94464`, macOS-27.3.1-arm64 Apple M3):**
+  `bench/run_m4a3_live_snapshot.py` wrote validated
+  `bench/results/raw/m4a3_live_snapshot.json` (`git_dirty:false`,
+  `timestamp_utc:2026-12-26T02:56:05Z`; all 8 checks true; validator
+  `test_m4a3.py` 6/6). Release CLI `dinoe 0.20.0` **6,735,904 bytes** sha256
+  `9591fc7b50b5172f29959a91760ff5c479dfc1bdbaff9d9a8021acf09f71a4cc`; release
+  WASM **2,149,076 bytes** sha256
+  `c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24` (ABI 11,
+  0 imports, 82 exports = 79 functions + memory + 2 globals), matched byte-for-byte
+  by the TS SDK embedded module (2,865,652-byte `wasm.generated.ts`, sha256
+  `11d059b9ba2c7f922ddd6f0dc34f4277052ce84cc1e2ffd1cbf02261ab61488e`) and
+  `dinoe_wasm.wasm` copy. CLI `.dinoesnap` **1,076,257 bytes** sha256
+  `71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a` (format 1,
+  live-machine, snapshot v17; 1,076,122 payload + 79 manifest), identical to
+  stored `session.dinoesnap`; CLI export/inspect/tty-restore medians
+  20.8955/7.5992/6.8903 ms, import 19.8185 ms, fork 29.2288 ms with source
+  unchanged; corrupt/foreign inspect exit 1 `invalid_snapshot` with exact
+  SHA-256/magic messages. TS restore/snapshot medians 6.592/11.6462 ms byte-equal
+  to the CLI artifact; fork branches independent; post-input TS artifact 1,076,257
+  bytes sha256 `ecdd330b…` re-imported/re-exported byte-equal by CLI; non-tty
+  echo artifact 1,060,166 bytes sha256 `a17fb504…` with deterministic 44-step CLI
+  restore (median 6.9623 ms, `echo:hello\n`). MCP 16 tools; 3 chunks of 524,288
+  bytes for 1,076,257 bytes (import median 8.9448 ms), restored session median
+  0.052 ms (`mcp-ok`, exit 0), abort and invalid-finish consumption verified.
+  Local gates all PASS: workspace **638 passed, 0 failed, 0 ignored** across 84
+  test-result suites (72 test binaries + 12 doc-test suites; baseline UDP flake
+  absent, no reruns), Bun typecheck + **110 passed / 6 files**, Python **46
+  passed** (28/8/4/6) plus validator 6, fmt/clippy workspace+wasm+fuzz/MSRV
+  1.87/deny root+fuzz/ABI/unsafe/sha2-soft clean, local aarch64 Miri **11 passed,
+  0 failed, 2 ignored of 13** (harness 95.97 s; heavy 1 MiB roundtrips ignored
+  under Miri), fuzz smoke **8/8 targets** (`FUZZ_RUNS=16`, 16 executed units each
+  = 128, no crash artifacts). Timings are single-host measurements; fresh
+  read-only review/CI delivery links (including x86_64 Miri and
+  `HEAD == origin/main`) remain pending and are recorded in the plan ledger and
+  `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.

@@ -1,0 +1,546 @@
+{
+  "metadata": {
+    "timestamp_utc": "2026-12-26T02:56:05Z",
+    "host": {
+      "platform": "macOS-27.3.1-arm64-arm-64bit-Mach-O",
+      "machine": "arm64",
+      "cpu_brand": "Apple M3"
+    },
+    "git_head": "ebfe8610644271f86a39f2c723e242c5e3f94464",
+    "git_dirty": false,
+    "dinoe": {
+      "version": "dinoe 0.20.0",
+      "sha256": "9591fc7b50b5172f29959a91760ff5c479dfc1bdbaff9d9a8021acf09f71a4cc",
+      "bytes": 6735904
+    },
+    "wasm": {
+      "sha256": "c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24",
+      "bytes": 2149076,
+      "abi": 11,
+      "imports": 0,
+      "exports": 82,
+      "functions": 79,
+      "embedded": {
+        "path": "sdk/typescript/src/wasm.generated.ts",
+        "sha256": "11d059b9ba2c7f922ddd6f0dc34f4277052ce84cc1e2ffd1cbf02261ab61488e",
+        "bytes": 2865652,
+        "module_sha256": "c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24",
+        "module_bytes": 2149076,
+        "constants_sha256": "c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24",
+        "constants_bytes": 2149076,
+        "sdk_wasm_path": "sdk/typescript/dinoe_wasm.wasm",
+        "sdk_wasm_sha256": "c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24",
+        "sdk_wasm_bytes": 2149076,
+        "matches_release": true
+      }
+    },
+    "pty_fixture": {
+      "path": "guest/fixtures/ptytool.elf",
+      "sha256": "9f7ef7115b8eeb7cccb2015c6adab61c88893cf2b9c4cc01e30d1a10a8562a48",
+      "bytes": 7552
+    },
+    "echo_fixture": {
+      "path": "guest/fixtures/echo.elf",
+      "sha256": "9c317fd6a52ff39e64dca7c0ddfcb2ca8308e5f12bf7929cbadb2bac2fa906d8",
+      "bytes": 1888
+    },
+    "abi_script": {
+      "path": "scripts/check-wasm-abi.py",
+      "sha256": "f8994748e4674de8ffff7baf403eb0265200489eff209cbcbeefa467b393c5e1",
+      "bytes": 6282
+    },
+    "script": {
+      "path": "bench/run_m4a3_live_snapshot.py",
+      "sha256": "6c4d5cfa4d5ba28072b4e505f27f3c4e56a343853ef67440060fdaeb2e9356ce",
+      "bytes": 61822
+    },
+    "harness": {
+      "path": "bench/m4a3_harness.py",
+      "sha256": "77321a69e9c7d8268463f27606fa1ca540027e81fef7d4b681aa3d3fc5a60531",
+      "bytes": 40328
+    },
+    "ts_probe": {
+      "path": "bench/m4a3_ts_probe.ts",
+      "sha256": "cfc6a12b54bc7dcea1863cdb47e59cad6f533c951609ae94dae68fe642bf3031",
+      "bytes": 10703
+    }
+  },
+  "cliWorkflow": {
+    "create": {
+      "command": "dinoe --store <store> create box --rootfs <rootfs> --json",
+      "durationsMs": [
+        19.0807
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 19.0807,
+        "medianMs": 19.0807,
+        "maxMs": 19.0807
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "sandbox": "box",
+      "seed": "15105088951066558465",
+      "snapshots": []
+    },
+    "shellDetach": {
+      "command": "dinoe --store <store> shell box --rows 24 --cols 80",
+      "inputLabel": "cli-ok\\n<detach>",
+      "durationsMs": [
+        11.8465
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 11.8465,
+        "medianMs": 11.8465,
+        "maxMs": 11.8465
+      },
+      "exitCode": 0,
+      "stderr": "dinoe: detached; resume with `dinoe shell box`\n",
+      "detached": true,
+      "stdout": "ready tty=1 rows=24 cols=80\r\n> cli-ok\r\nline:cli-ok\r\n> "
+    },
+    "artifact": {
+      "label": "<tmp>/cli.dinoesnap",
+      "formatVersion": 1,
+      "kind": "live-machine",
+      "snapshotVersion": 17,
+      "snapshotBytes": 1076122,
+      "manifestBytes": 79,
+      "artifactBytes": 1076257,
+      "sha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a",
+      "storedSessionBytes": 1076257,
+      "storedSessionSha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a"
+    },
+    "inspect": {
+      "command": "dinoe snapshot inspect <tmp>/cli.dinoesnap --json",
+      "durationsMs": [
+        7.5992,
+        7.6385,
+        6.9829
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 6.9829,
+        "medianMs": 7.5992,
+        "maxMs": 7.6385
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "formatVersion": 1,
+      "kind": "live-machine",
+      "snapshotVersion": 17,
+      "snapshotBytes": 1076122,
+      "artifactBytes": 1076257,
+      "sha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a",
+      "authenticated": false
+    },
+    "export": {
+      "command": "dinoe --store <store> snapshot export box <tmp>/cli.dinoesnap --force --json",
+      "durationsMs": [
+        16.8137,
+        20.8955,
+        21.1774
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 16.8137,
+        "medianMs": 20.8955,
+        "maxMs": 21.1774
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "sandbox": "box",
+      "formatVersion": 1,
+      "kind": "live-machine",
+      "snapshotVersion": 17,
+      "snapshotBytes": 1076122,
+      "artifactBytes": 1076257,
+      "sha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a"
+    },
+    "restore": {
+      "command": "dinoe snapshot restore <tmp>/cli.dinoesnap",
+      "input": "ts-ok\n",
+      "durationsMs": [
+        6.8903,
+        6.9753,
+        6.7413
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 6.7413,
+        "medianMs": 6.8903,
+        "maxMs": 6.9753
+      },
+      "exitCode": 0,
+      "exitCodes": [
+        0,
+        0,
+        0
+      ],
+      "stderr": "",
+      "stdout": "ts-ok\r\nline:ts-ok\r\n> ",
+      "outputs": [
+        "ts-ok\r\nline:ts-ok\r\n> ",
+        "ts-ok\r\nline:ts-ok\r\n> ",
+        "ts-ok\r\nline:ts-ok\r\n> "
+      ]
+    },
+    "import": {
+      "command": "dinoe --store <store> snapshot import <tmp>/cli.dinoesnap imported --json",
+      "durationsMs": [
+        19.8185
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 19.8185,
+        "medianMs": 19.8185,
+        "maxMs": 19.8185
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "sandbox": "imported",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "sandboxCount": 2,
+      "sessionBytes": 1076257,
+      "sessionSha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a",
+      "imageBytes": 8781,
+      "manifestBytes": 94,
+      "fileCount": 3,
+      "totalBytes": 1085132
+    },
+    "fork": {
+      "command": "dinoe --store <store> snapshot fork imported forked --json",
+      "durationsMs": [
+        29.2288
+      ],
+      "summary": {
+        "runs": 1,
+        "minMs": 29.2288,
+        "medianMs": 29.2288,
+        "maxMs": 29.2288
+      },
+      "exitCode": 0,
+      "stderr": "",
+      "source": "imported",
+      "sandbox": "forked",
+      "seed": "15105088951066558465",
+      "snapshots": [],
+      "sandboxCount": 3,
+      "sessionBytes": 1076257,
+      "sessionSha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a",
+      "imageBytes": 8781,
+      "manifestBytes": 92,
+      "fileCount": 3,
+      "totalBytes": 1085130,
+      "sourceUnchanged": true,
+      "sourceSessionSha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a"
+    },
+    "rejections": {
+      "corrupt": {
+        "command": "dinoe snapshot inspect <tmp>/corrupt.dinoesnap --json",
+        "exitCode": 1,
+        "stderr": "",
+        "status": "error",
+        "errorKind": "invalid_snapshot",
+        "message": "artifact SHA-256 integrity check failed"
+      },
+      "foreign": {
+        "command": "dinoe snapshot inspect <tmp>/foreign.dinoesnap --json",
+        "exitCode": 1,
+        "stderr": "",
+        "status": "error",
+        "errorKind": "invalid_snapshot",
+        "message": "artifact magic must be DINOSNAP"
+      }
+    }
+  },
+  "wasmTsParity": {
+    "probe": {
+      "command": "bun bench/m4a3_ts_probe.ts --artifact <tmp>/cli.dinoesnap --echo guest/fixtures/echo.elf --out <tmp>/ts-results.json --out-artifact <tmp>/ts-final.dinoesnap --out-nontty-artifact <tmp>/ts-nontty.dinoesnap",
+      "exitCode": 0,
+      "stderr": ""
+    },
+    "restore": {
+      "durationsMs": [
+        12.5628,
+        6.592,
+        5.8914
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 5.8914,
+        "medianMs": 6.592,
+        "maxMs": 12.5628
+      },
+      "byteEqual": true,
+      "snapshotBytes": 1076257,
+      "snapshotSha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a"
+    },
+    "snapshot": {
+      "durationsMs": [
+        24.3615,
+        11.4864,
+        11.6462
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 11.4864,
+        "medianMs": 11.6462,
+        "maxMs": 24.3615
+      },
+      "bytes": 1076257,
+      "sha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a",
+      "byteEqual": true
+    },
+    "tty": {
+      "input": "ts-ok\n",
+      "status": "pty_wait",
+      "exitCode": null,
+      "output": "ts-ok\r\nline:ts-ok\r\n> "
+    },
+    "fork": {
+      "durationsMs": [
+        0.0843,
+        0.0352
+      ],
+      "summary": {
+        "runs": 2,
+        "minMs": 0.0352,
+        "medianMs": 0.0597,
+        "maxMs": 0.0843
+      },
+      "baselineByteEqual": true,
+      "independent": true,
+      "branchA": {
+        "input": "fork-a\n",
+        "status": "pty_wait",
+        "exitCode": null,
+        "output": "fork-a\r\nline:fork-a\r\n> ",
+        "exit": {
+          "input": "exit\n",
+          "status": "exited",
+          "exitCode": 0,
+          "output": "exit\r\n"
+        }
+      },
+      "branchB": {
+        "input": "fork-b\n",
+        "status": "pty_wait",
+        "exitCode": null,
+        "output": "fork-b\r\nline:fork-b\r\n> ",
+        "exit": {
+          "input": "exit\n",
+          "status": "exited",
+          "exitCode": 0,
+          "output": "exit\r\n"
+        }
+      }
+    },
+    "invalidRestore": {
+      "corruptMessage": "artifact SHA-256 integrity check failed",
+      "foreignMessage": "artifact magic must be DINOSNAP"
+    },
+    "finalArtifact": {
+      "label": "<tmp>/ts-final.dinoesnap",
+      "formatVersion": 1,
+      "kind": "live-machine",
+      "snapshotVersion": 17,
+      "snapshotBytes": 1076122,
+      "manifestBytes": 79,
+      "artifactBytes": 1076257,
+      "sha256": "ecdd330b7524248ed68aba7e8f8e30963ddea2c76a9b66e8d52bf55ec83819b6"
+    },
+    "nonTty": {
+      "stdin": "hello\n",
+      "artifact": {
+        "label": "<tmp>/ts-nontty.dinoesnap",
+        "formatVersion": 1,
+        "kind": "live-machine",
+        "snapshotVersion": 17,
+        "snapshotBytes": 1060031,
+        "manifestBytes": 79,
+        "artifactBytes": 1060166,
+        "sha256": "a17fb504a570ef24d171f35903b214aa50a24468971b247835414bd17e23a58c"
+      },
+      "restoreByteEqual": true,
+      "resnapshotByteEqual": true,
+      "status": "exited",
+      "exitCode": 0,
+      "stdout": "echo:hello\n",
+      "stderr": "",
+      "cliRestore": {
+        "command": "dinoe snapshot restore <tmp>/ts-nontty.dinoesnap --json",
+        "durationsMs": [
+          7.716,
+          6.9528,
+          6.9623
+        ],
+        "summary": {
+          "runs": 3,
+          "minMs": 6.9528,
+          "medianMs": 6.9623,
+          "maxMs": 7.716
+        },
+        "exitCode": 0,
+        "exitCodes": [
+          0,
+          0,
+          0
+        ],
+        "statuses": [
+          "exited",
+          "exited",
+          "exited"
+        ],
+        "steps": 44,
+        "outputs": [
+          "echo:hello\n",
+          "echo:hello\n",
+          "echo:hello\n"
+        ],
+        "errorOutputs": [
+          "",
+          "",
+          ""
+        ],
+        "stdout": "echo:hello\n",
+        "stderrOutput": "",
+        "unsupportedSyscalls": [],
+        "stderr": ""
+      }
+    },
+    "cliReimportExport": {
+      "import": {
+        "command": "dinoe --store <store> snapshot import <tmp>/ts-final.dinoesnap ts-imported --json",
+        "durationsMs": [
+          21.6947
+        ],
+        "summary": {
+          "runs": 1,
+          "minMs": 21.6947,
+          "medianMs": 21.6947,
+          "maxMs": 21.6947
+        },
+        "exitCode": 0,
+        "stderr": "",
+        "sandbox": "ts-imported",
+        "seed": "15105088951066558465",
+        "snapshots": [],
+        "sessionBytes": 1076257,
+        "sessionSha256": "ecdd330b7524248ed68aba7e8f8e30963ddea2c76a9b66e8d52bf55ec83819b6",
+        "byteEqual": true
+      },
+      "export": {
+        "command": "dinoe --store <store> snapshot export ts-imported <tmp>/ts-reexport.dinoesnap --force --json",
+        "durationsMs": [
+          20.5412
+        ],
+        "summary": {
+          "runs": 1,
+          "minMs": 20.5412,
+          "medianMs": 20.5412,
+          "maxMs": 20.5412
+        },
+        "exitCode": 0,
+        "stderr": "",
+        "sandbox": "ts-imported",
+        "formatVersion": 1,
+        "kind": "live-machine",
+        "snapshotVersion": 17,
+        "snapshotBytes": 1076122,
+        "artifactBytes": 1076257,
+        "sha256": "ecdd330b7524248ed68aba7e8f8e30963ddea2c76a9b66e8d52bf55ec83819b6",
+        "exportedBytes": 1076257,
+        "exportedSha256": "ecdd330b7524248ed68aba7e8f8e30963ddea2c76a9b66e8d52bf55ec83819b6",
+        "byteEqual": true
+      }
+    }
+  },
+  "mcpParity": {
+    "command": "dinoe --store <store> mcp",
+    "toolCount": 16,
+    "import": {
+      "artifactBytes": 1076257,
+      "artifactSha256": "71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a",
+      "totalBytes": 1076257,
+      "chunkBytes": 524288,
+      "chunkCount": 3,
+      "durationsMs": [
+        9.6063,
+        8.9448,
+        8.9357
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 8.9357,
+        "medianMs": 8.9448,
+        "maxMs": 9.6063
+      },
+      "formatVersion": 1,
+      "snapshotVersion": 17,
+      "sandbox": null
+    },
+    "session": {
+      "input": "mcp-ok\nexit\n",
+      "durationsMs": [
+        0.0815,
+        0.0502,
+        0.052
+      ],
+      "summary": {
+        "runs": 3,
+        "minMs": 0.0502,
+        "medianMs": 0.052,
+        "maxMs": 0.0815
+      },
+      "status": "exited",
+      "exitCode": 0,
+      "statuses": [
+        "exited",
+        "exited",
+        "exited"
+      ],
+      "exitCodes": [
+        0,
+        0,
+        0
+      ],
+      "output": "mcp-ok\r\nline:mcp-ok\r\n> exit\r\n",
+      "outputs": [
+        "mcp-ok\r\nline:mcp-ok\r\n> exit\r\n",
+        "mcp-ok\r\nline:mcp-ok\r\n> exit\r\n",
+        "mcp-ok\r\nline:mcp-ok\r\n> exit\r\n"
+      ],
+      "outputBytes": 29,
+      "outputTruncated": false,
+      "pendingInputBytes": 0
+    },
+    "rejections": {
+      "abort": {
+        "tool": "sandbox_snapshot_transfer_abort",
+        "aborted": true,
+        "released": true,
+        "releaseMessage": "unknown transfer \"t4\""
+      },
+      "invalidArtifact": {
+        "tool": "sandbox_snapshot_import_finish",
+        "isError": true,
+        "message": "invalid snapshot artifact: artifact magic must be DINOSNAP",
+        "transferConsumed": true,
+        "consumeMessage": "unknown transfer \"t5\""
+      }
+    }
+  },
+  "checks": {
+    "artifactFormatValid": true,
+    "cliWasmByteEqual": true,
+    "cliWasmTtyParity": true,
+    "forkIndependent": true,
+    "mcpParity": true,
+    "invalidRejected": true,
+    "noHostPaths": true,
+    "abiSurface": true
+  }
+}
