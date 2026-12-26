@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2, M4a3 and M4b1 implemented (workspace/SDK 0.21.0; M4b1 delivered in implementation/docs/version: Task 5 local quick gates recorded; clean-tree M4b1 evidence, full gate matrix, fresh reviews and CI closure pending Tasks 6–7; M4a3 historical 0.20.0 delivery: clean-tree local evidence recorded; reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run `51933113775` including x86_64+aarch64 Miri), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), §31 the historical M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), and §32 the authoritative M4b1 addendum (read-only cached template access across CLI/MCP/TypeScript, 17 MCP tools, shared 500M template step budget, snapshot v17/ABI 11 unchanged), which supersedes the M4b1 gaps while preserving the clean-room/default-deny/determinism boundaries.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2, M4a3 and M4b1 implemented (workspace/SDK 0.21.0; M4b1 implemented/docs/measured: Task 6 full local gate matrix PASS and clean-tree evidence recorded at `bench/results/raw/m4b1_template_access.json` (raw git_head `55f221c`, evidence commit `54e4a24`, `git_dirty:false`, all 10 checks true); fresh reviews, merge/push and CI closure pending Task 7; M4a3 historical 0.20.0 delivery: clean-tree local evidence recorded; reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run `51933113775` including x86_64+aarch64 Miri), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), §31 the historical M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), and §32 the authoritative M4b1 addendum (read-only cached template access across CLI/MCP/TypeScript, 17 MCP tools, shared 500M template step budget, snapshot v17/ABI 11 unchanged), which supersedes the M4b1 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -4359,13 +4359,14 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
 
 **Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–5 complete
 (Task 1–4 code/runner commits `25f9fef`, `c23ba38`, `fb84226`, `f9e70fa`; Task 5
-is the version/docs/spec/security/ledger commit); local Task 5 quick gates are
-recorded in the research note and plan ledger. Clean-tree measured evidence
-(`bench/results/raw/m4b1_template_access.json`), the full local gate matrix,
-fresh read-only reviews and CI closure are **pending Tasks 6–7** — no M4b1
-evidence numbers are claimed. Historical M4a1/M4a2/M4a3 measured evidence and
-§31 remain unchanged. This addendum supersedes the image-cache read gap left
-open by §29/§30/§31.
+version/docs/spec/security/ledger commit `55f221c`). Task 6 completed the full
+local gate matrix and clean-tree measured evidence:
+`bench/results/raw/m4b1_template_access.json` (raw `git_head 55f221c`, evidence
+commit `54e4a24`, `2026-12-26T12:42:26Z`, `git_dirty:false`, all 10 checks true)
+and this measured docs update (§32.6). Fresh read-only reviews, merge/push and
+CI closure are **pending Task 7**. Historical M4a1/M4a2/M4a3 measured evidence
+and §31 remain unchanged. This addendum supersedes the image-cache read gap
+left open by §29/§30/§31.
 
 **Version matrix:** workspace/SDK/fuzz **0.21.0**; snapshot wire **v17
 unchanged**; WASM ABI **11 unchanged** (**0 imports, 82 exports** = 79
@@ -4470,8 +4471,12 @@ unchanged.
 - **Trusted-local content-addressed state:** SHA-256 integrity is not
   authentication; provenance stores bounded metadata and never host paths;
   readers enforce no symlinks, bounded regular files, strict JSON/digests,
-  canonical references and canonical `DINOEFS` v3. No host paths are accepted
-  from MCP/TS callers; MCP errors omit store paths.
+  canonical references and canonical `DINOEFS` v3. MCP accepts no host paths
+  from callers and cache metadata/MCP errors expose no store or host paths.
+  TypeScript `LocalImageCache`/`LocalSandboxStore` constructors still accept a
+  local host store path and existing `rootfs`/`ociLayout` options remain
+  host-path inputs; TS cache metadata/errors also expose no store paths beyond
+  normal TS store error conventions.
 - **Cross-surface determinism:** the same cached image and overlay sequence
   yields byte-identical named sandbox `fs.dinoefs` across CLI, MCP and TS; no
   overlay case equals the cached canonical blob bytes; failed/missing/invalid/
@@ -4496,24 +4501,56 @@ unchanged.
   (`sdk/typescript/test/image-cache.test.ts`); Python evidence runner/validator
   (`bench/run_m4b1_template_access.py`, `bench/m4b1_harness.py`,
   `bench/m4b1_ts_probe.ts`, `bench/test_m4b1.py`).
-- **Task 5 quick gates (local, 2026-12-26, macOS arm64) — PASS:** workspace
-  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+- **Task 5 quick gates (historical, local, 2026-12-26, macOS arm64) — PASS:**
+  workspace `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
   --locked -- -D warnings`, `cargo test --workspace --locked` (**643 passed, 0
   failed, 0 ignored** across 85 test-result suites); TS `scripts/build.ts
   --skip-cargo` + `typecheck` clean and `bun test` (**115 passed / 0 failed,
   11,380 expect calls / 7 files**, Bun 1.3.14); Python unittest
   `test_gap_probes` + `test_m4a1_dx` + `test_m4a2` + `test_m4a3` + `test_m4b1`
-  **56 tests OK** (28/8/4/6/10, 0.171 s). These were quick gates only and are
-  superseded by the Task 6 full matrix (release rebuild, Miri, fuzz smoke,
-  cargo-deny, MSRV, ABI/unsafe/sha2 scripts) and clean-tree evidence.
-- **Clean-tree measured evidence and full gates (Task 6 — pending):** release
-  CLI `dinoe 0.21.0` + release WASM ABI 11/0 imports/82 exports/79 functions +
-  matching embedded TS WASM; pinned `python:3.11-alpine3.22`
+  **56 tests OK** (28/8/4/6/10). These quick gates used baseline generated WASM
+  and are superseded by the Task 6 matrix below.
+- **Task 6 full gates and clean-tree evidence (2026-12-26, macOS 27.3.1 arm64,
+  clean tree at `55f221c`) — PASS:** release CLI `dinoe 0.21.0` **6,735,936
+  bytes** sha256 `e86cdcb0d6a4425115bb3c65acbeea16c30b0c6f7b24cfde898fff849130cc5d`;
+  release WASM **2,149,076 bytes** sha256
+  `099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598` (ABI 11,
+  0 imports, 82 exports = 79 functions + memory + 2 globals); embedded TS
+  `wasm.generated.ts` 2,865,652 bytes sha256
+  `940c290bca1953751855835cd9ebc6b25ab363cb21c470380ddb1906eb73a5e0` matches
+  release WASM bytes/sha256; `check-wasm-abi.py`, `check-unsafe-policy.sh`,
+  `check-fuzz-sha2-soft.py` (1 fingerprint), workspace+fuzz fmt, native/wasm/
+  fuzz clippy `-D warnings`, MSRV 1.87 check, cargo-deny root+fuzz
+  (advisories/bans/licenses/sources ok) all PASS; `cargo test --workspace
+  --locked` **643 passed / 0 failed / 0 ignored** across 85 suites; Bun 1.3.14
+  typecheck clean and **115 tests / 7 files** (11,380 expect calls, 2.54 s);
+  Python **56 tests OK** (28/8/4/6/10; standalone `test_m4b1.py` 10 tests OK);
+  unfiltered Miri `dinoe-wasm --lib` **11 passed / 0 failed / 2 ignored of 13**
+  on host aarch64 and x86_64-unknown-linux-gnu (95.97 s / 95.77 s); fuzz smoke
+  **8/8 targets**, 16 runs each = **128 inputs**, no crashes.
+- **Task 6 raw evidence:** `bench/results/raw/m4b1_template_access.json`
+  (15,311 bytes sha256
+  `674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`, raw
+  `git_head 55f221c`, evidence commit `54e4a24`, timestamp
+  `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path leaks, all 10 checks
+  true: `cacheReadOnly`, `cliCacheParity`, `mcpImageParity`, `tsImageParity`,
+  `overlayParity`, `templatePythonParity`, `templateBudget`, `invalidRejected`,
+  `noHostPaths`, `abiSurface`). Pinned `python:3.11-alpine3.22`
   (`python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`)
-  pulled once via CLI; CLI/MCP/TS list/create/exec parity, timings, hashes,
-  cache-read-only invariant, 500M default budget, rejection/no-host-path checks
-  and all 10 evidence checks (`cacheReadOnly`, `cliCacheParity`,
-  `mcpImageParity`, `tsImageParity`, `overlayParity`, `templatePythonParity`,
-  `templateBudget`, `invalidRejected`, `noHostPaths`, `abiSurface`);
-  full gate matrix, fresh reviews, merge/push and green CI are Tasks 6–7.
-  All measured M4b1 values are **explicit placeholders, not claims** until then.
+  pulled once via CLI (462.8341 ms); cache `refs.json` 146 bytes, manifest 157
+  bytes, canonical `DINOEFS` v3 blob 58,782,471 bytes sha256
+  `17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9`,
+  unchanged after all consumers. CLI create base 484.5871 ms / overlay 516.4089
+  ms / cached Python exec 1323.8389 ms; MCP 17 tools, `image_ls` median 0.112
+  ms, create 507.15 ms / overlay 431.6421 ms / exec 1323.3244 ms; TS
+  `LocalImageCache.list` median 1.2305 ms / `info` 1.055 ms / `get` 493.1577
+  ms, create 547.8791 ms / overlay 569.0733 ms / exec 1974.2762 ms. All three
+  surfaces produce byte-identical base `fs.dinoefs` (58,782,471 bytes sha256
+  `17fe6c…e37d9`), identical overlay `fs.dinoefs` (58,782,701 bytes sha256
+  `56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66`) and
+  `py-ok (3, 11)\n` stdout with **55,776,036 steps**, `unsupportedSyscalls:[]`;
+  CLI/MCP/TS defaults/schema max 500,000,000 vs TS core default 10,000,000;
+  missing/invalid rejections leave no sandbox and expose no store paths.
+- **Task 7 — pending:** fresh read-only reviews A/B, final whole-branch review,
+  scoped re-review, merge/push, green GitHub Actions delivery run, clean
+  `HEAD == origin/main`.

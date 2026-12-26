@@ -16,9 +16,12 @@
 > with a shared 500,000,000-step template budget for CLI/MCP/TS store execution
 > (core/SDK defaults stay 10,000,000). Cache writes/pulls remain host CLI-only
 > (`dinoe pull`); OCI runtime config, authenticated artifacts, online guest
-> package/DNS/TLS provisioning and x86-64 remain open. Implementation/docs are
-> complete; clean-tree M4b1 measured evidence and full gates are pending Task 6
-> (see §12, spec §32 and
+> package/DNS/TLS provisioning and x86-64 remain open. Task 6 completed the
+> clean-tree local gate matrix and measured evidence
+> (`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
+> evidence commit `54e4a24`, all 10 checks true; CLI/MCP/TS cached Python
+> `py-ok (3, 11)` in 55,776,036 steps under 500M budget); fresh reviews and CI
+> closure remain Task 7 (see §12, spec §32 and
 > `docs/research/2026-12-26-m4b1-cached-template-access.md`).
 >
 > **Post-M4a2 update (2026-12-26, Dinoe 0.19.0):** the M4a2 vertical slice is
@@ -732,8 +735,20 @@ namespaces/ACLs/xattrs; cross-process store locking; daemon/remote backends.
 
 **M4b1 verification status:** deterministic CLI/MCP/TS tests and the Task 4
 evidence runner/validator are implemented. Task 5 performed the version bump
-(0.21.0), docs/spec/security/ledger updates and local quick gates; clean-tree
-raw evidence (`bench/results/raw/m4b1_template_access.json`), the full local
-gate matrix, fresh reviews and CI closure are pending Tasks 6–7. No M4b1
-measured numbers are claimed in this update; see
-`docs/research/2026-12-26-m4b1-cached-template-access.md` for placeholders.
+(0.21.0), docs/spec/security/ledger updates and local quick gates. Task 6
+passed the full local gate matrix (fmt/clippy workspace+wasm+fuzz, MSRV 1.87,
+workspace **643 passed / 0 failed / 0 ignored across 85 suites**, Bun **115
+passed / 0 failed / 11,380 expect calls / 7 files**, Python **56 tests OK**
+including 10 validator tests, cargo-deny root+fuzz clean, unfiltered Miri
+**11 passed / 0 failed / 2 ignored of 13** on aarch64 and x86_64-unknown-linux-gnu,
+fuzz smoke **8/8 targets x 16 runs = 128 inputs**, ABI/unsafe/sha2 checks) and
+recorded clean-tree raw evidence `bench/results/raw/m4b1_template_access.json`
+(15,311 bytes sha256
+`674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`; raw
+`git_head 55f221c`, evidence commit `54e4a24`, `2026-12-26T12:42:26Z`,
+`git_dirty:false`, all 10 checks true, no host-path leaks). The pinned Python
+template was pulled once (462.8341 ms) and ran `py-ok (3, 11)` in **55,776,036
+steps** (`unsupportedSyscalls:[]`) across CLI/MCP/TS with byte-identical base
+and overlay `fs.dinoefs` and read-only cache unchanged; measured timings/hashes
+are in `docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4. Fresh
+reviews and CI closure remain pending Task 7.

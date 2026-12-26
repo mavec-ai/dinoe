@@ -1,9 +1,11 @@
 # M4b1 — Cached template access across CLI, MCP and TypeScript
 
-**Status:** implemented in workspace/SDK **0.21.0**; local Task 5 quick gates
-recorded in the research note and plan ledger; clean-tree measured evidence,
-full gate matrix, fresh reviews and CI closure are pending Tasks 6–7 (no
-M4b1 evidence numbers are claimed yet).
+**Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–5 complete
+(code/runner/version/docs commits through `55f221c`). Task 6 completed the full
+local gate matrix and clean-tree measured evidence
+(`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`, evidence
+commit `54e4a24`, `git_dirty:false`, all 10 checks true) and this measured docs
+update; fresh reviews, merge/push and CI closure remain pending Task 7.
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` (§11 remaining
 gaps: cache is Rust/CLI-only, no MCP/TS image-cache API), M4a1 research
 (`2026-12-25-m4a1-image-cache-compat.md`), M4a2 templates evidence
@@ -165,9 +167,11 @@ Parity with Rust `ImageStore`:
   decodes/validates through WASM `FilesystemImage`, re-encodes canonical v3
   bytes and rejects noncanonical blobs; closes handles on every failure.
   `get()` returns the live `FilesystemImage` handle (document caller close).
-- Error messages use `corrupt image store: ...` for corruption and never
-  expose host paths in metadata/read APIs beyond normal TS store error
-  conventions; cache files are never written.
+- Error messages use `corrupt image store: ...` for corruption; cache files are
+  never written. TS cache metadata and MCP errors expose no host/store paths;
+  the `LocalImageCache`/`LocalSandboxStore` constructors still take a local
+  host store directory and existing `rootfs`/`ociLayout` options remain
+  host-path inputs.
 
 `LocalSandboxStore.create`:
 - `CreateOptions` adds `image?: string`, mutually exclusive with `rootfs`,
@@ -191,8 +195,12 @@ Parity with Rust `ImageStore`:
   v17, `DINOEFS` v3, sandbox manifest v2, image manifest/index format 1.
 - Cache remains trusted-local content-addressed host state (SHA-256
   integrity, not authentication); every reader validates bounds, canonical
-  references/digests/JSON and image canonical form; no host paths are
-  accepted from MCP/TS callers and no network is used by readers.
+  references/digests/JSON and image canonical form; no network is used by
+  readers. MCP accepts no host paths from callers and cache metadata/MCP
+  errors expose no host/store paths. TS `LocalImageCache`/`LocalSandboxStore`
+  constructors still accept the local host store path and existing
+  `rootfs`/`ociLayout` options remain host-path inputs; TS cache metadata and
+  errors expose no host paths beyond normal TS store error conventions.
 - Same cached image + same overlay sequence yields byte-identical named
   sandbox `fs.dinoefs` across CLI `create --image`, MCP `sandbox_create`,
   and TS `LocalSandboxStore.create({ image })` (verified by cross-surface
@@ -233,3 +241,31 @@ Parity with Rust `ImageStore`:
   tests, Bun/typecheck, Python benchmark tests, cargo-deny root+fuzz,
   ABI/unsafe/sha2 scripts, Miri x86_64+aarch64, fuzz smoke; fresh read-only
   reviews, clean-tree raw evidence, green CI, docs updated truthfully.
+
+## 8. Task 6 measured result (2026-12-26)
+
+Full local gates passed on clean tree `55f221c` (macOS 27.3.1 arm64):
+workspace tests **643 passed / 0 failed / 0 ignored** across 85 suites;
+Bun 1.3.14 `bun test` **115 passed / 0 failed / 11,380 expect calls / 7
+files**; Python suites **56 tests OK** (28/8/4/6/10; standalone `test_m4b1.py`
+10 OK); Miri `dinoe-wasm --lib` **11 passed / 0 failed / 2 ignored of 13** on
+aarch64 and x86_64-unknown-linux-gnu; fuzz smoke **8/8 targets x 16 runs = 128
+inputs**; cargo-deny root+fuzz clean; MSRV 1.87, fmt, clippy (workspace/wasm/
+fuzz), ABI/unsafe/sha2 checks clean. Release CLI `dinoe 0.21.0` 6,735,936 bytes
+sha256 `e86cdcb0d6a4425115bb3c65acbeea16c30b0c6f7b24cfde898fff849130cc5d`;
+release WASM 2,149,076 bytes sha256
+`099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598`; embedded TS
+`wasm.generated.ts` 2,865,652 bytes sha256
+`940c290bca1953751855835cd9ebc6b25ab363cb21c470380ddb1906eb73a5e0` matches
+release WASM. Clean-tree raw evidence
+`bench/results/raw/m4b1_template_access.json` (15,311 bytes sha256
+`674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`, timestamp
+`2026-12-26T12:42:26Z`, raw `git_head 55f221c`,
+`git_dirty:false`, all 10 checks true, evidence commit `54e4a24`) records pinned
+`python:3.11-alpine3.22` pulled once (462.8341 ms), read-only cache unchanged
+(blob 58,782,471 bytes sha256 `17fe6c…e37d9`), CLI/MCP/TS base `fs.dinoefs`
+sha256 and overlay parity, identical `py-ok (3, 11)\n` stdout and **55,776,036
+steps** (`unsupportedSyscalls:[]`), and 500M template budget vs 10M core/SDK
+default. Full details are in
+`docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4–5.5. Fresh
+reviews and CI closure remain Task 7.

@@ -17,7 +17,10 @@
   M4a3 + §32 authoritative M4b1 addenda.
 - [M4b1 research record](docs/research/2026-12-26-m4b1-cached-template-access.md):
   cached-template access before-probe/design/delivered behavior/limits and
-  verification ledger (clean-tree evidence placeholders pending Tasks 6–7).
+  verification ledger (clean-tree measured evidence recorded at
+  `bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
+  evidence commit `54e4a24`, all 10 checks true; full local gates PASS; fresh
+  reviews and CI closure pending Task 7).
 - [M4b1 plan/ledger](docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md):
   task plan, status and ledger.
 - [M4a comparative gap study](docs/research/2026-12-25-m4a-comparative-gap-study.md):
@@ -51,15 +54,22 @@
   are read-only, make no network requests, validate canonical references,
   strict refs/manifests, bounds, digests and canonical `DINOEFS` v3 blobs, and
   never expose host paths/store paths in MCP errors. Only host-side
-  `dinoe pull` writes the cache. Shared template step budget:
+  provisioning via `dinoe pull` writes the cache (`image rm`/best-effort prune
+  removes entries). Shared template step budget:
   `dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT` = MCP `MAX_TOOL_STEPS` = TS
   `TEMPLATE_DEFAULT_MAX_STEPS` = **500,000,000** steps (CLI default and MCP/TS
   store execution); core `DEFAULT_STEP_LIMIT`/`DEFAULT_MAX_STEPS` stay
   **10,000,000**. Workspace/SDK **0.21.0**; cache layout/image format 1,
   snapshot v17, WASM ABI 11 (0 imports, 82 exports = 79 functions + memory + 2
   globals), `DINOEFS` v3, sandbox manifest 2 and 131 syscalls unchanged.
-  Clean-tree M4b1 measured evidence and full gates are pending Task 6 (no M4b1
-  evidence numbers claimed).
+  Clean-tree M4b1 measured evidence: `bench/results/raw/m4b1_template_access.json`
+  (raw `git_head 55f221c`, evidence commit `54e4a24`, `git_dirty:false`, all 10
+  checks true, no host-path leaks) with full local gates PASS (workspace 643
+  tests/85 suites, Bun 115 tests/7 files, Python 56 tests, Miri 11/0/2 of 13 on
+  aarch64 and x86_64, fuzz smoke 8/8 targets x 16 runs, cargo-deny root+fuzz,
+  MSRV 1.87): cached Python runs `py-ok (3, 11)` in 55,776,036 steps across
+  CLI/MCP/TS under the 500M template budget; fresh reviews and CI closure are
+  pending Task 7.
 - Live `.dinoesnap` artifacts end-to-end: format **1** pure safe-Rust
   `dinoe-artifact` codec wraps exact core snapshot **v17** bytes in a
   deterministic `DINOSNAP` envelope (format 1, flags 0, manifest max 64 KiB,
@@ -173,8 +183,8 @@
   sessions/transfers are in-memory/non-durable (CLI `dinoe shell` is the durable
   path).
 - x86-64 guests, private registry credentials, MCP/TS cache writes or image
-  pulling (M4b1 cache access is read-only; only host CLI `dinoe pull` writes the
-  cache), and OCI runtime config application
+  pulling (M4b1 cache access is read-only; only host CLI `dinoe pull` writes it
+  and `image rm`/best-effort prune removes entries), and OCI runtime config application
   (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`; cached runs default to
   `/bin/sh` plus an explicit command). `mremap(216)` remains unsupported
   (Python records it and still completes).

@@ -20,8 +20,9 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > TypeScript `TEMPLATE_DEFAULT_MAX_STEPS`); core/SDK defaults remain
 > **10,000,000**, and explicit smaller budgets still stop deterministically.
 > Cache consumers are read-only and never touch the network: only host-side
-> `dinoe pull` writes the cache (`images/refs.json`, manifest/index format 1,
-> canonical `DINOEFS` v3 blobs); cache state is trusted-local content-addressed
+> provisioning via `dinoe pull` writes the cache (`images/refs.json`,
+> manifest/index format 1, canonical `DINOEFS` v3 blobs); `image rm` and
+> best-effort prune remove entries. Cache state is trusted-local content-addressed
 > data (SHA-256 integrity, not authentication). Existing M4a3 live `.dinoesnap`
 > artifacts remain: format **1** wrapping core snapshot **v17**, WASM **ABI 11**
 > (**0 imports, 82 exports** = 79 functions + memory + 2 globals), six bounded
@@ -31,9 +32,12 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > deterministic PTY/devpts/termios subset, host-attached sessions and durable
 > CLI `shell` remain; **131** AArch64 syscalls, sandbox manifest 2 and image
 > manifest/index 1 are unchanged. Workspace/SDK **0.21.0**. M4b1 implementation,
-> version bump and docs are complete on branch `m4b1-template-access`;
-> clean-tree measured evidence and the full gate matrix are **pending Task 6**
-> (no M4b1 evidence numbers are claimed here). Historical measured M4a3
+> version bump, docs and measured evidence are complete on branch
+> `m4b1-template-access`: clean-tree raw evidence
+> `bench/results/raw/m4b1_template_access.json` (raw `git_head 55f221c`,
+> evidence commit `54e4a24`, `2026-12-26T12:42:26Z`, `git_dirty:false`, all 10
+> checks true) and the full local gate matrix passed (see **Verified locally**);
+> fresh reviews, merge/push and CI closure are pending Task 7. Historical measured M4a3
 > evidence remains `bench/results/raw/m4a3_live_snapshot.json`
 > (`1a17531`, evidence commit `d882029`, 0.20.0, `2026-12-26T03:45:21Z`, all 8
 > checks true); reviews closed (fresh A/B, final whole-branch, scoped re-review
@@ -163,7 +167,8 @@ stdout (exit 1). Registry pulls require explicit `--registry-allow` host flags.
 ./target/release/dinoe --store ./.dinoe create pybox --image py:3.11 --dir /opt/work
 ./target/release/dinoe --store ./.dinoe exec pybox /usr/local/bin/python3 -- \
   -S -c 'import sys; print("py-ok", sys.version_info[:2])'
-# create/exec and MCP/TS cache readers are read-only; only `dinoe pull` writes the cache
+# create/exec and MCP/TS cache readers are read-only; only host-side `dinoe pull`
+# writes the cache (`image rm`/best-effort prune removes entries)
 # MCP (17 tools): image_ls lists cached refs; sandbox_create accepts optional "image" + inline overlays
 # TS: const cache = new LocalImageCache("./.dinoe"); await cache.list()/info(ref)/get(ref)
 #     await store.create("pybox", { image: "py:3.11" }); store.exec default maxSteps = 500,000,000
@@ -591,7 +596,8 @@ bun test
   `sandbox_create({image})` with inline overlays, and TypeScript `LocalImageCache`
   (`list()`/`info()`/`get()`, caller closes `get()`'s `FilesystemImage`) plus
   `LocalSandboxStore.create({image})`. Readers never pull/write/contact the network;
-  only host-side `dinoe pull` mutates the cache. All readers validate canonical
+  only host-side provisioning via `dinoe pull` writes the cache (`image rm`/best-effort
+  prune removes entries). All readers validate canonical
   references, strict refs/manifests, bounded regular files/symlinks, SHA-256 digests
   and canonical `DINOEFS` v3 blobs; missing/invalid/corrupt errors are typed, with
   MCP/TS safety boundaries (no MCP host-path leaks). CLI/MCP/TS store execution share
@@ -711,21 +717,53 @@ bun test
 
 ### Verified locally
 
-- **M4b1 (0.21.0) Task 5 quick gates (local, 2026-12-26, macOS arm64):**
-  workspace `cargo fmt --all -- --check`, `cargo clippy --workspace
-  --all-targets --locked -- -D warnings`, and `cargo test --workspace --locked`
-  (**643 passed, 0 failed, 0 ignored** across 85 test-result suites) clean;
-  `Cargo.lock`/`fuzz/Cargo.lock` contain only 0.20.0 → 0.21.0 package version
-  changes; TypeScript `scripts/build.ts --skip-cargo`, `typecheck` and `bun
-  test` (**115 passed / 0 failed, 11,380 expect calls / 7 files**, Bun 1.3.14)
-  clean against the existing baseline generated WASM; Python
-  `test_gap_probes` + `test_m4a1_dx` + `test_m4a2` + `test_m4a3` + `test_m4b1`
-  **56 tests pass** (28/8/4/6/10, 0.171 s). **M4b1 clean-tree measured
-  evidence (`bench/results/raw/m4b1_template_access.json`), full gate matrix
-  (release rebuild, Miri, fuzz smoke, cargo-deny, MSRV, ABI/unsafe/sha2
-  scripts), fresh reviews and CI closure are pending Tasks 6–7**; no M4b1
-  measured timings/hashes are claimed here. The M4a3/M4a2/M4a1 records below
-  are preserved historical evidence.
+- **M4b1 (0.21.0) verified locally (clean tree at `55f221c`, 2026-12-26,
+  macOS 27.3.1 arm64 Apple M3):** full local gate matrix PASS — release CLI
+  `dinoe 0.21.0` (**6,735,936 bytes**, sha256
+  `e86cdcb0d6a4425115bb3c65acbeea16c30b0c6f7b24cfde898fff849130cc5d`); release
+  WASM **2,149,076 bytes**, sha256
+  `099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598`, **0
+  imports / 82 exports** (79 functions + memory + 2 globals; ABI 11); embedded
+  TS `wasm.generated.ts` (2,865,652 bytes, sha256
+  `940c290bca1953751855835cd9ebc6b25ab363cb21c470380ddb1906eb73a5e0`) and SDK
+  WASM copy match release bytes/sha256. `scripts/check-wasm-abi.py`,
+  `scripts/check-unsafe-policy.sh`, `scripts/check-fuzz-sha2-soft.py`
+  (1 fingerprint), workspace+fuzz `cargo fmt --check`, native/wasm/fuzz clippy
+  `-D warnings`, `cargo +1.87.0 check --workspace --all-targets --locked`
+  (MSRV 1.87), `cargo-deny` 0.22.3 root+fuzz (`advisories/bans/licenses/sources
+  ok`), `cargo test --workspace --locked` — **643 passed / 0 failed / 0 ignored
+  across 85 test-result suites** (1:01.62), Bun 1.3.14 typecheck + `bun test`
+  — **115 passed / 0 failed / 11,380 `expect()` calls across 7 files** (2.54 s),
+  Python `test_gap_probes` + `test_m4a1_dx` + `test_m4a2` + `test_m4a3` +
+  `test_m4b1` — **56 tests OK** (28/8/4/6/10, 0.125 s; standalone validator
+  `test_m4b1.py` **10 tests OK**, 0.055 s) all clean; unfiltered Miri
+  `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib` — **11
+  passed / 0 failed / 2 ignored of 13** on host aarch64 (95.97 s) and after
+  `miri setup --target x86_64-unknown-linux-gnu` also **11 passed / 0 failed /
+  2 ignored of 13** on x86_64-unknown-linux-gnu (95.77 s); `FUZZ_RUNS=16
+  ./fuzz/run.sh smoke` — **8/8 targets**, 16 executed units each = **128
+  inputs**, no crashes. Clean-tree `bench/results/raw/m4b1_template_access.json`
+  (raw `git_head 55f221c`, evidence commit `54e4a24`, `git_dirty:false`,
+  `2026-12-26T12:42:26Z`, 15,311 bytes sha256
+  `674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`, all 10
+  checks true, no host-path leaks) records pinned `python:3.11-alpine3.22`
+  (`python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`)
+  pulled once via CLI (462.8341 ms), read-only cache unchanged (`refs.json` 146
+  bytes, manifest 157 bytes, canonical `DINOEFS` v3 blob 58,782,471 bytes sha256
+  `17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9`, total
+  58,782,774 bytes), CLI create base 484.5871 ms / overlay 516.4089 ms / cached
+  Python exec 1323.8389 ms; MCP 17 tools, `image_ls` median 0.112 ms, create
+  507.15 ms / overlay 431.6421 ms / exec 1323.3244 ms; TS `LocalImageCache.list`
+  median 1.2305 ms / `info` 1.055 ms / `get` 493.1577 ms, create 547.8791 ms /
+  overlay 569.0733 ms / exec 1974.2762 ms. All surfaces produce byte-identical
+  base `fs.dinoefs` (58,782,471 bytes sha256 `17fe6c…e37d9`), identical overlay
+  `fs.dinoefs` (58,782,701 bytes sha256
+  `56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66`) and
+  `py-ok (3, 11)\n` stdout with **55,776,036 steps**, `unsupportedSyscalls:[]`;
+  CLI/MCP/TS template budgets 500,000,000 vs TS core default 10,000,000;
+  missing/invalid rejections create no sandbox and expose no store paths. Fresh
+  reviews, merge/push and CI closure are pending Task 7. Full details:
+  `docs/research/2026-12-26-m4b1-cached-template-access.md`.
 - **M4a3 (0.20.0) local verification (clean tree at `1a17531`, 2026-12-26, macOS
   27.3.1 arm64 Apple M3):** `cargo fmt --all --check` and fuzz-workspace fmt clean;
   `scripts/check-unsafe-policy.sh`, `scripts/check-fuzz-sha2-soft.py` (1 fingerprint),
@@ -1625,10 +1663,13 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   (`images/refs.json`, `images/manifests/sha256/<hex>.json`, `images/blobs/sha256/<hex>`,
   image manifest/index format 1, canonical `DINOEFS` v3 blobs, encoded cap 384 MiB)
   is trusted-local state with SHA-256 integrity only, not authentication. Only
-  host-side CLI `dinoe pull` (plus `image rm`/prune) writes it; CLI
+  host-side CLI `dinoe pull` (plus `image rm`/best-effort prune) writes it; CLI
   `create --image`, MCP `image_ls`/`sandbox_create({image})` and TypeScript
   `LocalImageCache`/`LocalSandboxStore.create({image})` are read-only and make no
-  network requests or host-path lookups from caller input. Rust consumers reuse
+  network requests. MCP accepts no host paths from callers and cache metadata/
+  MCP errors expose no store paths; TS `LocalImageCache`/`LocalSandboxStore`
+  constructors still take a local host store path and existing `rootfs`/
+  `ociLayout` options remain host-path inputs. Rust consumers reuse
   `ImageStore`; the TypeScript reader independently enforces the same bounds:
   canonical reference parsing, real cache directories, bounded regular files
   with no symlink following, strict `refs.json` (format 1, ≤1024 refs, ≤512 KiB,
@@ -1804,9 +1845,14 @@ execution (`TEMPLATE_DEFAULT_STEP_LIMIT`/`MAX_TOOL_STEPS`/
 `TEMPLATE_DEFAULT_MAX_STEPS`) while core/SDK defaults stay **10,000,000**.
 Cache reads validate canonical references, strict refs/manifests, bounds,
 digests and canonical `DINOEFS` v3 without mutating the cache or using the
-network; cache format/layout, snapshot **v17**, WASM ABI **11** (0 imports, 82
+network; only host-side provisioning via `dinoe pull` writes the cache (`image
+rm`/best-effort prune removes entries); cache format/layout, snapshot **v17**, WASM ABI **11** (0 imports, 82
 exports = 79 functions + memory + 2 globals), 131 syscalls, sandbox manifest 2
-and image manifest/index 1 are unchanged. MCP/TS cache writes/pulls, OCI runtime
+and image manifest/index 1 are unchanged. Clean-tree M4b1 measured evidence is
+recorded at `bench/results/raw/m4b1_template_access.json` (raw `git_head
+55f221c`, evidence commit `54e4a24`, all 10 checks true, full local gate matrix
+PASS); fresh reviews, merge/push and CI closure remain Task 7. MCP/TS cache
+writes/pulls, OCI runtime
 config application, authenticated artifacts and online guest package/DNS/TLS
 remain gaps; single-writer stores/caches still have no cross-process lock.
 M3b OCI import is **local-layout filesystem import**; M3g adds **host-side, policy-gated
@@ -2550,12 +2596,15 @@ Intentional M3b OCI-import deviations and limits:
 
 ## Milestone roadmap (M3h and beyond)
 
-M4b1 (0.21.0) is implemented (docs/version bumped; clean-tree measured evidence and
-full gates pending Task 6): read-only cached template access in CLI
+M4b1 (0.21.0) is delivered with clean-tree measured evidence recorded at
+`bench/results/raw/m4b1_template_access.json` (raw `git_head 55f221c`, evidence
+commit `54e4a24`, `git_dirty:false`, all 10 checks true) and full local gates
+PASS: read-only cached template access in CLI
 `create --image`, MCP `image_ls`/`sandbox_create({image})` (17 tools total) and
 TypeScript `LocalImageCache`/`LocalSandboxStore.create({image})`, plus the shared
 500,000,000-step template budget (core/SDK defaults stay 10,000,000); cache
-writes/pulls remain host CLI-only. M4a3 (0.20.0) is delivered with clean-tree
+writes/pulls remain host-side CLI-only (`dinoe pull` writes, `image rm`/prune
+removes). Fresh reviews, merge/push and CI closure remain Task 7. M4a3 (0.20.0) is delivered with clean-tree
 measured evidence recorded at `bench/results/raw/m4a3_live_snapshot.json` (reviews
 closed; merged to `main` as `dd26410` with green CI run `51933113775`): live
 `.dinoesnap` artifacts end-to-end (format v1 codec around snapshot v17, CLI
@@ -2623,7 +2672,9 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 - [`docs/research/2026-12-26-m4b1-cached-template-access.md`](docs/research/2026-12-26-m4b1-cached-template-access.md)
   — M4b1 cached-template access research record: before-probe, design comparison,
   delivered CLI/MCP/TS behavior, trust/limits and verification ledger (clean-tree
-  measured evidence placeholders pending Tasks 6–7).
+  measured evidence recorded at `bench/results/raw/m4b1_template_access.json`,
+  raw `git_head 55f221c`, evidence commit `54e4a24`; full local gates PASS; fresh
+  reviews and CI closure pending Task 7).
 - [`docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md`](docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md)
   — M4b1 implementation plan and task ledger/status.
 - [`docs/research/2026-12-26-m4a2-templates-pty-sessions.md`](docs/research/2026-12-26-m4a2-templates-pty-sessions.md)

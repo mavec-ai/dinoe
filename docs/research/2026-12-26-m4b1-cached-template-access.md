@@ -1,12 +1,13 @@
 # M4b1 research record — cached template access across CLI, MCP and TypeScript
 
-**Status:** implemented in workspace/SDK **0.21.0** (M4b1). Task 1–4 code/runner
-commits are on branch `m4b1-template-access`; Task 5 bumps versions and updates
-docs/spec/security/ledger. Clean-tree raw evidence (`bench/results/raw/m4b1_template_access.json`),
-the full local gate matrix, fresh reviews and CI closure are **pending Tasks
-6–7**; all measured M4b1 fields below are explicit placeholders and are not
-claims. Historical M4a1/M4a2/M4a3 measured evidence remains preserved in its own
-records.
+**Status:** implemented in workspace/SDK **0.21.0** (M4b1). Tasks 1–5 are on
+branch `m4b1-template-access` (code/runner/version/docs commits through
+`55f221c`); Task 6 completed the full local gate matrix, clean-tree raw
+evidence (`bench/results/raw/m4b1_template_access.json`, commit `54e4a24`) and
+this measured docs update. Fresh reviews, merge/push and CI closure remain
+**pending Task 7**. Measured 0.21.0 values below come from the clean-tree run
+recorded in the raw JSON; historical M4a1/M4a2/M4a3 measured evidence remains
+preserved in its own records.
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md`.
 **Spec:** `docs/superpowers/specs/2026-12-26-m4b1-cached-template-access.md` and
 `docs/superpowers/specs/2026-12-23-dinoe-design.md` §32.
@@ -35,8 +36,9 @@ only through the host CLI (`dinoe run <ref>`, `dinoe pull`, `dinoe image ls`):
   the TypeScript store even if the cache were readable. (This 55,781,537-step
   figure is historical M4a2 measured evidence, not an M4b1 measurement.)
 
-No M4b1 timings were measured in Task 5; the clean-tree before/after evidence
-run is Task 6.
+No M4b1 timings were measured in Task 5; the Task 6 clean-tree measured run is
+recorded in §5.4 (its Python run took 55,776,036 steps, close to the historical
+M4a2 55,781,537-step figure, and ran under the shared 500M template budget).
 
 ## 2. Comparison of options
 
@@ -157,9 +159,14 @@ snapshot format, image format or trust boundary changed. Cache layout stays
 - Task 4 `f9e70fa` — bench: add M4b1 cached-template access evidence runner
   (`bench/m4b1_harness.py`, `m4b1_ts_probe.ts`,
   `run_m4b1_template_access.py`, `test_m4b1.py`, README).
-- Task 5 — docs/version commit `docs: document M4b1 cached-template access and
-  prepare 0.21.0` (workspace/SDK/fuzz/Cargo locks 0.21.0, version assertions,
-  README/docs/spec/security/agent/TS/fuzz/bench research note and plan ledger).
+- Task 5 — docs/version commit `55f221c` (`docs: document M4b1 cached-template
+  access and prepare 0.21.0`): workspace/SDK/fuzz/Cargo locks 0.21.0, version
+  assertions, README/docs/spec/security/agent/TS/fuzz/bench research note and
+  plan ledger.
+- Task 6 — bench evidence commit `54e4a24` (`bench: record clean-tree M4b1
+  cached-template access evidence`) plus the Task 6 measured docs update (this
+  commit): full local gate matrix, clean-tree raw evidence and measured values
+  recorded in §5.4/§5.5.
 
 ### 5.2 Deterministic coverage implemented
 
@@ -202,37 +209,118 @@ scripts, MSRV, clippy wasm/fuzz, release builds and clean-tree evidence):
   fuzz/Cargo.toml` regenerated `fuzz/Cargo.lock` only for the same version
   bumps; both `--locked` workspace test/clippy commands succeeded.
 
-### 5.4 Clean-tree measured evidence (Task 6 — pending)
+### 5.4 Clean-tree measured evidence (Task 6, 2026-12-26)
 
-- Raw JSON: `bench/results/raw/m4b1_template_access.json` — placeholder:
-  **not yet generated** (requires clean tree, release CLI `dinoe 0.21.0`,
-  release WASM ABI 11/0 imports/82 exports/79 functions, embedded TS WASM match,
-  pinned `python:3.11-alpine3.22` digest
-  `python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`).
-- Clean-tree git head / timestamp / CLI and WASM byte sizes/hashes / embedded
-  WASM hash — placeholder: pending Task 6.
-- Pull once via `dinoe pull py:3.11 --rootfs`; cache manifest/rootfs digests
-  and read-only invariant — placeholder: pending Task 6.
-- CLI `create --image` timing, cached blob `fs.dinoefs` sha256 equality,
-  overlay hash equality, cached Python `python3 -S -c` output `py-ok (3, 11)`,
-  steps, unsupported syscalls, default 500M budget — placeholder: pending Task 6.
-- MCP `image_ls`/`sandbox_create`/`sandbox_exec` parity, timings, tool count
-  17, 500M schema max/default, rejection messages/no host path leaks —
-  placeholder: pending Task 6.
-- TS `LocalImageCache` list/info/get parity, `LocalSandboxStore.create({image})`
-  base/overlay hashes, `exec` Python parity/steps under default 500M budget,
-  timings, rejection messages — placeholder: pending Task 6.
-- All 10 checks true (`cacheReadOnly`, `cliCacheParity`, `mcpImageParity`,
-  `tsImageParity`, `overlayParity`, `templatePythonParity`, `templateBudget`,
-  `invalidRejected`, `noHostPaths`, `abiSurface`) and validator
-  `test_m4b1.py` pass counts — placeholder: pending Task 6.
+Run once on a clean tree at `55f221c5a84e7f892e910eb3fd6823b8e499ecf4`
+(workspace/SDK/fuzz 0.21.0), then committed as raw evidence `54e4a24`; no
+code/docs fixes were needed after the gates. Host: macOS-27.3.1-arm64
+(`arm64`, Apple M3). Raw file:
+`bench/results/raw/m4b1_template_access.json` (**15,311 bytes**, sha256
+`674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`),
+timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path leaks.
 
-### 5.5 Full gates, reviews and delivery (Tasks 6–7 — pending)
+- **Release artifacts / ABI:** CLI `dinoe 0.21.0` **6,735,936 bytes**, sha256
+  `e86cdcb0d6a4425115bb3c65acbeea16c30b0c6f7b24cfde898fff849130cc5d`;
+  release WASM **2,149,076 bytes**, sha256
+  `099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598`,
+  ABI **11**, **0 imports, 82 exports** (79 functions + memory + 2 globals).
+  Embedded TS `sdk/typescript/src/wasm.generated.ts` **2,865,652 bytes**,
+  sha256 `940c290bca1953751855835cd9ebc6b25ab363cb21c470380ddb1906eb73a5e0`;
+  its base64 module, constants and `sdk/typescript/dinoe_wasm.wasm` copy are
+  byte-identical to the release WASM (same 2,149,076 bytes/sha256).
+- **Pinned template:** `python:3.11-alpine3.22` repo digest
+  `python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`;
+  pulled once via CLI as reference `docker.io/library/py:3.11`, manifest
+  `sha256:719a9c02c7cfad84cbf286407b205643bb565ec1e4dd32d2bcd5fd85bfb35747`,
+  rootfs `sha256:17fe6c00c742eae59ee4b4352ba464ea59be6365d7ad37d547ab01d5358e37d9`,
+  architecture `linux/arm64`, provenance `{"source":"rootfs"}`.
+- **Cache (read-only invariant):** `images/refs.json` 146 bytes sha256
+  `499cc3323340f0b5814b523097e7cfd42986f1fa8f226964b87b2db866933851`;
+  manifest 157 bytes sha256 `719a9c…b35747`; canonical `DINOEFS` v3 blob
+  **58,782,471 bytes** sha256 `17fe6c…e37d9`; total cache 58,782,774 bytes,
+  1 ref, refs/digests validated, `blobVersion:3`, byte-identical before/after
+  all CLI/MCP/TS consumers (`unchanged:true`).
+- **CLI:** `pull` median 462.8341 ms (1 run, exit 0); `create --image` base
+  median 484.5871 ms with stored `fs.dinoefs` 58,782,471 bytes sha256
+  `17fe6c…e37d9` (equals cached blob); overlay create median 516.4089 ms with
+  `fs.dinoefs` 58,782,701 bytes sha256
+  `56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66`;
+  cached `python3 -S -c ...` exec median 1323.8389 ms, `status:"exited"`,
+  `guestExitCode:0`, stdout `py-ok (3, 11)\n`, `stderrOutput:""`,
+  **55,776,036 steps**, `unsupportedSyscalls:[]`, default `maxSteps`
+  500,000,000. Missing/invalid image rejections: `not_found` /
+  `invalid_input` with exact `image_ls`/`dinoe pull` and reference hints,
+  `sandboxCreated:false`.
+- **MCP:** 17 tools; `image_ls` 3-run median 0.112 ms (runs 0.1754/0.112/0.0942
+  ms) returning the same validated `ImageInfo`; cached base create 507.15 ms
+  (fs 58,782,471 bytes sha256 `17fe6c…e37d9`), overlay create 431.6421 ms (fs
+  58,782,701 bytes sha256 `56e8…4f66`); cached Python `sandbox_exec` median
+  1323.3244 ms, `exitCode:0`, identical `py-ok (3, 11)\n` stdout and
+  **55,776,036 steps**, `unsupportedSyscalls:[]`, schema max 500,000,000.
+  Missing image returns `image "docker.io/library/m4b1-missing:latest" not
+  found in cache; list cached images with \`image_ls\` or pull host-side with
+  \`dinoe pull docker.io/library/m4b1-missing:latest\``; both rejections
+  `isError:true`, `sandboxCreated:false`, no store/host paths.
+- **TypeScript:** probe exit 0, stderr `""`; `LocalImageCache.list()` median
+  1.2305 ms (3 runs), `info()` median 1.055 ms, `get()` median 493.1577 ms
+  with 58,782,471-byte sha256 `17fe6c…e37d9`; `LocalSandboxStore.create`
+  cached base median 547.8791 ms (fs 58,782,471 bytes sha256 `17fe6c…e37d9`),
+  overlay median 569.0733 ms (fs 58,782,701 bytes sha256 `56e8…4f66`);
+  `LocalSandboxStore.exec` cached Python median 1974.2762 ms,
+  `exitCode:0`, identical stdout/`stderrOutput:""`, **55,776,036 steps**,
+  `unsupportedSyscalls:[]`, `templateDefaultMaxSteps:500000000` and
+  `coreDefaultMaxSteps:10000000`. Missing/invalid rejections exact TS messages
+  (`image "docker.io/library/m4b1-missing:latest" not found in cache`;
+  `invalid OCI image reference: reference must not include a URL scheme; pass
+  host/repository[:tag][@digest]`), `sandboxCreated:false`.
+- **Parity/checks:** base `fs.dinoefs` sha256 equals the cache blob digest
+  across CLI/MCP/TS; overlay `fs.dinoefs` bytes/sha256 (58,782,701 bytes,
+  `56e8…4f66`) are identical across CLI/MCP/TS and differ from the cached
+  blob; stdout and step count (55,776,036) are identical across all three
+  surfaces. All 10 checks are `true`: `cacheReadOnly`, `cliCacheParity`,
+  `mcpImageParity`, `tsImageParity`, `overlayParity`, `templatePythonParity`,
+  `templateBudget`, `invalidRejected`, `noHostPaths`, `abiSurface`.
+  Validator `python3 -m unittest bench/test_m4b1.py -v` — **10 tests OK**
+  (0.055 s; full Python suite **56 OK**, §5.5). Runner wall time 12.372 s
+  (single run; no reruns).
 
-- Full local gate matrix (fmt workspace+fuzz, clippy workspace/wasm/fuzz,
-  MSRV 1.87, workspace tests, Bun typecheck+test, Python tests, cargo-deny
-  root+fuzz, ABI/unsafe/sha2 checks, Miri x86_64+aarch64, fuzz smoke) —
-  placeholder: pending Task 6.
-- Fresh read-only reviews A/B, final whole-branch review, scoped re-review,
-  merge/push, green GitHub Actions delivery run, clean `HEAD == origin/main` —
-  placeholder: pending Task 7.
+### 5.5 Full gates, reviews and delivery (Tasks 6–7)
+
+- **Task 6 full local gate matrix (2026-12-26, macOS 27.3.1 arm64, clean tree
+  `55f221c`) — PASS:**
+  - Release CLI 0.21.0 built in 23.795 s (6,735,936 bytes, sha256
+    `e86cdcb0…130cc5d`); release WASM built in 18.079 s (2,149,076 bytes,
+    sha256 `099fb82c…f222598`); TS embed (`build.ts --skip-cargo`) matches;
+    `scripts/check-wasm-abi.py` 0 imports / 82 exports / 79 functions / ABI 11;
+    `scripts/check-unsafe-policy.sh` PASS;
+    `scripts/check-fuzz-sha2-soft.py` PASS (1 soft-backend fingerprint after
+    fuzz build).
+  - `cargo fmt --all -- --check` and fuzz-workspace fmt PASS; native workspace
+    clippy, wasm32 `dinoe-wasm` clippy and fuzz clippy all `-D warnings` PASS.
+  - `cargo +1.87.0 check --workspace --all-targets --locked` (MSRV 1.87) PASS.
+  - `cargo test --workspace --locked` — **643 passed, 0 failed, 0 ignored**
+    across 85 test-result suites (1:01.62 wall).
+  - Bun 1.3.14 `bun run typecheck` PASS; `bun test` — **115 passed, 0 failed,
+    11,380 `expect()` calls across 7 files** (2.54 s; 2.551 s wall) over the
+    rebuilt embedded release WASM.
+  - Python `test_gap_probes.py` + `test_m4a1_dx.py` + `test_m4a2.py` +
+    `test_m4a3.py` + `test_m4b1.py -v` — **56 tests OK** (28/8/4/6/10) in
+    0.125 s (0.215 s wall); standalone `test_m4b1.py` **10 tests OK** (0.055 s).
+  - `cargo deny --locked check -D warnings` and fuzz-workspace
+    `--config fuzz/deny.toml` — **advisories/bans/licenses/sources ok**
+    (cargo-deny 0.22.3).
+  - Miri `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`
+    (unfiltered): **11 passed, 0 failed, 2 ignored of 13** on host aarch64
+    (95.97 s test time; 46.269 s wall) and, after `miri setup --target
+    x86_64-unknown-linux-gnu`, **11 passed, 0 failed, 2 ignored of 13** on
+    x86_64 Linux target (95.77 s; 47.331 s wall). Ignored tests are the 1 MiB
+    artifact encode/restore budget tests; phase/pointer coverage runs.
+  - Fuzz smoke `FUZZ_RUNS=16 ./fuzz/run.sh smoke` — **8/8 targets** (elf, cpu,
+    network, snapshot, fsimage, oci_layer, mcp, sandbox), 16 executed units
+    each = **128 inputs**, no crashes/artifacts (46.489 s wall).
+- **Task 6 status:** full local gates PASS, clean-tree evidence recorded and
+  validated (`git_dirty:false`, all 10 checks true). No gate fixes were
+  needed; no reruns were needed except the expected `sha2` check after fuzz
+  build (initially no fuzz fingerprints existed). **Task 7 pending:** fresh
+  read-only reviews A/B, final whole-branch review, scoped re-review,
+  merge/push, green GitHub Actions delivery run, clean `HEAD == origin/main`.

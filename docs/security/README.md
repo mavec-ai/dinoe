@@ -48,8 +48,11 @@ back into ad-hoc patching.
   authentication. Only host CLI `dinoe pull` writes it (plus `image rm`/prune).
   CLI `create --image`, MCP `image_ls`/`sandbox_create({image})` and TypeScript
   `LocalImageCache`/`LocalSandboxStore.create({image})` validate and read it
-  **read-only**; cache readers make no network requests and take no host paths
-  from callers. Rust consumers reuse `ImageStore`/shared overlay helpers; the
+  **read-only**; cache readers make no network requests. MCP accepts no host
+  paths from callers and cache metadata/MCP errors expose no store/host paths.
+  TypeScript `LocalImageCache`/`LocalSandboxStore` constructors still accept a
+  local host store path and existing `rootfs`/`ociLayout` options remain
+  host-path inputs. Rust consumers reuse `ImageStore`/shared overlay helpers; the
   TypeScript reader independently enforces canonical reference parsing, real
   cache directories, bounded regular files with no symlink following, strict
   bounded `refs.json` (≤1024 refs/≤512 KiB, sorted canonical refs, 64-hex
@@ -71,7 +74,13 @@ back into ad-hoc patching.
   (`MAX_TOOL_SESSIONS=4`, etc.) are unchanged. No guest syscalls, network
   policy, WASM ABI (**11**, 0 imports, 82 exports = 79 functions + memory + 2
   globals), snapshot **v17**, `DINOEFS` v3, sandbox manifest 2 or image
-  manifest/index 1 changed in M4b1.
+  manifest/index 1 changed in M4b1. Task 6 local verification (clean tree
+  `55f221c`, evidence commit `54e4a24`) passed all 10 evidence checks
+  including `noHostPaths` and unchanged cache, plus workspace 643 tests/85
+  suites, Bun 115 tests/7 files, Python 56 tests (10 validator), Miri 11
+  passed/2 ignored of 13 on aarch64 and x86_64-unknown-linux-gnu, fuzz smoke
+  8/8 targets (128 inputs), cargo-deny root+fuzz, MSRV 1.87, fmt/clippy and
+  ABI/unsafe/sha2 checks; fresh reviews and CI closure remain Task 7.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
 - **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal
   I/O is explicit bytes/API calls in the CLI/embedder; no host terminal fd

@@ -58,10 +58,18 @@ runner with a host-side image cache and no daemon or account.
   `--rootfs`/`--oci`/`--oci-image`/registry flags; missing/invalid/corrupt cache
   refs are typed errors and create no sandbox. With no overlays the stored
   `fs.dinoefs` equals the cached canonical blob bytes; cache files are never
-  modified by create/exec/MCP/TS. Only host `dinoe pull` writes/pulls images.
+  modified by create/exec/MCP/TS. Only host `dinoe pull` writes/pulls images
+  (`image rm`/best-effort prune removes entries). M4b1 Task 6 clean-tree
+  evidence (`bench/results/raw/m4b1_template_access.json`, evidence commit
+  `54e4a24`, all 10 checks true) and full local gates passed; cached Python
+  runs `py-ok (3, 11)` in 55,776,036 steps across CLI/MCP/TS under the 500M
+  template budget; fresh reviews/CI remain Task 7.
 - MCP (17 tools) exposes read-only `image_ls` and `sandbox_create` accepts an
-  optional cached `image` plus inline overlays; MCP/TS cache errors omit store
-  paths. TypeScript `@mavec/dinoe/control` exposes read-only `LocalImageCache`
+  optional cached `image` plus inline overlays; MCP accepts no host paths and
+  MCP/TS cache metadata/errors omit store paths (TS constructors still take a
+  local store directory and existing `rootfs`/`ociLayout` options remain
+  host-path inputs). TypeScript `@mavec/dinoe/control` exposes read-only
+  `LocalImageCache`
   (`list`/`info`/`get`; close `get()`'s `FilesystemImage`) and
   `LocalSandboxStore.create({ image })`; `LocalSandboxStore.exec` defaults to
   the 500M `TEMPLATE_DEFAULT_MAX_STEPS` template budget (core `Sandbox` stays

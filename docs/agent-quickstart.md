@@ -8,9 +8,12 @@ named sandboxes from every surface (CLI `create --image`, MCP `image_ls`/
 run commands or a host-attached terminal, keep a durable interactive shell,
 export/import/restore/fork portable live `.dinoesnap` artifacts, inspect
 diagnostics, and handle errors without exposing host files or relaxed network
-defaults. M4b1 implementation and docs/version bump are complete; clean-tree
-measured evidence and full gates are pending Task 6 (no M4b1 evidence numbers
-are claimed here). Historical measured M4a3 evidence remains at
+defaults. M4b1 implementation, docs/version bump, full local gate matrix and
+clean-tree measured evidence are complete (`bench/results/raw/m4b1_template_access.json`,
+raw `git_head 55f221c`, evidence commit `54e4a24`, `2026-12-26T12:42:26Z`,
+`git_dirty:false`, all 10 checks true; CLI/MCP/TS cached Python `py-ok (3, 11)`
+in 55,776,036 steps under the 500M template budget); fresh reviews, merge/push
+and CI closure are pending Task 7. Historical measured M4a3 evidence remains at
 `bench/results/raw/m4a3_live_snapshot.json` (raw `git_head 1a17531`,
 evidence commit `d882029`, `2026-12-26T03:45:21Z`); M4a3 reviews were closed
 (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`);
@@ -312,7 +315,8 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
   locked). Use one CLI/agent process per store for cache mutations. Cache
   consumers (`create --image`, MCP `image_ls`/`sandbox_create`, TS
   `LocalImageCache`/`LocalSandboxStore.create`) are read-only; MCP/TS cannot
-  write/pull cache entries (host CLI `dinoe pull` remains the only writer) and
+  write/pull cache entries (host CLI `dinoe pull` remains the only writer;
+  `image rm`/best-effort prune removes entries) and
   every host reader validates references, strict refs/manifests, bounds, SHA-256
   digests and canonical `DINOEFS` v3 blobs with no network access.
 - Do not place secrets in image layers or command arguments. There is no

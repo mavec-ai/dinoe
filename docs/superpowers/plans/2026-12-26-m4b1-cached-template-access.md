@@ -1,15 +1,32 @@
 # M4b1 Cached Template Access Implementation Plan
 
-**Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–5 complete
-(code/runner/docs/version bump, local Task 5 quick gates recorded in the
-progress ledger and research note). Clean-tree measured evidence, full gates,
-fresh reviews, merge/push and CI closure remain pending Tasks 6–7.
+**Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–6 complete
+(code/runner/version/docs, full local gate matrix, clean-tree raw evidence at
+`bench/results/raw/m4b1_template_access.json` and measured docs). Fresh
+reviews, merge/push and CI closure remain pending Task 7.
 
-**Task 5 local quick gates (2026-12-26, macOS arm64):** workspace fmt/clippy
-clean; `cargo test --workspace --locked` 643 passed / 0 failed / 0 ignored
-across 85 suites; TS `build.ts --skip-cargo`, `typecheck` clean, `bun test`
-115 passed / 0 failed across 7 files (11,380 expect calls; existing baseline
-generated WASM, release rebuild is Task 6); Python `test_gap_probes` +
+**Task 6 measured gates (2026-12-26, macOS 27.3.1 arm64, clean tree `55f221c`):**
+release CLI `dinoe 0.21.0` 6,735,936 bytes sha256
+`e86cdcb0d6a4425115bb3c65acbeea16c30b0c6f7b24cfde898fff849130cc5d`; release
+WASM 2,149,076 bytes sha256
+`099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598` (ABI 11,
+0 imports, 82 exports = 79 functions + memory + 2 globals); embedded TS WASM
+matches release; workspace fmt/clippy (native/wasm/fuzz), MSRV 1.87,
+cargo-deny root+fuzz and ABI/unsafe/sha2 checks PASS; `cargo test --workspace
+--locked` **643 passed / 0 failed / 0 ignored** across 85 suites; Bun 1.3.14
+typecheck + `bun test` **115 passed / 0 failed / 11,380 expect calls / 7
+files**; Python **56 tests OK** (28/8/4/6/10; standalone `test_m4b1.py` 10 OK);
+Miri unfiltered `dinoe-wasm --lib` **11 passed / 0 failed / 2 ignored of 13**
+on aarch64 and x86_64-unknown-linux-gnu; fuzz smoke **8/8 targets x 16 runs =
+128 inputs**; raw runner once on clean tree (12.372 s, evidence commit
+`54e4a24`, timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, all 10 checks
+true, Python `py-ok (3, 11)\n` in 55,776,036 steps across CLI/MCP/TS, base and
+overlay `fs.dinoefs` byte-identical across surfaces and cache unchanged).
+**Task 5 local quick gates (historical, 2026-12-26, macOS arm64):** workspace
+fmt/clippy clean; `cargo test --workspace --locked` 643 passed / 0 failed / 0
+ignored across 85 suites; TS `build.ts --skip-cargo`, `typecheck` clean,
+`bun test` 115 passed / 0 failed across 7 files (11,380 expect calls; existing
+baseline generated WASM, release rebuild is Task 6); Python `test_gap_probes` +
 `test_m4a1_dx` + `test_m4a2` + `test_m4a3` + `test_m4b1` 56 tests OK
 (28/8/4/6/10). Superseded by Task 6 full gates and clean-tree evidence.
 
@@ -342,7 +359,21 @@ git commit -m "docs: document M4b1 cached-template access and prepare 0.21.0"
 - Consumes: all prior tasks on clean tree; pinned Docker python image; release CLI/WASM + embedded SDK.
 - Produces: clean-tree raw evidence (`git_dirty:false`, all checks true, measured values only) and docs with measured timings/sizes/hashes/gate counts.
 
-- [ ] **Step 1: Build release artifacts and run full local gate matrix**
+- [x] **Step 1: Build release artifacts and run full local gate matrix** — PASS
+  (2026-12-26, macOS 27.3.1 arm64, clean tree `55f221c`): release CLI 0.21.0
+  6,735,936 bytes sha256
+  `e86cdcb0d6a4425115bb3c65acbeea16c30b0c6f7b24cfde898fff849130cc5d`; release
+  WASM 2,149,076 bytes sha256
+  `099fb82c9d52bf166d9f35bc6ce350d9881bd3a07941430506bb156f3f222598` (ABI 11,
+  0 imports, 82 exports = 79 functions + memory + 2 globals); embedded TS
+  `wasm.generated.ts` 2,865,652 bytes sha256
+  `940c290bca1953751855835cd9ebc6b25ab363cb21c470380ddb1906eb73a5e0` matches;
+  fmt/clippy (workspace/wasm/fuzz), MSRV 1.87, cargo-deny root+fuzz,
+  ABI/unsafe/sha2 checks PASS; workspace **643 passed / 0 failed / 0 ignored**
+  across 85 suites; Bun **115 passed / 0 failed / 11,380 expect calls / 7
+  files**; Python **56 tests OK** (28/8/4/6/10); unfiltered Miri **11 passed /
+  0 failed / 2 ignored of 13** on aarch64 and x86_64-unknown-linux-gnu; fuzz
+  smoke **8/8 targets x 16 = 128 inputs**.
 ```bash
 cargo build --locked --release -p dinoe-cli
 cargo build --locked -p dinoe-wasm --target wasm32-unknown-unknown --release
@@ -365,7 +396,13 @@ cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib
 FUZZ_RUNS=16 ./fuzz/run.sh smoke
 ```
 Expected: all clean/PASS; record exact counts (workspace tests/suites, Bun tests/files, Python tests incl validator, Miri counts, fuzz targets/inputs, ABI 0 imports/82 exports/79 functions). Commit any gate fixes before evidence.
-- [ ] **Step 2: Run clean-tree evidence**
+- [x] **Step 2: Run clean-tree evidence** — PASS (single run, 12.372 s):
+  `bench/results/raw/m4b1_template_access.json` 15,311 bytes sha256
+  `674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`,
+  timestamp `2026-12-26T12:42:26Z`, raw `git_head
+  55f221c5a84e7f892e910eb3fd6823b8e499ecf4`, `git_dirty:false`, all 10 checks
+  true, no host-path leaks; validator `python3 -m unittest bench/test_m4b1.py
+  -v` 10 tests OK (0.055 s). Evidence committed as `54e4a24`.
 ```bash
 cargo build --locked --release -p dinoe-cli
 cargo build --locked -p dinoe-wasm --target wasm32-unknown-unknown --release
@@ -374,7 +411,7 @@ python3 bench/run_m4b1_template_access.py
 python3 -m unittest bench/test_m4b1.py -v
 ```
 Expected: runner exits 0 and writes `bench/results/raw/m4b1_template_access.json` with `git_dirty:false` and all checks true; validator passes raw JSON.
-- [ ] **Step 3: Update measured docs/ledger truthfully with actual values/commit/timestamp; commit raw evidence + docs.**
+- [x] **Step 3: Update measured docs/ledger truthfully with actual values/commit/timestamp; commit raw evidence + docs.** Raw evidence commit `54e4a24`; measured docs updated (this commit) with raw metadata/hashes/timings/gate counts; tree clean after commit.
 
 ---
 
@@ -431,8 +468,7 @@ Expected: runner exits 0 and writes `bench/results/raw/m4b1_template_access.json
   + mutation tests could tighten); forbidden host-path prefixes are a fixed
   list (runner adds runtime exact paths; validator alone could miss arbitrary
   absolute host paths).
-- **Task 5 — complete** (this commit `docs: document M4b1 cached-template access
-  and prepare 0.21.0`): workspace/SDK/fuzz version 0.21.0 and lockfile bumps;
+- **Task 5 — complete** (`55f221c`): workspace/SDK/fuzz version 0.21.0 and lockfile bumps;
   version assertions updated (CLI `--version`, MCP legacy/modern serverInfo);
   README/design §32/roadmap/gap study §12/security/quickstart/llms/skill/TS
   README/bench README/fuzz READMEs/seed README/research note updated; M4b1
@@ -442,8 +478,24 @@ Expected: runner exits 0 and writes `bench/results/raw/m4b1_template_access.json
   build (`--skip-cargo`, existing baseline generated WASM), typecheck and
   `bun test` 115 passed / 0 failed / 7 files; Python `test_gap_probes` +
   `test_m4a1_dx` + `test_m4a2` + `test_m4a3` + `test_m4b1` 56 tests OK.
-- **Task 6 — pending:** full local gate matrix, clean-tree release/evidence
-  run (`bench/results/raw/m4b1_template_access.json`), measured docs updates.
+- **Task 6 — complete** (`54e4a24` raw evidence + measured docs commit): full
+  local gate matrix PASS (fmt/clippy workspace+wasm+fuzz, MSRV 1.87,
+  workspace tests **643 passed / 0 failed / 0 ignored / 85 suites**, Bun
+  typecheck + **115 passed / 7 files / 11,380 expect calls**, Python **56 tests
+  OK** incl 10 validator, cargo-deny root+fuzz, ABI/unsafe/sha2 checks,
+  unfiltered Miri **11 passed / 2 ignored of 13** on aarch64 and
+  x86_64-unknown-linux-gnu, fuzz smoke **8/8 targets / 128 inputs**); clean
+  tree at `55f221c`; release CLI `dinoe 0.21.0` 6,735,936 bytes sha256
+  `e86cdcb0…130cc5d`; release WASM 2,149,076 bytes sha256
+  `099fb82c…f222598` (ABI 11, 0 imports, 82 exports/79 functions); embedded TS
+  WASM matches; raw evidence
+  `bench/results/raw/m4b1_template_access.json` 15,311 bytes sha256
+  `674c269c…23d2e45`, timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, all
+  10 checks true, Python `py-ok (3, 11)\n` in 55,776,036 steps across CLI/MCP/TS,
+  read-only cache unchanged, measured timings/hashes recorded in research note
+  §5.4. Deferred minors from Tasks 1–4 remain documented above; Task 5 wording
+  fixes (`no host paths` qualifications, `image rm`/prune README wording)
+  folded into this measured docs update.
 - **Task 7 — pending:** fresh reviews, fix wave, merge/push, green CI, clean
   `HEAD == origin/main`. `.superpowers` scratch ledger (progress/task briefs/
   reports) is intentionally not committed.

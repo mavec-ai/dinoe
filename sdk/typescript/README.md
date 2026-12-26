@@ -16,9 +16,17 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > `DEFAULT_MAX_STEPS` stay **10,000,000**. Cache validation failure messages use
 > `corrupt image store: ...`; readers never write the cache or use the network,
 > and `FilesystemImage` handles from `get()` are caller-owned. Internal
-> `src/host-io.ts` is shared with `control.ts` but not a package export. Clean-tree
-> measured evidence for M4b1 and full gates are pending Task 6 (no M4b1 evidence
-> numbers claimed here).
+> `src/host-io.ts` is shared with `control.ts` but not a package export.
+> Clean-tree measured evidence for M4b1 (`bench/results/raw/m4b1_template_access.json`,
+> raw `git_head 55f221c`, evidence commit `54e4a24`, `git_dirty:false`, all 10
+> checks true) and full local gates passed: TS `LocalSandboxStore.create({image})`
+> base/overlay `fs.dinoefs` match CLI/MCP bytes, and cached Python
+> `LocalSandboxStore.exec` ran `py-ok (3, 11)` in 55,776,036 steps under the
+> 500M template budget (`list`/`info`/`get` medians 1.2305/1.055/493.1577 ms;
+> create 547.8791 ms, overlay 569.0733 ms, exec 1974.2762 ms). Fresh reviews
+> and CI closure remain pending Task 7. Constructors take a local host store
+> directory and existing `rootfs`/`ociLayout` options remain host-path inputs;
+> cache metadata and MCP errors expose no store/host paths.
 >
 > **Previously — M4a3 scope (SDK/engine 0.20.0, WASM ABI v11, 82 exports / 79
 > functions, snapshot v17):** adds portable live `.dinoesnap` artifacts (format 1) via

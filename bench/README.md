@@ -351,10 +351,25 @@ Container images pinned in raw JSON metadata:
   (`cacheReadOnly`, `cliCacheParity`, `mcpImageParity`, `tsImageParity`,
   `overlayParity`, `templatePythonParity`, `templateBudget`, `invalidRejected`,
   `noHostPaths`, `abiSurface`) must all be true; host paths are rejected.
-  **Status: raw evidence `results/raw/m4b1_template_access.json` is pending
-  Task 6** (clean-tree measured run after the 0.21.0 docs/version commit; no
-  M4b1 measurements are recorded here yet). Historical M4a1/M4a2/M4a3 raw
-  evidence remains unchanged.
+  **Status: measured and recorded (0.21.0, Task 6, run 2026-12-26):**
+  `results/raw/m4b1_template_access.json` is 15,311 bytes sha256
+  `674c269c83971b774bd90ed6e2a01c6cf7d6f28f4e3d862a23e62393823d2e45`,
+  recorded from a clean tree at raw `git_head 55f221c` (evidence commit
+  `54e4a24`, timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path
+  leaks, all 10 checks true). Pinned `python:3.11-alpine3.22` was pulled once via
+  CLI (462.8341 ms); cache stayed unchanged (blob 58,782,471 bytes sha256
+  `17fe6c…e37d9`). CLI create base 484.5871 ms / overlay 516.4089 ms / Python
+  exec 1323.8389 ms; MCP (17 tools) `image_ls` median 0.112 ms / create 507.15 ms /
+  overlay 431.6421 ms / exec 1323.3244 ms; TS list/info/get medians
+  1.2305/1.055/493.1577 ms, create 547.8791 ms / overlay 569.0733 ms / exec
+  1974.2762 ms. All surfaces matched base (58,782,471 bytes) and overlay
+  (58,782,701 bytes sha256 `56e8…4f66`) `fs.dinoefs`, `py-ok (3, 11)\n` stdout
+  and 55,776,036 steps under 500M defaults/schema max (TS core default 10M).
+  Full local gates PASS (workspace 643 tests/85 suites, Bun 115 tests/7 files,
+  Python 56 tests incl 10 validator, Miri 11/0/2 of 13 aarch64+x86_64, fuzz
+  smoke 8/8 targets / 128 inputs, cargo-deny root+fuzz, MSRV 1.87, ABI/unsafe/
+  sha2 checks); fresh reviews and CI closure pending Task 7. Historical
+  M4a1/M4a2/M4a3 raw evidence remains unchanged.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,
