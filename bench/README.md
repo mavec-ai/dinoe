@@ -76,21 +76,27 @@ engines.
   from the repo root by the M4a3 runner. Restores the CLI `.dinoesnap` artifact
   through WASM, verifies byte-identical re-snapshot (3 timed runs), drives
   restored tty input/output (`ts-ok`, `fork-a`, `fork-b`), checks independent
-  restored forks, records restore/snapshot/fork timings and corrupt/foreign
+  restored forks and then exits each fork cleanly (`exit`, status `exited`,
+  exit code 0), records restore/snapshot/fork timings and corrupt/foreign
   restore rejection messages, writes a final tty artifact, and covers a
   non-tty `echo.elf` snapshot/restore/re-snapshot/run parity path.
 - `run_m4a3_live_snapshot.py` — M4a3 evidence runner: requires a clean git tree
   and exact release CLI `dinoe 0.20.0`, validates release WASM ABI 11 with 0
-  imports and 82 exports (79 functions) via `scripts/check-wasm-abi.py`, builds
-  an isolated temp rootfs with `ptytool.elf` as `/bin/sh`, exercises CLI
-  `create`/`shell` detach/`snapshot export|inspect|restore|import|fork` plus
-  corrupt/foreign rejection codes, runs the Bun TS probe and CLI re-import/
-  export + non-tty restore parity checks, drives MCP stdio legacy initialize
-  plus chunked snapshot import/restore session/abort/invalid rejection, checks
-  all evidence invariants and writes `results/raw/m4a3_live_snapshot.json` only
-  after every check passes (using logical `<tmp>/...` labels only). Artifact
-  `sha256` fields are the `.dinoesnap` trailer digest over header+manifest+
-  payload (matching `snapshot inspect/export`), not a whole-file hash.
+  imports and 82 exports (79 functions) via `scripts/check-wasm-abi.py`,
+  verifies the TS SDK embedded module (`sdk/typescript/src/wasm.generated.ts`
+  decoded `WASM_BASE64` plus `WASM_BYTES`/`WASM_SHA256` constants and the
+  `sdk/typescript/dinoe_wasm.wasm` copy) is byte-identical to the release WASM
+  before running the Bun probe, and records those hashes/bytes under
+  `metadata.wasm.embedded`; builds an isolated temp rootfs with `ptytool.elf`
+  as `/bin/sh`, exercises CLI `create`/`shell` detach/`snapshot
+  export|inspect|restore|import|fork` plus corrupt/foreign rejection codes,
+  runs the Bun TS probe and CLI re-import/export + non-tty restore parity
+  checks, drives MCP stdio legacy initialize plus chunked snapshot import/
+  restore session/abort/invalid rejection, checks all evidence invariants and
+  writes `results/raw/m4a3_live_snapshot.json` only after every check passes
+  (using logical `<tmp>/...` labels only). Artifact `sha256` fields are the
+  `.dinoesnap` trailer digest over header+manifest+payload (matching
+  `snapshot inspect/export`), not a whole-file hash.
 - `aggregate.py` — reads `results/raw/*.json`, verifies output checksums across
   engines (including agent workloads), writes `results/summary.json` and
   `results/summary.md`.
@@ -288,13 +294,15 @@ Container images pinned in raw JSON metadata:
   `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`.
 - M4a3 live snapshot artifact evidence (`run_m4a3_live_snapshot.py`/
   `m4a3_harness.py`/`m4a3_ts_probe.ts`): the runner requires a clean git tree,
-  `dinoe 0.20.0`, and release WASM ABI 11 with 0 imports / 82 exports (79
-  functions), then records metadata (git head/dirty, CLI/WASM/fixture/script/
-  harness/TS probe SHA-256 and bytes), CLI workflow timings and artifact
-  metadata, TS/WASM restore/snapshot/fork byte equality and deterministic tty
-  and non-tty outputs, CLI re-import/export exact-byte retention, and MCP
-  chunked import/session/abort/invalid-artifact checks with chunk counts and
-  timings. `checks` (`artifactFormatValid`, `cliWasmByteEqual`,
+  `dinoe 0.20.0`, release WASM ABI 11 with 0 imports / 82 exports (79
+  functions), and a byte-identical TS SDK embedded WASM module (decoded
+  `wasm.generated.ts` constants/base64 plus `dinoe_wasm.wasm`) before running
+  the probe, then records metadata (git head/dirty, CLI/WASM/embedded-module/
+  fixture/script/harness/TS probe SHA-256 and bytes), CLI workflow timings and
+  artifact metadata, TS/WASM restore/snapshot/fork byte equality (including
+  clean fork exits) and deterministic tty and non-tty outputs, CLI re-import/
+  export exact-byte retention, and MCP chunked import/session/abort/
+  invalid-artifact checks with chunk counts and timings. `checks` (`artifactFormatValid`, `cliWasmByteEqual`,
   `cliWasmTtyParity`, `forkIndependent`, `mcpParity`, `invalidRejected`,
   `noHostPaths`, `abiSurface`) must all be true; host paths are rejected and
   replaced by logical `<tmp>/...` labels. `.dinoesnap` `sha256` values are the

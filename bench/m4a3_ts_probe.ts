@@ -219,6 +219,8 @@ async function run(): Promise<void> {
   let forkIndependent = false;
   let branchA: TtyResult = { status: "", exitCode: null, output: "" };
   let branchB: TtyResult = { status: "", exitCode: null, output: "" };
+  let branchAExit: TtyResult = { status: "", exitCode: null, output: "" };
+  let branchBExit: TtyResult = { status: "", exitCode: null, output: "" };
   let ttyResult: TtyResult = { status: "", exitCode: null, output: "" };
   let finalBytes: Uint8Array;
   try {
@@ -237,13 +239,19 @@ async function run(): Promise<void> {
         sameBytes(baselineA, cliBytes) && sameBytes(baselineB, cliBytes);
       branchA = driveTty(forkA, "fork-a\n");
       branchB = driveTty(forkB, "fork-b\n");
+      branchAExit = driveTty(forkA, "exit\n");
+      branchBExit = driveTty(forkB, "exit\n");
       forkIndependent =
         branchA.status === "pty_wait" &&
         branchB.status === "pty_wait" &&
         branchA.output.includes("line:fork-a") &&
         !branchA.output.includes("line:fork-b") &&
         branchB.output.includes("line:fork-b") &&
-        !branchB.output.includes("line:fork-a");
+        !branchB.output.includes("line:fork-a") &&
+        branchAExit.status === "exited" &&
+        branchAExit.exitCode === 0 &&
+        branchBExit.status === "exited" &&
+        branchBExit.exitCode === 0;
     } finally {
       forkA?.close();
       forkB?.close();
@@ -279,12 +287,24 @@ async function run(): Promise<void> {
         status: branchA.status,
         exitCode: branchA.exitCode,
         output: branchA.output,
+        exit: {
+          input: "exit\n",
+          status: branchAExit.status,
+          exitCode: branchAExit.exitCode,
+          output: branchAExit.output,
+        },
       },
       b: {
         input: "fork-b\n",
         status: branchB.status,
         exitCode: branchB.exitCode,
         output: branchB.output,
+        exit: {
+          input: "exit\n",
+          status: branchBExit.status,
+          exitCode: branchBExit.exitCode,
+          output: branchBExit.output,
+        },
       },
     },
     nonTty: {

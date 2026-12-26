@@ -42,6 +42,8 @@ EXPECTED_FORK_A_INPUT = "fork-a\n"
 EXPECTED_FORK_A_OUTPUT = "fork-a\r\nline:fork-a\r\n> "
 EXPECTED_FORK_B_INPUT = "fork-b\n"
 EXPECTED_FORK_B_OUTPUT = "fork-b\r\nline:fork-b\r\n> "
+EXPECTED_FORK_EXIT_INPUT = "exit\n"
+EXPECTED_FORK_EXIT_OUTPUT = "exit\r\n"
 EXPECTED_NONTY_STDIN = "hello\n"
 EXPECTED_NONTY_OUTPUT = "echo:hello\n"
 EXPECTED_MCP_INPUT = "mcp-ok\nexit\n"
@@ -338,6 +340,49 @@ def _validate_rejection(
     _require(rejection.get("message") == expected_message, f"{name}.message")
 
 
+def _validate_embedded_wasm(wasm: dict) -> None:
+    embedded = wasm.get("embedded")
+    _require(isinstance(embedded, dict), "metadata.wasm.embedded must be an object")
+    _require(
+        embedded.get("path") == "sdk/typescript/src/wasm.generated.ts",
+        "metadata.wasm.embedded.path",
+    )
+    _require(
+        _is_hex(embedded.get("sha256"), 64),
+        "metadata.wasm.embedded.sha256",
+    )
+    _require(
+        _is_int(embedded.get("bytes")) and embedded["bytes"] > 0,
+        "metadata.wasm.embedded.bytes",
+    )
+    for key in (
+        "module_sha256",
+        "constants_sha256",
+        "sdk_wasm_sha256",
+    ):
+        _require(
+            _is_hex(embedded.get(key), 64),
+            f"metadata.wasm.embedded.{key}",
+        )
+        _require(
+            embedded.get(key) == wasm["sha256"],
+            f"metadata.wasm.embedded.{key} must equal release WASM sha256",
+        )
+    for key in ("module_bytes", "constants_bytes", "sdk_wasm_bytes"):
+        _require(
+            _is_int(embedded.get(key)) and embedded.get(key) == wasm["bytes"],
+            f"metadata.wasm.embedded.{key} must equal release WASM bytes",
+        )
+    _require(
+        embedded.get("sdk_wasm_path") == "sdk/typescript/dinoe_wasm.wasm",
+        "metadata.wasm.embedded.sdk_wasm_path",
+    )
+    _require(
+        embedded.get("matches_release") is True,
+        "metadata.wasm.embedded.matches_release must be true",
+    )
+
+
 def _validate_metadata(metadata: object) -> dict:
     _require(isinstance(metadata, dict), "metadata must be an object")
     for key in (
@@ -406,6 +451,7 @@ def _validate_metadata(metadata: object) -> dict:
         _is_int(wasm.get("functions")) and wasm["functions"] == EXPECTED_FUNCTIONS,
         "metadata.wasm.functions",
     )
+    _validate_embedded_wasm(wasm)
     _validate_file_meta(
         "metadata.pty_fixture",
         metadata["pty_fixture"],
@@ -756,6 +802,28 @@ def _validate_wasm_ts_parity(section: object, cli: dict) -> dict:
         _require(
             branch.get("output") == output_value,
             f"wasmTsParity.fork.{key}.output",
+        )
+        branch_exit = branch.get("exit")
+        _require(
+            isinstance(branch_exit, dict),
+            f"wasmTsParity.fork.{key}.exit",
+        )
+        _require(
+            branch_exit.get("input") == EXPECTED_FORK_EXIT_INPUT,
+            f"wasmTsParity.fork.{key}.exit.input",
+        )
+        _require(
+            branch_exit.get("status") == "exited",
+            f"wasmTsParity.fork.{key}.exit.status",
+        )
+        _require(
+            _is_int(branch_exit.get("exitCode"))
+            and branch_exit["exitCode"] == 0,
+            f"wasmTsParity.fork.{key}.exit.exitCode",
+        )
+        _require(
+            branch_exit.get("output") == EXPECTED_FORK_EXIT_OUTPUT,
+            f"wasmTsParity.fork.{key}.exit.output",
         )
 
     invalid_restore = section["invalidRestore"]

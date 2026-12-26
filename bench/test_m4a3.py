@@ -1,5 +1,7 @@
 import copy
+import hashlib
 import json
+import struct
 import sys
 import unittest
 from pathlib import Path
@@ -12,6 +14,7 @@ SHELL_STDOUT = "ready tty=1 rows=24 cols=80\r\n> cli-ok\r\nline:cli-ok\r\n> "
 TTY_OUTPUT = "ts-ok\r\nline:ts-ok\r\n> "
 FORK_A_OUTPUT = "fork-a\r\nline:fork-a\r\n> "
 FORK_B_OUTPUT = "fork-b\r\nline:fork-b\r\n> "
+FORK_EXIT_OUTPUT = "exit\r\n"
 MCP_OUTPUT = "mcp-ok\r\nline:mcp-ok\r\n> exit\r\n"
 ECHO_OUTPUT = "echo:hello\n"
 ARTIFACT_BYTES = 1_000_135
@@ -265,6 +268,19 @@ def sample_payload():
                 "imports": 0,
                 "exports": 82,
                 "functions": 79,
+                "embedded": {
+                    "path": "sdk/typescript/src/wasm.generated.ts",
+                    "sha256": "6" * 64,
+                    "bytes": 2_900_000,
+                    "module_sha256": "b" * 64,
+                    "module_bytes": 2_150_000,
+                    "constants_sha256": "b" * 64,
+                    "constants_bytes": 2_150_000,
+                    "sdk_wasm_path": "sdk/typescript/dinoe_wasm.wasm",
+                    "sdk_wasm_sha256": "b" * 64,
+                    "sdk_wasm_bytes": 2_150_000,
+                    "matches_release": True,
+                },
             },
             "pty_fixture": {
                 "path": "guest/fixtures/ptytool.elf",
@@ -349,12 +365,24 @@ def sample_payload():
                     "status": "pty_wait",
                     "exitCode": None,
                     "output": FORK_A_OUTPUT,
+                    "exit": {
+                        "input": "exit\n",
+                        "status": "exited",
+                        "exitCode": 0,
+                        "output": FORK_EXIT_OUTPUT,
+                    },
                 },
                 "branchB": {
                     "input": "fork-b\n",
                     "status": "pty_wait",
                     "exitCode": None,
                     "output": FORK_B_OUTPUT,
+                    "exit": {
+                        "input": "exit\n",
+                        "status": "exited",
+                        "exitCode": 0,
+                        "output": FORK_EXIT_OUTPUT,
+                    },
                 },
             },
             "invalidRestore": {
@@ -395,6 +423,47 @@ def sample_payload():
     }
 
 
+DEFAULT_SNAPSHOT_PAYLOAD = b"DINOESNP" + struct.pack("<H", 17) + b"\x00" * 8
+
+
+def artifact_manifest(payload_len, **overrides):
+    manifest = {
+        "format": 1,
+        "kind": "live-machine",
+        "snapshotVersion": 17,
+        "snapshotBytes": payload_len,
+    }
+    manifest.update(overrides)
+    return json.dumps(manifest, separators=(",", ":")).encode("utf-8")
+
+
+def synth_artifact(
+    *,
+    magic=b"DINOSNAP",
+    format_version=1,
+    flags=0,
+    manifest_raw=None,
+    snapshot_payload=None,
+    manifest_len_override=None,
+    snapshot_len_override=None,
+    trailer=None,
+    append=b"",
+):
+    payload = DEFAULT_SNAPSHOT_PAYLOAD if snapshot_payload is None else snapshot_payload
+    if manifest_raw is None:
+        manifest_raw = artifact_manifest(len(payload))
+    manifest_len = (
+        len(manifest_raw) if manifest_len_override is None else manifest_len_override
+    )
+    snapshot_len = (
+        len(payload) if snapshot_len_override is None else snapshot_len_override
+    )
+    header = magic + struct.pack("<HHIQ", format_version, flags, manifest_len, snapshot_len)
+    body = header + manifest_raw + payload
+    digest = hashlib.sha256(body).digest() if trailer is None else trailer
+    return body + digest + append
+
+
 class M4a3HarnessTest(unittest.TestCase):
     def test_valid_payload_roundtrip(self):
         payload = sample_payload()
@@ -413,6 +482,99 @@ class M4a3HarnessTest(unittest.TestCase):
             h.summarize_durations([3.0, 1.0, 2.0]),
             {"runs": 3, "minMs": 1.0, "medianMs": 2.0, "maxMs": 3.0},
         )
+
+    def test_inspect_artifact_bytes_valid_and_malformed(self):
+        valid = synth_artifact()
+        info = h.inspect_artifact_bytes(valid)
+        self.assertEqual(
+            info,
+            {
+                "formatVersion": 1,
+                "kind": "live-machine",
+                "snapshotVersion": 17,
+                "snapshotBytes": len(DEFAULT_SNAPSHOT_PAYLOAD),
+                "manifestBytes": len(artifact_manifest(len(DEFAULT_SNAPSHOT_PAYLOAD))),
+                "artifactBytes": len(valid),
+                "sha256": hashlib.sha256(valid[:-32]).hexdigest(),
+            },
+        )
+
+        payload = DEFAULT_SNAPSHOT_PAYLOAD
+        malformed = (
+            b"",
+            valid[:-1],
+            valid + b"\x00",
+            synth_artifact(magic=b"BADMAGIC"),
+            synth_artifact(format_version=2),
+            synth_artifact(flags=1),
+            synth_artifact(manifest_len_override=0),
+            synth_artifact(manifest_len_override=h.MAX_MANIFEST_BYTES + 1),
+            synth_artifact(snapshot_len_override=0),
+            synth_artifact(snapshot_len_override=h.MAX_SNAPSHOT_BYTES + 1),
+            synth_artifact(
+                manifest_raw=json.dumps(
+                    {
+                        "format": 1,
+                        "kind": "live-machine",
+                        "snapshotVersion": 17,
+                        "snapshotBytes": len(payload),
+                    },
+                    indent=None,
+                    separators=(", ", ": "),
+                ).encode("utf-8")
+            ),
+            synth_artifact(
+                manifest_raw=b'{"kind":"live-machine","format":1,"snapshotVersion":17,"snapshotBytes":'
+                + str(len(payload)).encode()
+                + b"}"
+            ),
+            synth_artifact(
+                manifest_raw=artifact_manifest(len(payload)).replace(
+                    b'"snapshotBytes"', b'"extra":1,"snapshotBytes"'
+                )
+            ),
+            synth_artifact(manifest_raw=artifact_manifest(len(payload), format=2)),
+            synth_artifact(manifest_raw=artifact_manifest(len(payload), kind="other")),
+            synth_artifact(
+                manifest_raw=artifact_manifest(len(payload), snapshotVersion=16)
+            ),
+            synth_artifact(
+                manifest_raw=artifact_manifest(len(payload), snapshotBytes=len(payload) + 1)
+            ),
+            synth_artifact(trailer=b"\x00" * 32),
+            synth_artifact(
+                snapshot_payload=b"BADMAGIC" + struct.pack("<H", 17) + b"\x00" * 8
+            ),
+            synth_artifact(
+                snapshot_payload=b"DINOESNP" + struct.pack("<H", 16) + b"\x00" * 8
+            ),
+            synth_artifact(snapshot_payload=b"DINOESNP"),
+        )
+        for index, data in enumerate(malformed):
+            with self.assertRaises(ValueError, msg=f"malformed artifact {index}"):
+                h.inspect_artifact_bytes(data)
+
+    def test_rejects_embedded_wasm_mismatch(self):
+        mutations = (
+            lambda p: p["metadata"]["wasm"].__setitem__("embedded", None),
+            lambda p: p["metadata"]["wasm"].pop("embedded"),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("path", "other.ts"),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("sha256", "xyz"),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("bytes", 0),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("module_sha256", "0" * 64),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("module_bytes", 1),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("constants_sha256", "0" * 64),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("constants_bytes", 1),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("sdk_wasm_path", "other.wasm"),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("sdk_wasm_sha256", "0" * 64),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("sdk_wasm_bytes", 1),
+            lambda p: p["metadata"]["wasm"]["embedded"].__setitem__("matches_release", False),
+        )
+        for index, mutate in enumerate(mutations):
+            payload = copy.deepcopy(sample_payload())
+            mutate(payload)
+            with self.assertRaises(ValueError, msg=f"embedded mutation {index}"):
+                h.validate_payload(payload)
 
     def test_rejects_abi_version_counts_and_dirty_tree(self):
         mutations = (
@@ -492,6 +654,11 @@ class M4a3HarnessTest(unittest.TestCase):
             lambda p: p["wasmTsParity"]["fork"].__setitem__("independent", False),
             lambda p: p["wasmTsParity"]["fork"]["branchA"].__setitem__("output", "fork-b\r\nline:fork-b\r\n> "),
             lambda p: p["wasmTsParity"]["fork"]["branchB"].__setitem__("status", "exited"),
+            lambda p: p["wasmTsParity"]["fork"]["branchA"].pop("exit"),
+            lambda p: p["wasmTsParity"]["fork"]["branchA"]["exit"].__setitem__("input", "fork-a\n"),
+            lambda p: p["wasmTsParity"]["fork"]["branchA"]["exit"].__setitem__("status", "pty_wait"),
+            lambda p: p["wasmTsParity"]["fork"]["branchB"]["exit"].__setitem__("exitCode", 1),
+            lambda p: p["wasmTsParity"]["fork"]["branchB"]["exit"].__setitem__("output", "wrong\r\n"),
             lambda p: p["wasmTsParity"]["tty"].__setitem__("output", "wrong\r\n"),
             lambda p: p["wasmTsParity"]["tty"].__setitem__("status", "exited"),
             lambda p: p["cliWorkflow"]["restore"]["outputs"].__setitem__(1, "different\r\n"),

@@ -11,12 +11,14 @@ built TypeScript SDK embedded module, and Bun. Writes raw evidence to
 from __future__ import annotations
 
 import base64
+import binascii
 import datetime as dt
 import hashlib
 import importlib.util
 import json
 import os
 import platform
+import re
 import select
 import shutil
 import subprocess
@@ -34,6 +36,8 @@ TS_PROBE_PATH = BENCH / "m4a3_ts_probe.ts"
 ABI_SCRIPT = ROOT / "scripts" / "check-wasm-abi.py"
 DINOE = ROOT / "target" / "release" / "dinoe"
 WASM = ROOT / "target" / "wasm32-unknown-unknown" / "release" / "dinoe_wasm.wasm"
+SDK_WASM_GENERATED = ROOT / "sdk" / "typescript" / "src" / "wasm.generated.ts"
+SDK_WASM = ROOT / "sdk" / "typescript" / "dinoe_wasm.wasm"
 PTYTOOL = ROOT / "guest" / "fixtures" / "ptytool.elf"
 ECHO = ROOT / "guest" / "fixtures" / "echo.elf"
 
@@ -57,6 +61,83 @@ def sha256_file(path: Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def inspect_embedded_wasm(release_bytes: bytes, release_sha256: str) -> dict:
+    """Validate the TS SDK embedded module and compare it to the release WASM."""
+    require(
+        SDK_WASM_GENERATED.is_file(),
+        f"missing TS SDK generated module {SDK_WASM_GENERATED.relative_to(ROOT)}",
+    )
+    require(
+        SDK_WASM.is_file(),
+        f"missing TS SDK wasm copy {SDK_WASM.relative_to(ROOT)}",
+    )
+    generated_bytes = SDK_WASM_GENERATED.read_bytes()
+    try:
+        generated_text = generated_bytes.decode("utf-8")
+    except UnicodeDecodeError as err:
+        raise RuntimeError(f"TS SDK generated module is not UTF-8: {err}") from err
+    base64_match = re.search(
+        r'^export const WASM_BASE64 = "([A-Za-z0-9+/=]+)";$',
+        generated_text,
+        re.MULTILINE,
+    )
+    bytes_match = re.search(
+        r"^export const WASM_BYTES = (\d+);$",
+        generated_text,
+        re.MULTILINE,
+    )
+    sha_match = re.search(
+        r'^export const WASM_SHA256 = "([0-9a-f]{64})";$',
+        generated_text,
+        re.MULTILINE,
+    )
+    require(
+        base64_match is not None
+        and bytes_match is not None
+        and sha_match is not None,
+        "TS SDK wasm.generated.ts is missing WASM_BASE64/WASM_BYTES/WASM_SHA256",
+    )
+    assert base64_match is not None
+    assert bytes_match is not None
+    assert sha_match is not None
+    constants_bytes = int(bytes_match.group(1))
+    constants_sha256 = sha_match.group(1)
+    try:
+        module_bytes = base64.b64decode(base64_match.group(1), validate=True)
+    except (ValueError, binascii.Error) as err:
+        raise RuntimeError(f"TS SDK WASM_BASE64 is invalid base64: {err}") from err
+    module_sha256 = sha256_bytes(module_bytes)
+    sdk_wasm_bytes = SDK_WASM.read_bytes()
+    sdk_wasm_sha256 = sha256_bytes(sdk_wasm_bytes)
+    matches_release = (
+        module_bytes == release_bytes
+        and module_sha256 == release_sha256
+        and len(module_bytes) == len(release_bytes)
+        and constants_sha256 == release_sha256
+        and constants_bytes == len(release_bytes)
+        and sdk_wasm_bytes == release_bytes
+        and sdk_wasm_sha256 == release_sha256
+        and len(sdk_wasm_bytes) == len(release_bytes)
+    )
+    return {
+        "path": "sdk/typescript/src/wasm.generated.ts",
+        "sha256": sha256_bytes(generated_bytes),
+        "bytes": len(generated_bytes),
+        "module_sha256": module_sha256,
+        "module_bytes": len(module_bytes),
+        "constants_sha256": constants_sha256,
+        "constants_bytes": constants_bytes,
+        "sdk_wasm_path": "sdk/typescript/dinoe_wasm.wasm",
+        "sdk_wasm_sha256": sdk_wasm_sha256,
+        "sdk_wasm_bytes": len(sdk_wasm_bytes),
+        "matches_release": matches_release,
+    }
 
 
 def git_state() -> tuple[str, bool]:
@@ -872,7 +953,12 @@ class McpClient:
     def _send(self, message: dict) -> None:
         require(self.proc.stdin is not None, "MCP stdin closed")
         data = json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
-        self.proc.stdin.write(data)
+        view = memoryview(data)
+        while view:
+            written = self.proc.stdin.write(view)
+            if written is None or written <= 0:
+                raise RuntimeError("MCP stdin write made no progress")
+            view = view[written:]
         self.proc.stdin.flush()
 
     def notify(self, method: str, params: dict | None = None) -> None:
@@ -1225,6 +1311,10 @@ def derive_checks(
     final_env: dict,
     nontty_env: dict,
     wasm_info: dict,
+    embedded_wasm: dict,
+    release_wasm_sha256: str,
+    release_wasm_bytes: int,
+    no_host_paths: bool,
 ) -> dict:
     tty_outputs = cli["restore"]["outputs"]
     def artifact_valid(env: dict) -> bool:
@@ -1273,6 +1363,10 @@ def derive_checks(
         and wasm_ts["fork"]["branchA"]["output"] == h.EXPECTED_FORK_A_OUTPUT
         and wasm_ts["fork"]["branchB"]["output"] == h.EXPECTED_FORK_B_OUTPUT
         and wasm_ts["fork"]["branchA"]["output"] != wasm_ts["fork"]["branchB"]["output"]
+        and wasm_ts["fork"]["branchA"]["exit"]["status"] == "exited"
+        and wasm_ts["fork"]["branchA"]["exit"]["exitCode"] == 0
+        and wasm_ts["fork"]["branchB"]["exit"]["status"] == "exited"
+        and wasm_ts["fork"]["branchB"]["exit"]["exitCode"] == 0
     )
     mcp_parity = (
         mcp["import"]["artifactSha256"] == artifact_env["sha256"]
@@ -1307,6 +1401,13 @@ def derive_checks(
         and wasm_info.get("imports") == h.EXPECTED_IMPORTS
         and wasm_info.get("exports") == h.EXPECTED_EXPORTS
         and wasm_info.get("functions") == h.EXPECTED_FUNCTIONS
+        and embedded_wasm["matches_release"] is True
+        and embedded_wasm["module_sha256"] == release_wasm_sha256
+        and embedded_wasm["module_bytes"] == release_wasm_bytes
+        and embedded_wasm["constants_sha256"] == release_wasm_sha256
+        and embedded_wasm["constants_bytes"] == release_wasm_bytes
+        and embedded_wasm["sdk_wasm_sha256"] == release_wasm_sha256
+        and embedded_wasm["sdk_wasm_bytes"] == release_wasm_bytes
     )
     return {
         "artifactFormatValid": artifact_format_valid,
@@ -1315,7 +1416,7 @@ def derive_checks(
         "forkIndependent": fork_independent,
         "mcpParity": mcp_parity,
         "invalidRejected": invalid_rejected,
-        "noHostPaths": True,
+        "noHostPaths": no_host_paths,
         "abiSurface": abi_surface,
     }
 
@@ -1338,7 +1439,14 @@ def main() -> int:
         version == h.EXPECTED_VERSION,
         f"version mismatch: {version!r}, expected {h.EXPECTED_VERSION!r}",
     )
+    release_wasm_bytes = WASM.read_bytes()
+    release_wasm_sha256 = sha256_bytes(release_wasm_bytes)
     wasm_info = inspect_wasm(WASM)
+    embedded_wasm = inspect_embedded_wasm(release_wasm_bytes, release_wasm_sha256)
+    require(
+        embedded_wasm["matches_release"] is True,
+        f"TS SDK embedded WASM does not match release WASM: {embedded_wasm!r}",
+    )
 
     phase2 = ROOT / "target" / "phase2"
     phase2.mkdir(parents=True, exist_ok=True)
@@ -1380,12 +1488,13 @@ def main() -> int:
                 "bytes": DINOE.stat().st_size,
             },
             "wasm": {
-                "sha256": sha256_file(WASM),
-                "bytes": WASM.stat().st_size,
+                "sha256": release_wasm_sha256,
+                "bytes": len(release_wasm_bytes),
                 "abi": wasm_info["abi"],
                 "imports": wasm_info["imports"],
                 "exports": wasm_info["exports"],
                 "functions": wasm_info["functions"],
+                "embedded": embedded_wasm,
             },
             "pty_fixture": file_meta(PTYTOOL, "guest/fixtures/ptytool.elf"),
             "echo_fixture": file_meta(ECHO, "guest/fixtures/echo.elf"),
@@ -1394,24 +1503,14 @@ def main() -> int:
             "harness": file_meta(HARNESS_PATH, "bench/m4a3_harness.py"),
             "ts_probe": file_meta(TS_PROBE_PATH, "bench/m4a3_ts_probe.ts"),
         }
-        checks = derive_checks(
-            cli,
-            wasm_ts,
-            mcp,
-            artifact_env,
-            final_env,
-            nontty_env,
-            wasm_info,
-        )
-        payload = {
+        payload_sections = {
             "metadata": metadata,
             "cliWorkflow": cli,
             "wasmTsParity": wasm_ts,
             "mcpParity": mcp,
-            "checks": checks,
         }
-        serialized = json.dumps(payload, ensure_ascii=False)
-        leaked_fragments = h.find_host_path_fragments(serialized)
+        serialized_sections = json.dumps(payload_sections, ensure_ascii=False)
+        leaked_fragments = h.find_host_path_fragments(serialized_sections)
         runtime_paths = {
             str(work),
             str(rootfs),
@@ -1425,12 +1524,36 @@ def main() -> int:
             str(Path.home()),
             tempfile.gettempdir(),
         }
-        leaked_runtime = sorted(path for path in runtime_paths if path and path in serialized)
+        leaked_runtime = sorted(
+            path for path in runtime_paths if path and path in serialized_sections
+        )
         no_host_paths = not leaked_fragments and not leaked_runtime
-        payload["checks"]["noHostPaths"] = no_host_paths
         require(
             no_host_paths,
             f"raw payload leaks host paths: fragments={leaked_fragments} runtime={leaked_runtime}",
+        )
+        checks = derive_checks(
+            cli,
+            wasm_ts,
+            mcp,
+            artifact_env,
+            final_env,
+            nontty_env,
+            wasm_info,
+            embedded_wasm,
+            release_wasm_sha256,
+            len(release_wasm_bytes),
+            no_host_paths,
+        )
+        payload = {**payload_sections, "checks": checks}
+        serialized = json.dumps(payload, ensure_ascii=False)
+        final_fragments = h.find_host_path_fragments(serialized)
+        final_runtime = sorted(
+            path for path in runtime_paths if path and path in serialized
+        )
+        require(
+            not final_fragments and not final_runtime,
+            f"raw payload leaks host paths: fragments={final_fragments} runtime={final_runtime}",
         )
         h.validate_payload(payload)
         RAW.parent.mkdir(parents=True, exist_ok=True)
