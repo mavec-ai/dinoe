@@ -309,9 +309,9 @@ Container images pinned in raw JSON metadata:
   artifact trailer digest (header+manifest+payload), matching
   `dinoe snapshot inspect/export`. Raw evidence:
   `results/raw/m4a3_live_snapshot.json` (clean-tree local run/measurements
-  recorded at raw `git_head 3228c1d`, evidence commit `e7198a9`,
-  `2026-12-26T03:24:31Z`; fresh review closure/CI pending; only measured values
-  are recorded here).
+  recorded at raw `git_head 1a17531`, evidence commit `d882029`,
+  `2026-12-26T03:45:21Z`; fresh reviews completed, scoped re-review/CI pending;
+  only measured values are recorded here).
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

@@ -277,22 +277,22 @@ pending.
 ### 3.4 Clean-tree measured evidence and local gate matrix (Task 9 local phase)
 
 Measured on 2026-12-26 from a clean tree at
-`3228c1d4110c0119e9ed2c0e9aba985886293a68` (raw evidence commit `e7198a9`;
-raw JSON records `git_dirty:false`, `timestamp_utc:2026-12-26T03:24:31Z`), host
+`1a17531003d0f5ddb8415932859304ac2ae4281c` (raw evidence commit `d882029`;
+raw JSON records `git_dirty:false`, `timestamp_utc:2026-12-26T03:45:21Z`), host
 macOS-27.3.1-arm64 (Apple M3, aarch64). This refreshes the evidence after the
-review fix wave (`3228c1d`: reject non-tty MCP snapshot imports and docs truth
-fixes) and supersedes the earlier pre-fix raw values. Timings are single-host
-wall-clock measurements, not portable performance claims; x86_64 Miri, scoped
-re-review and CI delivery remain pending.
+final whole-branch review fixes (`1a17531`: MCP close description, WASM
+error-slot wording, quickstart wording and review-closure records) and supersedes
+earlier raw values. Timings are single-host wall-clock measurements, not portable
+performance claims; x86_64 Miri, scoped re-review and CI delivery remain pending.
 
-- **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,134 bytes,
-  sha256 `d72cee884caba735a7486f935638e0f92356fc70740c66653b5541d0f4daa378`)
+- **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,150 bytes,
+  sha256 `411ecf0162c75bdb70b663f8de9136842706c1a2990c0d9bd5d8a3eac079d4cd`)
   validated by `python3 -m unittest bench/test_m4a3.py -v` (**6 tests pass**);
   all 8 checks true: `artifactFormatValid`, `cliWasmByteEqual`,
   `cliWasmTtyParity`, `forkIndependent`, `mcpParity`, `invalidRejected`,
   `noHostPaths`, `abiSurface`.
 - **Release artifacts:** CLI `dinoe 0.20.0` **6,735,904 bytes**, sha256
-  `1aaf80b1982dac848b9a7e9af8a5d35ce1226833890228009a9eb7aabbd243d8`;
+  `efb514f96725321f9a18217ef8d11bb773eeded514a7d72283def4b07a59df1b`;
   release WASM **2,149,076 bytes**, sha256
   `c8a6f04e82a84bd86257bb2117e3ca27f8d9939140ead30ae6c62851c3bf9c24` (**0 imports,
   82 exports = 79 functions + memory + 2 globals**, ABI 11); embedded
@@ -303,31 +303,31 @@ re-review and CI delivery remain pending.
 - **Artifact and CLI workflow:** `.dinoesnap` **1,076,257 bytes** (format 1,
   kind `live-machine`, snapshot v17; snapshot payload 1,076,122 bytes, manifest
   79 bytes), sha256 `71f6c846a7e60202709d2926e911ba35d518c220f5a5d60c7bb3068be5f4f89a`,
-  identical to the stored `session.dinoesnap`. CLI create 15.2432 ms; shell
-  detach 11.9969 ms; export median 16.8617 ms (runs 17.9818/16.5633/16.8617);
-  inspect median 6.9238 ms (7.1125/6.9238/6.793, `authenticated:false`); tty
-  restore median 7.0005 ms (6.7021/7.0005/7.059) with identical
-  `ts-ok\r\nline:ts-ok\r\n> ` output; import 15.7639 ms (sandbox count 2);
-  fork 24.442 ms (sandbox count 3, source unchanged);
+  identical to the stored `session.dinoesnap`. CLI create 17.1997 ms; shell
+  detach 10.7471 ms; export median 18.3007 ms (runs 18.376/17.3073/18.3007);
+  inspect median 6.8761 ms (7.2511/6.8761/6.7998, `authenticated:false`); tty
+  restore median 6.7756 ms (6.8772/6.7756/6.7309) with identical
+  `ts-ok\r\nline:ts-ok\r\n> ` output; import 17.6396 ms (sandbox count 2);
+  fork 24.2445 ms (sandbox count 3, source unchanged);
   corrupt/foreign inspect exit 1 `invalid_snapshot` with
   `artifact SHA-256 integrity check failed` / `artifact magic must be DINOSNAP`.
-- **TS/WASM parity:** restore median 6.2289 ms (9.3272/6.2289/5.373),
-  snapshot median 11.3945 ms (15.8586/11.3945/11.118), byte-equal to the CLI
+- **TS/WASM parity:** restore median 6.4173 ms (8.7326/6.4173/5.4434),
+  snapshot median 11.4905 ms (16.5667/11.4905/11.2845), byte-equal to the CLI
   artifact (`71f6c846…`, 1,076,257 bytes); fork baseline byte-equal, branches
-  independent (0.0548 ms median over 2 runs); after tty input `ts-ok\n`, TS
+  independent (0.0571 ms median over 2 runs); after tty input `ts-ok\n`, TS
   final artifact 1,076,257 bytes sha256
   `ecdd330b7524248ed68aba7e8f8e30963ddea2c76a9b66e8d52bf55ec83819b6`,
-  CLI re-import/re-export byte-equal (import 18.0083 ms, export 17.884 ms).
+  CLI re-import/re-export byte-equal (import 16.0802 ms, export 18.0902 ms).
   Non-tty `echo.elf` artifact 1,060,166 bytes (snapshot 1,060,031, manifest 79),
   sha256 `a17fb504a570ef24d171f35903b214aa50a24468971b247835414bd17e23a58c`,
   restore/re-snapshot byte-equal, `stdout:"echo:hello\n"`, CLI JSON restore
-  median 7.1448 ms (7.625/7.1448/6.9187), deterministic 44 steps, status
+  median 6.8197 ms (7.6506/6.8197/6.7788), deterministic 44 steps, status
   `exited`, exit 0, no unsupported syscalls.
 - **MCP parity:** 16 tools; chunked import of the 1,076,257-byte artifact in
-  524,288-byte chunks = 3 chunks, total 1,076,257 bytes, median 8.6952 ms
-  (9.32/8.6952/8.6348), format 1/snapshot v17, `sandbox:null`; restored
-  session `mcp-ok\nexit\n` exited 0 with 29 output bytes, median 0.0473 ms
-  (0.0894/0.0473/0.0404); abort reports released with
+  524,288-byte chunks = 3 chunks, total 1,076,257 bytes, median 8.8235 ms
+  (9.5019/8.8235/8.7783), format 1/snapshot v17, `sandbox:null`; restored
+  session `mcp-ok\nexit\n` exited 0 with 29 output bytes, median 0.047 ms
+  (0.0995/0.047/0.0402); abort reports released with
   `unknown transfer "t4"`; invalid artifact import finish returns `isError:true`
   `invalid snapshot artifact: artifact magic must be DINOSNAP` and consumes the
   transfer (`unknown transfer "t5"`).
@@ -340,9 +340,9 @@ re-review and CI delivery remain pending.
   failed, 0 ignored** across 84 test-result suites (72 test binaries + 12
   doc-test suites; the previously noted host-network UDP flake did not recur
   and no reruns were needed); Bun 1.3.14 `typecheck` clean and `bun test`
-  **110 passed / 6 files** (9,501 `expect()` calls, 4.05 s); Python unittest
+  **110 passed / 6 files** (9,501 `expect()` calls, 2.58 s); Python unittest
   **46 passed** (`test_gap_probes` 28, `test_m4a1_dx` 8, `test_m4a2` 4,
-  `test_m4a3` 6, 0.175 s), plus validator `test_m4a3.py` 6 passed; `cargo deny`
+  `test_m4a3` 6, 0.072 s), plus validator `test_m4a3.py` 6 passed; `cargo deny`
   root and fuzz **advisories/bans/licenses/sources ok**; local aarch64 Miri
   (`cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`)
   **11 passed, 0 failed, 2 ignored** of 13 (test harness reported 95.97 s; the
@@ -365,10 +365,10 @@ re-review and CI delivery remain pending.
 - Task 9 local-phase review fix round: stale "clean-tree evidence pending"
   wording and plan wording corrected in `b671b62`.
 - Final whole-branch review: no Critical/Important findings; four minor pre-push
-  fixes applied in the final review-fix commit — accurate WASM error-slot
-  wording, quickstart wording deduplication, `sandbox_session_close` tool
-  description documenting restored-session `save:true` rejection, and this
-  review-closure record. Full gates and clean-tree evidence were rerun after
-  these fixes.
+  fixes applied in `1a17531` — accurate WASM error-slot wording, quickstart
+  wording deduplication, `sandbox_session_close` tool description documenting
+  restored-session `save:true` rejection, and this review-closure record. Full
+  gates and clean-tree evidence were rerun after these fixes (`d882029`, measured
+  docs follow-up).
 - Scoped re-review, push, green CI and final `HEAD == origin/main` remain pending
   for controller closure and are not claimed here.

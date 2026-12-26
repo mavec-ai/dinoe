@@ -22,7 +22,7 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > precedence; `LocalSandboxStore` API is unchanged and interoperates with CLI format v1
 > `session.dinoesnap` artifacts and legacy raw v17 sessions. Local full gates and
 > clean-tree measured evidence are recorded at `bench/results/raw/m4a3_live_snapshot.json`
-> (raw `git_head 3228c1d`, evidence commit `e7198a9`, `2026-12-26T03:24:31Z`);
+> (raw `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`);
 > fresh reviews A/B and the final whole-branch review completed with minor fixes;
 > scoped re-review, push/CI and x86_64 Miri remain pending.
 >

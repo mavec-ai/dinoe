@@ -7,9 +7,10 @@ host-attached terminal, keep a durable interactive shell, export/import/restore/
 fork portable live `.dinoesnap` artifacts, inspect diagnostics, and handle errors
 without exposing host files or relaxed network defaults. M4a3 local full gates
 and clean-tree measured evidence are recorded at
-`bench/results/raw/m4a3_live_snapshot.json` (raw `git_head 3228c1d`,
-evidence commit `e7198a9`, `2026-12-26T03:24:31Z`); fresh review closure,
-push, green CI and x86_64 Miri remain pending. Prior measured M4a2
+`bench/results/raw/m4a3_live_snapshot.json` (raw `git_head 1a17531`,
+evidence commit `d882029`, `2026-12-26T03:45:21Z`); fresh reviews A/B and the
+final whole-branch review completed with minor fixes; scoped re-review, push,
+green CI and x86_64 Miri remain pending. Prior measured M4a2
 evidence remains linked below.
 
 ## 1. Build and check capabilities
