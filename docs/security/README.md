@@ -41,6 +41,37 @@ back into ad-hoc patching.
   chunks `1..=512 KiB` (32 MiB line bound unchanged). The store remains
   single-writer per sandbox with no cross-process
   lock; overlapping writers can race and must be serialized externally.
+- **Image-cache consumers are read-only (M4b1).** The host-side
+  content-addressed image cache (`images/refs.json`, manifests
+  `images/manifests/sha256/<hex>.json` format 1, blobs `images/blobs/sha256/<hex>`
+  canonical `DINOEFS` v3) is trusted-local state with SHA-256 integrity only, not
+  authentication. Only host CLI `dinoe pull` writes it (plus `image rm`/prune).
+  CLI `create --image`, MCP `image_ls`/`sandbox_create({image})` and TypeScript
+  `LocalImageCache`/`LocalSandboxStore.create({image})` validate and read it
+  **read-only**; cache readers make no network requests and take no host paths
+  from callers. Rust consumers reuse `ImageStore`/shared overlay helpers; the
+  TypeScript reader independently enforces canonical reference parsing, real
+  cache directories, bounded regular files with no symlink following, strict
+  bounded `refs.json` (≤1024 refs/≤512 KiB, sorted canonical refs, 64-hex
+  digests, no duplicate/unknown keys/non-integer numbers), strict ≤16 KiB
+  manifests (format 1, `linux/arm64`, `sha256:` rootfs, provenance rules,
+  manifest SHA-256 match), blob metadata ≤384 MiB, SHA-256 blob verification,
+  WASM `FilesystemImage` decode/validation, canonical v3 re-encode equality and
+  handle close on all failure paths. MCP maps cache/store errors to messages
+  without store paths (`CorruptImageStore` → `image cache is corrupt`; missing
+  image hints at `image_ls`/host-side `dinoe pull`); validation failures mutate
+  neither cache nor sandbox store.
+- **Shared template step budget (M4b1).** CLI `--max-steps` default, MCP
+  `MAX_TOOL_STEPS` (exec/session defaults and schema maxima) and TypeScript
+  `TEMPLATE_DEFAULT_MAX_STEPS` (`LocalSandboxStore.exec` default) are
+  **500,000,000** steps; core `DEFAULT_STEP_LIMIT` and SDK
+  `DEFAULT_MAX_STEPS` remain **10,000,000**. The bound is finite and
+  deterministic, explicit smaller user budgets still stop with `step_limit`,
+  there is no fallback/retry, and existing MCP output/session/transfer bounds
+  (`MAX_TOOL_SESSIONS=4`, etc.) are unchanged. No guest syscalls, network
+  policy, WASM ABI (**11**, 0 imports, 82 exports = 79 functions + memory + 2
+  globals), snapshot **v17**, `DINOEFS` v3, sandbox manifest 2 or image
+  manifest/index 1 changed in M4b1.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
 - **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal
   I/O is explicit bytes/API calls in the CLI/embedder; no host terminal fd
@@ -127,6 +158,9 @@ Every feature that touches a trust boundary or input surface must include:
    remain verified when touched; new host-only fields are `serde(skip)` or
    versioned. `.dinoesnap` artifact format is 1 (independent of snapshot v17);
    MCP line bound stays 32 MiB and snapshot transfer bounds stay documented.
+   M4b1 added only read-only host cache consumers and the shared 500M template
+   budget (core/SDK defaults stay 10M) without changing ABI/snapshot/syscall/
+   image formats.
 7. **Dependencies:** new crate/license/version goes through `cargo-deny`;
    prefer existing workspace deps; no GPL/AGPL/unknown sources; keep MSRV
    truthful; pin tools/actions and verify checksums.

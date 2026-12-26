@@ -5,8 +5,23 @@ Typed, zero-runtime-dependency engine SDK over Dinoe WASM (ABI version 11, 0 imp
 `wasm32-unknown-unknown` with no imports and embedded into the package at build time;
 the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 
-> M4a3 scope (SDK/engine 0.20.0, WASM ABI v11, **82 exports / 79 functions**, snapshot
-> v17): adds portable live `.dinoesnap` artifacts (format 1) via
+> M4b1 scope (SDK/engine 0.21.0, WASM ABI v11 unchanged, **82 exports / 79
+> functions**, snapshot v17 unchanged): adds read-only cached-template access to
+> `@mavec/dinoe/control` — `LocalImageCache` (`list()`, `info(reference)`,
+> `get(reference)`) over the shared CLI cache layout and
+> `LocalSandboxStore.create({ image })` (cache-only, conflicts with
+> `rootfs`/OCI sources, applies inline overlays) — plus exported
+> `TEMPLATE_DEFAULT_MAX_STEPS = 500_000_000`; `LocalSandboxStore.exec` uses that
+> template budget when `maxSteps` is omitted, while core `Sandbox` /
+> `DEFAULT_MAX_STEPS` stay **10,000,000**. Cache validation failure messages use
+> `corrupt image store: ...`; readers never write the cache or use the network,
+> and `FilesystemImage` handles from `get()` are caller-owned. Internal
+> `src/host-io.ts` is shared with `control.ts` but not a package export. Clean-tree
+> measured evidence for M4b1 and full gates are pending Task 6 (no M4b1 evidence
+> numbers claimed here).
+>
+> **Previously — M4a3 scope (SDK/engine 0.20.0, WASM ABI v11, 82 exports / 79
+> functions, snapshot v17):** adds portable live `.dinoesnap` artifacts (format 1) via
 > `Sandbox#snapshot(): Uint8Array` and `static async Sandbox.restore(snapshot:
 > Uint8Array | ArrayBuffer): Promise<Sandbox>`, plus exported
 > `SNAPSHOT_ARTIFACT_FORMAT = 1` and `SNAPSHOT_VERSION = 17`. Artifacts are
@@ -537,7 +552,57 @@ await store.create("pulled", {
 });
 ```
 
-`ociImage`/`registryPolicy` are mutually exclusive with `rootfs`/`ociLayout`/`ociRef`;
+Read-only cached images shared with the CLI cache and cached named-sandbox creation
+(M4b1):
+
+```ts
+import {
+  LocalImageCache,
+  LocalSandboxStore,
+  TEMPLATE_DEFAULT_MAX_STEPS,
+} from "@mavec/dinoe/control";
+
+const cache = new LocalImageCache("./store");   // same store directory as the CLI
+const images = await cache.list();              // sorted CachedImageInfo[], no host paths
+const info = await cache.info("py:3.11");       // canonicalized metadata; missing -> error
+const { info: loadedInfo, image } = await cache.get("py:3.11");
+try {
+  image.readFile("/etc/alpine-release");       // live FilesystemImage from canonical blob
+} finally {
+  image.close();                                // caller closes the handle
+}
+
+const store = new LocalSandboxStore("./store");
+await store.create("pybox", {
+  image: "py:3.11",                             // cache-only; never pulls; conflicts with rootfs/OCI
+  dirs: ["/opt/work"],
+  files: { "/etc/msg": "hello\n" },
+  symlinks: { "/opt/link": "/etc/msg" },
+});
+const result = await store.exec("pybox", "/usr/local/bin/python3", {
+  args: ["-S", "-c", "print('ok')"],
+  // maxSteps omitted -> TEMPLATE_DEFAULT_MAX_STEPS (500_000_000, shared template budget);
+  // core Sandbox / DEFAULT_MAX_STEPS stays 10_000_000.
+});
+TEMPLATE_DEFAULT_MAX_STEPS; // 500_000_000
+```
+
+`LocalImageCache` is strictly read-only: it validates canonical references, real
+directories, bounded regular files (no symlinks/oversize/short reads), strict
+`refs.json` (format 1, sorted refs, duplicate/unknown/non-integer guards),
+≤16 KiB manifests (format 1, `linux/arm64`, provenance rules, manifest SHA-256
+match), ≤384 MiB blob metadata, then `get()` verifies the blob SHA-256, decodes
+and re-encodes canonical `DINOEFS` v3 (rejecting noncanonical blobs), closing
+handles on failure. Corruption errors use `corrupt image store: ...`; cache
+files are never written and no network access occurs. Without overlays the
+stored `fs.dinoefs` equals the cached canonical blob bytes; overlays
+(`dirs`/`files`/`devices`/`symlinks`) apply in the established order.
+`LocalSandboxStore.exec` defaults `maxSteps` to `TEMPLATE_DEFAULT_MAX_STEPS`
+(500,000,000) while `Sandbox.builder`/`Sandbox.run` keep `DEFAULT_MAX_STEPS`
+(10,000,000).
+
+`ociImage`/`registryPolicy` are mutually exclusive with `rootfs`/`ociLayout`/`ociRef`
+and `image`;
 `ociImage` requires `registryPolicy` with an explicit exact `allowedHosts` list (an empty
 list denies every host). Every
 registry, token-realm and redirect host must be allowed; proxies, automatic redirects,
@@ -546,7 +611,9 @@ custom CAs and TLS bypasses are not used. Loopback HTTP permission
 registry endpoint (`loopbackHttpEndpoint: true`, requires the permission; otherwise HTTPS
 is used while HTTP loopback token realms/redirects remain permitted). Only anonymous Bearer
 challenge exchange is supported (no private registry credentials). Pull runs entirely on the host; the WASM guest
-still has no network path and MCP tools do not accept image references or host paths.
+still has no network path and MCP tools never accept host paths or network image references
+(MCP `image_ls`/`sandbox_create {image}` accept only validated references from the shared
+local cache, read-only, never pulling).
 
 `LocalSandboxStore` persists guest filesystem writes after every terminal guest outcome
 (`exited`, `step_limit`, `deadlock`, `fault`); host/config errors leave the stored image
@@ -771,7 +838,10 @@ and 10,000,000 steps per `run()` call.
 `FilesystemImage` blobs are capped at 384 MiB (metadata headroom above the
 128 MiB filesystem data budget) and validated with the same filesystem limits; `LocalSandboxStore` rootfs collection enforces those limits,
 regular-file/dir/symlink/char-device entries (block/FIFO/socket nodes rejected), a 256-level depth
-cap, and 4096-byte guest path/target lengths.
+cap, and 4096-byte guest path/target lengths. `LocalSandboxStore.exec` defaults to the
+500,000,000-step template budget (`TEMPLATE_DEFAULT_MAX_STEPS`); cache reads follow the
+image-cache bounds above (refs ≤1024/≤512 KiB, manifest ≤16 KiB, blob ≤384 MiB,
+canonical `DINOEFS` v3).
 OCI `applyOciLayer` bounds blobs at 64 MiB and decompressed tars at 64 MiB with a 32 MiB
 zstd window; layout import bounds JSON documents to 4 MiB, nested indexes to depth 8,
 index descriptors to 4,096, cumulative JSON metadata to 64 MiB, and validates each layer
@@ -805,13 +875,16 @@ to code 12, and uses a bounded 64 datagram/256 KiB persistent queue. Bun 1.3's `
 after local `end()`, so the fixture sequence receives the peer response before guest
 `shutdown(SHUT_WR)`; kernel shutdown semantics remain verified natively and on Linux.
 At most 64 supplementary groups are accepted; modes must be `<= 07777`.
-SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded; the MCP server additionally caps
-model-supplied `maxSteps` at 10,000,000 and `maxOutputBytes` at 16 MiB, and its four
-pull-polled in-memory session tools cap 4 live sessions, 256 args, 1 MiB input/send
-and 1 MiB total queued input, 16 MiB output/call and 10M steps/call (non-durable across
-server restarts; `close {save:true}` persists the guest filesystem, and a >64 KiB
-canonical line closes host input/clears the queue with a typed error instead of
-wedging). Six bounded chunked snapshot tools bring MCP to **16 tools**: export
+SDK `maxSteps`/`maxOutputBytes` are `u32`-bounded (engine/`Sandbox` default 10,000,000);
+`LocalSandboxStore.exec` defaults to the shared 500,000,000-step template budget, and the
+MCP server caps model-supplied `maxSteps` at 500,000,000 (`MAX_TOOL_STEPS`) and
+`maxOutputBytes` at 16 MiB. Its four pull-polled in-memory session tools cap 4 live
+sessions, 256 args, 1 MiB input/send and 1 MiB total queued input, 16 MiB output/call and
+500M template steps/call (non-durable across server restarts; `close {save:true}`
+persists the guest filesystem, and a >64 KiB canonical line closes host input/clears the
+queue with a typed error instead of wedging). Six bounded chunked snapshot tools plus
+read-only `image_ls` and cached `sandbox_create {image}` bring MCP to **17 tools**:
+export
 (`sandbox_session_snapshot_start`/`sandbox_snapshot_export_read`) and import
 (`sandbox_snapshot_import_start`/`write`/`finish`) plus
 `sandbox_snapshot_transfer_abort`; canonical base64 raw chunks up to 512 KiB, at most 4
@@ -824,5 +897,6 @@ transfer; sessions/transfers non-durable. `.dinoesnap` files/artifacts are unaut
 blobs (SHA-256 integrity, not authentication). `seed` accepts `bigint`, safe integer
 `number`, or decimal/`0x` string within u64. The MCP server CLI (`dinoe mcp`) supports
 legacy MCP `2025-11-25`/`2025-06-18` and modern `2026-07-28` over newline-delimited stdio
-with a 32 MiB message cap and no host-path tools (16 tools including session and
-chunked snapshot transfer tools).
+with a 32 MiB message cap and no host-path tools (17 tools including `image_ls`,
+session and chunked snapshot transfer tools). Cache reads are read-only and never pull;
+missing/corrupt cache errors hide store paths.

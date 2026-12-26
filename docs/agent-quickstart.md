@@ -1,21 +1,23 @@
 # Dinoe agent quickstart
 
 Dinoe runs commands from a locally cached Linux/arm64 filesystem image with a
-deterministic user-space kernel and no daemon. This guide covers the M4a3
-workflow (0.20.0): cache a pinned image or prepared template, run commands or a
-host-attached terminal, keep a durable interactive shell, export/import/restore/
-fork portable live `.dinoesnap` artifacts, inspect diagnostics, and handle errors
-without exposing host files or relaxed network defaults. M4a3 local full gates
-and clean-tree measured evidence are recorded at
+deterministic user-space kernel and no daemon. This guide covers the M4b1
+workflow (0.21.0): cache a pinned image or prepared template, copy it into
+named sandboxes from every surface (CLI `create --image`, MCP `image_ls`/
+`sandbox_create({image})`, TS `LocalImageCache`/`LocalSandboxStore.create({image})`),
+run commands or a host-attached terminal, keep a durable interactive shell,
+export/import/restore/fork portable live `.dinoesnap` artifacts, inspect
+diagnostics, and handle errors without exposing host files or relaxed network
+defaults. M4b1 implementation and docs/version bump are complete; clean-tree
+measured evidence and full gates are pending Task 6 (no M4b1 evidence numbers
+are claimed here). Historical measured M4a3 evidence remains at
 `bench/results/raw/m4a3_live_snapshot.json` (raw `git_head 1a17531`,
-evidence commit `d882029`, `2026-12-26T03:45:21Z`); reviews are closed (fresh
-A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch
-`m4a3-live-snapshot-artifact` (tip `0884cfe`) merged to `main` as `dd26410` and
-GitHub Actions delivery run `51933113775`
-(https://github.com/mavec-ai/dinoe/actions/runs/51933113775) succeeded across
+evidence commit `d882029`, `2026-12-26T03:45:21Z`); M4a3 reviews were closed
+(fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`);
+branch `m4a3-live-snapshot-artifact` (tip `0884cfe`) merged to `main` as
+`dd26410` and GitHub Actions delivery run `51933113775` succeeded across
 `msrv`, `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and
-`fuzz-smoke`; docs-only follow-up CI verified green before final delivery.
-Prior measured M4a2 evidence remains linked below.
+`fuzz-smoke`. Prior measured M4a2 evidence remains linked below.
 
 ## 1. Build and check capabilities
 
@@ -25,7 +27,7 @@ cargo build --release -p dinoe-cli
 ./target/release/dinoe doctor --json
 ```
 
-`doctor` is read-only. Its JSON reports `version` (0.20.0), `wasmAbi` (11),
+`doctor` is read-only. Its JSON reports `version` (0.21.0), `wasmAbi` (11),
 `snapshotVersion` (17), `syscalls` (131), default `limits` (template profile:
 128 MiB guest pages/filesystem, 32 MiB max file, 16,384 files, maxPtys 16),
 default-deny `network` policy, `pty` capability (`supported/guestPty/devPts/
@@ -83,6 +85,10 @@ The cache lives under `<store>/images/` as `refs.json` plus content-addressed
 `manifests/sha256/<hex>.json` and `blobs/sha256/<hex>` files. Reads verify
 SHA-256 digests, reject symlinks/non-regular files and unknown fields, and bound
 all sizes. Digest-pinned references cannot be remapped to different content.
+Only host-side `dinoe pull` writes the cache (`image rm` removes refs and
+best-effort prunes); CLI `create --image`, MCP `image_ls`/
+`sandbox_create({image})` and TS `LocalImageCache`/`LocalSandboxStore.create({image})`
+are read-only and never pull or use the network.
 
 ## 3. Run a command from the cache
 
@@ -114,6 +120,43 @@ all sizes. Digest-pinned references cannot be remapped to different content.
 JSON run reports use `status` values `exited`, `step_limit`, `deadlock`,
 `network_wait`, `pty_wait` or `fault`; `stdout`/`stderr` are base64. Step-limit
 and `pty_wait` reports include an actionable `hint`.
+
+## 3a. Cached templates in named sandboxes (M4b1)
+
+CLI (cache read-only; `--image` conflicts with `--rootfs`/`--oci`/`--oci-image`/
+registry flags):
+
+```sh
+./target/release/dinoe --store ./.dinoe create pybox --image py:3.11 \
+  --dir /opt/work --file /etc/msg=./msg.txt --symlink /opt/link=/etc/msg
+./target/release/dinoe --store ./.dinoe exec pybox \
+  /usr/local/bin/python3 -- -S -c 'import sys; print("py-ok", sys.version_info[:2])'
+```
+
+- With no overlays the new sandbox's `fs.dinoefs` equals the cached canonical
+  `DINOEFS` v3 blob bytes; overlays (`--file`/`--dir`/`--device`/`--symlink`)
+  apply in the established order. Missing/invalid/corrupt cache states are
+  typed errors (`not_found`/`invalid_input`/`corrupt_store`) and create no
+  sandbox; cache files are never modified.
+- MCP exposes read-only `image_ls` (17 tools total) returning sorted
+  `{"images":[...]}` and `sandbox_create` accepts optional `"image"` (cached
+  reference from `image_ls`, no host paths/network/pull) plus inline
+  `files`/`dirs`/`symlinks`. Errors hide store paths; missing images hint at
+  `image_ls` or host-side `dinoe pull`.
+- TypeScript (`@mavec/dinoe/control`): `new LocalImageCache(storeDir)` exposes
+  read-only `list()`, `info(reference)`, `get(reference)` (`get` returns
+  `{ info, image: FilesystemImage }`; callers must `image.close()`).
+  `LocalSandboxStore.create(name, { image: "py:3.11", dirs, files, devices,
+  symlinks })` applies the same overlays over the cached base; `image`
+  conflicts with `rootfs`/`ociLayout`/`ociRef`/`ociImage`/`registryPolicy`.
+- Shared template budget: CLI default `--max-steps`, MCP `MAX_TOOL_STEPS`
+  (`sandbox_exec`/session default/limit and schema max) and TypeScript
+  `TEMPLATE_DEFAULT_MAX_STEPS` (`LocalSandboxStore.exec` default) are all
+  **500,000,000** steps, above the historical M4a2-measured Python template
+  startup (55,781,537 steps); core
+  `Sandbox`/`DEFAULT_MAX_STEPS` remain **10,000,000**. Explicit smaller budgets
+  still stop deterministically. MCP output/session/transfer bounds and
+  `MAX_TOOL_SESSIONS = 4` are unchanged.
 
 ## 3b. Terminal sessions
 
@@ -170,8 +213,9 @@ printf 'hello\nexit\n' | ./target/release/dinoe run --tty guest/fixtures/ptytool
   session or resume with `dinoe shell`.
 - MCP clients can use in-memory pull-polled `sandbox_session_start/send/resize/
   close` tools for interactive sessions over stdio (bounded 4 sessions, 256
-  args, 1 MiB input/send and queued input, 16 MiB output/call, 10M steps/call;
-  non-durable across server restarts). The 16-tool MCP surface also includes six
+  args, 1 MiB input/send and queued input, 16 MiB output/call, 500M template
+  steps/call; non-durable across server restarts). The 17-tool MCP surface also
+  includes read-only `image_ls`/cached `sandbox_create {image}` and six
   chunked snapshot tools (`sandbox_session_snapshot_start`,
   `sandbox_snapshot_export_read`,
   `sandbox_snapshot_import_start`/`write`/`finish`,
@@ -265,20 +309,27 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
 - The image cache is single-writer host state: per-operation files/index writes
   are atomic, but concurrent image mutations need external serialization
   (ref-index read-modify-write and best-effort pruning are not cross-process
-  locked). Use one CLI/agent process per store for cache mutations.
+  locked). Use one CLI/agent process per store for cache mutations. Cache
+  consumers (`create --image`, MCP `image_ls`/`sandbox_create`, TS
+  `LocalImageCache`/`LocalSandboxStore.create`) are read-only; MCP/TS cannot
+  write/pull cache entries (host CLI `dinoe pull` remains the only writer) and
+  every host reader validates references, strict refs/manifests, bounds, SHA-256
+  digests and canonical `DINOEFS` v3 blobs with no network access.
 - Do not place secrets in image layers or command arguments. There is no
   authentication envelope on caches/images/session snapshots/live `.dinoesnap`
-  artifacts in M4a1–M4a3; SHA-256 in artifacts is corruption integrity only, not
-  authentication or key management.
+  artifacts in M4a1–M4b1; SHA-256 in artifacts/cache is corruption integrity
+  only, not authentication or key management.
 - PTY support is a bounded deterministic subset (no job-control stop/continue,
   packet mode, non-N_TTY line disciplines, baud/flow-control/`VMIN`/`VTIME`
   timing or SIGHUP-on-hangup). There is still no online guest package install
   (`apk add`/`mount`/DNS/TLS gateway), and OCI runtime config fields
   (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`) are not applied. Live
   `.dinoesnap` artifacts are implemented end-to-end in CLI/TS/WASM/MCP
-  (format 1, snapshot v17, WASM ABI 11/82 exports, MCP 16 tools), but snapshots
-  containing live host-mediated network state are rejected, MCP sessions/
-  transfers are in-memory/non-durable, and no authenticated envelope exists.
+  (format 1, snapshot v17, WASM ABI 11/82 exports, MCP 17 tools including
+  read-only `image_ls`), but snapshots containing live host-mediated network
+  state are rejected, MCP sessions/transfers are in-memory/non-durable, and no
+  authenticated envelope exists. MCP/TS cache access is read-only (no cache
+  writes/pulls); OCI runtime config stays unapplied.
   Session snapshots/artifacts are trusted local blobs (corruption detection, not
   authentication). The store/cache is single-writer per sandbox/store with no
   cross-process lock: overlapping writers can race/lose updates and must be
@@ -288,7 +339,8 @@ outcomes keep their shell-style exit codes (`124` step limit, `125` deadlock,
 
 | Symptom | Action |
 |---|---|
-| `not found in cache` | Run `dinoe image ls --json`; cache the image with `dinoe pull` or fix the reference tag. |
+| `not found in cache` | Run `dinoe image ls --json` (or MCP `image_ls`); cache the image host-side with `dinoe pull` or fix the reference tag. |
+| `corrupt image store` / `image cache is corrupt` | A cached ref/manifest/blob failed validation; list with `dinoe image ls`/`doctor --json`, remove the broken ref (`dinoe image rm <ref>` works even when corrupt) and re-pull host-side. MCP errors intentionally omit store paths. |
 | `invalid_snapshot` | The `.dinoesnap` artifact file failed validation/restore or is not accepted for that operation (malformed/truncated/foreign/non-tty import/live-network state). Inspect it with `dinoe snapshot inspect FILE --json`; recreate a corrupt/foreign artifact from a trusted local live session with `snapshot export`, or use ephemeral `snapshot restore FILE` for non-tty artifacts instead of durable `snapshot import`. Corrupt stored `session.dinoesnap` markers are `corrupt_store`; never restore untrusted artifacts. |
 | `policy` / `OCI registry policy` | Add every registry/token/redirect host with `--registry-allow HOST[:PORT]`; loopback HTTP requires explicit loopback flags. |
 | Guest command not found | Pass an absolute guest path or set `--env PATH=/guest/dir`. |

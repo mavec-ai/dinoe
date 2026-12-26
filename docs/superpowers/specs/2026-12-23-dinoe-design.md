@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2 and M4a3 implemented (workspace/SDK 0.20.0; M4a3 delivered: clean-tree local evidence recorded; reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run `51933113775` including x86_64+aarch64 Miri), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), and §31 the authoritative M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), which supersedes the M4a3 gaps while preserving the clean-room/default-deny/determinism boundaries.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2, M4a3 and M4b1 implemented (workspace/SDK 0.21.0; M4b1 delivered in implementation/docs/version: Task 5 local quick gates recorded; clean-tree M4b1 evidence, full gate matrix, fresh reviews and CI closure pending Tasks 6–7; M4a3 historical 0.20.0 delivery: clean-tree local evidence recorded; reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run `51933113775` including x86_64+aarch64 Miri), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), §31 the historical M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), and §32 the authoritative M4b1 addendum (read-only cached template access across CLI/MCP/TypeScript, 17 MCP tools, shared 500M template step budget, snapshot v17/ABI 11 unchanged), which supersedes the M4b1 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -445,7 +445,10 @@ Ordered after M0, each as its own design + plan:
      DNS/hostname policy, raw/ICMP sockets or further transports (no raw host passthrough);
      each remaining slice gets its own design/plan.
 6. **M4 — Platform:** CLI/TS/WASM/MCP live-machine snapshot artifacts (`.dinoesnap`)
-   delivered in 0.20.0 (M4a3; artifact format 1, snapshot v17, WASM ABI 11; see §31), daemon/remote
+   delivered in 0.20.0 (M4a3; artifact format 1, snapshot v17, WASM ABI 11; see §31) and
+   read-only cached-template access delivered in 0.21.0 (M4b1; CLI `create --image`,
+   MCP `image_ls`/cached create, TS `LocalImageCache`/cached create, shared 500M
+   template budget; see §32), daemon/remote
    backend abstraction, optional KVM/HVF native backends via the same `CpuState`/kernel
    seam, x86-64 evaluation, browser demo page, fuzzing/differential testing against Linux.
 7. **Hardening:** fuzz ELF loader, syscall paths, interpreter decoder; differential tests vs
@@ -4083,7 +4086,7 @@ MSRV 1.87 unchanged. Research/evidence:
   recorded in the plan ledger and research note.
 
 
-## 31. M4a3 addendum — live `.dinoesnap` artifacts across CLI, WASM ABI 11 and MCP (authoritative; implemented in 0.20.0)
+## 31. M4a3 addendum — live `.dinoesnap` artifacts across CLI, WASM ABI 11 and MCP (historical 0.20.0; implemented; current behavior in §32)
 
 **Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured evidence
 and the full local gate matrix are recorded below (§31.6) at
@@ -4350,3 +4353,167 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   final delivery.
   Recorded in the plan ledger and
   `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
+
+
+## 32. M4b1 addendum — read-only cached template access across CLI, MCP and TypeScript and shared 500M template budget (authoritative; implemented in 0.21.0)
+
+**Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–5 complete
+(Task 1–4 code/runner commits `25f9fef`, `c23ba38`, `fb84226`, `f9e70fa`; Task 5
+is the version/docs/spec/security/ledger commit); local Task 5 quick gates are
+recorded in the research note and plan ledger. Clean-tree measured evidence
+(`bench/results/raw/m4b1_template_access.json`), the full local gate matrix,
+fresh read-only reviews and CI closure are **pending Tasks 6–7** — no M4b1
+evidence numbers are claimed. Historical M4a1/M4a2/M4a3 measured evidence and
+§31 remain unchanged. This addendum supersedes the image-cache read gap left
+open by §29/§30/§31.
+
+**Version matrix:** workspace/SDK/fuzz **0.21.0**; snapshot wire **v17
+unchanged**; WASM ABI **11 unchanged** (**0 imports, 82 exports** = 79
+functions + memory + 2 globals); `DINOEFS` **v3**, sandbox manifest **2**,
+image manifest/index **1**, **131** AArch64 syscalls unchanged; MCP **17 tools**
+(adds read-only `image_ls`; `sandbox_create` schema adds optional `image`);
+MCP 32 MiB JSON-RPC line bound, output/session/transfer bounds and
+`MAX_TOOL_SESSIONS = 4` unchanged. Cache layout stays `images/refs.json`
+format 1, manifests `images/manifests/sha256/<hex>.json` format 1, blobs
+`images/blobs/sha256/<hex>` canonical `DINOEFS` v3.
+
+### 32.1 Shared template step budget
+
+- `dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT = 500_000_000`, documented as the
+  bounded template execution budget used by the CLI default `--max-steps`, MCP
+  `MAX_TOOL_STEPS` (sandbox_exec/session defaults, validations and schema
+  maxima), and TypeScript `TEMPLATE_DEFAULT_MAX_STEPS`
+  (`LocalSandboxStore.exec` default when `options.maxSteps` is omitted).
+- Core `DEFAULT_STEP_LIMIT` and SDK `DEFAULT_MAX_STEPS` stay **10,000,000**.
+  Explicit user limits remain honored; smaller budgets stop deterministically
+  with `step_limit`; no automatic fallback or retry hides a step-limit result.
+- Rationale: the M4a2-measured `python:3.11-alpine3.22` template startup
+  (`python3 -S -c ...`, 55,781,537 steps) exceeded the previous 10M MCP cap
+  and TS store default, so read-only cache access alone would leave cached
+  Python templates unusable outside CLI `run`. The budget is finite,
+  deterministic and matches the existing CLI default; MCP output/session/
+  transfer and filesystem bounds are unchanged.
+
+### 32.2 CLI `create --image`
+
+`dinoe create NAME --image REF` (mutually exclusive with `--rootfs`, `--oci`,
+`--oci-ref`, `--oci-image` and registry flags; clap conflict exit 2) loads the
+canonicalized cached image through `ImageStore::get` (cache-only; no pull or
+network), applies existing `--file`/`--dir`/`--device`/`--symlink` overlays in
+the established order via shared helpers, and persists the named sandbox.
+With no overlays the stored `fs.dinoefs` equals the cached canonical blob
+bytes; cache files are never modified. Missing/invalid/corrupt cache states use
+existing typed CLI errors (`not_found`/`invalid_input`/`corrupt_store`) with
+`dinoe image ls`/`dinoe pull` hints and create no sandbox on failure.
+
+### 32.3 MCP `image_ls` and cached `sandbox_create`
+
+- **`image_ls`** (17th tool, appended to the deterministic tool order): no
+  arguments; returns `{"images": ImageInfo[]}` in sorted reference order from
+  `ImageStore::ls` (validates refs/manifests/blob metadata; empty array on an
+  absent/empty cache). Read-only, no host paths, no network, never pulls.
+- **`sandbox_create`** adds optional `image: string`. Non-empty references load
+  via `ImageStore::get` from the shared cache; inline `files`/`dirs`/`symlinks`
+  overlays apply over the cached base with the same defaults/order/bounds as CLI
+  cached create. Non-image creation keeps its existing behavior byte-identically.
+- **Errors:** `ImageNotFound(reference)` returns a message naming `image_ls`
+  and host-side `dinoe pull <reference>`; `CorruptImageStore(_)` maps to
+  `"image cache is corrupt"`; existing store/host I/O categories stay generic
+  and no store/host path is exposed. Empty/invalid `image` values are rejected.
+- MCP fuzz seed `fuzz/seeds/mcp/image_ls.jsonl` covers legacy init, empty
+  `image_ls`, and a missing cached `sandbox_create` error.
+
+### 32.4 TypeScript read-only cache and cached create
+
+Internal `sdk/typescript/src/host-io.ts` (not a package export) shares
+`DinoeControlError`, `errno`, strict UTF-8 decoding, real-directory checks,
+bounded regular-file reads, duplicate-key detection (including nested objects)
+and non-integer-number scanning with `control.ts`; behavior of existing control
+APIs is unchanged.
+
+`sdk/typescript/src/image-cache.ts` is re-exported from `@mavec/dinoe/control`:
+types `ImageSource = "oci-registry" | "oci-layout" | "rootfs"`,
+`ImageProvenance`, `CachedImageInfo`, `CachedImage`, and class
+`LocalImageCache(storeDir)` with `list()`, `info(reference)` and
+`get(reference)` (returns `{ info, image: FilesystemImage }`; caller must close
+`image`; failure paths close handles and never write cache files).
+
+Validation mirrors Rust `ImageStore`: bounded canonical reference parsing;
+`images`/`manifests/sha256`/`blobs/sha256` as real directories and all files as
+bounded regular files (no symlinks/short reads/oversized files); strict
+`refs.json` ≤512 KiB (format 1, ≤1024 refs, strictly sorted canonical refs,
+64-hex digests, no unknown/duplicate keys or non-integer numbers); strict
+manifests ≤16 KiB (format 1, `linux/arm64`, `sha256:` rootfs, provenance
+source/pinned-reference/canonical-registry/logical-layout/bounded license rules,
+manifest SHA-256 equals filename); blob metadata ≤384 MiB for `list`/`info`;
+`get()` reads the bounded blob, verifies SHA-256, decodes/validates via WASM
+`FilesystemImage`, re-encodes canonical v3 bytes and rejects noncanonical blobs.
+Missing cache/refs yields `list() == []` and `get`/`info` `image "<canonical>"
+not found in cache`; corruption uses `corrupt image store: ...` without host
+paths beyond normal TS store error conventions.
+
+`LocalSandboxStore.create` accepts `image?: string`, mutually exclusive with
+`rootfs`, `ociLayout`, `ociRef`, `ociImage` and `registryPolicy` (validated
+before I/O); cached base loading uses `LocalImageCache.get`, then existing
+inline overlays in order, default `/dev` devices and validation. Failed
+overlay/validation closes the image handle and writes no sandbox. Non-image
+create behavior is unchanged. `LocalSandboxStore.exec` uses
+`TEMPLATE_DEFAULT_MAX_STEPS` when `maxSteps` is omitted; explicit overrides are
+unchanged.
+
+### 32.5 Trust, determinism and limits
+
+- **Read-only cache consumers:** CLI `create --image`, MCP `image_ls`/
+  `sandbox_create({image})` and TS `LocalImageCache`/`LocalSandboxStore.create({image})`
+  never write/pull/mutate the cache and make no network requests. Only host CLI
+  `dinoe pull` writes the cache (plus CLI `image rm`/best-effort prune).
+- **Trusted-local content-addressed state:** SHA-256 integrity is not
+  authentication; provenance stores bounded metadata and never host paths;
+  readers enforce no symlinks, bounded regular files, strict JSON/digests,
+  canonical references and canonical `DINOEFS` v3. No host paths are accepted
+  from MCP/TS callers; MCP errors omit store paths.
+- **Cross-surface determinism:** the same cached image and overlay sequence
+  yields byte-identical named sandbox `fs.dinoefs` across CLI, MCP and TS; no
+  overlay case equals the cached canonical blob bytes; failed/missing/invalid/
+  corrupt cases leave no sandbox or cache mutation.
+- **Out of scope/remaining gaps:** MCP/TS cache writes or pulling (host CLI
+  `dinoe pull` only); OCI runtime config (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/
+  `User`) remains unapplied; cache remains single-writer with no cross-process
+  lock; MCP sessions/transfers non-durable; authenticated artifacts, guest
+  online package/DNS/TLS, x86-64 remain future work.
+
+### 32.6 Verification ledger
+
+- **Deterministic tests implemented:** CLI cached create/overlay/conflict/
+  missing-invalid-corrupt/no-mutation/no-network/budget constant
+  (`crates/dinoe-cli/tests/images.rs`); MCP 17-tool schema/`image_ls`/
+  cached-create byte parity/overlay parity/safe errors/non-image unchanged/
+  `MAX_TOOL_STEPS = 500_000_000`/schema max/budget behavior
+  (`crates/dinoe-mcp/tests/image_contract.rs`, `mcp_contract.rs`, fuzz seed);
+  TS `LocalImageCache` happy path + strict corruption matrix + handle closure +
+  cache immutability, `create({image})` parity/conflicts/errors,
+  `exec` default template budget vs core 10M default
+  (`sdk/typescript/test/image-cache.test.ts`); Python evidence runner/validator
+  (`bench/run_m4b1_template_access.py`, `bench/m4b1_harness.py`,
+  `bench/m4b1_ts_probe.ts`, `bench/test_m4b1.py`).
+- **Task 5 quick gates (local, 2026-12-26, macOS arm64) — PASS:** workspace
+  `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets
+  --locked -- -D warnings`, `cargo test --workspace --locked` (**643 passed, 0
+  failed, 0 ignored** across 85 test-result suites); TS `scripts/build.ts
+  --skip-cargo` + `typecheck` clean and `bun test` (**115 passed / 0 failed,
+  11,380 expect calls / 7 files**, Bun 1.3.14); Python unittest
+  `test_gap_probes` + `test_m4a1_dx` + `test_m4a2` + `test_m4a3` + `test_m4b1`
+  **56 tests OK** (28/8/4/6/10, 0.171 s). These were quick gates only and are
+  superseded by the Task 6 full matrix (release rebuild, Miri, fuzz smoke,
+  cargo-deny, MSRV, ABI/unsafe/sha2 scripts) and clean-tree evidence.
+- **Clean-tree measured evidence and full gates (Task 6 — pending):** release
+  CLI `dinoe 0.21.0` + release WASM ABI 11/0 imports/82 exports/79 functions +
+  matching embedded TS WASM; pinned `python:3.11-alpine3.22`
+  (`python@sha256:a4fc589b32e824f3f02ed9d7e7be19518aa47e105b80416336af9f202275a489`)
+  pulled once via CLI; CLI/MCP/TS list/create/exec parity, timings, hashes,
+  cache-read-only invariant, 500M default budget, rejection/no-host-path checks
+  and all 10 evidence checks (`cacheReadOnly`, `cliCacheParity`,
+  `mcpImageParity`, `tsImageParity`, `overlayParity`, `templatePythonParity`,
+  `templateBudget`, `invalidRejected`, `noHostPaths`, `abiSurface`);
+  full gate matrix, fresh reviews, merge/push and green CI are Tasks 6–7.
+  All measured M4b1 values are **explicit placeholders, not claims** until then.

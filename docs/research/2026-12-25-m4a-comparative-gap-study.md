@@ -8,6 +8,19 @@
 > `bench/gap_harness.py`, `bench/gap_probes/`; Phase 1 performance evidence:
 > `docs/research/2026-12-25-phase1-performance-optimization.md`.
 >
+> **Post-M4b1 update (2026-12-26, Dinoe 0.21.0):** the M4b1 cached-template
+> access slice closes the cache-read gap: CLI `create NAME --image REF`, MCP
+> read-only `image_ls` (17 tools total) + `sandbox_create({image})`, and
+> TypeScript read-only `LocalImageCache` + `LocalSandboxStore.create({image})`
+> read the shared host-verified cache without pulling/writing or network access,
+> with a shared 500,000,000-step template budget for CLI/MCP/TS store execution
+> (core/SDK defaults stay 10,000,000). Cache writes/pulls remain host CLI-only
+> (`dinoe pull`); OCI runtime config, authenticated artifacts, online guest
+> package/DNS/TLS provisioning and x86-64 remain open. Implementation/docs are
+> complete; clean-tree M4b1 measured evidence and full gates are pending Task 6
+> (see §12, spec §32 and
+> `docs/research/2026-12-26-m4b1-cached-template-access.md`).
+>
 > **Post-M4a2 update (2026-12-26, Dinoe 0.19.0):** the M4a2 vertical slice is
 > implemented and verified; see §10 and
 > `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`. The executive
@@ -663,3 +676,64 @@ and the plan ledger; reviews closed (scoped re-review PASS on
 `51933113775` across `msrv`, `rust-and-sdk`, `dependency-policy`, `miri`
 x86_64+aarch64 and `fuzz-smoke`; docs-only follow-up CI verified green before
 final delivery.
+
+
+## 12. Post-M4b1 update (0.21.0, 2026-12-26)
+
+M4b1 closes the image-cache read gap identified in §11 while preserving the
+historical 0.17.0 matrix and the 0.18.0/M4a1, 0.19.0/M4a2 and 0.20.0/M4a3
+records above. Delivered in 0.21.0:
+
+- **CLI:** `dinoe create NAME --image REF` builds a named sandbox from a
+  validated cached image (local cache only, never pulls), with existing
+  `--file`/`--dir`/`--device`/`--symlink` overlays applied in order; mutually
+  exclusive with rootfs/OCI/registry source flags. Cache reads are read-only;
+  missing/invalid/corrupt states are typed errors with hints and no sandbox is
+  created on failure.
+- **MCP:** read-only `image_ls` lists validated cached images in sorted
+  reference order (**17 tools total**), and `sandbox_create` accepts an optional
+  cached `image` plus inline `files`/`dirs`/`symlinks` overlays. Cache
+  I/O/corruption errors never expose store paths; missing images hint at
+  `image_ls`/host-side `dinoe pull`; non-image create behavior is unchanged.
+- **TypeScript:** `@mavec/dinoe/control` exports read-only `LocalImageCache`
+  (`list`/`info`/`get`, caller closes `get()`'s `FilesystemImage`) over the
+  same cache layout with independent strict validation (canonical refs, bounded
+  regular files/no symlinks, strict refs/manifests, SHA-256 digests, canonical
+  `DINOEFS` v3 decode/re-encode, handle cleanup on failures) and
+  `LocalSandboxStore.create({image})` with the established overlay order and
+  option conflicts; internal `host-io.ts` shares host-I/O helpers without a new
+  package export.
+- **Template step budget:** `dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT = MCP
+  MAX_TOOL_STEPS = TS TEMPLATE_DEFAULT_MAX_STEPS = 500,000,000` for CLI/MCP/TS
+  store execution; core `DEFAULT_STEP_LIMIT` and SDK `DEFAULT_MAX_STEPS` stay
+  **10,000,000**. This lets the cached M4a2-measured Python template
+  (`python:3.11-alpine3.22`, ~55.8M steps for `python3 -S -c ...`) run through
+  CLI/MCP/TS; explicit smaller budgets still stop deterministically and MCP
+  output/session/transfer bounds and `MAX_TOOL_SESSIONS=4` are unchanged.
+- **Unchanged boundaries:** workspace/SDK/fuzz **0.21.0**; snapshot **v17**,
+  WASM ABI **11** (0 imports, 82 exports = 79 functions + memory + 2 globals),
+  `DINOEFS` **v3**, sandbox manifest **2**, image manifest/index **1**, **131**
+  syscalls; no new guest syscalls, network policy, cache write/pull API or
+  trust boundary. Cache layout/format stays `images/refs.json` + manifest/blob
+  content addressing; cache remains trusted-local integrity-only state
+  (SHA-256, not authentication), single-writer CLI-managed with no cross-process
+  lock.
+
+**Remaining gaps after M4b1:** MCP/TS cache writes or image pulling (cache
+provisioning remains host-side CLI `dinoe pull`); OCI runtime config
+application (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/`User`); optional
+authenticated snapshot envelopes (HMAC/signatures/key management); live
+host-mediated network state snapshots; online guest package provisioning
+(`apk add` still lacks `mount`/`umount2`, DNS/TLS/SNI gateway and hostname
+allowlist; offline pinned templates remain the provisioning path); full
+PTY/job-control parity; x86-64/KVM/HVF; raw/ICMP and UDP server
+`listen`/`accept`; private registry credentials; capability sets/user
+namespaces/ACLs/xattrs; cross-process store locking; daemon/remote backends.
+
+**M4b1 verification status:** deterministic CLI/MCP/TS tests and the Task 4
+evidence runner/validator are implemented. Task 5 performed the version bump
+(0.21.0), docs/spec/security/ledger updates and local quick gates; clean-tree
+raw evidence (`bench/results/raw/m4b1_template_access.json`), the full local
+gate matrix, fresh reviews and CI closure are pending Tasks 6–7. No M4b1
+measured numbers are claimed in this update; see
+`docs/research/2026-12-26-m4b1-cached-template-access.md` for placeholders.

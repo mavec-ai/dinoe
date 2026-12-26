@@ -338,6 +338,23 @@ Container images pinned in raw JSON metadata:
   recorded at raw `git_head 1a17531`, evidence commit `d882029`,
   `2026-12-26T03:45:21Z`; reviews closed, merged to `main` as `dd26410` with
   green CI run `51933113775`; only measured values are recorded here).
+- M4b1 cached-template access evidence (`run_m4b1_template_access.py`/
+  `m4b1_harness.py`/`m4b1_ts_probe.ts`): the runner requires a clean git tree,
+  exact release CLI `dinoe 0.21.0`, release WASM ABI 11 with 0 imports / 82
+  exports (79 functions), and a byte-identical TS SDK embedded WASM module
+  before Docker work; exports the pinned `python:3.11-alpine3.22` rootfs
+  host-side, pulls it once with `dinoe pull py:3.11 --rootfs`, then exercises
+  CLI/TS/MCP read-only cache access, cached create/overlay parity against the
+  same store, and cached Python execution (`python3 -S -c ...` -> `py-ok
+  (3, 11)`) under the shared 500,000,000-step template budget, plus
+  missing/invalid/corrupt rejection and host-path leak checks. `checks`
+  (`cacheReadOnly`, `cliCacheParity`, `mcpImageParity`, `tsImageParity`,
+  `overlayParity`, `templatePythonParity`, `templateBudget`, `invalidRejected`,
+  `noHostPaths`, `abiSurface`) must all be true; host paths are rejected.
+  **Status: raw evidence `results/raw/m4b1_template_access.json` is pending
+  Task 6** (clean-tree measured run after the 0.21.0 docs/version commit; no
+  M4b1 measurements are recorded here yet). Historical M4a1/M4a2/M4a3 raw
+  evidence remains unchanged.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,
