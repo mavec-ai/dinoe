@@ -108,9 +108,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dinoe-artifact"
+version = "0.19.0"
+dependencies = [
+ "dinoe-core",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+]
+
+[[package]]
 name = "dinoe-control"
 version = "0.19.0"
 dependencies = [
+ "dinoe-artifact",
  "dinoe-core",
  "dinoe-oci",
  "libc",
@@ -156,6 +168,7 @@ dependencies = [
 name = "dinoe-fuzz"
 version = "0.0.0"
 dependencies = [
+ "dinoe-artifact",
  "dinoe-control",
  "dinoe-core",
  "dinoe-cpu",
@@ -185,6 +198,7 @@ name = "dinoe-mcp"
 version = "0.19.0"
 dependencies = [
  "base64",
+ "dinoe-artifact",
  "dinoe-control",
  "dinoe-core",
  "serde",

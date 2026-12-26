@@ -107,8 +107,9 @@ pub fn network(data: &[u8]) {
 }
 
 /// Fuzz snapshot restore: mode 0 is a raw blob, mode 1 wraps arbitrary bytes
-/// in a valid v17 header+FNV checksum so postcard/validation run, other modes
-/// pass the input directly to `Sandbox::restore`.
+/// in a valid v17 header+FNV checksum so postcard/validation run, mode 2
+/// consumes a live `.dinoesnap` artifact via `inspect` then `restore`, and
+/// other modes pass the input directly to `Sandbox::restore`.
 pub fn snapshot(data: &[u8]) {
     if data.len() > MAX_SNAPSHOT_BYTES {
         return;
@@ -117,16 +118,20 @@ pub fn snapshot(data: &[u8]) {
         return;
     };
     let restored = match mode {
-        0 => Sandbox::restore(rest),
+        0 => Sandbox::restore(rest).map_err(|_| ()),
         1 => {
             let mut blob = Vec::with_capacity(SNAPSHOT_HEADER_LEN + rest.len());
             blob.extend_from_slice(SNAPSHOT_MAGIC);
             blob.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
             blob.extend_from_slice(&fnv1a64(rest).to_le_bytes());
             blob.extend_from_slice(rest);
-            Sandbox::restore(&blob)
+            Sandbox::restore(&blob).map_err(|_| ())
         }
-        _ => Sandbox::restore(data),
+        2 => {
+            let _ = dinoe_artifact::inspect(rest);
+            dinoe_artifact::restore(rest).map_err(|_| ())
+        }
+        _ => Sandbox::restore(data).map_err(|_| ()),
     };
     if let Ok(mut sandbox) = restored {
         let _ = sandbox.run_steps(5_000);

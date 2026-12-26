@@ -3237,6 +3237,176 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_artifact_exports_validate_abi_phases_pointers() {
+        assert_eq!(DINOE_WASM_ABI_VERSION, 11);
+
+        // A built handle stays usable for phase/pointer prechecks without
+        // encoding a 1 MiB snapshot artifact.
+        let builder = dinoe_sandbox_new();
+        assert_ne!(builder, 0);
+        // SAFETY: HELLO is a valid readable native slice for the call.
+        assert_eq!(
+            unsafe { dinoe_sandbox_set_program(builder, HELLO.as_ptr(), HELLO.len() as u32) },
+            OK
+        );
+        assert_eq!(dinoe_sandbox_build(builder), OK);
+        assert_eq!(dinoe_sandbox_step_limit(builder), 10_000_000.0);
+        assert_eq!(slot_error(builder), None);
+        let garbage = b"not a snapshot artifact";
+        // SAFETY: all calls below either pass valid buffers or are rejected by prechecks.
+        unsafe {
+            assert_eq!(
+                dinoe_sandbox_load_snapshot(builder, garbage.as_ptr(), garbage.len() as u32),
+                ERR_WRONG_PHASE
+            );
+            assert_eq!(
+                dinoe_sandbox_load_snapshot(builder, std::ptr::null(), 1),
+                ERR_WRONG_PHASE
+            );
+            assert_eq!(
+                dinoe_sandbox_load_snapshot(u32::MAX, garbage.as_ptr(), garbage.len() as u32),
+                ERR_INVALID_HANDLE
+            );
+            assert_eq!(
+                dinoe_sandbox_load_snapshot(u32::MAX, std::ptr::null(), 1),
+                ERR_INVALID_HANDLE
+            );
+            assert_eq!(
+                dinoe_sandbox_snapshot_copy(builder, std::ptr::null_mut(), 1),
+                ERR_NULL_POINTER
+            );
+            assert_eq!(
+                dinoe_sandbox_snapshot_copy(u32::MAX, std::ptr::null_mut(), 1),
+                ERR_INVALID_HANDLE
+            );
+        }
+        assert_eq!(slot_error(builder), None);
+
+        let image = dinoe_fsimage_new();
+        assert_ne!(image, 0);
+        let mut buffer = [0u8; 8];
+        assert_eq!(dinoe_sandbox_snapshot_len(image), ERR_WRONG_PHASE);
+        assert_eq!(dinoe_sandbox_step_limit(image), -1.0);
+        assert_eq!(dinoe_sandbox_snapshot_len(u32::MAX), ERR_INVALID_HANDLE);
+        assert_eq!(dinoe_sandbox_step_limit(u32::MAX), -1.0);
+        // SAFETY: wrong-phase image handle rejected before pointer dereference.
+        assert_eq!(
+            unsafe { dinoe_sandbox_snapshot_copy(image, std::ptr::null_mut(), 1) },
+            ERR_WRONG_PHASE
+        );
+        // SAFETY: wrong-phase image handle rejected before pointer dereference.
+        assert_eq!(
+            unsafe { dinoe_sandbox_snapshot_copy(image, buffer.as_mut_ptr(), 1) },
+            ERR_WRONG_PHASE
+        );
+
+        let empty_builder = dinoe_sandbox_new();
+        assert_ne!(empty_builder, 0);
+        assert_eq!(dinoe_sandbox_step_limit(empty_builder), -1.0);
+        assert_eq!(dinoe_sandbox_snapshot_len(empty_builder), ERR_WRONG_PHASE);
+        assert_eq!(dinoe_sandbox_close(empty_builder), OK);
+
+        // Fresh-handle requirement and pointer/length precedence.
+        let non_fresh = dinoe_sandbox_new();
+        assert_ne!(non_fresh, 0);
+        assert_eq!(dinoe_sandbox_set_uid(non_fresh, 1), OK);
+        // SAFETY: garbage is a valid readable slice.
+        assert_eq!(
+            unsafe {
+                dinoe_sandbox_load_snapshot(non_fresh, garbage.as_ptr(), garbage.len() as u32)
+            },
+            ERR_INVALID_ARGUMENT
+        );
+        assert!(slot_error(non_fresh).unwrap().contains("fresh"));
+        // SAFETY: null with nonzero length is rejected before dereference.
+        assert_eq!(
+            unsafe { dinoe_sandbox_load_snapshot(non_fresh, std::ptr::null(), 1) },
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(dinoe_sandbox_close(non_fresh), OK);
+        // SAFETY: closed handle rejected before pointer dereference.
+        assert_eq!(
+            unsafe { dinoe_sandbox_load_snapshot(non_fresh, std::ptr::null(), 1) },
+            ERR_INVALID_HANDLE
+        );
+
+        let fresh = dinoe_sandbox_new();
+        assert_ne!(fresh, 0);
+        // SAFETY: null with nonzero length must be rejected before dereference.
+        assert_eq!(
+            unsafe { dinoe_sandbox_load_snapshot(fresh, std::ptr::null(), 1) },
+            ERR_NULL_POINTER
+        );
+        // Oversize input is rejected before any pointer read (oversize beats null).
+        // SAFETY: rejected by length check before pointer dereference.
+        assert_eq!(
+            unsafe { dinoe_sandbox_load_snapshot(fresh, std::ptr::null(), u32::MAX) },
+            ERR_INVALID_ARGUMENT
+        );
+        // Malformed artifact bytes fail closed without consuming freshness and
+        // store a stable error in the slot.
+        // SAFETY: garbage is a valid readable slice.
+        assert_eq!(
+            unsafe { dinoe_sandbox_load_snapshot(fresh, garbage.as_ptr(), garbage.len() as u32) },
+            ERR_INVALID_ARGUMENT
+        );
+        let first_error = slot_error(fresh).expect("corrupt load stores an error");
+        assert_eq!(dinoe_sandbox_step_limit(fresh), -1.0);
+        // SAFETY: garbage is a valid readable slice.
+        assert_eq!(
+            unsafe { dinoe_sandbox_load_snapshot(fresh, garbage.as_ptr(), garbage.len() as u32) },
+            ERR_INVALID_ARGUMENT
+        );
+        assert_eq!(slot_error(fresh).as_deref(), Some(first_error.as_str()));
+        // Wrong-phase reads do not clear the stored error.
+        assert_eq!(dinoe_sandbox_snapshot_len(fresh), ERR_WRONG_PHASE);
+        assert_eq!(slot_error(fresh).as_deref(), Some(first_error.as_str()));
+        assert_eq!(dinoe_sandbox_close(fresh), OK);
+
+        // Live network state makes snapshot encoding fail with ERR_SNAPSHOT and
+        // stores the artifact error in the slot.
+        const NETWAIT: &[u8] = include_bytes!("../../../guest/fixtures/netwait.elf");
+        let net = dinoe_sandbox_new();
+        assert_ne!(net, 0);
+        let host = b"127.0.0.1";
+        // SAFETY: valid slices for the calls below.
+        unsafe {
+            assert_eq!(
+                dinoe_sandbox_set_program(net, NETWAIT.as_ptr(), NETWAIT.len() as u32),
+                OK
+            );
+            assert_eq!(
+                dinoe_sandbox_add_net_allow(net, host.as_ptr(), host.len() as u32, 8080),
+                OK
+            );
+        }
+        assert_eq!(dinoe_sandbox_build(net), OK);
+        assert_eq!(dinoe_sandbox_run(net), STATUS_NETWORK_WAIT);
+        assert_eq!(dinoe_sandbox_snapshot_len(net), ERR_SNAPSHOT);
+        assert!(
+            slot_error(net)
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("network")
+        );
+        let mut dst = vec![0u8; 64];
+        // SAFETY: dst is writable for 64 bytes.
+        assert_eq!(
+            unsafe { dinoe_sandbox_snapshot_copy(net, dst.as_mut_ptr(), 64) },
+            ERR_SNAPSHOT
+        );
+        assert!(slot_error(net).is_some());
+        assert_eq!(dinoe_sandbox_close(net), OK);
+
+        assert_eq!(dinoe_sandbox_close(builder), OK);
+        assert_eq!(dinoe_sandbox_close(image), OK);
+    }
+
+    #[test]
+    #[cfg_attr(
+        miri,
+        ignore = "1 MiB artifact encode/restore exceeds Miri budget; phases/pointers run in snapshot_artifact_exports_validate_abi_phases_pointers"
+    )]
     fn snapshot_artifact_exports_validate_abi_phases_pointers_and_roundtrip() {
         assert_eq!(DINOE_WASM_ABI_VERSION, 11);
 
