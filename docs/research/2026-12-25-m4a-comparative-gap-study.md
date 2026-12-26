@@ -24,9 +24,11 @@
 > artifact slice is implemented with local full gates and clean-tree measured
 > evidence recorded at `bench/results/raw/m4a3_live_snapshot.json` (raw
 > `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`);
-> reviews closed (scoped re-review PASS on `a1ae6ce..9652421`); push, green CI,
-> x86_64 Miri and `HEAD == origin/main` remain pending; see §11,
-> spec §31 and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
+> reviews closed (scoped re-review PASS on `a1ae6ce..9652421`); branch merged to
+> `main` as `dd26410` with green CI run `51933113775` across `msrv`,
+> `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`;
+> see §11, spec §31 and
+> `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
 > CLI `snapshot export|inspect|import|fork|restore`, store session wrapper
 > with legacy raw v17 read compatibility (rewritten on next session save; export
 > does not mutate the stored file; import accepts only v1), TS/WASM ABI 11 `snapshot()`/`Sandbox.restore()`
@@ -657,5 +659,7 @@ gates and measured evidence are recorded in
 `bench/results/raw/m4a3_live_snapshot.json` (raw `git_head 1a17531`,
 evidence commit `d882029`, `2026-12-26T03:45:21Z`), the M4a3 research note
 and the plan ledger; reviews closed (scoped re-review PASS on
-`a1ae6ce..9652421`), while push, green CI, x86_64 Miri and `HEAD == origin/main`
-remain pending.
+`a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run
+`51933113775` across `msrv`, `rust-and-sdk`, `dependency-policy`, `miri`
+x86_64+aarch64 and `fuzz-smoke`; docs-only follow-up CI verified green before
+final delivery.

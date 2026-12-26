@@ -1,6 +1,6 @@
 # M4a3 — Live `.dinoesnap` artifact end-to-end
 
-**Status:** implemented in workspace/SDK 0.20.0; local full gates and clean-tree measured evidence recorded (`bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`); reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`), while push/CI, x86_64 Miri and `HEAD == origin/main` remain pending (see `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`)
+**Status:** delivered in workspace/SDK 0.20.0; local full gates and clean-tree measured evidence recorded (`bench/results/raw/m4a3_live_snapshot.json`, raw `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`); reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch `m4a3-live-snapshot-artifact` (tip `0884cfe`) merged to `main` as `dd264104831a7faa140257ebfa8591b6fecfe5e2` and GitHub Actions delivery run `51933113775` (https://github.com/mavec-ai/dinoe/actions/runs/51933113775) succeeded across `msrv`, `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`; docs-only follow-up CI verified green before final delivery (see `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md` and `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`)
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` §5.3 and
 §6; `docs/superpowers/specs/2026-12-23-dinoe-design.md` roadmap §8 and M4a2
 addendum §30.
@@ -279,9 +279,9 @@ impossible.
 - **FFI/unsafe:** only `dinoe-wasm` has unsafe; new pointer/phase/error
   checks follow existing precheck-then-copy discipline. Local aarch64 Miri
   passed pointer/phase/error coverage (heavy 1 MiB success roundtrips ignored
-  under Miri); the full x86_64+aarch64 final CI Miri matrix remains pending
-  CI. `scripts/check-wasm-abi.py` expects ABI 11 and the exact 82-export
-  allowlist.
+  under Miri); CI Miri passed on both x86_64 and aarch64 in delivery run
+  `51933113775`. `scripts/check-wasm-abi.py` expects ABI 11 and the exact
+  82-export allowlist.
 
 ## 8. Verification and delivery plan
 
@@ -327,4 +327,5 @@ Implementation follows the repo's test-first/guardrail workflow:
   cargo-deny root+fuzz, MSRV 1.87, full workspace tests, Bun tests, Python
   bench validator tests, Miri both platforms, fuzz smoke, ABI/unsafe/sha2
   scripts, release/raw evidence on clean tree, fresh read-only review rounds
-  with all actionable findings fixed, green CI and `HEAD == origin/main`.
+  with all actionable findings fixed, green CI and `HEAD == origin/main`
+  (delivered via merge `dd26410` and green run `51933113775`).

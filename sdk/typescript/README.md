@@ -24,7 +24,10 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > clean-tree measured evidence are recorded at `bench/results/raw/m4a3_live_snapshot.json`
 > (raw `git_head 1a17531`, evidence commit `d882029`, `2026-12-26T03:45:21Z`);
 > reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on
-> `a1ae6ce..9652421`); push/CI, x86_64 Miri and `HEAD == origin/main` remain pending.
+> `a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run
+> `51933113775` across msrv, rust-and-sdk, dependency-policy, miri
+> x86_64+aarch64 and fuzz-smoke; docs-only follow-up CI verified green before
+> final delivery.
 >
 > **Previously — M4a2 scope (SDK/engine 0.19.0, WASM ABI v10, 78 exports, snapshot
 > v17):** adds

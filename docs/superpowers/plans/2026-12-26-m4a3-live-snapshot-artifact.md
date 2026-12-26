@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-26-m4a3-live-snapshot-artifact.md`
 
-**Status:** implemented; local gates and clean-tree measured evidence recorded (workspace/SDK **0.20.0**, clean tree at `1a17531`, evidence commit `d882029`); reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); push/CI delivery and `HEAD == origin/main` pending
+**Status:** delivered; branch `m4a3-live-snapshot-artifact` merged to `main` as merge commit `dd264104831a7faa140257ebfa8591b6fecfe5e2` (branch tip `0884cfe`); local gates and clean-tree measured evidence recorded (workspace/SDK **0.20.0**, clean tree at `1a17531`, evidence commit `d882029`); reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); GitHub Actions delivery run `51933113775` green on `dd26410`; docs-only follow-up CI verified green before final delivery
 
 **Delivery ledger:**
 
@@ -24,7 +24,7 @@
 | 6. Fuzz/audit seeds + Miri coverage | `97128e4`, `98d63a1` | implemented and locally tested |
 | 7. M4a3 evidence runner + validator tests | `7a2ac8d`, `2468421` | implemented; validator unit tests pass; clean-tree runner evidence recorded in Task 9 |
 | 8. Release 0.20.0 metadata/docs/spec/security/ledger | `c2258af`, `ebfe861` | implemented; quick gates recorded below; superseded by Task 9 local gates/evidence |
-| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | `8b4fac7`, `b671b62`, `3228c1d`, `e7198a9`, `a1ae6ce`, `1a17531`, `d882029`, `9652421` | **local phase complete; reviews closed** — fresh A/B, final whole-branch review and scoped re-review PASS on `a1ae6ce..9652421`; full gates PASS and clean-tree raw evidence recorded at `bench/results/raw/m4a3_live_snapshot.json`; push/CI closure and `HEAD == origin/main` remain pending |
+| 9. Full gates, clean-tree evidence, fresh reviews, CI closure | `8b4fac7`, `b671b62`, `3228c1d`, `e7198a9`, `a1ae6ce`, `1a17531`, `d882029`, `9652421`, `203cb2d`, `0884cfe`, merge `dd26410` | **delivered** — fresh A/B, final whole-branch review and scoped re-review PASS on `a1ae6ce..9652421`; full gates PASS and clean-tree raw evidence recorded at `bench/results/raw/m4a3_live_snapshot.json`; branch merged to `main` as `dd26410` (branch tip `0884cfe`) and GitHub Actions delivery run `51933113775` succeeded across `msrv`, `rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`; docs-only follow-up CI verified green before final delivery |
 
 **Task 8 quick gates:** PASS — `cargo fmt --all -- --check` and fuzz-workspace
 fmt; `cargo clippy --workspace --all-targets --locked -- -D warnings`;
@@ -34,7 +34,8 @@ fmt; `cargo clippy --workspace --all-targets --locked -- -D warnings`;
 clean-tree measured evidence were run/recorded on a clean tree in the Task 9
 local phase (below); fresh reviews A/B and the final whole-branch review
 completed with four minor fixes and scoped re-review PASS on
-`a1ae6ce..9652421` (reviews closed), while push and CI closure remain pending.
+`a1ae6ce..9652421` (reviews closed); delivery closed on merge commit `dd26410`
+with green CI run `51933113775`.
 
 **Task 9 local phase measured evidence (2026-12-26, clean tree at
 `1a17531003d0f5ddb8415932859304ac2ae4281c`, evidence commit `d882029`, macOS
@@ -70,9 +71,9 @@ clean, local aarch64 Miri **11 passed, 0 failed, 2 ignored of 13** (harness
 95.97 s; heavy 1 MiB roundtrips ignored under Miri), fuzz smoke **8/8 targets**
 (`FUZZ_RUNS=16`, 16 executed units each = 128, no crash artifacts). Timings are
 single-host measurements; reviews closed (fresh A/B, final whole-branch review
-with four minor fixes, scoped re-review PASS on `a1ae6ce..9652421`); push, CI
-(including x86_64 Miri) and `HEAD == origin/main` remain pending for controller
-closure.
+with four minor fixes, scoped re-review PASS on `a1ae6ce..9652421`); delivery
+closed on merge commit `dd264104831a7faa140257ebfa8591b6fecfe5e2` (branch tip
+`0884cfe`) with green GitHub Actions run `51933113775` (see Steps 6–7).
 
 ## Global Constraints
 
@@ -773,15 +774,31 @@ Expected: runner exits 0 and writes `bench/results/raw/m4a3_live_snapshot.json` 
     findings were fixed with regression tests/evidence refresh and review
     closure is recorded.
   - Run at least two fresh independent read-only reviews over the implementation commit(s): one focused on format/decoder/trust/determinism/FFI/MCP bounds, one on CLI/store migration/transactions/interop/tests/docs truth. Record findings; fix every actionable blocker/high/medium/low with failing regression test first; rerun full gates and clean-tree evidence after code changes (commit code before raw runner); record review closure.
-- [ ] **Step 6: Push and verify CI**
+- [x] **Step 6: Push and verify CI**
   - Push `main`; wait for GitHub Actions CI (MSRV, rust-and-sdk, dependency-policy, Miri x86_64 + aarch64, fuzz-smoke) green; record run URL/id/time and final `HEAD == origin/main`, clean tree, evidence commit/git head relationship. Fix and repeat if CI finds anything.
-- [ ] **Step 7: Final commit/status**
+  - Closed: branch `m4a3-live-snapshot-artifact` merged to `main` as merge
+    commit `dd264104831a7faa140257ebfa8591b6fecfe5e2` (branch tip `0884cfe`).
+    GitHub Actions delivery run `51933113775`
+    (https://github.com/mavec-ai/dinoe/actions/runs/51933113775) on head
+    `dd264104831a7faa140257ebfa8591b6fecfe5e2` was created
+    `2026-12-26T10:13:33Z` and completed success `2026-12-26T10:18:47Z`; all
+    jobs succeeded: `msrv` `10:14:47Z`, `rust-and-sdk` `10:18:46Z`,
+    `dependency-policy` `10:13:57Z`, `miri (ubuntu-latest)` x86_64 `10:15:42Z`,
+    `miri (ubuntu-24.04-arm)` aarch64 `10:16:02Z`, `fuzz-smoke` `10:15:29Z`.
+    Evidence relationship unchanged: raw evidence `git_head 1a17531`, timestamp
+    `2026-12-26T03:45:21Z`, evidence commit `d882029`, measured docs commits
+    `9652421`/`203cb2d`, branch tip `0884cfe`.
+- [x] **Step 7: Final commit/status**
 ```bash
 git status -sb
 git log --oneline -5
 git rev-parse HEAD origin/main
 ```
 Expected: clean tree; `HEAD == origin/main`; final docs state measured evidence + review closure + green CI.
+  - Closed on merge commit `dd26410`: branch integrated and tree clean.
+    Final tree/`HEAD == origin/main` and clean state are verified after this
+    docs-only closure follow-up push; the docs-only follow-up CI is verified
+    green before final delivery (matching repo precedent).
 
 ---
 

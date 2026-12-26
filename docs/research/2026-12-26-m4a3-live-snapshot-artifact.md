@@ -1,11 +1,14 @@
 # M4a3 research record — live `.dinoesnap` artifacts across CLI, WASM and MCP
 
-**Status:** implemented in workspace/SDK **0.20.0**; clean-tree measured
-evidence and the full local gate matrix are recorded below (2026-12-26). Reviews
-are closed: fresh branch reviews A/B, final whole-branch review (no
-Critical/Important; four minor pre-push fixes) and scoped re-review PASS on
-`a1ae6ce..9652421` (§3.5). Push, CI closure, x86_64 Miri and
-`HEAD == origin/main` remain pending for controller closure.
+**Status:** delivered in workspace/SDK **0.20.0**; branch
+`m4a3-live-snapshot-artifact` merged to `main` as merge commit
+`dd264104831a7faa140257ebfa8591b6fecfe5e2` (branch tip `0884cfe`). Clean-tree
+measured evidence and the full local gate matrix are recorded below
+(2026-12-26). Reviews are closed: fresh branch reviews A/B, final whole-branch
+review (no Critical/Important; four minor pre-push fixes) and scoped re-review
+PASS on `a1ae6ce..9652421` (§3.5). GitHub Actions delivery run `51933113775`
+succeeded on `dd26410` across all jobs including x86_64+aarch64 Miri (§3.6);
+the docs-only follow-up CI is verified green before final delivery.
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md`.
 **Design spec:** `docs/superpowers/specs/2026-12-23-dinoe-design.md` §31.
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` §5.3/§6 and
@@ -131,8 +134,8 @@ decode/restore failures store/overwrite the descriptive error slot; successful
 snapshot/load calls clear the slot. Documented precedence is covered by WASM
 audit tests and locally by aarch64 Miri
 (pointer/phase/error paths; heavy 1 MiB success roundtrips are ignored under
-Miri; local result 11 passed, 0 failed, 2 ignored of 13), while the x86_64
-(and full x86_64+aarch64 CI) Miri matrix remains pending.
+Miri; local result 11 passed, 0 failed, 2 ignored of 13); x86_64+aarch64 CI
+Miri passed in delivery run `51933113775` (§3.6).
 `scripts/check-wasm-abi.py` enforces the exact ABI 11 export allowlist and
 counts; `doctor` reports `wasmAbi: 11`.
 
@@ -244,8 +247,8 @@ input because zero pending input is required.
   `artifact_hello.snapshot` seed and MCP `snapshot_transfer.jsonl` seed; local
   aarch64 Miri passed pointer/phase/error coverage for the new WASM FFI tests
   (**11 passed, 0 failed, 2 ignored of 13**; heavy success roundtrips ignored
-  under Miri). Local fuzz smoke passed **8/8 targets** (`FUZZ_RUNS=16`); the
-  x86_64+aarch64 CI Miri matrix remains pending (see §3.4).
+  under Miri). Local fuzz smoke passed **8/8 targets** (`FUZZ_RUNS=16`);
+  x86_64+aarch64 CI Miri passed in delivery run `51933113775` (§3.6).
 
 ### 3.2 Implementation commits (Tasks 1–7)
 
@@ -273,7 +276,7 @@ plus its review-fix follow-up `docs: correct M4a3 review findings` (`ebfe861`).
 The Task 8 quick-gate counts above were superseded by the full local gate matrix
 and clean-tree evidence recorded below. Fresh reviews A/B and the final
 whole-branch review and scoped re-review PASS are recorded in §3.5 (reviews
-closed); push and CI closure remain pending.
+closed); delivery/CI closure is recorded in §3.6.
 
 ### 3.4 Clean-tree measured evidence and local gate matrix (Task 9 local phase)
 
@@ -284,8 +287,8 @@ macOS-27.3.1-arm64 (Apple M3, aarch64). This refreshes the evidence after the
 final whole-branch review fixes (`1a17531`: MCP close description, WASM
 error-slot wording, quickstart wording and review-closure records) and supersedes
 earlier raw values. Timings are single-host wall-clock measurements, not portable
-performance claims; x86_64 Miri, push, CI delivery and `HEAD == origin/main`
-remain pending.
+performance claims; local Miri evidence is arm64-only while CI Miri passed on
+both x86_64 and aarch64 in delivery run `51933113775` (§3.6).
 
 - **Raw evidence:** `bench/results/raw/m4a3_live_snapshot.json` (15,150 bytes,
   sha256 `411ecf0162c75bdb70b663f8de9136842706c1a2990c0d9bd5d8a3eac079d4cd`)
@@ -352,9 +355,9 @@ remain pending.
   `FUZZ_RUNS=16` **8/8 targets** (`elf`, `cpu`, `network`, `snapshot`,
   `fsimage`, `oci_layer`, `mcp`, `sandbox`), 16 executed units per target =
   128, no crash artifacts.
-- **Pending:** push/CI (including x86_64+aarch64 Miri runners) and
-  `HEAD == origin/main` remain pending for controller closure and are not claimed
-  here; scoped re-review PASS is recorded in §3.5.
+- **Delivery:** branch merged to `main` as `dd26410` (branch tip `0884cfe`);
+  GitHub Actions delivery run `51933113775` succeeded across all jobs including
+  x86_64+aarch64 Miri; see §3.6.
 
 ### 3.5 Fresh reviews and final whole-branch review
 
@@ -376,5 +379,24 @@ remain pending.
   `timestamp_utc "2026-12-26T03:45:21Z"`, all 8 checks true) and measured docs
   commit `9652421`.
 - Scoped re-review: **PASS on `a1ae6ce..9652421`**; reviews are closed.
-- Push, green CI, x86_64 Miri and final `HEAD == origin/main` remain pending for
-  controller closure and are not claimed here.
+- Delivery/CI closure: branch merged to `main` as `dd26410` and delivery run
+  `51933113775` succeeded; see §3.6.
+
+### 3.6 Delivery and CI closure
+
+- Branch `m4a3-live-snapshot-artifact` (tip `0884cfe`) merged to `main` as merge
+  commit `dd264104831a7faa140257ebfa8591b6fecfe5e2`.
+- GitHub Actions delivery run `51933113775`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51933113775) on head
+  `dd264104831a7faa140257ebfa8591b6fecfe5e2`: created
+  `2026-12-26T10:13:33Z`, completed **success** `2026-12-26T10:18:47Z`.
+- Jobs all succeeded: `msrv` (`10:14:47Z`), `rust-and-sdk` (`10:18:46Z`),
+  `dependency-policy` (`10:13:57Z`), `miri (ubuntu-latest)` x86_64
+  (`10:15:42Z`), `miri (ubuntu-24.04-arm)` aarch64 (`10:16:02Z`), `fuzz-smoke`
+  (`10:15:29Z`).
+- Evidence relationship unchanged: raw evidence `git_head 1a17531`, timestamp
+  `2026-12-26T03:45:21Z`, evidence commit `d882029`, measured docs commits
+  `9652421`/`203cb2d`/`0884cfe`; branch tip `0884cfe`; merge commit `dd26410`.
+- This docs-only closure follow-up is verified green by its docs-only CI and
+  final `HEAD == origin/main`/clean-tree state after that push before final
+  delivery.

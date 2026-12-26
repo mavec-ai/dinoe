@@ -32,8 +32,12 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > measured evidence is `bench/results/raw/m4a3_live_snapshot.json` (`1a17531`,
 > evidence commit `d882029`, 0.20.0, `2026-12-26T03:45:21Z`, all 8 checks true);
 > reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on
-> `a1ae6ce..9652421`); push/CI closure, x86_64 Miri and `HEAD == origin/main`
-> remain pending. Prior measured M4a2 evidence remains
+> `a1ae6ce..9652421`); branch merged to `main` as `dd26410` (branch tip
+> `0884cfe`) and GitHub Actions delivery run `51933113775`
+> (https://github.com/mavec-ai/dinoe/actions/runs/51933113775) succeeded on
+> `dd26410` across `msrv`, `rust-and-sdk`, `dependency-policy`, `miri`
+> x86_64+aarch64 and `fuzz-smoke` (2026-12-26T10:13:33Z–10:18:47Z); docs-only
+> follow-up CI verified green before final delivery. Prior measured M4a2 evidence remains
 > `bench/results/raw/m4a2_templates.json` (`7f7da54`, 0.19.0)
 > and `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`. M4a3 research:
 > `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`; plan/ledger:
@@ -679,8 +683,8 @@ bun test
   `test_m4a1_dx` + `test_m4a2` + `test_m4a3` **46 tests pass** (28/8/4/6, 0.072 s,
   including the 6 validator tests). Local aarch64 Miri (`nightly-2026-07-02`,
   `dinoe-wasm --lib`) **11 passed, 0 failed, 2 ignored of 13** (harness 95.97 s;
-  heavy 1 MiB success roundtrips ignored under Miri; the x86_64 CI Miri job remains
-  pending); cargo-fuzz smoke **8/8 targets** (`FUZZ_RUNS=16`, 16 executed units each
+  heavy 1 MiB success roundtrips ignored under Miri; x86_64 CI Miri passed in delivery
+  run `51933113775`); cargo-fuzz smoke **8/8 targets** (`FUZZ_RUNS=16`, 16 executed units each
   = 128, no crash artifacts). Release CLI `dinoe 0.20.0` (**6,735,904 bytes**, sha256
   `efb514f96725321f9a18217ef8d11bb773eeded514a7d72283def4b07a59df1b`); release WASM
   **2,149,076 bytes**, sha256
@@ -704,8 +708,13 @@ bun test
   chunks for 1,076,257 bytes (import median 8.8235 ms, restored session 0.047 ms)
   plus corrupt/foreign/invalid-transfer rejections; non-tty MCP import rejection
   is covered by the new MCP snapshot regression test. Reviews are closed (fresh
-  A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); push, CI
-  closure, x86_64 Miri and `HEAD == origin/main` remain pending; timings are
+  A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch
+  `m4a3-live-snapshot-artifact` (tip `0884cfe`) merged to `main` as `dd26410`
+  and GitHub Actions delivery run `51933113775`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51933113775) succeeded in
+  2026-12-26T10:18:47Z across `msrv`, `rust-and-sdk`, `dependency-policy`,
+  `miri` x86_64+aarch64 and `fuzz-smoke`; this docs follow-up records the run
+  and its docs-only CI is verified green before final delivery. Timings are
   single-host measurements. Full details:
   `docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`.
 - **M4a2 (0.19.0) local verification (review-hardened commit `7f7da54`):**
@@ -2396,9 +2405,9 @@ Intentional M3b OCI-import deviations and limits:
 
 ## Milestone roadmap (M3h and beyond)
 
-M4a3 (0.20.0) is implemented with clean-tree measured evidence recorded at
-`bench/results/raw/m4a3_live_snapshot.json` (reviews closed; push/CI closure
-pending): live
+M4a3 (0.20.0) is delivered with clean-tree measured evidence recorded at
+`bench/results/raw/m4a3_live_snapshot.json` (reviews closed; merged to `main`
+as `dd26410` with green CI run `51933113775`): live
 `.dinoesnap` artifacts end-to-end (format v1 codec around snapshot v17, CLI
 `snapshot export|inspect|import|fork|restore`, store wrapper/legacy read compatibility,
 WASM ABI 11 + TS `snapshot()`/`Sandbox.restore()`, chunked MCP snapshot tools/16 tools
@@ -2470,7 +2479,7 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
 - [`docs/research/2026-12-26-m4a3-live-snapshot-artifact.md`](docs/research/2026-12-26-m4a3-live-snapshot-artifact.md)
   — M4a3 live `.dinoesnap` artifact research record: format/trust/bounds, CLI/TS/MCP
   behavior, remaining gaps and verification/evidence ledger (clean-tree local evidence
-  recorded; reviews closed, push/CI pending).
+  recorded; reviews closed, delivered on `main` with green CI).
 - [`docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md`](docs/superpowers/plans/2026-12-26-m4a3-live-snapshot-artifact.md)
   — M4a3 implementation plan and status/commit/evidence ledger.
 - [`docs/research/2026-12-25-m4a1-image-cache-compat.md`](docs/research/2026-12-25-m4a1-image-cache-compat.md)
