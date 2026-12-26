@@ -14,10 +14,13 @@ use std::io::{BufRead, Write};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use dinoe_artifact::{ARTIFACT_FORMAT_VERSION, MAX_ARTIFACT_BYTES, encode, restore};
-use dinoe_control::{ExecOptions, IdentityOverrides, SandboxIdentity, SandboxInfo, SandboxStore};
+use dinoe_control::{
+    ExecOptions, IdentityOverrides, ImageStore, SandboxIdentity, SandboxInfo, SandboxStore,
+    apply_image_extras_with_devices,
+};
 use dinoe_core::{
-    DEFAULT_SEED, DEFAULT_STEP_LIMIT, FaultKind, FilesystemImage, Limits, RunResult, RunStatus,
-    SNAPSHOT_VERSION, Sandbox,
+    DEFAULT_SEED, FaultKind, FilesystemImage, Limits, RunResult, RunStatus, SNAPSHOT_VERSION,
+    Sandbox,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -35,7 +38,7 @@ pub const LEGACY_LATEST: &str = "2025-11-25";
 const SERVER_NAME: &str = "dinoe";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const SUPPORTED_VERSIONS: [&str; 1] = [MODERN_VERSION];
-const TOOL_NAMES: [&str; 16] = [
+const TOOL_NAMES: [&str; 17] = [
     "sandbox_create",
     "sandbox_exec",
     "sandbox_fork",
@@ -52,9 +55,10 @@ const TOOL_NAMES: [&str; 16] = [
     "sandbox_snapshot_import_write",
     "sandbox_snapshot_import_finish",
     "sandbox_snapshot_transfer_abort",
+    "image_ls",
 ];
 /// Hard ceiling on model-supplied `maxSteps` in `sandbox_exec`.
-pub const MAX_TOOL_STEPS: u64 = 10_000_000;
+pub const MAX_TOOL_STEPS: u64 = dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT;
 /// Hard ceiling on model-supplied `maxOutputBytes` in `sandbox_exec`.
 pub const MAX_TOOL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
 /// Maximum output bytes returned by one session tool call.
@@ -381,6 +385,7 @@ impl McpServer {
             "sandbox_snapshot_transfer_abort" => {
                 self.tool_sandbox_snapshot_transfer_abort(&args_value)
             }
+            "image_ls" => self.tool_image_ls(&args_value),
             other => {
                 return Err(RpcError::new(
                     INVALID_PARAMS,
@@ -416,20 +421,47 @@ impl McpServer {
         let args: CreateArgs = parse_tool_args(args)?;
         let limits = Limits::default();
         let decoded_files = preflight_create_files(&args, &limits)?;
-        let mut image = FilesystemImage::new();
-        for dir in &args.dirs {
-            image.add_dir(dir).map_err(|err| err.to_string())?;
-        }
-        for (file, data) in args.files.iter().zip(decoded_files.iter()) {
+        let image = if let Some(reference) = &args.image {
+            if reference.is_empty() {
+                return Err("image must not be empty".to_string());
+            }
+            let mut image = ImageStore::new(self.store.root())
+                .get(reference)
+                .map_err(|err| tool_control_error(&err))?
+                .image;
+            let files: Vec<(String, Vec<u8>, u32)> = args
+                .files
+                .iter()
+                .zip(decoded_files.iter())
+                .map(|(file, data)| (file.path.clone(), data.clone(), 0o644))
+                .collect();
+            let dirs: Vec<(String, Option<u32>)> =
+                args.dirs.iter().map(|dir| (dir.clone(), None)).collect();
+            let symlinks: Vec<(String, String)> = args
+                .symlinks
+                .iter()
+                .map(|link| (link.path.clone(), link.target.clone()))
+                .collect();
+            apply_image_extras_with_devices(&mut image, &files, &dirs, &[], &symlinks, &limits)
+                .map_err(|err| tool_control_error(&err))?;
             image
-                .add_file(&file.path, data)
-                .map_err(|err| err.to_string())?;
-        }
-        for link in &args.symlinks {
+        } else {
+            let mut image = FilesystemImage::new();
+            for dir in &args.dirs {
+                image.add_dir(dir).map_err(|err| err.to_string())?;
+            }
+            for (file, data) in args.files.iter().zip(decoded_files.iter()) {
+                image
+                    .add_file(&file.path, data)
+                    .map_err(|err| err.to_string())?;
+            }
+            for link in &args.symlinks {
+                image
+                    .add_symlink(&link.path, &link.target)
+                    .map_err(|err| err.to_string())?;
+            }
             image
-                .add_symlink(&link.path, &link.target)
-                .map_err(|err| err.to_string())?;
-        }
+        };
         let seed = match &args.seed {
             Some(seed) => seed.parse()?,
             None => DEFAULT_SEED,
@@ -506,7 +538,7 @@ impl McpServer {
             env: args.env.into_iter().collect(),
             stdin: args.stdin.map(String::into_bytes).unwrap_or_default(),
             seed,
-            max_steps: args.max_steps.unwrap_or(DEFAULT_STEP_LIMIT),
+            max_steps: args.max_steps.unwrap_or(MAX_TOOL_STEPS),
             max_output_bytes,
         };
         let overrides = IdentityOverrides {
@@ -939,6 +971,14 @@ impl McpServer {
         Ok(json!({"sandboxes": infos}))
     }
 
+    fn tool_image_ls(&self, args: &Value) -> Result<Value, String> {
+        let _: EmptyArgs = parse_tool_args(args)?;
+        let infos = ImageStore::new(self.store.root())
+            .ls()
+            .map_err(|err| tool_control_error(&err))?;
+        Ok(json!({"images": infos}))
+    }
+
     fn tool_sandbox_rm(&mut self, args: &Value) -> Result<Value, String> {
         let args: RmArgs = parse_tool_args(args)?;
         self.store
@@ -974,6 +1014,10 @@ fn tool_control_error(err: &dinoe_control::ControlError) -> String {
         dinoe_control::ControlError::CorruptStore(_) => "sandbox store is corrupt".to_string(),
         dinoe_control::ControlError::HostIo { .. }
         | dinoe_control::ControlError::HostEntry { .. } => "host filesystem error".to_string(),
+        dinoe_control::ControlError::ImageNotFound(reference) => format!(
+            "image {reference:?} not found in cache; list cached images with `image_ls` or pull host-side with `dinoe pull {reference}`"
+        ),
+        dinoe_control::ControlError::CorruptImageStore(_) => "image cache is corrupt".to_string(),
         other => other.to_string(),
     }
 }
@@ -1075,11 +1119,12 @@ fn tool_definitions() -> Vec<Value> {
     let mut tools = Vec::new();
     tools.push(json!({
         "name": "sandbox_create",
-        "description": "Create a named persistent sandbox from inline files, directories and symlinks (no host paths).",
+        "description": "Create a named persistent sandbox from a cached image (local cache only, never pulls; list with image_ls) or inline files, directories and symlinks (no host paths).",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "name": {"type": "string", "description": "Sandbox name (lowercase ASCII letters, digits, '-' or '_', max 64)."},
+                "image": {"type": "string", "description": "Cached image reference from image_ls; local cache only, never pulls; no host paths"},
                 "seed": seed_schema,
                 "uid": {"type": "integer", "minimum": 0, "maximum": 4294967295u32, "description": "Initial guest user ID (default 1000)."},
                 "gid": {"type": "integer", "minimum": 0, "maximum": 4294967295u32, "description": "Initial guest group ID (default 1000)."},
@@ -1320,6 +1365,15 @@ fn tool_definitions() -> Vec<Value> {
                 "transferId": {"type": "string"}
             },
             "required": ["transferId"],
+            "additionalProperties": false
+        }
+    }));
+    tools.push(json!({
+        "name": "image_ls",
+        "description": "List cached images from the local content-addressed image cache for sandbox_create image references (read-only; no host paths, no network, never pulls).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
             "additionalProperties": false
         }
     }));
@@ -1907,6 +1961,8 @@ struct InlineSymlink {
 struct CreateArgs {
     name: String,
     #[serde(default)]
+    image: Option<String>,
+    #[serde(default)]
     seed: Option<SeedInput>,
     #[serde(default)]
     uid: Option<u32>,
@@ -2140,6 +2196,7 @@ mod tests {
         };
         let base = CreateArgs {
             name: "x".to_string(),
+            image: None,
             seed: None,
             uid: None,
             gid: None,
@@ -2186,6 +2243,7 @@ mod tests {
         );
         let ok = CreateArgs {
             name: "ok".to_string(),
+            image: None,
             seed: None,
             uid: None,
             gid: None,
