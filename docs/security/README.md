@@ -13,15 +13,28 @@ back into ad-hoc patching.
 - **Host FFI callers are trusted for pointer validity, not argument sanity.**
   `dinoe-wasm` is the only crate with `unsafe`; pointer/length/phase/UTF-8
   prechecks must fail closed before dereferencing.
-- **Snapshots, store, and rootfs are trusted local artifacts.** FNV-1a is
-  corruption detection, not authentication; do not restore untrusted blobs.
+- **Snapshots, store, and rootfs are trusted local artifacts.** FNV-1a/SHA-256
+  are corruption detection, not authentication; do not restore untrusted blobs.
   Rootfs/store paths are trusted local paths; symlinked roots are rejected.
-  Detached shell snapshots (`session.dinoesnap`, max 384 MiB) follow the same
-  trusted-local rule and are fully validated on restore; finalization removes
-  the detached marker before committing the synced image rename (best-effort
+  Portable live `.dinoesnap` artifacts (format 1; `dinoe-artifact`, snapshot v17
+  raw payload max 384 MiB, manifest max 64 KiB, max artifact `MAX_ARTIFACT_BYTES
+  = 384 MiB + 65,592`) are **unauthenticated trusted-local blobs**: canonical
+  manifest + SHA-256 trailer + core validation reject malformed/noncanonical/
+  truncated/trailing/oversize/unsupported/live-network state, but no HMAC,
+  signature or key management authenticates origin. They contain no host paths,
+  timestamps, hostnames, PIDs, OS or tool versions. Restored state is validated
+  by `Sandbox::restore`; `inspect`/`export --json` mark `authenticated:false`.
+  Detached `session.dinoesnap` files use the same artifact wrapper (legacy raw
+  v17 snapshots load and migrate on save/export); finalization removes the
+  detached marker before committing the synced image rename (best-effort
   snapshot restore on failure) so stale sessions cannot overwrite newer state.
-  The store remains single-writer per sandbox with no cross-process lock;
-  overlapping writers can race and must be serialized externally.
+  MCP snapshot transfers restore only validated artifacts into ephemeral
+  in-memory sessions (non-durable), block export while queued input is pending,
+  reject `close {save:true}` on unbound restored sessions, consume invalid
+  imports, and cap 4 active transfers + 4 live sessions + reserved bytes at
+  `MAX_ARTIFACT_BYTES` with raw chunks `1..=512 KiB` (32 MiB line bound
+  unchanged). The store remains single-writer per sandbox with no cross-process
+  lock; overlapping writers can race and must be serialized externally.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
 - **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal
   I/O is explicit bytes/API calls in the CLI/embedder; no host terminal fd
@@ -49,7 +62,7 @@ back into ad-hoc patching.
 | Miri | `cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib` on x86_64 and aarch64 Linux runners | UB in the only `unsafe` (WASM FFI) boundary; aarch64 run verifies the forced soft sha2 backend builds/runs and would catch removal of the override (hardware path disabled until MSRV allows sha2 fix) |
 | Dependency policy | `cargo-deny --locked check -D warnings` + `cargo-deny --locked --manifest-path fuzz/Cargo.toml --config fuzz/deny.toml check -D warnings` | vulnerable/unsound/unmaintained/yanked crates, duplicate versions, wildcards, non-permissive licenses, foreign registries/git |
 | Unsafe boundary | `./scripts/check-unsafe-policy.sh` | missing `forbid(unsafe_code)`, `unsafe` syntax outside `dinoe-wasm`, relaxed `unsafe_op_in_unsafe_fn` |
-| WASM ABI surface | `python3 scripts/check-wasm-abi.py target/.../dinoe_wasm.wasm` | import/export drift (explicit 0-import, 78-export allowlist; update deliberately on ABI bump) |
+| WASM ABI surface | `python3 scripts/check-wasm-abi.py target/.../dinoe_wasm.wasm` | import/export drift (explicit 0-import, 82-export allowlist = 79 functions + memory + 2 globals; update deliberately on ABI bump) |
 | Pinning | 40-character commit-SHA pins on every `uses:` (`owner/action@<sha> # tag`), released tool archives verified by SHA-256, committed `Cargo.lock`/`fuzz/Cargo.lock`, pinned `sha2 = "=0.11.0"` | supply-chain drift |
 
 `cargo-deny` policy lives in root `deny.toml` (workspace) and `fuzz/deny.toml`
@@ -103,9 +116,11 @@ Every feature that touches a trust boundary or input surface must include:
    `scripts/check-unsafe-policy.sh`); pointer/handle/phase precedence and
    stale-error behavior are tested; Miri on both x86_64 and aarch64 runners
    must stay green.
-6. **Compatibility:** snapshot v17/ABI 10/WASM export count (0 imports, 78
-   exports) and cross-language fixtures remain verified when touched; new
-   host-only fields are `serde(skip)` or versioned.
+6. **Compatibility:** snapshot v17/ABI 11/WASM export count (0 imports, 82
+   exports = 79 functions + memory + 2 globals) and cross-language fixtures
+   remain verified when touched; new host-only fields are `serde(skip)` or
+   versioned. `.dinoesnap` artifact format is 1 (independent of snapshot v17);
+   MCP line bound stays 32 MiB and snapshot transfer bounds stay documented.
 7. **Dependencies:** new crate/license/version goes through `cargo-deny`;
    prefer existing workspace deps; no GPL/AGPL/unknown sources; keep MSRV
    truthful; pin tools/actions and verify checksums.

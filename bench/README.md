@@ -58,8 +58,8 @@ engines.
 - `m4a2_harness.py` — pure validation helpers for M4a2 template/PTY evidence
   (run-report decoding, 50-line PTY output checks, shell detach/resume checks,
   payload leak/schema validation); unit tests in `test_m4a2.py`.
-- `run_m4a2_templates.py` — M4a2 evidence runner: requires a clean git tree,
-  release `dinoe` 0.19.0, release WASM ABI 10 and the pinned
+- `run_m4a2_templates.py` — historical M4a2 evidence runner: requires a clean
+  git tree, release `dinoe` 0.19.0, release WASM ABI 10 and the pinned
   `python:3.11-alpine3.22` arm64 image; exports the image rootfs host-side,
   pulls it into a temporary cache with `dinoe pull --rootfs`, verifies
   manifest/blob SHA-256 digests and `doctor --json`, times 5 cached offline
@@ -283,14 +283,14 @@ Container images pinned in raw JSON metadata:
   observations, host paths are scanned with expanded patterns, and the
   scripted `--tty` entry contains only measured fields (no fabricated
   step/status/unsupported-syscall markers because CLI `--tty` has no JSON
-  report). Measured 2026-12-25 22:25 UTC on clean tree `7f7da54` (review-hardened
-  0.19.0 release CLI `8da60df7…` 6,569,824 bytes, ABI 10 WASM `86dafa87…`
-  1,652,199 bytes): pull 338.72 ms; cached offline `python3 -S` 5-run median
-  1282.3631 ms (55,781,537 steps, no unsupported syscalls, stdout
-  `py-ok (3, 11)`); 50-line scripted PTY 3-run median 2.886 ms (867 bytes,
-  all lines present, exit 0); `dinoe shell` detach wrote a 1,076,122-byte
-  snapshot and resume exited 0 removing it. Raw evidence:
-  `results/raw/m4a2_templates.json`; analysis:
+  report). Historical measured 2026-12-25 22:25 UTC on clean tree `7f7da54`
+  (review-hardened 0.19.0 release CLI `8da60df7…` 6,569,824 bytes, ABI 10 WASM
+  `86dafa87…` 1,652,199 bytes; preserved as historical 0.19.0 evidence): pull
+  338.72 ms; cached offline `python3 -S` 5-run median 1282.3631 ms (55,781,537
+  steps, no unsupported syscalls, stdout `py-ok (3, 11)`); 50-line scripted PTY
+  3-run median 2.886 ms (867 bytes, all lines present, exit 0); `dinoe shell`
+  detach wrote a 1,076,122-byte raw snapshot and resume exited 0 removing it.
+  Raw evidence: `results/raw/m4a2_templates.json`; analysis:
   `docs/research/2026-12-26-m4a2-templates-pty-sessions.md`.
 - M4a3 live snapshot artifact evidence (`run_m4a3_live_snapshot.py`/
   `m4a3_harness.py`/`m4a3_ts_probe.ts`): the runner requires a clean git tree,
@@ -308,7 +308,8 @@ Container images pinned in raw JSON metadata:
   replaced by logical `<tmp>/...` labels. `.dinoesnap` `sha256` values are the
   artifact trailer digest (header+manifest+payload), matching
   `dinoe snapshot inspect/export`. Raw evidence:
-  `results/raw/m4a3_live_snapshot.json`.
+  `results/raw/m4a3_live_snapshot.json` (clean-tree run/measurements pending
+  Task 9; no unmeasured values are recorded here).
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for
   Dinoe CLI, Linux `chroot`, gVisor `runsc do` + chroot, nixvm `run --root`,

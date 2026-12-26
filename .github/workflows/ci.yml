@@ -55,7 +55,7 @@ jobs:
       - name: Build WASM engine (release)
         run: cargo build --locked -p dinoe-wasm --target wasm32-unknown-unknown --release
 
-      - name: Verify WASM ABI surface (0 imports, 78 exact exports)
+      - name: Verify WASM ABI surface (ABI 11, 0 imports, 82 exact exports)
         run: python3 scripts/check-wasm-abi.py target/wasm32-unknown-unknown/release/dinoe_wasm.wasm
 
       - name: Build CLI (release)
