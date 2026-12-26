@@ -344,7 +344,7 @@ remain pending.
   and no reruns were needed); Bun 1.3.14 `typecheck` clean and `bun test`
   **110 passed / 6 files** (9,501 `expect()` calls, 2.58 s); Python unittest
   **46 passed** (`test_gap_probes` 28, `test_m4a1_dx` 8, `test_m4a2` 4,
-  `test_m4a3` 6, 0.072 s), plus validator `test_m4a3.py` 6 passed; `cargo deny`
+  `test_m4a3` validator 6, 0.072 s); `cargo deny`
   root and fuzz **advisories/bans/licenses/sources ok**; local aarch64 Miri
   (`cargo +nightly-2026-07-02 miri test --locked -p dinoe-wasm --lib`)
   **11 passed, 0 failed, 2 ignored** of 13 (test harness reported 95.97 s; the

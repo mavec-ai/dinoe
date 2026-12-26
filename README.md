@@ -676,8 +676,8 @@ bun test
   + 12 doc-test suites), 0 failed, 0 ignored** (the baseline host-network UDP flake
   did not recur; no reruns). Bun 1.3.14 SDK embed, `typecheck` clean, **110 tests /
   6 files pass** (9,501 `expect()` calls, 2.58 s); Python `test_gap_probes` +
-  `test_m4a1_dx` + `test_m4a2` + `test_m4a3` **46 tests pass** (28/8/4/6, 0.072 s)
-  and validator `test_m4a3.py` **6 pass**. Local aarch64 Miri (`nightly-2026-07-02`,
+  `test_m4a1_dx` + `test_m4a2` + `test_m4a3` **46 tests pass** (28/8/4/6, 0.072 s,
+  including the 6 validator tests). Local aarch64 Miri (`nightly-2026-07-02`,
   `dinoe-wasm --lib`) **11 passed, 0 failed, 2 ignored of 13** (harness 95.97 s;
   heavy 1 MiB success roundtrips ignored under Miri; the x86_64 CI Miri job remains
   pending); cargo-fuzz smoke **8/8 targets** (`FUZZ_RUNS=16`, 16 executed units each

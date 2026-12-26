@@ -4331,7 +4331,8 @@ lost. Bound-session behavior and `MAX_TOOL_SESSIONS` remain unchanged.
   Local gates all PASS: workspace **639
   passed, 0 failed, 0 ignored** across 84 test-result suites (72 test binaries + 12
   doc-test suites; baseline UDP flake absent, no reruns), Bun typecheck + **110
-  passed / 6 files**, Python **46 passed** (28/8/4/6) plus validator 6,
+  passed / 6 files**, Python **46 passed** (test_gap_probes 28, test_m4a1_dx 8,
+  test_m4a2 4, test_m4a3 validator 6),
   fmt/clippy workspace+wasm+fuzz/MSRV 1.87/deny root+fuzz/ABI/unsafe/sha2-soft
   clean, local aarch64 Miri **11 passed, 0 failed, 2 ignored of 13** (harness
   95.97 s; heavy 1 MiB roundtrips ignored under Miri), fuzz smoke **8/8 targets**
