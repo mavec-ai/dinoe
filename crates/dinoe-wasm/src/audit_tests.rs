@@ -795,6 +795,46 @@ fn ffi_snapshot_exports_fail_closed_on_handles_pointers_phases_and_non_fresh_bui
         );
     }
     assert_eq!(dinoe_sandbox_build(fresh), OK);
+    // Trigger a stale error; pointer/wrong-phase rejections on the built handle
+    // must fail closed without clearing or overwriting the stored error.
+    // SAFETY: valid one-byte slice on a built handle.
+    assert_eq!(
+        unsafe { dinoe_sandbox_network_complete(fresh, b"x".as_ptr(), 1) },
+        ERR_NETWORK
+    );
+    let stale_len = dinoe_sandbox_error_len(fresh);
+    assert!(stale_len > 0);
+    // SAFETY: null destination with nonzero cap fails closed before any copy.
+    assert_eq!(
+        unsafe { dinoe_sandbox_snapshot_copy(fresh, std::ptr::null_mut(), 1) },
+        ERR_NULL_POINTER
+    );
+    assert_eq!(dinoe_sandbox_error_len(fresh), stale_len);
+    // SAFETY: malformed artifact bytes on a built handle report wrong phase
+    // before any pointer read or artifact decoding.
+    assert_eq!(
+        unsafe { dinoe_sandbox_load_snapshot(fresh, b"x".as_ptr(), 1) },
+        ERR_WRONG_PHASE
+    );
+    assert_eq!(dinoe_sandbox_error_len(fresh), stale_len);
+    assert_eq!(dinoe_sandbox_close(fresh), OK);
+}
+
+#[test]
+#[cfg_attr(
+    miri,
+    ignore = "1 MiB artifact encode/restore exceeds Miri budget; pointer/phase/error checks run in ffi_snapshot_exports_fail_closed_on_handles_pointers_phases_and_non_fresh_builders"
+)]
+fn ffi_snapshot_export_success_roundtrip() {
+    let hello = include_bytes!("../../../guest/fixtures/hello.elf");
+    let fresh = dinoe_sandbox_new();
+    assert_ne!(fresh, 0);
+    // SAFETY: valid slice and fresh builder handle.
+    assert_eq!(
+        unsafe { dinoe_sandbox_set_program(fresh, hello.as_ptr(), hello.len() as u32) },
+        OK
+    );
+    assert_eq!(dinoe_sandbox_build(fresh), OK);
     // Trigger a stale error, then confirm snapshot length success clears it.
     // SAFETY: valid one-byte slice on a built handle.
     assert_eq!(
@@ -816,6 +856,7 @@ fn ffi_snapshot_exports_fail_closed_on_handles_pointers_phases_and_non_fresh_bui
         unsafe { dinoe_sandbox_snapshot_copy(fresh, artifact.as_mut_ptr(), len as u32) },
         len
     );
+    assert!(artifact.starts_with(b"DINOSNAP"));
     assert_eq!(dinoe_sandbox_error_len(fresh), -1);
     assert_eq!(dinoe_sandbox_close(fresh), OK);
 

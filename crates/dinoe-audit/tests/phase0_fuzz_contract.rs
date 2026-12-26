@@ -10,6 +10,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use dinoe_artifact::ArtifactError;
 use dinoe_control::SandboxStore;
 use dinoe_core::{FilesystemImage, Limits, RunStatus, Sandbox};
 use dinoe_cpu::{CpuError, CpuState};
@@ -843,7 +844,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
         assert_artifact_rejected(
             &format!("boundary truncation {len}"),
             &artifact[..len],
-            Some("Truncated"),
+            Some(ArtifactErrorKind::Truncated),
         );
     }
 
@@ -867,7 +868,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
         assert_artifact_rejected(
             &format!("manifest bit flip at {offset}"),
             &candidate,
-            Some("Integrity"),
+            Some(ArtifactErrorKind::Integrity),
         );
     }
     let mut payload_probes = vec![
@@ -891,7 +892,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
         assert_artifact_rejected(
             &format!("payload bit flip at {offset}"),
             &candidate,
-            Some("Integrity"),
+            Some(ArtifactErrorKind::Integrity),
         );
     }
     for offset in payload_end..artifact.len() {
@@ -901,7 +902,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
         assert_artifact_rejected(
             &format!("trailer bit flip at {offset}"),
             &candidate,
-            Some("Integrity"),
+            Some(ArtifactErrorKind::Integrity),
         );
     }
 
@@ -909,46 +910,54 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     // out-of-range lengths with typed errors.
     let mut unknown_format = artifact.clone();
     unknown_format[8..10].copy_from_slice(&2u16.to_le_bytes());
-    assert_artifact_rejected("unknown format", &unknown_format, Some("UnsupportedFormat"));
+    assert_artifact_rejected(
+        "unknown format",
+        &unknown_format,
+        Some(ArtifactErrorKind::UnsupportedFormat),
+    );
 
     let mut unknown_flags = artifact.clone();
     unknown_flags[10..12].copy_from_slice(&1u16.to_le_bytes());
-    assert_artifact_rejected("unknown flags", &unknown_flags, Some("UnsupportedFlags"));
+    assert_artifact_rejected(
+        "unknown flags",
+        &unknown_flags,
+        Some(ArtifactErrorKind::UnsupportedFlags),
+    );
 
     let mut bad_magic = artifact.clone();
     bad_magic[0] = b'X';
-    assert_artifact_rejected("bad magic", &bad_magic, Some("BadMagic"));
+    assert_artifact_rejected("bad magic", &bad_magic, Some(ArtifactErrorKind::BadMagic));
 
     for (label, offset, value, expected) in [
         (
             "zero manifest length",
             12usize,
             vec![0u8, 0, 0, 0],
-            "InvalidManifestLength",
+            ArtifactErrorKind::InvalidManifestLength,
         ),
         (
             "oversize manifest length",
             12,
             (65_537u32).to_le_bytes().to_vec(),
-            "InvalidManifestLength",
+            ArtifactErrorKind::InvalidManifestLength,
         ),
         (
             "zero snapshot length",
             16,
             0u64.to_le_bytes().to_vec(),
-            "InvalidSnapshotLength",
+            ArtifactErrorKind::InvalidSnapshotLength,
         ),
         (
             "oversize snapshot length",
             16,
             (384u64 * 1024 * 1024 + 1).to_le_bytes().to_vec(),
-            "InvalidSnapshotLength",
+            ArtifactErrorKind::InvalidSnapshotLength,
         ),
         (
             "u64 max snapshot length",
             16,
             u64::MAX.to_le_bytes().to_vec(),
-            "InvalidSnapshotLength",
+            ArtifactErrorKind::InvalidSnapshotLength,
         ),
     ] {
         let mut candidate = artifact.clone();
@@ -960,11 +969,19 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     let mut bad_digest = artifact.clone();
     let last = bad_digest.len() - 1;
     bad_digest[last] ^= 0x01;
-    assert_artifact_rejected("bad trailer digest", &bad_digest, Some("Integrity"));
+    assert_artifact_rejected(
+        "bad trailer digest",
+        &bad_digest,
+        Some(ArtifactErrorKind::Integrity),
+    );
 
     let mut trailing = artifact.clone();
     trailing.extend_from_slice(b"trailing");
-    assert_artifact_rejected("trailing bytes", &trailing, Some("TrailingBytes"));
+    assert_artifact_rejected(
+        "trailing bytes",
+        &trailing,
+        Some(ArtifactErrorKind::TrailingBytes),
+    );
 
     // Manifest semantic failures with a recomputed valid SHA-256 trailer so
     // decoding reaches manifest validation.
@@ -996,7 +1013,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     assert_artifact_rejected(
         "noncanonical manifest whitespace",
         &rebuild(&spaced_manifest),
-        Some("not canonical"),
+        Some(ArtifactErrorKind::InvalidManifest),
     );
 
     let mut unknown_manifest = manifest_bytes.clone();
@@ -1005,7 +1022,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     assert_artifact_rejected(
         "unknown manifest field",
         &rebuild(&unknown_manifest),
-        Some("InvalidManifest"),
+        Some(ArtifactErrorKind::InvalidManifest),
     );
 
     let snapshot_bytes_key = format!("\"snapshotBytes\":{snapshot_len}");
@@ -1014,7 +1031,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     assert_artifact_rejected(
         "manifest snapshotBytes mismatch",
         &rebuild(mismatched_snapshot.as_bytes()),
-        Some("InvalidManifest"),
+        Some(ArtifactErrorKind::InvalidManifest),
     );
 
     let wrong_manifest_format = manifest_text.replacen("\"format\":1", "\"format\":2", 1);
@@ -1022,7 +1039,7 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     assert_artifact_rejected(
         "manifest format mismatch",
         &rebuild(wrong_manifest_format.as_bytes()),
-        Some("UnsupportedFormat"),
+        Some(ArtifactErrorKind::UnsupportedFormat),
     );
 
     let wrong_snapshot_version =
@@ -1031,14 +1048,18 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     assert_artifact_rejected(
         "manifest snapshotVersion mismatch",
         &rebuild(wrong_snapshot_version.as_bytes()),
-        Some("SnapshotVersion"),
+        Some(ArtifactErrorKind::SnapshotVersion),
     );
 
     // Core payload failures reached only after envelope + digest validation.
     let mut payload_bad_magic = artifact.clone();
     payload_bad_magic[manifest_end] = b'X';
     refresh_artifact_digest(&mut payload_bad_magic);
-    assert_artifact_rejected("payload bad magic", &payload_bad_magic, Some("Snapshot"));
+    assert_artifact_rejected(
+        "payload bad magic",
+        &payload_bad_magic,
+        Some(ArtifactErrorKind::Snapshot),
+    );
 
     let mut payload_bad_version = artifact.clone();
     payload_bad_version[manifest_end + 8..manifest_end + 10].copy_from_slice(&18u16.to_le_bytes());
@@ -1046,44 +1067,87 @@ fn artifact_decoder_rejects_malformed_inputs_deterministically() {
     assert_artifact_rejected(
         "payload unsupported version",
         &payload_bad_version,
-        Some("SnapshotVersion"),
+        Some(ArtifactErrorKind::SnapshotVersion),
     );
 }
 
-fn artifact_reject_outcomes(bytes: &[u8]) -> (String, String, String) {
-    let inspect = match dinoe_artifact::inspect(bytes) {
-        Ok(info) => format!("OK:{}", info.manifest.snapshot_bytes),
-        Err(err) => format!("{err:?}"),
-    };
-    let validate = match dinoe_artifact::validate(bytes) {
-        Ok(info) => format!("OK:{}", info.manifest.snapshot_bytes),
-        Err(err) => format!("{err:?}"),
-    };
-    let restore = match dinoe_artifact::restore(bytes) {
-        Ok(_) => "OK".to_string(),
-        Err(err) => format!("{err:?}"),
-    };
-    (inspect, validate, restore)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArtifactErrorKind {
+    TooLarge,
+    Truncated,
+    TrailingBytes,
+    BadMagic,
+    UnsupportedFormat,
+    UnsupportedFlags,
+    InvalidManifestLength,
+    InvalidManifest,
+    InvalidSnapshotLength,
+    Integrity,
+    SnapshotVersion,
+    Snapshot,
 }
 
-fn assert_artifact_rejected(label: &str, bytes: &[u8], expected: Option<&str>) {
-    let first = artifact_reject_outcomes(bytes);
-    for (call, outcome) in ["inspect", "validate", "restore"]
-        .into_iter()
-        .zip([&first.0, &first.1, &first.2])
-    {
-        assert!(
-            !outcome.starts_with("OK"),
-            "{label}: {call} accepted malformed artifact: {outcome}"
-        );
-        if let Some(fragment) = expected {
-            assert!(
-                outcome.contains(fragment),
-                "{label}: {call} expected error containing {fragment:?}, got {outcome}"
+fn artifact_error_kind(err: &ArtifactError) -> ArtifactErrorKind {
+    match err {
+        ArtifactError::TooLarge => ArtifactErrorKind::TooLarge,
+        ArtifactError::Truncated => ArtifactErrorKind::Truncated,
+        ArtifactError::TrailingBytes => ArtifactErrorKind::TrailingBytes,
+        ArtifactError::BadMagic => ArtifactErrorKind::BadMagic,
+        ArtifactError::UnsupportedFormat(_) => ArtifactErrorKind::UnsupportedFormat,
+        ArtifactError::UnsupportedFlags(_) => ArtifactErrorKind::UnsupportedFlags,
+        ArtifactError::InvalidManifestLength(_) => ArtifactErrorKind::InvalidManifestLength,
+        ArtifactError::InvalidManifest(_) => ArtifactErrorKind::InvalidManifest,
+        ArtifactError::InvalidSnapshotLength(_) => ArtifactErrorKind::InvalidSnapshotLength,
+        ArtifactError::Integrity => ArtifactErrorKind::Integrity,
+        ArtifactError::SnapshotVersion { .. } => ArtifactErrorKind::SnapshotVersion,
+        ArtifactError::Snapshot(_) => ArtifactErrorKind::Snapshot,
+    }
+}
+
+type ArtifactCallOutcome = (ArtifactErrorKind, String);
+type ArtifactOutcomes = (
+    ArtifactCallOutcome,
+    ArtifactCallOutcome,
+    ArtifactCallOutcome,
+);
+
+fn artifact_reject_outcomes(bytes: &[u8]) -> Result<ArtifactOutcomes, String> {
+    let inspect = match dinoe_artifact::inspect(bytes) {
+        Ok(info) => return Err(format!("inspect accepted malformed artifact: {info:?}")),
+        Err(err) => (artifact_error_kind(&err), format!("{err:?}")),
+    };
+    let validate = match dinoe_artifact::validate(bytes) {
+        Ok(info) => return Err(format!("validate accepted malformed artifact: {info:?}")),
+        Err(err) => (artifact_error_kind(&err), format!("{err:?}")),
+    };
+    let restore = match dinoe_artifact::restore(bytes) {
+        Ok(_) => return Err("restore accepted malformed artifact".to_string()),
+        Err(err) => (artifact_error_kind(&err), format!("{err:?}")),
+    };
+    Ok((inspect, validate, restore))
+}
+
+fn assert_artifact_rejected(label: &str, bytes: &[u8], expected: Option<ArtifactErrorKind>) {
+    let first = match artifact_reject_outcomes(bytes) {
+        Ok(outcomes) => outcomes,
+        Err(message) => panic!("{label}: {message}"),
+    };
+    for (call, (kind, text)) in [
+        ("inspect", &first.0),
+        ("validate", &first.1),
+        ("restore", &first.2),
+    ] {
+        if let Some(expected) = expected {
+            assert_eq!(
+                *kind, expected,
+                "{label}: {call} returned wrong typed error variant: {text}"
             );
         }
     }
-    let second = artifact_reject_outcomes(bytes);
+    let second = match artifact_reject_outcomes(bytes) {
+        Ok(outcomes) => outcomes,
+        Err(message) => panic!("{label}: {message} on repeat"),
+    };
     assert_eq!(first, second, "{label}: outcome changed on repeat");
 }
 

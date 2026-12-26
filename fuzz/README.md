@@ -31,8 +31,9 @@ a format change needs larger inputs, and record the tradeoff here. Valid live
 snapshot artifacts exceed the 64 KiB `mcp` harness cap (and its 16 KiB
 `-max_len`), so `fuzz/seeds/mcp/snapshot_transfer.jsonl` exercises the
 base64/transfer lifecycle and error parsers with an invalid artifact; valid
-artifact decoding/restoration is covered by deterministic audit tests, Miri
-and bench.
+artifact decoding/restoration is covered by deterministic/native tests
+(`dinoe-audit`, native `dinoe-wasm` tests), Miri covers pointer/phase/error
+paths, and bench covers core snapshot encode/restore.
 
 Shared bounds and setup live once in `src/lib.rs`; `fuzz_targets/*.rs` are thin
 `fuzz_target!` wrappers. Panics/aborts are intentionally not caught: libFuzzer

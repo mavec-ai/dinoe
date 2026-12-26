@@ -18,7 +18,9 @@ new coverage units are written to the gitignored `fuzz/corpus/<target>/`.
 Valid live snapshot artifacts exceed the 64 KiB `mcp` fuzzer cap (and its
 16 KiB `-max_len`), so `snapshot_transfer.jsonl` exercises the transfer
 lifecycle and error parsers with an invalid artifact; valid artifact
-decoding/restoration is covered by deterministic audit tests, Miri and bench.
+decoding/restoration is covered by deterministic/native tests (`dinoe-audit`,
+native `dinoe-wasm` tests), Miri covers pointer/phase/error paths, and bench
+covers core snapshot encode/restore.
 
 To refresh snapshot/fsimage seeds after a format change, build the same
 resources through the public Rust APIs (`Sandbox::snapshot`,
