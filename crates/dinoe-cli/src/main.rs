@@ -50,10 +50,9 @@ const EXIT_NETWORK_WAIT: u8 = 126;
 const EXIT_PTY_WAIT: u8 = 127;
 /// Exit code used for host-side CLI or build errors.
 const EXIT_ERROR: u8 = 1;
-/// CLI default instruction budget: large enough for real Python/tool templates
-/// while remaining a bounded deterministic stop (SDK/MCP keep the smaller core
-/// default).
-const CLI_DEFAULT_STEP_LIMIT: u64 = 500_000_000;
+/// CLI default instruction budget: the shared bounded template execution
+/// budget (SDK/core keep the smaller core default).
+const CLI_DEFAULT_STEP_LIMIT: u64 = dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT;
 /// Maximum bytes read from host-supplied `PROGRAM` or `--stdin-file` inputs
 /// (64 MiB, half the 128 MiB default guest address-space budget).
 const MAX_HOST_INPUT_BYTES: u64 = 64 * 1024 * 1024;
@@ -84,7 +83,7 @@ enum Command {
     Image(images::ImageArgs),
     /// Report deterministic engine, limit, network, PTY and cache diagnostics
     Doctor(doctor::DoctorArgs),
-    /// Create a named persistent sandbox from a host rootfs/files
+    /// Create a named persistent sandbox from a cached image, rootfs, OCI image or host files
     Create(CreateArgs),
     /// Run a guest program inside a named sandbox and persist filesystem changes
     Exec(ExecArgs),
@@ -190,6 +189,22 @@ struct CreateArgs {
     /// Preload a host directory tree as the initial guest filesystem
     #[arg(long = "rootfs", value_name = "DIR")]
     rootfs: Option<PathBuf>,
+    /// Start from a validated cached image reference (local cache only; never pulls)
+    #[arg(
+        long = "image",
+        value_name = "REF",
+        conflicts_with_all = [
+            "rootfs",
+            "oci",
+            "oci_ref",
+            "oci_image",
+            "registry_allow",
+            "registry_allow_insecure_loopback_http",
+            "registry_loopback_http_endpoint",
+            "registry_require_digest"
+        ]
+    )]
+    image: Option<String>,
     /// Preload a local OCI image layout directory (linux/arm64) as the initial guest filesystem
     #[arg(long = "oci", value_name = "DIR", conflicts_with = "rootfs")]
     oci: Option<PathBuf>,
@@ -778,7 +793,15 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
     for spec in &args.devices {
         devices.push(parse_device_spec(spec)?);
     }
-    let image = if let Some(reference) = &args.oci_image {
+    let store = open_store(cli_store)?;
+    let image = if let Some(reference) = &args.image {
+        let mut image = ImageStore::new(store.root())
+            .get(reference)
+            .map_err(CliError::from_control)?
+            .image;
+        apply_image_extras_with_devices(&mut image, &files, &dirs, &devices, &symlinks, &limits)?;
+        image
+    } else if let Some(reference) = &args.oci_image {
         let mut policy = RegistryPolicy::new()
             .allow_insecure_loopback_http(args.registry_allow_insecure_loopback_http)
             .loopback_http_endpoint(args.registry_loopback_http_endpoint)
@@ -807,7 +830,6 @@ fn create(args: CreateArgs, cli_store: Option<&Path>) -> Result<u8, CliError> {
             &limits,
         )?
     };
-    let store = open_store(cli_store)?;
     let info = store.create_with_identity(&args.name, image, args.seed, &identity)?;
     if args.json {
         emit_json_line(&info)?;

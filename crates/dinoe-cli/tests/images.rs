@@ -1,4 +1,5 @@
 use std::fs::{self, File};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -536,4 +537,186 @@ fn pull_local_failures_leave_no_partial_cache_state() {
     assert_eq!(stdout(&out), "");
     assert_eq!(stderr(&out), "");
     let _ = File::open(store.join("images/refs.json")).unwrap();
+}
+
+#[test]
+fn create_image_uses_cache_with_overlay_parity_and_no_network() {
+    let temp = TempDir::new("create-image");
+    let store = temp.path.join("store");
+    let root = make_rootfs(&temp);
+    let root_str = root.to_str().unwrap();
+
+    // Pull the image once; `create --image` must only read the local cache.
+    let pulled = dinoe_with_store(&store, &["pull", "testimg", "--rootfs", root_str, "--json"]);
+    assert!(pulled.status.success(), "stderr: {}", stderr(&pulled));
+    assert_eq!(stderr(&pulled), "");
+    let info = json_stdout(&pulled);
+    let (manifest_path, blob_path) = cached_paths(&store, &info);
+    let manifest_before = fs::read(&manifest_path).unwrap();
+    let blob_before = fs::read(&blob_path).unwrap();
+    let refs_before = fs::read(store.join("images/refs.json")).unwrap();
+
+    // Base create from the cached image matches the cached blob bytes.
+    let out = dinoe_with_store(&store, &["create", "base", "--image", "testimg", "--json"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    assert_eq!(stderr(&out), "");
+    assert_eq!(json_stdout(&out)["name"], "base");
+    assert_eq!(
+        fs::read(store.join("sandboxes/base/fs.dinoefs")).unwrap(),
+        blob_before
+    );
+
+    // Overlays on the cached image match `create --rootfs` byte for byte.
+    let host = temp.path.join("host-extra");
+    fs::write(&host, b"overlay-content\n").unwrap();
+    fs::set_permissions(&host, fs::Permissions::from_mode(0o644)).unwrap();
+    let extra_spec = format!("/etc/extra={}", host.display());
+    let motd_spec = format!("/etc/motd={}", host.display());
+    let overlay_args = [
+        "--file",
+        &extra_spec,
+        "--file",
+        &motd_spec,
+        "--dir",
+        "/opt/new",
+        "--symlink",
+        "/opt/link=/etc/motd",
+    ];
+    let mut cached_args = vec!["create", "cached-overlay", "--image", "testimg"];
+    cached_args.extend_from_slice(&overlay_args);
+    let out = dinoe_with_store(&store, &cached_args);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let mut rootfs_args = vec!["create", "rootfs-overlay", "--rootfs", root_str];
+    rootfs_args.extend_from_slice(&overlay_args);
+    let out = dinoe_with_store(&store, &rootfs_args);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let cached_overlay = fs::read(store.join("sandboxes/cached-overlay/fs.dinoefs")).unwrap();
+    let rootfs_overlay = fs::read(store.join("sandboxes/rootfs-overlay/fs.dinoefs")).unwrap();
+    assert_eq!(cached_overlay, rootfs_overlay);
+    assert_ne!(cached_overlay, blob_before);
+
+    // Guest execution sees the overlaid file content.
+    let out = dinoe_with_store(&store, &["exec", "cached-overlay", "/bin/abi"]);
+    assert!(out.status.success(), "stderr: {}", stderr(&out));
+    let abi_out = stdout(&out);
+    assert!(abi_out.contains("argv0=/bin/abi\n"), "{abi_out}");
+    assert!(abi_out.contains("motd=overlay-content\n"), "{abi_out}");
+
+    // Cache files are unchanged by all `create --image`/`exec` operations.
+    assert_eq!(fs::read(&manifest_path).unwrap(), manifest_before);
+    assert_eq!(fs::read(&blob_path).unwrap(), blob_before);
+    assert_eq!(
+        fs::read(store.join("images/refs.json")).unwrap(),
+        refs_before
+    );
+
+    // Missing image: typed not_found with pull/list hints, no writes.
+    let fresh = temp.path.join("fresh-store");
+    let out = dinoe_with_store(
+        &fresh,
+        &["create", "missing", "--image", "missingimg", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(1));
+    assert_eq!(stderr(&out), "");
+    let report = json_stdout(&out);
+    assert_eq!(report["status"], "error");
+    assert_eq!(report["error"]["kind"], "not_found");
+    let message = report["error"]["message"].as_str().unwrap();
+    assert!(message.contains("not found"), "{report}");
+    let hint = report["error"]["hint"].as_str().unwrap();
+    assert!(hint.contains("dinoe image ls"), "{report}");
+    assert!(hint.contains("dinoe pull"), "{report}");
+    assert!(!fresh.join("images").exists());
+    assert!(!fresh.join("sandboxes").exists());
+
+    // `--image` conflicts with rootfs/OCI sources before any store access.
+    let untouched = temp.path.join("conflict-store");
+    for args in [
+        vec![
+            "create", "conflict", "--image", "testimg", "--rootfs", root_str,
+        ],
+        vec![
+            "create",
+            "conflict",
+            "--image",
+            "testimg",
+            "--oci-image",
+            "testimg",
+        ],
+    ] {
+        let out = dinoe_with_store(&untouched, &args);
+        assert_eq!(out.status.code(), Some(2), "args={args:?}");
+        let err = stderr(&out);
+        assert!(
+            err.contains("cannot be used with") || err.contains("conflicts with"),
+            "args={args:?}: {err}"
+        );
+        assert!(!untouched.exists(), "args={args:?} wrote to store");
+    }
+
+    // Corrupt cached manifest and blob fail as corrupt_store without creating
+    // a sandbox and without network fields in the JSON error.
+    let corrupt_temp = TempDir::new("create-image-corrupt");
+    let corrupt_store = corrupt_temp.path.join("store");
+    let corrupt_root = make_rootfs(&corrupt_temp);
+    let corrupt_root_str = corrupt_root.to_str().unwrap();
+    let first = dinoe_with_store(
+        &corrupt_store,
+        &[
+            "pull",
+            "badmanifest",
+            "--rootfs",
+            corrupt_root_str,
+            "--json",
+        ],
+    );
+    assert!(first.status.success(), "stderr: {}", stderr(&first));
+    let first_info = json_stdout(&first);
+    fs::write(corrupt_root.join("marker"), b"second\n").unwrap();
+    let second = dinoe_with_store(
+        &corrupt_store,
+        &["pull", "badblob", "--rootfs", corrupt_root_str, "--json"],
+    );
+    assert!(second.status.success(), "stderr: {}", stderr(&second));
+    let second_info = json_stdout(&second);
+    let (bad_manifest, _) = cached_paths(&corrupt_store, &first_info);
+    let (_, bad_blob) = cached_paths(&corrupt_store, &second_info);
+    let mut manifest_bytes = fs::read(&bad_manifest).unwrap();
+    manifest_bytes[0] ^= 0xff;
+    fs::write(&bad_manifest, manifest_bytes).unwrap();
+    let mut blob_bytes = fs::read(&bad_blob).unwrap();
+    let last = blob_bytes.len() - 1;
+    blob_bytes[last] ^= 0x01;
+    fs::write(&bad_blob, blob_bytes).unwrap();
+
+    for reference in ["badmanifest", "badblob"] {
+        let out = dinoe_with_store(
+            &corrupt_store,
+            &["create", "corrupt", "--image", reference, "--json"],
+        );
+        assert_eq!(out.status.code(), Some(1), "reference {reference}");
+        assert_eq!(stderr(&out), "", "reference {reference}");
+        let report = json_stdout(&out);
+        assert_eq!(report["status"], "error", "reference {reference}");
+        assert_eq!(
+            report["error"]["kind"], "corrupt_store",
+            "reference {reference}"
+        );
+        let text = report.to_string().to_ascii_lowercase();
+        for forbidden in ["http://", "https://", "registry", "network", "url"] {
+            assert!(
+                !text.contains(forbidden),
+                "reference {reference} leaked {forbidden:?}: {report}"
+            );
+        }
+        assert!(
+            !corrupt_store.join("sandboxes").exists(),
+            "reference {reference} created sandbox state"
+        );
+    }
+}
+
+#[test]
+fn template_step_limit_constant_is_500m() {
+    assert_eq!(dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT, 500_000_000);
 }
