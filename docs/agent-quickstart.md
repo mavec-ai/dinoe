@@ -8,14 +8,18 @@ named sandboxes from every surface (CLI `create --image`, MCP `image_ls`/
 run commands or a host-attached terminal, keep a durable interactive shell,
 export/import/restore/fork portable live `.dinoesnap` artifacts, inspect
 diagnostics, and handle errors without exposing host files or relaxed network
-defaults. M4b1 implementation, docs/version bump, full local gate matrix and
-clean-tree measured evidence are complete (`bench/results/raw/m4b1_template_access.json`,
-raw `git_head 55f221c`, evidence commit `54e4a24`, `2026-12-26T12:42:26Z`,
-`git_dirty:false`, all 10 checks true; CLI/MCP/TS cached Python `py-ok (3, 11)`
-in 55,776,036 steps under the 500M template budget); fresh read-only reviews A/B
-and the final whole-branch review are complete (Ready to merge, no
-Critical/Important; docs wording cleanup applied); scoped re-review, merge/push
-and CI closure are pending controller closure. Historical measured M4a3 evidence remains at
+defaults. M4b1 is delivered (0.21.0): implementation, docs/version bump, full
+local gate matrix and clean-tree measured evidence
+(`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
+evidence commit `54e4a24`, `2026-12-26T12:42:26Z`, `git_dirty:false`, all 10
+checks true; CLI/MCP/TS cached Python `py-ok (3, 11)` in 55,776,036 steps under
+the 500M template budget) are recorded; measured docs `8041c4a`, review docs
+`2439b45`/`da6e23f`. Branch `m4b1-template-access` (tip `da6e23f`) merged to
+`main` as merge commit `f7924451a6e39835e7e3b859aeee2d229b5c69db`; reviews
+closed (fresh read-only reviews A/B, final whole-branch review Ready to merge,
+scoped re-review PASS); GitHub Actions delivery run `51954091632` succeeded on
+`f792445`; docs-only follow-up CI verified green before final delivery.
+Historical measured M4a3 evidence remains at
 `bench/results/raw/m4a3_live_snapshot.json` (raw `git_head 1a17531`,
 evidence commit `d882029`, `2026-12-26T03:45:21Z`); M4a3 reviews were closed
 (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`);

@@ -21,10 +21,13 @@
 > clean-tree local gate matrix and measured evidence
 > (`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
 > evidence commit `54e4a24`, all 10 checks true; CLI/MCP/TS cached Python
-> `py-ok (3, 11)` in 55,776,036 steps under 500M budget); fresh read-only
-> reviews A/B and the final whole-branch review are complete (Ready to merge,
-> no Critical/Important; docs wording cleanup applied); scoped re-review,
-> merge/push and CI closure remain pending controller closure (see §12, spec §32 and
+> `py-ok (3, 11)` in 55,776,036 steps under 500M budget). M4b1 is delivered:
+> branch `m4b1-template-access` (tip `da6e23f`) merged to `main` as merge commit
+> `f7924451a6e39835e7e3b859aeee2d229b5c69db`; measured docs `8041c4a`, review
+> docs `2439b45`/`da6e23f`; reviews closed (fresh read-only reviews A/B, final
+> whole-branch review Ready to merge, scoped re-review PASS); GitHub Actions
+> delivery run `51954091632` succeeded on `f792445`; docs-only follow-up CI
+> verified green before final delivery (see §12, spec §32 and
 > `docs/research/2026-12-26-m4b1-cached-template-access.md`).
 >
 > **Post-M4a2 update (2026-12-26, Dinoe 0.19.0):** the M4a2 vertical slice is
@@ -753,7 +756,13 @@ recorded clean-tree raw evidence `bench/results/raw/m4b1_template_access.json`
 template was pulled once (462.8341 ms) and ran `py-ok (3, 11)` in **55,776,036
 steps** (`unsupportedSyscalls:[]`) across CLI/MCP/TS with byte-identical base
 and overlay `fs.dinoefs` and read-only cache unchanged; measured timings/hashes
-are in `docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4. Fresh
-read-only reviews A/B and the final whole-branch review are complete (Ready to
-merge, no Critical/Important; docs wording cleanup applied); scoped re-review,
-merge/push and CI closure remain pending controller closure.
+are in `docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4. Reviews
+are closed (fresh read-only reviews A/B, final whole-branch review Ready to
+merge, scoped re-review PASS); branch `m4b1-template-access` (tip `da6e23f`)
+merged to `main` as merge commit `f7924451a6e39835e7e3b859aeee2d229b5c69db`;
+GitHub Actions delivery run `51954091632` succeeded on `f792445` (created
+`2026-12-26T13:25:17Z`, completed `2026-12-26T13:30:32Z`; all six jobs green:
+`msrv` 13:26:32Z, `rust-and-sdk` 13:30:31Z, `dependency-policy` 13:25:48Z,
+`miri (ubuntu-latest)` x86_64 13:26:56Z, `miri (ubuntu-24.04-arm)` aarch64
+13:27:37Z, `fuzz-smoke` 13:26:46Z); docs-only follow-up CI verified green
+before final delivery.

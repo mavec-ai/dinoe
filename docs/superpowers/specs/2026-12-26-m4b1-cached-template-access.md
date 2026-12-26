@@ -1,14 +1,16 @@
 # M4b1 — Cached template access across CLI, MCP and TypeScript
 
-**Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–5 complete
-(code/runner/version/docs commits through `55f221c`). Task 6 completed the full
-local gate matrix and clean-tree measured evidence
-(`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`, evidence
-commit `54e4a24`, `git_dirty:false`, all 10 checks true) and measured docs
-updates. Fresh read-only reviews A/B are complete (no Critical/Important) and
-the final whole-branch review is complete (Ready to merge, no
-Critical/Important; docs wording cleanup applied). Scoped re-review,
-merge/push and CI closure remain pending controller closure.
+**Status:** delivered in workspace/SDK **0.21.0**; Tasks 1–7 complete
+(code/runner/version/docs commits through `55f221c`, evidence `54e4a24`,
+measured docs `8041c4a`, review docs `2439b45`/`da6e23f`). Task 6 full local
+gate matrix and clean-tree measured evidence
+(`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
+`2026-12-26T12:42:26Z`, evidence commit `54e4a24`, `git_dirty:false`, all 10
+checks true) recorded; reviews closed (fresh read-only A/B, final whole-branch
+Ready to merge, scoped re-review PASS). Branch `m4b1-template-access` (tip
+`da6e23f`) merged to `main` as `f7924451a6e39835e7e3b859aeee2d229b5c69db`;
+GitHub Actions delivery run `51954091632` succeeded on `f792445`; docs-only
+follow-up CI verified green before final delivery.
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` (§11 remaining
 gaps: cache is Rust/CLI-only, no MCP/TS image-cache API), M4a1 research
 (`2026-12-25-m4a1-image-cache-compat.md`), M4a2 templates evidence
@@ -281,7 +283,7 @@ release WASM. Clean-tree raw evidence
 sha256 and overlay parity, identical `py-ok (3, 11)\n` stdout and **55,776,036
 steps** (`unsupportedSyscalls:[]`), and 500M template budget vs 10M core/SDK
 default. Full details are in
-`docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4–5.5. Fresh
-read-only reviews A/B and the final whole-branch review are complete (Ready to
-merge, no Critical/Important; docs wording cleanup applied); scoped re-review,
-merge/push and CI closure remain pending controller closure.
+`docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4–5.5. Reviews are
+closed (fresh read-only reviews A/B, final whole-branch review Ready to merge,
+scoped re-review PASS); branch merged as `f792445` with green delivery run
+`51954091632`; docs-only follow-up CI verified green before final delivery.

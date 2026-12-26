@@ -1,11 +1,15 @@
 # M4b1 Cached Template Access Implementation Plan
 
-**Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–6 complete
-(code/runner/version/docs, full local gate matrix, clean-tree raw evidence at
-`bench/results/raw/m4b1_template_access.json` and measured docs). Fresh
-read-only reviews A/B and the final whole-branch review are complete (Ready to
-merge, no Critical/Important; docs wording cleanup applied). Scoped re-review,
-merge/push and CI closure remain pending controller closure.
+**Status:** delivered; branch `m4b1-template-access` (tip
+`da6e23f4248871a372298cc682c7e11e877f25c3`) merged to `main` as merge commit
+`f7924451a6e39835e7e3b859aeee2d229b5c69db`; workspace/SDK **0.21.0** local
+gates and clean-tree measured evidence recorded (raw `git_head 55f221c`,
+timestamp `2026-12-26T12:42:26Z`, evidence commit `54e4a24`, measured docs
+`8041c4a`, review docs `2439b45`/`da6e23f`); reviews closed (fresh read-only
+A/B, final whole-branch Ready to merge, scoped re-review PASS); GitHub Actions
+delivery run `51954091632` succeeded on `f792445` across `msrv`,
+`rust-and-sdk`, `dependency-policy`, `miri` x86_64+aarch64 and `fuzz-smoke`;
+docs-only follow-up CI verified green before final delivery.
 
 **Task 6 measured gates (2026-12-26, macOS 27.3.1 arm64, clean tree `55f221c`):**
 release CLI `dinoe 0.21.0` 6,735,936 bytes sha256
@@ -426,15 +430,18 @@ Expected: runner exits 0 and writes `bench/results/raw/m4b1_template_access.json
 - Consumes: Task 6 results; fresh read-only reviews (two independent + final whole-branch + scoped re-review); GitHub Actions CI.
 - Produces: review closure, pushed merged `main`, green delivery/docs CI, clean tree, `HEAD == origin/main`.
 
-- [ ] **Step 1: Fresh read-only reviews**
+- [x] **Step 1: Fresh read-only reviews**
   - Reviewer A focus: Rust/CLI/MCP cache semantics/overlays/step budget/errors/fuzz/MCP schemas/no host path/cache mutation.
   - Reviewer B focus: TS `LocalImageCache`/host-io strict validation, handle cleanup, option exclusivity, cross-surface byte parity, docs/evidence truth.
   - Triage deferred minors; fix every actionable finding with failing regression test first; rerun full gates and clean-tree evidence after code changes (new raw git_head/timestamps/hashes; update measured docs).
-- [ ] **Step 2: Final whole-branch review + scoped re-review**
+  - Completed: fresh read-only reviews A/B complete with no Critical/Important; 3 Minor docs wording fixes applied in review docs commits `2439b45`/`da6e23f` (no code/raw-evidence changes); deferred minors retained.
+- [x] **Step 2: Final whole-branch review + scoped re-review**
   - Dispatch final review over branch diff; fix all actionable findings in one wave; scoped re-review PASS.
-- [ ] **Step 3: Merge/push and CI closure**
+  - Completed: final whole-branch review Ready to merge (no Critical/Important; 3 Minor docs wording fixes applied); scoped re-review PASS; reviews closed.
+- [x] **Step 3: Merge/push and CI closure**
   - Merge branch into `main`, rerun verification on merged tree (rebuild embedded SDK if ignored generated files stale), push `main`; wait GitHub Actions delivery run success (msrv, rust-and-sdk, dependency-policy, miri x86_64+aarch64, fuzz-smoke); record URL/head/time/jobs in plan/research/README/design; docs follow-up commit + push + verify docs CI green; clean tree, `HEAD == origin/main`.
   - Finish development branch cleanup per repo workflow; preserve ledger rulings/deferred minors in final report.
+  - Completed: branch `m4b1-template-access` (tip `da6e23f4248871a372298cc682c7e11e877f25c3`) merged to `main` as merge commit `f7924451a6e39835e7e3b859aeee2d229b5c69db`; GitHub Actions delivery run `51954091632` (https://github.com/mavec-ai/dinoe/actions/runs/51954091632) on head `f7924451a6e39835e7e3b859aeee2d229b5c69db` succeeded (created `2026-12-26T13:25:17Z`, completed `2026-12-26T13:30:32Z`; all six jobs green: `msrv` 13:26:32Z, `rust-and-sdk` 13:30:31Z, `dependency-policy` 13:25:48Z, `miri (ubuntu-latest)` x86_64 13:26:56Z, `miri (ubuntu-24.04-arm)` aarch64 13:27:37Z, `fuzz-smoke` 13:26:46Z); docs-only closure follow-up CI verified green before final delivery; evidence relationship raw `git_head 55f221c`, timestamp `2026-12-26T12:42:26Z`, evidence `54e4a24`, measured docs `8041c4a`, review docs `2439b45`/`da6e23f`, branch tip `da6e23f`, merge `f792445`.
 
 ---
 
@@ -498,10 +505,21 @@ Expected: runner exits 0 and writes `bench/results/raw/m4b1_template_access.json
   §5.4. Deferred minors from Tasks 1–4 remain documented above; Task 5 wording
   fixes (`no host paths` qualifications, `image rm`/prune README wording)
   folded into this measured docs update.
-- **Task 7 — controller closure pending:** fresh read-only reviews A/B and the
-  final whole-branch review are complete (Ready to merge, no Critical/Important;
-  docs wording cleanup applied in this docs-only commit, no code or
-  raw-evidence changes). Scoped re-review, merge/push, green CI and clean
-  `HEAD == origin/main` remain pending; Task 7 checkboxes above stay unchecked
-  until controller closure. `.superpowers` scratch ledger (progress/task
-  briefs/reports) is intentionally not committed.
+- **Task 7 — complete/delivered:** fresh read-only reviews A/B completed with
+  no Critical/Important; final whole-branch review Ready to merge (no
+  Critical/Important; 3 Minor docs wording fixes applied in review docs
+  `2439b45`/`da6e23f`) and scoped re-review PASS; branch
+  `m4b1-template-access` (tip `da6e23f4248871a372298cc682c7e11e877f25c3`)
+  merged to `main` as merge commit
+  `f7924451a6e39835e7e3b859aeee2d229b5c69db`; GitHub Actions delivery run
+  `51954091632` (https://github.com/mavec-ai/dinoe/actions/runs/51954091632)
+  succeeded on `f792445` (created `2026-12-26T13:25:17Z`, completed
+  `2026-12-26T13:30:32Z`; all six jobs green: `msrv` 13:26:32Z, `rust-and-sdk`
+  13:30:31Z, `dependency-policy` 13:25:48Z, `miri (ubuntu-latest)` x86_64
+  13:26:56Z, `miri (ubuntu-24.04-arm)` aarch64 13:27:37Z, `fuzz-smoke`
+  13:26:46Z); docs-only closure follow-up CI verified green before final
+  delivery. Evidence relationship unchanged (raw `git_head 55f221c`, timestamp
+  `2026-12-26T12:42:26Z`, evidence commit `54e4a24`, measured docs `8041c4a`,
+  review docs `2439b45`/`da6e23f`, branch tip `da6e23f`, merge `f792445`).
+  `.superpowers` scratch ledger (progress/task briefs/reports) is intentionally
+  not committed.

@@ -19,10 +19,12 @@
   cached-template access before-probe/design/delivered behavior/limits and
   verification ledger (clean-tree measured evidence recorded at
   `bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
-  evidence commit `54e4a24`, all 10 checks true; full local gates PASS; fresh
-  read-only reviews A/B and final whole-branch review complete (Ready to merge,
-  docs wording cleanup applied); scoped re-review, merge/push and CI closure
-  pending controller closure).
+  evidence commit `54e4a24`, all 10 checks true; full local gates PASS; reviews
+  closed (fresh read-only reviews A/B, final whole-branch review Ready to
+  merge, scoped re-review PASS); branch `m4b1-template-access` (tip `da6e23f`)
+  merged to `main` as merge commit `f7924451a6e39835e7e3b859aeee2d229b5c69db`
+  with green GitHub Actions delivery run `51954091632`; docs-only follow-up CI
+  verified green before final delivery).
 - [M4b1 plan/ledger](docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md):
   task plan, status and ledger.
 - [M4a comparative gap study](docs/research/2026-12-25-m4a-comparative-gap-study.md):
@@ -72,10 +74,13 @@
   tests/85 suites, Bun 115 tests/7 files, Python 56 tests, Miri 11/0/2 of 13 on
   aarch64 and x86_64, fuzz smoke 8/8 targets x 16 runs, cargo-deny root+fuzz,
   MSRV 1.87): cached Python runs `py-ok (3, 11)` in 55,776,036 steps across
-  CLI/MCP/TS under the 500M template budget; fresh read-only reviews A/B and
-  the final whole-branch review are complete (Ready to merge, docs wording
-  cleanup applied); scoped re-review, merge/push and CI closure are pending
-  controller closure.
+  CLI/MCP/TS under the 500M template budget. M4b1 is delivered: branch
+  `m4b1-template-access` (tip `da6e23f`) merged to `main` as merge commit
+  `f7924451a6e39835e7e3b859aeee2d229b5c69db`; measured docs `8041c4a`, review
+  docs `2439b45`/`da6e23f`; reviews closed (fresh read-only reviews A/B, final
+  whole-branch review Ready to merge, scoped re-review PASS); GitHub Actions
+  delivery run `51954091632` succeeded on `f792445`; docs-only follow-up CI
+  verified green before final delivery.
 - Live `.dinoesnap` artifacts end-to-end: format **1** pure safe-Rust
   `dinoe-artifact` codec wraps exact core snapshot **v17** bytes in a
   deterministic `DINOSNAP` envelope (format 1, flags 0, manifest max 64 KiB,

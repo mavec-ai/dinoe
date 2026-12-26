@@ -31,16 +31,19 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > TS `Sandbox#snapshot()`/`Sandbox.restore()`. M4a2 bounded template defaults,
 > deterministic PTY/devpts/termios subset, host-attached sessions and durable
 > CLI `shell` remain; **131** AArch64 syscalls, sandbox manifest 2 and image
-> manifest/index 1 are unchanged. Workspace/SDK **0.21.0**. M4b1 implementation,
-> version bump, docs and measured evidence are complete on branch
-> `m4b1-template-access`: clean-tree raw evidence
+> manifest/index 1 are unchanged. Workspace/SDK **0.21.0**. M4b1 is delivered:
+> branch `m4b1-template-access` (tip `da6e23f`) merged to `main` as merge commit
+> `f7924451a6e39835e7e3b859aeee2d229b5c69db`; clean-tree raw evidence
 > `bench/results/raw/m4b1_template_access.json` (raw `git_head 55f221c`,
 > evidence commit `54e4a24`, `2026-12-26T12:42:26Z`, `git_dirty:false`, all 10
-> checks true) and the full local gate matrix passed (see **Verified locally**);
-> fresh read-only reviews A/B and the final whole-branch review are complete
-> (Ready to merge, no Critical/Important; docs wording cleanup applied);
-> scoped re-review, merge/push and CI closure are pending controller closure.
-> Historical measured M4a3
+> checks true), measured docs `8041c4a`, review docs `2439b45`/`da6e23f`, full
+> local gate matrix PASS (see **Verified locally**) and reviews closed (fresh
+> read-only reviews A/B, final whole-branch review Ready to merge, scoped
+> re-review PASS). GitHub Actions delivery run `51954091632`
+> (https://github.com/mavec-ai/dinoe/actions/runs/51954091632) succeeded on
+> `f792445` across `msrv`, `rust-and-sdk`, `dependency-policy`, `miri`
+> x86_64+aarch64 and `fuzz-smoke`; docs-only follow-up CI verified green before
+> final delivery. Historical measured M4a3
 > evidence remains `bench/results/raw/m4a3_live_snapshot.json`
 > (`1a17531`, evidence commit `d882029`, 0.20.0, `2026-12-26T03:45:21Z`, all 8
 > checks true); reviews closed (fresh A/B, final whole-branch, scoped re-review
@@ -766,10 +769,17 @@ bun test
   CLI/MCP/TS template budgets 500,000,000 vs TS core default 10,000,000;
   raw missing/invalid rejection messages create no sandbox and expose no store
   paths (corrupt-cache rejection is covered by deterministic CLI/MCP/TS tests,
-  not the raw runner). Fresh read-only reviews A/B and the final whole-branch
-  review are complete (Ready to merge, no Critical/Important; docs wording
-  cleanup applied); scoped re-review, merge/push and CI closure are pending
-  controller closure. Full details:
+  not the raw runner). Reviews closed (fresh read-only reviews A/B, final
+  whole-branch review Ready to merge, scoped re-review PASS); branch
+  `m4b1-template-access` (tip `da6e23f`) merged to `main` as merge commit
+  `f7924451a6e39835e7e3b859aeee2d229b5c69db`; measured docs `8041c4a` and review
+  docs `2439b45`/`da6e23f`. GitHub Actions delivery run `51954091632`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51954091632) succeeded on
+  `f792445`: created `2026-12-26T13:25:17Z`, completed `2026-12-26T13:30:32Z`;
+  all six jobs green (`msrv` 13:26:32Z, `rust-and-sdk` 13:30:31Z,
+  `dependency-policy` 13:25:48Z, `miri (ubuntu-latest)` x86_64 13:26:56Z,
+  `miri (ubuntu-24.04-arm)` aarch64 13:27:37Z, `fuzz-smoke` 13:26:46Z);
+  docs-only follow-up CI verified green before final delivery. Full details:
   `docs/research/2026-12-26-m4b1-cached-template-access.md`.
 - **M4a3 (0.20.0) local verification (clean tree at `1a17531`, 2026-12-26, macOS
   27.3.1 arm64 Apple M3):** `cargo fmt --all --check` and fuzz-workspace fmt clean;
@@ -1859,11 +1869,13 @@ rm`/best-effort prune removes entries); cache format/layout, snapshot **v17**, W
 exports = 79 functions + memory + 2 globals), 131 syscalls, sandbox manifest 2
 and image manifest/index 1 are unchanged. Clean-tree M4b1 measured evidence is
 recorded at `bench/results/raw/m4b1_template_access.json` (raw `git_head
-55f221c`, evidence commit `54e4a24`, all 10 checks true, full local gate matrix
-PASS); fresh read-only reviews A/B and the final whole-branch review are
-complete (Ready to merge, no Critical/Important; docs wording cleanup applied);
-scoped re-review, merge/push and CI closure remain pending controller closure.
-MCP/TS cache
+55f221c`, evidence commit `54e4a24`, `2026-12-26T12:42:26Z`, all 10 checks true,
+full local gate matrix PASS); measured docs `8041c4a`, review docs
+`2439b45`/`da6e23f`; reviews closed (fresh read-only reviews A/B, final
+whole-branch review Ready to merge, scoped re-review PASS); branch
+`m4b1-template-access` (tip `da6e23f`) merged to `main` as `f792445` with green
+GitHub Actions delivery run `51954091632` on `f792445`; docs-only follow-up CI
+verified green before final delivery. MCP/TS cache
 writes/pulls, OCI runtime
 config application, authenticated artifacts and online guest package/DNS/TLS
 remain gaps; single-writer stores/caches still have no cross-process lock.
@@ -2616,10 +2628,15 @@ PASS: read-only cached template access in CLI
 TypeScript `LocalImageCache`/`LocalSandboxStore.create({image})`, plus the shared
 500,000,000-step template budget (core/SDK defaults stay 10,000,000); cache
 writes/pulls remain host-side CLI-only (`dinoe pull` writes, `image rm`/prune
-removes). Fresh read-only reviews A/B and the final whole-branch review are
-complete (Ready to merge, no Critical/Important; docs wording cleanup applied);
-scoped re-review, merge/push and CI closure remain pending controller closure.
-M4a3 (0.20.0) is delivered with clean-tree
+removes). Reviews are closed (fresh read-only reviews A/B, final whole-branch
+review Ready to merge, scoped re-review PASS); branch `m4b1-template-access`
+(tip `da6e23f`) merged to `main` as merge commit
+`f7924451a6e39835e7e3b859aeee2d229b5c69db`; measured docs `8041c4a`, review
+docs `2439b45`/`da6e23f`. GitHub Actions delivery run `51954091632`
+(https://github.com/mavec-ai/dinoe/actions/runs/51954091632) succeeded on
+`f792445` across `msrv`, `rust-and-sdk`, `dependency-policy`, `miri`
+x86_64+aarch64 and `fuzz-smoke`; docs-only follow-up CI verified green before
+final delivery. M4a3 (0.20.0) is delivered with clean-tree
 measured evidence recorded at `bench/results/raw/m4a3_live_snapshot.json` (reviews
 closed; merged to `main` as `dd26410` with green CI run `51933113775`): live
 `.dinoesnap` artifacts end-to-end (format v1 codec around snapshot v17, CLI
@@ -2688,10 +2705,11 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   — M4b1 cached-template access research record: before-probe, design comparison,
   delivered CLI/MCP/TS behavior, trust/limits and verification ledger (clean-tree
   measured evidence recorded at `bench/results/raw/m4b1_template_access.json`,
-  raw `git_head 55f221c`, evidence commit `54e4a24`; full local gates PASS; fresh
-  read-only reviews A/B and final whole-branch review complete (Ready to merge,
-  docs wording cleanup applied); scoped re-review, merge/push and CI closure
-  pending controller closure).
+  raw `git_head 55f221c`, evidence commit `54e4a24`; full local gates PASS;
+  reviews closed (fresh read-only reviews A/B, final whole-branch review Ready
+  to merge, scoped re-review PASS); branch merged to `main` as `f792445` (tip
+  `da6e23f`) with green GitHub Actions delivery run `51954091632`; docs-only
+  follow-up CI verified green before final delivery).
 - [`docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md`](docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md)
   — M4b1 implementation plan and task ledger/status.
 - [`docs/research/2026-12-26-m4a2-templates-pty-sessions.md`](docs/research/2026-12-26-m4a2-templates-pty-sessions.md)

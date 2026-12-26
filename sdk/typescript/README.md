@@ -23,10 +23,14 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > base/overlay `fs.dinoefs` match CLI/MCP bytes, and cached Python
 > `LocalSandboxStore.exec` ran `py-ok (3, 11)` in 55,776,036 steps under the
 > 500M template budget (`list`/`info`/`get` medians 1.2305/1.055/493.1577 ms;
-> create 547.8791 ms, overlay 569.0733 ms, exec 1974.2762 ms). Fresh read-only
-> reviews A/B and the final whole-branch review are complete (Ready to merge;
-> docs wording cleanup applied); scoped re-review, merge/push and CI closure
-> remain pending controller closure. MCP accepts no host paths and MCP cache
+> create 547.8791 ms, overlay 569.0733 ms, exec 1974.2762 ms). M4b1 is
+> delivered: branch `m4b1-template-access` (tip `da6e23f`) merged to `main` as
+> merge commit `f7924451a6e39835e7e3b859aeee2d229b5c69db`; measured docs
+> `8041c4a`, review docs `2439b45`/`da6e23f`; reviews closed (fresh read-only
+> reviews A/B, final whole-branch review Ready to merge, scoped re-review
+> PASS); GitHub Actions delivery run `51954091632` succeeded on `f792445`;
+> docs-only follow-up CI verified green before final delivery. MCP accepts no
+> host paths and MCP cache
 > metadata/errors omit store paths; TS cache metadata omits store paths, while
 > TS errors follow existing local-store conventions (can include resolved
 > cache/store paths). Constructors take a local host store directory and

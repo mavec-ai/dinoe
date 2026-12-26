@@ -60,13 +60,15 @@ runner with a host-side image cache and no daemon or account.
   `fs.dinoefs` equals the cached canonical blob bytes; cache files are never
   modified by create/exec/MCP/TS. Only host `dinoe pull` writes/pulls images
   (`image rm`/best-effort prune removes entries). M4b1 Task 6 clean-tree
-  evidence (`bench/results/raw/m4b1_template_access.json`, evidence commit
-  `54e4a24`, all 10 checks true) and full local gates passed; cached Python
-  runs `py-ok (3, 11)` in 55,776,036 steps across CLI/MCP/TS under the 500M
-  template budget; fresh read-only reviews A/B and the final whole-branch
-  review are complete (Ready to merge, no Critical/Important; docs wording
-  cleanup applied); scoped re-review, merge/push and CI closure remain pending
-  controller closure.
+  evidence (`bench/results/raw/m4b1_template_access.json`, raw `git_head
+  55f221c`, timestamp `2026-12-26T12:42:26Z`, evidence commit `54e4a24`, all 10
+  checks true) and full local gates passed; cached Python runs `py-ok (3, 11)`
+  in 55,776,036 steps across CLI/MCP/TS under the 500M template budget. M4b1
+  is delivered: branch `m4b1-template-access` (tip `da6e23f`) merged to `main`
+  as merge commit `f7924451a6e39835e7e3b859aeee2d229b5c69db`; reviews closed
+  (fresh read-only reviews A/B, final whole-branch review Ready to merge,
+  scoped re-review PASS); GitHub Actions delivery run `51954091632` succeeded
+  on `f792445`; docs-only follow-up CI verified green before final delivery.
 - MCP (17 tools) exposes read-only `image_ls` and `sandbox_create` accepts an
   optional cached `image` plus inline overlays; MCP accepts no host paths and
   MCP cache metadata/errors omit store paths. TS cache metadata omits store

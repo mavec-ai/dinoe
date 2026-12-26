@@ -82,10 +82,12 @@ back into ad-hoc patching.
   suites, Bun 115 tests/7 files, Python 56 tests (10 validator), Miri 11
   passed/2 ignored of 13 on aarch64 and x86_64-unknown-linux-gnu, fuzz smoke
   8/8 targets (128 inputs), cargo-deny root+fuzz, MSRV 1.87, fmt/clippy and
-  ABI/unsafe/sha2 checks; fresh read-only reviews A/B and the final
-  whole-branch review are complete (Ready to merge; docs wording cleanup
-  applied); scoped re-review, merge/push and CI closure remain pending
-  controller closure.
+  ABI/unsafe/sha2 checks. M4b1 is delivered: branch `m4b1-template-access`
+  (tip `da6e23f`) merged to `main` as merge commit
+  `f7924451a6e39835e7e3b859aeee2d229b5c69db`; reviews closed (fresh read-only
+  reviews A/B, final whole-branch review Ready to merge, scoped re-review
+  PASS); GitHub Actions delivery run `51954091632` succeeded on `f792445`;
+  docs-only follow-up CI verified green before final delivery.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
 - **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal
   I/O is explicit bytes/API calls in the CLI/embedder; no host terminal fd

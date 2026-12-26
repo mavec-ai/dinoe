@@ -1,16 +1,21 @@
 # M4b1 research record — cached template access across CLI, MCP and TypeScript
 
-**Status:** implemented in workspace/SDK **0.21.0** (M4b1). Tasks 1–5 are on
-branch `m4b1-template-access` (code/runner/version/docs commits through
-`55f221c`); Task 6 completed the full local gate matrix, clean-tree raw
-evidence (`bench/results/raw/m4b1_template_access.json`, commit `54e4a24`) and
-the measured docs update. Fresh read-only reviews A/B completed with no
-Critical/Important findings; the final whole-branch review completed Ready to
-merge (no Critical/Important) and docs wording cleanup was applied in a
-follow-up docs commit. Scoped re-review, merge/push and CI closure remain
-**pending controller closure**. Measured 0.21.0 values below come
-from the clean-tree run recorded in the raw JSON; historical M4a1/M4a2/M4a3
-measured evidence remains preserved in its own records.
+**Status:** delivered in workspace/SDK **0.21.0** (M4b1); branch
+`m4b1-template-access` (tip `da6e23f4248871a372298cc682c7e11e877f25c3`)
+merged to `main` as merge commit `f7924451a6e39835e7e3b859aeee2d229b5c69db`.
+Tasks 1–6 commits through `55f221c`/`54e4a24`/`8041c4a`; review docs
+`2439b45`/`da6e23f`; clean-tree raw evidence
+(`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
+`2026-12-26T12:42:26Z`, evidence commit `54e4a24`) and the full local gate
+matrix are recorded below. Reviews closed: fresh read-only reviews A/B, final
+whole-branch review (Ready to merge, no Critical/Important; 3 Minor docs
+wording fixes applied) and scoped re-review PASS. GitHub Actions delivery run
+`51954091632`
+(https://github.com/mavec-ai/dinoe/actions/runs/51954091632) succeeded on
+`f792445`; docs-only follow-up CI verified green before final delivery.
+Measured 0.21.0 values below come from the clean-tree run recorded in the raw
+JSON; historical M4a1/M4a2/M4a3 measured evidence remains preserved in its own
+records.
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md`.
 **Spec:** `docs/superpowers/specs/2026-12-26-m4b1-cached-template-access.md` and
 `docs/superpowers/specs/2026-12-23-dinoe-design.md` §32.
@@ -169,9 +174,14 @@ snapshot format, image format or trust boundary changed. Cache layout stays
   assertions, README/docs/spec/security/agent/TS/fuzz/bench research note and
   plan ledger.
 - Task 6 — bench evidence commit `54e4a24` (`bench: record clean-tree M4b1
-  cached-template access evidence`) plus the Task 6 measured docs update (this
-  commit): full local gate matrix, clean-tree raw evidence and measured values
-  recorded in §5.4/§5.5.
+  cached-template access evidence`) plus the Task 6 measured docs update
+  `8041c4a`: full local gate matrix, clean-tree raw evidence and measured
+  values recorded in §5.4/§5.5.
+- Task 7 — review docs commits `2439b45` and `da6e23f`; final whole-branch
+  review Ready to merge (no Critical/Important; 3 Minor docs wording fixes)
+  and scoped re-review PASS; branch merged as `f792445`, delivery run
+  `51954091632` succeeded, docs-only follow-up CI verified green before final
+  delivery.
 
 ### 5.2 Deterministic coverage implemented
 
@@ -336,8 +346,22 @@ timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path leaks.
   validated (`git_dirty:false`, all 10 checks true). No gate fixes were
   needed; no reruns were needed except the expected `sha2` check after fuzz
   build (initially no fuzz fingerprints existed).
-- **Task 7 status (controller closure pending):** fresh read-only reviews A/B
-  and the final whole-branch review are complete (Ready to merge, no
-  Critical/Important; docs wording cleanup applied in this docs cleanup
-  commit). Scoped re-review, merge/push, green GitHub Actions delivery run and
-  clean `HEAD == origin/main` remain pending controller closure.
+- **Task 7 status — closed/delivered:** fresh read-only reviews A/B and the
+  final whole-branch review are complete (Ready to merge, no Critical/Important;
+  3 Minor docs wording fixes applied), with scoped re-review PASS. Branch
+  `m4b1-template-access` (tip `da6e23f4248871a372298cc682c7e11e877f25c3`)
+  merged to `main` as merge commit
+  `f7924451a6e39835e7e3b859aeee2d229b5c69db`; GitHub Actions delivery run
+  `51954091632`
+  (https://github.com/mavec-ai/dinoe/actions/runs/51954091632) on head
+  `f7924451a6e39835e7e3b859aeee2d229b5c69db`: created
+  `2026-12-26T13:25:17Z`, completed **success** `2026-12-26T13:30:32Z`; all
+  six jobs succeeded — `msrv` (`13:26:32Z`), `rust-and-sdk` (`13:30:31Z`),
+  `dependency-policy` (`13:25:48Z`), `miri (ubuntu-latest)` x86_64
+  (`13:26:56Z`), `miri (ubuntu-24.04-arm)` aarch64 (`13:27:37Z`), `fuzz-smoke`
+  (`13:26:46Z`). Evidence relationship unchanged: raw `git_head 55f221c`,
+  timestamp `2026-12-26T12:42:26Z`, evidence commit `54e4a24`, measured docs
+  `8041c4a`, review docs `2439b45`/`da6e23f`, branch tip `da6e23f`, merge
+  `f792445`. This docs-only closure follow-up is verified green by its
+  docs-only CI and final `HEAD == origin/main`/clean-tree state after that push
+  before final delivery.
