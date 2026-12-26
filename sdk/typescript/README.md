@@ -24,9 +24,11 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > `LocalSandboxStore.exec` ran `py-ok (3, 11)` in 55,776,036 steps under the
 > 500M template budget (`list`/`info`/`get` medians 1.2305/1.055/493.1577 ms;
 > create 547.8791 ms, overlay 569.0733 ms, exec 1974.2762 ms). Fresh reviews
-> and CI closure remain pending Task 7. Constructors take a local host store
-> directory and existing `rootfs`/`ociLayout` options remain host-path inputs;
-> cache metadata and MCP errors expose no store/host paths.
+> and CI closure remain pending Task 7. MCP accepts no host paths and MCP cache
+> metadata/errors omit store paths; TS cache metadata omits store paths, while
+> TS errors follow existing local-store conventions (can include resolved
+> cache/store paths). Constructors take a local host store directory and
+> existing `rootfs`/`ociLayout` options remain host-path inputs.
 >
 > **Previously — M4a3 scope (SDK/engine 0.20.0, WASM ABI v11, 82 exports / 79
 > functions, snapshot v17):** adds portable live `.dinoesnap` artifacts (format 1) via
@@ -907,4 +909,4 @@ blobs (SHA-256 integrity, not authentication). `seed` accepts `bigint`, safe int
 legacy MCP `2025-11-25`/`2025-06-18` and modern `2026-07-28` over newline-delimited stdio
 with a 32 MiB message cap and no host-path tools (17 tools including `image_ls`,
 session and chunked snapshot transfer tools). Cache reads are read-only and never pull;
-missing/corrupt cache errors hide store paths.
+MCP missing/corrupt cache errors hide store paths.

@@ -4,10 +4,12 @@
 branch `m4b1-template-access` (code/runner/version/docs commits through
 `55f221c`); Task 6 completed the full local gate matrix, clean-tree raw
 evidence (`bench/results/raw/m4b1_template_access.json`, commit `54e4a24`) and
-this measured docs update. Fresh reviews, merge/push and CI closure remain
-**pending Task 7**. Measured 0.21.0 values below come from the clean-tree run
-recorded in the raw JSON; historical M4a1/M4a2/M4a3 measured evidence remains
-preserved in its own records.
+the measured docs update. Two fresh read-only reviews A/B completed with no
+Critical/Important findings; docs-wording fixes were applied in a follow-up
+docs commit. Final whole-branch review, scoped re-review, merge/push and CI
+closure remain **pending controller closure**. Measured 0.21.0 values below come
+from the clean-tree run recorded in the raw JSON; historical M4a1/M4a2/M4a3
+measured evidence remains preserved in its own records.
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md`.
 **Spec:** `docs/superpowers/specs/2026-12-26-m4b1-cached-template-access.md` and
 `docs/superpowers/specs/2026-12-23-dinoe-design.md` §32.
@@ -105,6 +107,8 @@ M4a2 55,781,537-step figure, and ran under the shared 500M template budget).
   metadata ≤384 MiB; `get()` verifies blob SHA-256, decodes via WASM
   `FilesystemImage`, re-encodes and rejects noncanonical blobs. Errors use
   `corrupt image store: ...` for corruption; cache files are never written.
+  TS cache metadata omits store paths, while TS errors follow existing
+  local-store conventions and can include resolved cache/store paths.
 - Shared host-I/O helpers were extracted to internal `sdk/typescript/src/host-io.ts`
   (not a package export), preserving existing `control.ts` behavior.
 - `LocalSandboxStore.create` accepts `image` (mutually exclusive with `rootfs`,
@@ -282,7 +286,9 @@ timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path leaks.
   `templateBudget`, `invalidRejected`, `noHostPaths`, `abiSurface`.
   Validator `python3 -m unittest bench/test_m4b1.py -v` — **10 tests OK**
   (0.055 s; full Python suite **56 OK**, §5.5). Runner wall time 12.372 s
-  (single run; no reruns).
+  (single run; no reruns). The raw runner records missing and invalid image
+  rejections only; corrupt-cache rejection is covered by the deterministic
+  CLI/MCP/TS test suites (§5.2), not this raw cross-surface runner.
 
 ### 5.5 Full gates, reviews and delivery (Tasks 6–7)
 
@@ -321,6 +327,9 @@ timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path leaks.
 - **Task 6 status:** full local gates PASS, clean-tree evidence recorded and
   validated (`git_dirty:false`, all 10 checks true). No gate fixes were
   needed; no reruns were needed except the expected `sha2` check after fuzz
-  build (initially no fuzz fingerprints existed). **Task 7 pending:** fresh
-  read-only reviews A/B, final whole-branch review, scoped re-review,
-  merge/push, green GitHub Actions delivery run, clean `HEAD == origin/main`.
+  build (initially no fuzz fingerprints existed).
+- **Task 7 status (controller closure pending):** two fresh read-only reviews
+  A/B completed with no Critical/Important findings; docs-wording fixes were
+  applied in a follow-up docs commit. Final whole-branch review, scoped
+  re-review, merge/push, green GitHub Actions delivery run and clean
+  `HEAD == origin/main` remain pending controller closure.

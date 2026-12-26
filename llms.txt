@@ -53,7 +53,9 @@
   closes `FilesystemImage`) + `LocalSandboxStore.create({image})`. Cache reads
   are read-only, make no network requests, validate canonical references,
   strict refs/manifests, bounds, digests and canonical `DINOEFS` v3 blobs, and
-  never expose host paths/store paths in MCP errors. Only host-side
+  never expose host paths/store paths in MCP errors. TS cache metadata omits
+  store paths; TS errors follow existing local-store conventions (can include
+  resolved cache/store paths). Only host-side
   provisioning via `dinoe pull` writes the cache (`image rm`/best-effort prune
   removes entries). Shared template step budget:
   `dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT` = MCP `MAX_TOOL_STEPS` = TS

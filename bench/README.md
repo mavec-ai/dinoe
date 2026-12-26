@@ -347,7 +347,9 @@ Container images pinned in raw JSON metadata:
   CLI/TS/MCP read-only cache access, cached create/overlay parity against the
   same store, and cached Python execution (`python3 -S -c ...` -> `py-ok
   (3, 11)`) under the shared 500,000,000-step template budget, plus
-  missing/invalid/corrupt rejection and host-path leak checks. `checks`
+  missing/invalid image rejection and host-path leak checks (corrupt-cache
+  rejection is covered by deterministic CLI/MCP/TS tests, not this raw
+  runner). `checks`
   (`cacheReadOnly`, `cliCacheParity`, `mcpImageParity`, `tsImageParity`,
   `overlayParity`, `templatePythonParity`, `templateBudget`, `invalidRejected`,
   `noHostPaths`, `abiSurface`) must all be true; host paths are rejected.

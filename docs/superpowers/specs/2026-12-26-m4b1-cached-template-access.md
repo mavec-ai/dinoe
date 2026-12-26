@@ -168,10 +168,12 @@ Parity with Rust `ImageStore`:
   bytes and rejects noncanonical blobs; closes handles on every failure.
   `get()` returns the live `FilesystemImage` handle (document caller close).
 - Error messages use `corrupt image store: ...` for corruption; cache files are
-  never written. TS cache metadata and MCP errors expose no host/store paths;
-  the `LocalImageCache`/`LocalSandboxStore` constructors still take a local
-  host store directory and existing `rootfs`/`ociLayout` options remain
-  host-path inputs.
+  never written. MCP cache metadata/errors omit store/host paths; TS cache
+  metadata omits store paths, while TS errors follow existing local-store
+  conventions and can include resolved cache/store paths. The
+  `LocalImageCache`/`LocalSandboxStore` constructors still take a local host
+  store directory and existing `rootfs`/`ociLayout` options remain host-path
+  inputs.
 
 `LocalSandboxStore.create`:
 - `CreateOptions` adds `image?: string`, mutually exclusive with `rootfs`,
@@ -196,11 +198,12 @@ Parity with Rust `ImageStore`:
 - Cache remains trusted-local content-addressed host state (SHA-256
   integrity, not authentication); every reader validates bounds, canonical
   references/digests/JSON and image canonical form; no network is used by
-  readers. MCP accepts no host paths from callers and cache metadata/MCP
-  errors expose no host/store paths. TS `LocalImageCache`/`LocalSandboxStore`
-  constructors still accept the local host store path and existing
-  `rootfs`/`ociLayout` options remain host-path inputs; TS cache metadata and
-  errors expose no host paths beyond normal TS store error conventions.
+  readers. MCP accepts no host paths from callers and MCP cache metadata/errors
+  omit store/host paths. TS `LocalImageCache`/`LocalSandboxStore` constructors
+  still accept the local host store path and existing `rootfs`/`ociLayout`
+  options remain host-path inputs; TS cache metadata omits store paths and TS
+  errors follow existing local-store conventions (can include resolved
+  cache/store paths).
 - Same cached image + same overlay sequence yields byte-identical named
   sandbox `fs.dinoefs` across CLI `create --image`, MCP `sandbox_create`,
   and TS `LocalSandboxStore.create({ image })` (verified by cross-surface
@@ -236,7 +239,9 @@ Parity with Rust `ImageStore`:
   Python execution (`py-ok (3, 11)`) work with the 500M template budget
   through CLI, MCP and TS against the same store; byte-identical
   `fs.dinoefs` hash equals cache rootfs digest; overlays parity; missing/
-  corrupt rejection; measured timings/bytes/hashes/no host path leaks.
+  invalid image rejection in the raw runner (corrupt-cache rejection is
+  covered by deterministic CLI/MCP/TS tests, not the raw cross-surface
+  runner); measured timings/bytes/hashes/no host path leaks.
 - **Gates/reviews/CI:** fmt, native+wasm+fuzz clippy, MSRV 1.87, workspace
   tests, Bun/typecheck, Python benchmark tests, cargo-deny root+fuzz,
   ABI/unsafe/sha2 scripts, Miri x86_64+aarch64, fuzz smoke; fresh read-only

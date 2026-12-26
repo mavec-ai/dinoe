@@ -144,14 +144,16 @@ registry flags):
 - MCP exposes read-only `image_ls` (17 tools total) returning sorted
   `{"images":[...]}` and `sandbox_create` accepts optional `"image"` (cached
   reference from `image_ls`, no host paths/network/pull) plus inline
-  `files`/`dirs`/`symlinks`. Errors hide store paths; missing images hint at
-  `image_ls` or host-side `dinoe pull`.
+  `files`/`dirs`/`symlinks`. MCP cache metadata/errors omit store paths;
+  missing images hint at `image_ls` or host-side `dinoe pull`.
 - TypeScript (`@mavec/dinoe/control`): `new LocalImageCache(storeDir)` exposes
   read-only `list()`, `info(reference)`, `get(reference)` (`get` returns
   `{ info, image: FilesystemImage }`; callers must `image.close()`).
   `LocalSandboxStore.create(name, { image: "py:3.11", dirs, files, devices,
   symlinks })` applies the same overlays over the cached base; `image`
   conflicts with `rootfs`/`ociLayout`/`ociRef`/`ociImage`/`registryPolicy`.
+  TS cache metadata omits store paths; TS errors follow existing local-store
+  conventions (can include resolved cache/store paths).
 - Shared template budget: CLI default `--max-steps`, MCP `MAX_TOOL_STEPS`
   (`sandbox_exec`/session default/limit and schema max) and TypeScript
   `TEMPLATE_DEFAULT_MAX_STEPS` (`LocalSandboxStore.exec` default) are all

@@ -4450,8 +4450,9 @@ manifest SHA-256 equals filename); blob metadata ≤384 MiB for `list`/`info`;
 `get()` reads the bounded blob, verifies SHA-256, decodes/validates via WASM
 `FilesystemImage`, re-encodes canonical v3 bytes and rejects noncanonical blobs.
 Missing cache/refs yields `list() == []` and `get`/`info` `image "<canonical>"
-not found in cache`; corruption uses `corrupt image store: ...` without host
-paths beyond normal TS store error conventions.
+not found in cache`; corruption errors use `corrupt image store: ...`. TS cache
+metadata omits store paths, while TS errors follow existing local-store
+conventions and can include resolved cache/store paths.
 
 `LocalSandboxStore.create` accepts `image?: string`, mutually exclusive with
 `rootfs`, `ociLayout`, `ociRef`, `ociImage` and `registryPolicy` (validated
@@ -4472,11 +4473,12 @@ unchanged.
   authentication; provenance stores bounded metadata and never host paths;
   readers enforce no symlinks, bounded regular files, strict JSON/digests,
   canonical references and canonical `DINOEFS` v3. MCP accepts no host paths
-  from callers and cache metadata/MCP errors expose no store or host paths.
-  TypeScript `LocalImageCache`/`LocalSandboxStore` constructors still accept a
-  local host store path and existing `rootfs`/`ociLayout` options remain
-  host-path inputs; TS cache metadata/errors also expose no store paths beyond
-  normal TS store error conventions.
+  from callers and MCP cache metadata/errors omit store/host paths. TS cache
+  metadata omits store paths, while TS errors follow existing local-store
+  conventions and can include resolved cache/store paths. TypeScript
+  `LocalImageCache`/`LocalSandboxStore` constructors still accept a local host
+  store path and existing `rootfs`/`ociLayout` options remain host-path
+  inputs.
 - **Cross-surface determinism:** the same cached image and overlay sequence
   yields byte-identical named sandbox `fs.dinoefs` across CLI, MCP and TS; no
   overlay case equals the cached canonical blob bytes; failed/missing/invalid/
@@ -4550,7 +4552,9 @@ unchanged.
   `56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66`) and
   `py-ok (3, 11)\n` stdout with **55,776,036 steps**, `unsupportedSyscalls:[]`;
   CLI/MCP/TS defaults/schema max 500,000,000 vs TS core default 10,000,000;
-  missing/invalid rejections leave no sandbox and expose no store paths.
+  raw missing/invalid rejection messages leave no sandbox and expose no store
+  paths (corrupt-cache rejection is covered by deterministic CLI/MCP/TS tests,
+  not the raw runner).
 - **Task 7 — pending:** fresh read-only reviews A/B, final whole-branch review,
   scoped re-review, merge/push, green GitHub Actions delivery run, clean
   `HEAD == origin/main`.

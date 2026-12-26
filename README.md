@@ -761,7 +761,9 @@ bun test
   `56e820fecc4f5000b6e0b640bae7314dccac580d932e2ba705de3f1651274f66`) and
   `py-ok (3, 11)\n` stdout with **55,776,036 steps**, `unsupportedSyscalls:[]`;
   CLI/MCP/TS template budgets 500,000,000 vs TS core default 10,000,000;
-  missing/invalid rejections create no sandbox and expose no store paths. Fresh
+  raw missing/invalid rejection messages create no sandbox and expose no store
+  paths (corrupt-cache rejection is covered by deterministic CLI/MCP/TS tests,
+  not the raw runner). Fresh
   reviews, merge/push and CI closure are pending Task 7. Full details:
   `docs/research/2026-12-26-m4b1-cached-template-access.md`.
 - **M4a3 (0.20.0) local verification (clean tree at `1a17531`, 2026-12-26, macOS
@@ -1666,10 +1668,12 @@ syscall; MCP and named-store paths remain host-network-free/default-deny.
   host-side CLI `dinoe pull` (plus `image rm`/best-effort prune) writes it; CLI
   `create --image`, MCP `image_ls`/`sandbox_create({image})` and TypeScript
   `LocalImageCache`/`LocalSandboxStore.create({image})` are read-only and make no
-  network requests. MCP accepts no host paths from callers and cache metadata/
-  MCP errors expose no store paths; TS `LocalImageCache`/`LocalSandboxStore`
-  constructors still take a local host store path and existing `rootfs`/
-  `ociLayout` options remain host-path inputs. Rust consumers reuse
+  network requests. MCP accepts no host paths from callers and MCP cache
+  metadata/errors expose no store paths; TS cache metadata omits store paths
+  and TS errors follow existing local-store conventions (can include resolved
+  cache/store paths). TS `LocalImageCache`/`LocalSandboxStore` constructors
+  still take a local host store path and existing `rootfs`/`ociLayout` options
+  remain host-path inputs. Rust consumers reuse
   `ImageStore`; the TypeScript reader independently enforces the same bounds:
   canonical reference parsing, real cache directories, bounded regular files
   with no symlink following, strict `refs.json` (format 1, ≤1024 refs, ≤512 KiB,

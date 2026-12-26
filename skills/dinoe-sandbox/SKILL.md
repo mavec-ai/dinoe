@@ -66,10 +66,11 @@ runner with a host-side image cache and no daemon or account.
   template budget; fresh reviews/CI remain Task 7.
 - MCP (17 tools) exposes read-only `image_ls` and `sandbox_create` accepts an
   optional cached `image` plus inline overlays; MCP accepts no host paths and
-  MCP/TS cache metadata/errors omit store paths (TS constructors still take a
-  local store directory and existing `rootfs`/`ociLayout` options remain
-  host-path inputs). TypeScript `@mavec/dinoe/control` exposes read-only
-  `LocalImageCache`
+  MCP cache metadata/errors omit store paths. TS cache metadata omits store
+  paths and TS errors follow existing local-store conventions (can include
+  resolved cache/store paths); TS constructors still take a local store
+  directory and existing `rootfs`/`ociLayout` options remain host-path inputs.
+  TypeScript `@mavec/dinoe/control` exposes read-only `LocalImageCache`
   (`list`/`info`/`get`; close `get()`'s `FilesystemImage`) and
   `LocalSandboxStore.create({ image })`; `LocalSandboxStore.exec` defaults to
   the 500M `TEMPLATE_DEFAULT_MAX_STEPS` template budget (core `Sandbox` stays

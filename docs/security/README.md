@@ -49,7 +49,9 @@ back into ad-hoc patching.
   CLI `create --image`, MCP `image_ls`/`sandbox_create({image})` and TypeScript
   `LocalImageCache`/`LocalSandboxStore.create({image})` validate and read it
   **read-only**; cache readers make no network requests. MCP accepts no host
-  paths from callers and cache metadata/MCP errors expose no store/host paths.
+  paths from callers and MCP cache metadata/errors expose no store/host paths;
+  TS cache metadata omits store paths, while TS errors follow existing
+  local-store conventions and can include resolved cache/store paths.
   TypeScript `LocalImageCache`/`LocalSandboxStore` constructors still accept a
   local host store path and existing `rootfs`/`ociLayout` options remain
   host-path inputs. Rust consumers reuse `ImageStore`/shared overlay helpers; the

@@ -2,8 +2,11 @@
 
 **Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–6 complete
 (code/runner/version/docs, full local gate matrix, clean-tree raw evidence at
-`bench/results/raw/m4b1_template_access.json` and measured docs). Fresh
-reviews, merge/push and CI closure remain pending Task 7.
+`bench/results/raw/m4b1_template_access.json` and measured docs). Two fresh
+read-only reviews A/B completed with no Critical/Important findings;
+docs-wording fixes were applied in a follow-up docs commit. Final whole-branch
+review, scoped re-review, merge/push and CI closure remain pending controller
+closure.
 
 **Task 6 measured gates (2026-12-26, macOS 27.3.1 arm64, clean tree `55f221c`):**
 release CLI `dinoe 0.21.0` 6,735,936 bytes sha256
@@ -496,6 +499,10 @@ Expected: runner exits 0 and writes `bench/results/raw/m4b1_template_access.json
   §5.4. Deferred minors from Tasks 1–4 remain documented above; Task 5 wording
   fixes (`no host paths` qualifications, `image rm`/prune README wording)
   folded into this measured docs update.
-- **Task 7 — pending:** fresh reviews, fix wave, merge/push, green CI, clean
-  `HEAD == origin/main`. `.superpowers` scratch ledger (progress/task briefs/
-  reports) is intentionally not committed.
+- **Task 7 — controller closure pending:** two fresh read-only reviews A/B
+  completed with no Critical/Important findings; docs-wording fixes applied
+  in a follow-up docs commit (no code or raw-evidence changes). Final
+  whole-branch review, scoped re-review, merge/push, green CI and clean
+  `HEAD == origin/main` remain pending; Task 7 checkboxes above stay unchecked
+  until controller closure. `.superpowers` scratch ledger (progress/task
+  briefs/reports) is intentionally not committed.
