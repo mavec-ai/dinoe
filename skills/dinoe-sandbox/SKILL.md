@@ -63,7 +63,10 @@ runner with a host-side image cache and no daemon or account.
   evidence (`bench/results/raw/m4b1_template_access.json`, evidence commit
   `54e4a24`, all 10 checks true) and full local gates passed; cached Python
   runs `py-ok (3, 11)` in 55,776,036 steps across CLI/MCP/TS under the 500M
-  template budget; fresh reviews/CI remain Task 7.
+  template budget; fresh read-only reviews A/B and the final whole-branch
+  review are complete (Ready to merge, no Critical/Important; docs wording
+  cleanup applied); scoped re-review, merge/push and CI closure remain pending
+  controller closure.
 - MCP (17 tools) exposes read-only `image_ls` and `sandbox_create` accepts an
   optional cached `image` plus inline overlays; MCP accepts no host paths and
   MCP cache metadata/errors omit store paths. TS cache metadata omits store

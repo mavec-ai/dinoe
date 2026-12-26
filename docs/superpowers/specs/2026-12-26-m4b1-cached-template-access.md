@@ -4,8 +4,11 @@
 (code/runner/version/docs commits through `55f221c`). Task 6 completed the full
 local gate matrix and clean-tree measured evidence
 (`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`, evidence
-commit `54e4a24`, `git_dirty:false`, all 10 checks true) and this measured docs
-update; fresh reviews, merge/push and CI closure remain pending Task 7.
+commit `54e4a24`, `git_dirty:false`, all 10 checks true) and measured docs
+updates. Fresh read-only reviews A/B are complete (no Critical/Important) and
+the final whole-branch review is complete (Ready to merge, no
+Critical/Important; docs wording cleanup applied). Scoped re-review,
+merge/push and CI closure remain pending controller closure.
 **Basis:** `docs/research/2026-12-25-m4a-comparative-gap-study.md` (§11 remaining
 gaps: cache is Rust/CLI-only, no MCP/TS image-cache API), M4a1 research
 (`2026-12-25-m4a1-image-cache-compat.md`), M4a2 templates evidence
@@ -39,8 +42,8 @@ new trust boundaries, or a WASM ABI/snapshot change:
 
 All consumers read the same cache format and validate it independently
 where they have their own host process (Rust control/MCP; TS control);
-none mutates the cache. CLI `dinoe pull` remains the only cache writer and
-network provisioning path.
+none mutates the cache. CLI `dinoe pull` is the only provisioning writer and
+network path; CLI `image rm`/best-effort prune removes cache entries.
 
 Out of scope/documented remaining gaps: writing/pulling into the cache from
 MCP/TS, applying OCI runtime config (`Entrypoint`/`Cmd`/`Env`/`WorkingDir`/
@@ -218,8 +221,12 @@ Parity with Rust `ImageStore`:
 ## 7. Verification and delivery plan
 
 - **CLI tests:** `create --image` base-image byte preservation, overlays
-  parity with `--rootfs`, missing/invalid/corrupt cache typed errors, option
-  conflicts, no cache mutation/no network/no sandbox on failure, help/docs.
+  parity with `--rootfs`, missing/corrupt cache typed errors, option conflicts
+  (rootfs/oci-image samples; declarative clap covers the rest), cache
+  immutability/no sandbox on failure, help/docs. Invalid-reference rejection is
+  covered by shared `dinoe-control` store tests plus the raw runner CLI
+  rejection; the no-network check is structural, not a runtime network-block
+  probe.
 - **MCP tests:** `image_ls` empty/sorted/corrupt, `sandbox_create({image})`
   exact cached filesystem bytes, complex overlay parity, missing/corrupt/
   invalid image errors without host paths, non-image behavior unchanged,
@@ -227,10 +234,12 @@ Parity with Rust `ImageStore`:
   fixture with explicit step checks), tool schemas/count 17, fuzz seed.
 - **TS tests:** shared host-io refactor regression; `LocalImageCache`
   list/info/get happy path and strict corruption matrix (refs/manifests/blob/
-  symlink/bounds/provenance/digest/noncanonical); handle close on failure;
-  `create({image})` base/overlay parity with CLI and cache immutability;
-  conflict validation; `exec` default template budget; malformed deterministic
-  corpus; typecheck/Bun.
+  symlink/bounds/provenance/digest/noncanonical); cache immutability;
+  `create({image})` base/overlay parity with CLI and conflict/reference
+  validation; `exec` default template budget; malformed deterministic corpus;
+  typecheck/Bun. Normal-path `get()` handle closes are exercised, while
+  failure-path handle cleanup is reviewed without a direct handle-close test
+  (deferred minor).
 - **Cross-surface evidence:** clean-tree `bench/run_m4b1_template_access.py`
   with validator tests `bench/test_m4b1.py`, using the pinned
   `python:3.11-alpine3.22` image (digest
@@ -273,4 +282,6 @@ sha256 and overlay parity, identical `py-ok (3, 11)\n` stdout and **55,776,036
 steps** (`unsupportedSyscalls:[]`), and 500M template budget vs 10M core/SDK
 default. Full details are in
 `docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4–5.5. Fresh
-reviews and CI closure remain Task 7.
+read-only reviews A/B and the final whole-branch review are complete (Ready to
+merge, no Critical/Important; docs wording cleanup applied); scoped re-review,
+merge/push and CI closure remain pending controller closure.

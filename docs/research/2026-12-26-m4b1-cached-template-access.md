@@ -4,10 +4,11 @@
 branch `m4b1-template-access` (code/runner/version/docs commits through
 `55f221c`); Task 6 completed the full local gate matrix, clean-tree raw
 evidence (`bench/results/raw/m4b1_template_access.json`, commit `54e4a24`) and
-the measured docs update. Two fresh read-only reviews A/B completed with no
-Critical/Important findings; docs-wording fixes were applied in a follow-up
-docs commit. Final whole-branch review, scoped re-review, merge/push and CI
-closure remain **pending controller closure**. Measured 0.21.0 values below come
+the measured docs update. Fresh read-only reviews A/B completed with no
+Critical/Important findings; the final whole-branch review completed Ready to
+merge (no Critical/Important) and docs wording cleanup was applied in a
+follow-up docs commit. Scoped re-review, merge/push and CI closure remain
+**pending controller closure**. Measured 0.21.0 values below come
 from the clean-tree run recorded in the raw JSON; historical M4a1/M4a2/M4a3
 measured evidence remains preserved in its own records.
 **Plan/ledger:** `docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md`.
@@ -50,7 +51,7 @@ M4a2 55,781,537-step figure, and ran under the shared 500M template budget).
 | Let MCP/TS read the shared cache without strict independent validation | Rejected: malformed `refs.json`/manifests/blobs, symlinks, oversized files, digest mismatches and noncanonical `DINOEFS` must fail closed on every host surface; MCP must not leak store paths. |
 | Read-only Rust consumers (CLI/MCP) + independent strict TS reader over the same layout | Chosen: reuses existing Rust `ImageStore` and overlay helpers; TS mirrors the validation/canonicalization rules over host `node:fs` and the WASM `FilesystemImage` codec; cache format stays image manifest/index format 1 with canonical `DINOEFS` v3 blobs. |
 | Keep 10M step defaults for MCP/TS while adding cache access | Rejected: measured Python template startup needs ~55.8M steps, so MCP/TS cached templates would still fail with `step_limit`; a shared bounded 500M template budget matches the existing CLI default while core/SDK defaults stay 10M. |
-| Add guest syscalls, network policy, or cache-write/pull APIs | Out of scope: no new guest syscalls, no reader network access, no cache writes from MCP/TS; `dinoe pull` remains the only writer/provisioning path. |
+| Add guest syscalls, network policy, or cache-write/pull APIs | Out of scope: no new guest syscalls, no reader network access, no cache writes from MCP/TS; CLI `dinoe pull` is the only provisioning writer; CLI `image rm`/best-effort prune removes cache entries. |
 
 ## 3. Delivered behavior (0.21.0)
 
@@ -175,17 +176,24 @@ snapshot format, image format or trust boundary changed. Cache layout stays
 ### 5.2 Deterministic coverage implemented
 
 - CLI tests (`crates/dinoe-cli/tests/images.rs`): cached base byte equality,
-  overlay parity with `--rootfs`, missing/invalid/corrupt errors, option
-  conflicts/no mutation/no network, 500M constant.
+  overlay parity with `--rootfs`, missing/corrupt errors, option conflicts
+  (rootfs/oci-image samples; declarative clap covers the rest), cache
+  immutability/no sandbox on failure, 500M constant. Invalid-reference
+  rejection is covered by shared `dinoe-control` store tests
+  (`image_cache_contract`) plus the raw runner CLI rejection; the no-network
+  check is structural (no network flags/branch), not a runtime network-block
+  probe.
 - MCP tests (`crates/dinoe-mcp/tests/image_contract.rs`, `mcp_contract.rs`):
   17 tools/schema, `image_ls` empty/sorted/corrupt, cached create base/overlay
   parity, safe error texts without host paths, non-image behavior, 500M cap and
   template budget default; fuzz seed `fuzz/seeds/mcp/image_ls.jsonl`.
 - TS tests (`sdk/typescript/test/image-cache.test.ts`): `LocalImageCache`
-  list/info/get happy path and malformed/corrupt matrix, handle closure,
-  cache immutability, `create({image})` base/overlay parity with CLI, conflict
-  validation, `LocalSandboxStore.exec` 500M default vs 10M core default;
-  `host-io.ts` regression coverage.
+  list/info/get happy path and malformed/corrupt matrix, cache immutability,
+  `create({image})` base/overlay parity with CLI, conflict/reference
+  validation, `LocalSandboxStore.exec` 500M default vs 10M core default,
+  `host-io.ts` regression coverage. Normal-path `get()` handle closes are
+  exercised; failure-path handle cleanup is reviewed but has no direct
+  failure-path handle-close test yet (deferred minor).
 - Runner/validator (`bench/test_m4b1.py`): synthetic payload schema/check/
   leak/version/ABI validations only; it does not write raw evidence in Task 5.
 
@@ -328,8 +336,8 @@ timestamp `2026-12-26T12:42:26Z`, `git_dirty:false`, no host-path leaks.
   validated (`git_dirty:false`, all 10 checks true). No gate fixes were
   needed; no reruns were needed except the expected `sha2` check after fuzz
   build (initially no fuzz fingerprints existed).
-- **Task 7 status (controller closure pending):** two fresh read-only reviews
-  A/B completed with no Critical/Important findings; docs-wording fixes were
-  applied in a follow-up docs commit. Final whole-branch review, scoped
-  re-review, merge/push, green GitHub Actions delivery run and clean
-  `HEAD == origin/main` remain pending controller closure.
+- **Task 7 status (controller closure pending):** fresh read-only reviews A/B
+  and the final whole-branch review are complete (Ready to merge, no
+  Critical/Important; docs wording cleanup applied in this docs cleanup
+  commit). Scoped re-review, merge/push, green GitHub Actions delivery run and
+  clean `HEAD == origin/main` remain pending controller closure.

@@ -370,7 +370,9 @@ Container images pinned in raw JSON metadata:
   Full local gates PASS (workspace 643 tests/85 suites, Bun 115 tests/7 files,
   Python 56 tests incl 10 validator, Miri 11/0/2 of 13 aarch64+x86_64, fuzz
   smoke 8/8 targets / 128 inputs, cargo-deny root+fuzz, MSRV 1.87, ABI/unsafe/
-  sha2 checks); fresh reviews and CI closure pending Task 7. Historical
+  sha2 checks); fresh read-only reviews A/B and the final whole-branch review
+  are complete (Ready to merge; docs wording cleanup applied); scoped
+  re-review, merge/push and CI closure pending controller closure. Historical
   M4a1/M4a2/M4a3 raw evidence remains unchanged.
 - Phase 1 agent workloads compare expected stdout after stripping trailing
   whitespace on every engine. Fresh CLI/process per measured iteration for

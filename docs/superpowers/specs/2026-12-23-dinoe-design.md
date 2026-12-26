@@ -1,7 +1,7 @@
 # Dinoe — Design
 
 **Date:** 2026-12-23
-**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2, M4a3 and M4b1 implemented (workspace/SDK 0.21.0; M4b1 implemented/docs/measured: Task 6 full local gate matrix PASS and clean-tree evidence recorded at `bench/results/raw/m4b1_template_access.json` (raw git_head `55f221c`, evidence commit `54e4a24`, `git_dirty:false`, all 10 checks true); fresh reviews, merge/push and CI closure pending Task 7; M4a3 historical 0.20.0 delivery: clean-tree local evidence recorded; reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run `51933113775` including x86_64+aarch64 Miri), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), §31 the historical M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), and §32 the authoritative M4b1 addendum (read-only cached template access across CLI/MCP/TypeScript, 17 MCP tools, shared 500M template step budget, snapshot v17/ABI 11 unchanged), which supersedes the M4b1 gaps while preserving the clean-room/default-deny/determinism boundaries.
+**Status:** M0, M1, M2a, M2b1, M2b2, M3a, M3b, M3c, M3d, M3e, M3f, M3g, M3h1, M3h2a, M3h2b, M3h2c, M3h2d, M4a1, M4a2, M4a3 and M4b1 implemented (workspace/SDK 0.21.0; M4b1 implemented/docs/measured: Task 6 full local gate matrix PASS and clean-tree evidence recorded at `bench/results/raw/m4b1_template_access.json` (raw git_head `55f221c`, evidence commit `54e4a24`, `git_dirty:false`, all 10 checks true); fresh read-only reviews A/B and final whole-branch review complete (Ready to merge, no Critical/Important; docs wording cleanup applied); scoped re-review, merge/push and CI closure pending controller closure; M4a3 historical 0.20.0 delivery: clean-tree local evidence recorded; reviews closed (fresh A/B, final whole-branch, scoped re-review PASS on `a1ae6ce..9652421`); branch merged to `main` as `dd26410` with green CI run `51933113775` including x86_64+aarch64 Miri), plus Phase 0 security hardening (§25). Sections 3–7 describe the M0 baseline; §9 is the M1 addendum, §10 the M2a addendum, §11 the M2b1 addendum, §12 the M2b2 addendum, §13 the M3a addendum, §14 the M3b addendum, §15 the M3c addendum, §16 the M3d addendum (historical), §17 the M3e addendum (historical device/procfs details), §18 the M3f addendum (historical shared-mapping details), §19 the historical M3g registry-pull addendum, §20 the historical M3h1 addendum (AF_UNIX local IPC, snapshot v11, 128 syscalls), §21 the historical M3h2a addendum (host-mediated TCP client, snapshot v12, WASM ABI 6, 128 syscalls), §22 the historical M3h2b addendum (host-mediated UDP datagram client, unified TCP+UDP policy/transport pump, snapshot v13, WASM ABI 7, 128 syscalls), §23 the historical M3h2c addendum (host-mediated TCP server/listener sockets, explicit inbound policy, snapshot v14, WASM ABI 8, 128 syscalls), §24 the historical M3h2d addendum (host-mediated UDP server sockets, explicit inbound UDP policy, snapshot v15, WASM ABI 9, 128 syscalls), §25 Phase 0 hardening, §26 Phase 0.5 guardrails, §27 Phase 1 performance optimization, §28 the M4a comparative gap study, §29 the historical M4a1 addendum (content-addressed image cache, cached-image run, doctor/typed errors, 131 syscalls including `flock`/`statfs`/`fstatfs`, snapshot v15, WASM ABI 9), §30 the historical M4a2 addendum (bounded template-capable defaults, deterministic PTY/devpts/termios + host-attached sessions, durable CLI `shell` detach/attach, WASM ABI 10 + TypeScript tty API, MCP session tools, snapshot v17), §31 the historical M4a3 addendum (live `.dinoesnap` artifacts, artifact format 1, CLI snapshot commands, WASM ABI 11 / 82 exports, chunked MCP snapshot transfer, snapshot v17), and §32 the authoritative M4b1 addendum (read-only cached template access across CLI/MCP/TypeScript, 17 MCP tools, shared 500M template step budget, snapshot v17/ABI 11 unchanged), which supersedes the M4b1 gaps while preserving the clean-room/default-deny/determinism boundaries.
 **Repository:** `mavec-ai/dinoe` (new) · **License:** Apache-2.0
 **Owners:** Mavec
 
@@ -4363,8 +4363,10 @@ version/docs/spec/security/ledger commit `55f221c`). Task 6 completed the full
 local gate matrix and clean-tree measured evidence:
 `bench/results/raw/m4b1_template_access.json` (raw `git_head 55f221c`, evidence
 commit `54e4a24`, `2026-12-26T12:42:26Z`, `git_dirty:false`, all 10 checks true)
-and this measured docs update (§32.6). Fresh read-only reviews, merge/push and
-CI closure are **pending Task 7**. Historical M4a1/M4a2/M4a3 measured evidence
+and this measured docs update (§32.6). Fresh read-only reviews A/B and the
+final whole-branch review are complete (Ready to merge, no Critical/Important;
+docs wording cleanup applied); scoped re-review, merge/push and CI closure are
+**pending controller closure**. Historical M4a1/M4a2/M4a3 measured evidence
 and §31 remain unchanged. This addendum supersedes the image-cache read gap
 left open by §29/§30/§31.
 
@@ -4492,15 +4494,20 @@ unchanged.
 ### 32.6 Verification ledger
 
 - **Deterministic tests implemented:** CLI cached create/overlay/conflict/
-  missing-invalid-corrupt/no-mutation/no-network/budget constant
-  (`crates/dinoe-cli/tests/images.rs`); MCP 17-tool schema/`image_ls`/
+  missing/corrupt/no-mutation/budget constant (`crates/dinoe-cli/tests/images.rs`);
+  invalid-image-reference rejection is covered by shared `dinoe-control` store
+  tests plus the raw runner CLI rejection, the CLI no-network branch check is
+  structural (not a runtime network-block probe), and the conflict test samples
+  rootfs/oci-image (declarative clap covers the rest); MCP 17-tool schema/`image_ls`/
   cached-create byte parity/overlay parity/safe errors/non-image unchanged/
   `MAX_TOOL_STEPS = 500_000_000`/schema max/budget behavior
   (`crates/dinoe-mcp/tests/image_contract.rs`, `mcp_contract.rs`, fuzz seed);
-  TS `LocalImageCache` happy path + strict corruption matrix + handle closure +
-  cache immutability, `create({image})` parity/conflicts/errors,
-  `exec` default template budget vs core 10M default
-  (`sdk/typescript/test/image-cache.test.ts`); Python evidence runner/validator
+  TS `LocalImageCache` happy path + strict corruption matrix + cache
+  immutability, `create({image})` parity/conflicts/errors, `exec` default
+  template budget vs core 10M default (`sdk/typescript/test/image-cache.test.ts`;
+  normal-path `get()` handle closes are exercised, while failure-path handle
+  cleanup is reviewed without a direct handle-close test — deferred minor);
+  Python evidence runner/validator
   (`bench/run_m4b1_template_access.py`, `bench/m4b1_harness.py`,
   `bench/m4b1_ts_probe.ts`, `bench/test_m4b1.py`).
 - **Task 5 quick gates (historical, local, 2026-12-26, macOS arm64) — PASS:**
@@ -4555,6 +4562,8 @@ unchanged.
   raw missing/invalid rejection messages leave no sandbox and expose no store
   paths (corrupt-cache rejection is covered by deterministic CLI/MCP/TS tests,
   not the raw runner).
-- **Task 7 — pending:** fresh read-only reviews A/B, final whole-branch review,
-  scoped re-review, merge/push, green GitHub Actions delivery run, clean
-  `HEAD == origin/main`.
+- **Task 7 — controller closure pending:** fresh read-only reviews A/B and the
+  final whole-branch review are complete (Ready to merge, no Critical/Important;
+  docs wording cleanup applied in this docs-only commit); scoped re-review,
+  merge/push, green GitHub Actions delivery run and clean `HEAD == origin/main`
+  remain pending controller closure; Task 7 checkboxes remain unchecked.

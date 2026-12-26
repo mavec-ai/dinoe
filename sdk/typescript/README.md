@@ -23,8 +23,10 @@ the same code path is tested in Bun against real AArch64 Linux ELF fixtures.
 > base/overlay `fs.dinoefs` match CLI/MCP bytes, and cached Python
 > `LocalSandboxStore.exec` ran `py-ok (3, 11)` in 55,776,036 steps under the
 > 500M template budget (`list`/`info`/`get` medians 1.2305/1.055/493.1577 ms;
-> create 547.8791 ms, overlay 569.0733 ms, exec 1974.2762 ms). Fresh reviews
-> and CI closure remain pending Task 7. MCP accepts no host paths and MCP cache
+> create 547.8791 ms, overlay 569.0733 ms, exec 1974.2762 ms). Fresh read-only
+> reviews A/B and the final whole-branch review are complete (Ready to merge;
+> docs wording cleanup applied); scoped re-review, merge/push and CI closure
+> remain pending controller closure. MCP accepts no host paths and MCP cache
 > metadata/errors omit store paths; TS cache metadata omits store paths, while
 > TS errors follow existing local-store conventions (can include resolved
 > cache/store paths). Constructors take a local host store directory and

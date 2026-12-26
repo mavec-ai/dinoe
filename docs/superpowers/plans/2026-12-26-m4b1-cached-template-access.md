@@ -2,11 +2,10 @@
 
 **Status:** implemented in workspace/SDK **0.21.0**; Tasks 1–6 complete
 (code/runner/version/docs, full local gate matrix, clean-tree raw evidence at
-`bench/results/raw/m4b1_template_access.json` and measured docs). Two fresh
-read-only reviews A/B completed with no Critical/Important findings;
-docs-wording fixes were applied in a follow-up docs commit. Final whole-branch
-review, scoped re-review, merge/push and CI closure remain pending controller
-closure.
+`bench/results/raw/m4b1_template_access.json` and measured docs). Fresh
+read-only reviews A/B and the final whole-branch review are complete (Ready to
+merge, no Critical/Important; docs wording cleanup applied). Scoped re-review,
+merge/push and CI closure remain pending controller closure.
 
 **Task 6 measured gates (2026-12-26, macOS 27.3.1 arm64, clean tree `55f221c`):**
 release CLI `dinoe 0.21.0` 6,735,936 bytes sha256
@@ -46,7 +45,7 @@ baseline generated WASM, release rebuild is Task 6); Python `test_gap_probes` +
 ## Global Constraints
 
 - Clean-room Apache-2.0 only: no copied gVisor/nixvm/microsandbox/unkernel/other source, no third-party/GPL binaries or rootfs committed; use existing own `guest/fixtures/*.elf` in tests/evidence. Pinned Docker image is used only by the host evidence runner, never committed.
-- Cache layout/format stays: `images/refs.json` format 1, manifests `images/manifests/sha256/<hex>.json` format 1, blobs `images/blobs/sha256/<hex>` canonical `DINOEFS` v3; cache is **read-only** for CLI `create --image`, MCP and TS; only CLI `dinoe pull` writes/pulls. Cache is trusted-local content-addressed state (SHA-256 integrity, not authentication).
+- Cache layout/format stays: `images/refs.json` format 1, manifests `images/manifests/sha256/<hex>.json` format 1, blobs `images/blobs/sha256/<hex>` canonical `DINOEFS` v3; cache is **read-only** for CLI `create --image`, MCP and TS; CLI `dinoe pull` is the only provisioning writer (CLI `image rm`/best-effort prune removes cache entries). Cache is trusted-local content-addressed state (SHA-256 integrity, not authentication).
 - No host paths in MCP/TS APIs/artifact metadata; MCP errors for cache/store I/O must not expose store paths; no network access by any cache reader; no guest DNS/TLS/proxy/online package install; no new guest syscalls.
 - Template step budget `dinoe_control::TEMPLATE_DEFAULT_STEP_LIMIT = 500_000_000` for CLI/MCP/TS store execution defaults/caps; core/SDK `DEFAULT_STEP_LIMIT`/`DEFAULT_MAX_STEPS` stay **10,000,000**; MCP output/session/transfer/output bounds and `MAX_TOOL_SESSIONS=4` unchanged.
 - Version workspace/SDK/fuzz **0.21.0**; snapshot **v17**, WASM ABI **11** (0 imports, 82 exports = 79 functions + 2 globals + memory), `DINOEFS` **v3**, sandbox manifest **2**, image manifest/index **1**, syscalls **131** unchanged. MCP tools **16 → 17** (add `image_ls`; update `sandbox_create` schema).
@@ -499,10 +498,10 @@ Expected: runner exits 0 and writes `bench/results/raw/m4b1_template_access.json
   §5.4. Deferred minors from Tasks 1–4 remain documented above; Task 5 wording
   fixes (`no host paths` qualifications, `image rm`/prune README wording)
   folded into this measured docs update.
-- **Task 7 — controller closure pending:** two fresh read-only reviews A/B
-  completed with no Critical/Important findings; docs-wording fixes applied
-  in a follow-up docs commit (no code or raw-evidence changes). Final
-  whole-branch review, scoped re-review, merge/push, green CI and clean
+- **Task 7 — controller closure pending:** fresh read-only reviews A/B and the
+  final whole-branch review are complete (Ready to merge, no Critical/Important;
+  docs wording cleanup applied in this docs-only commit, no code or
+  raw-evidence changes). Scoped re-review, merge/push, green CI and clean
   `HEAD == origin/main` remain pending; Task 7 checkboxes above stay unchecked
   until controller closure. `.superpowers` scratch ledger (progress/task
   briefs/reports) is intentionally not committed.

@@ -82,7 +82,10 @@ back into ad-hoc patching.
   suites, Bun 115 tests/7 files, Python 56 tests (10 validator), Miri 11
   passed/2 ignored of 13 on aarch64 and x86_64-unknown-linux-gnu, fuzz smoke
   8/8 targets (128 inputs), cargo-deny root+fuzz, MSRV 1.87, fmt/clippy and
-  ABI/unsafe/sha2 checks; fresh reviews and CI closure remain Task 7.
+  ABI/unsafe/sha2 checks; fresh read-only reviews A/B and the final
+  whole-branch review are complete (Ready to merge; docs wording cleanup
+  applied); scoped re-review, merge/push and CI closure remain pending
+  controller closure.
 - **All other engine/tooling crates are `#![forbid(unsafe_code)]`.**
 - **PTY/devpts/termios are synthetic bounded kernel objects.** Host terminal
   I/O is explicit bytes/API calls in the CLI/embedder; no host terminal fd

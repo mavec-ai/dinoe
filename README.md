@@ -37,7 +37,10 @@ compiles to a **no-import WebAssembly module** for Bun, Node, and browsers.
 > `bench/results/raw/m4b1_template_access.json` (raw `git_head 55f221c`,
 > evidence commit `54e4a24`, `2026-12-26T12:42:26Z`, `git_dirty:false`, all 10
 > checks true) and the full local gate matrix passed (see **Verified locally**);
-> fresh reviews, merge/push and CI closure are pending Task 7. Historical measured M4a3
+> fresh read-only reviews A/B and the final whole-branch review are complete
+> (Ready to merge, no Critical/Important; docs wording cleanup applied);
+> scoped re-review, merge/push and CI closure are pending controller closure.
+> Historical measured M4a3
 > evidence remains `bench/results/raw/m4a3_live_snapshot.json`
 > (`1a17531`, evidence commit `d882029`, 0.20.0, `2026-12-26T03:45:21Z`, all 8
 > checks true); reviews closed (fresh A/B, final whole-branch, scoped re-review
@@ -763,8 +766,10 @@ bun test
   CLI/MCP/TS template budgets 500,000,000 vs TS core default 10,000,000;
   raw missing/invalid rejection messages create no sandbox and expose no store
   paths (corrupt-cache rejection is covered by deterministic CLI/MCP/TS tests,
-  not the raw runner). Fresh
-  reviews, merge/push and CI closure are pending Task 7. Full details:
+  not the raw runner). Fresh read-only reviews A/B and the final whole-branch
+  review are complete (Ready to merge, no Critical/Important; docs wording
+  cleanup applied); scoped re-review, merge/push and CI closure are pending
+  controller closure. Full details:
   `docs/research/2026-12-26-m4b1-cached-template-access.md`.
 - **M4a3 (0.20.0) local verification (clean tree at `1a17531`, 2026-12-26, macOS
   27.3.1 arm64 Apple M3):** `cargo fmt --all --check` and fuzz-workspace fmt clean;
@@ -1855,7 +1860,10 @@ exports = 79 functions + memory + 2 globals), 131 syscalls, sandbox manifest 2
 and image manifest/index 1 are unchanged. Clean-tree M4b1 measured evidence is
 recorded at `bench/results/raw/m4b1_template_access.json` (raw `git_head
 55f221c`, evidence commit `54e4a24`, all 10 checks true, full local gate matrix
-PASS); fresh reviews, merge/push and CI closure remain Task 7. MCP/TS cache
+PASS); fresh read-only reviews A/B and the final whole-branch review are
+complete (Ready to merge, no Critical/Important; docs wording cleanup applied);
+scoped re-review, merge/push and CI closure remain pending controller closure.
+MCP/TS cache
 writes/pulls, OCI runtime
 config application, authenticated artifacts and online guest package/DNS/TLS
 remain gaps; single-writer stores/caches still have no cross-process lock.
@@ -2608,7 +2616,10 @@ PASS: read-only cached template access in CLI
 TypeScript `LocalImageCache`/`LocalSandboxStore.create({image})`, plus the shared
 500,000,000-step template budget (core/SDK defaults stay 10,000,000); cache
 writes/pulls remain host-side CLI-only (`dinoe pull` writes, `image rm`/prune
-removes). Fresh reviews, merge/push and CI closure remain Task 7. M4a3 (0.20.0) is delivered with clean-tree
+removes). Fresh read-only reviews A/B and the final whole-branch review are
+complete (Ready to merge, no Critical/Important; docs wording cleanup applied);
+scoped re-review, merge/push and CI closure remain pending controller closure.
+M4a3 (0.20.0) is delivered with clean-tree
 measured evidence recorded at `bench/results/raw/m4a3_live_snapshot.json` (reviews
 closed; merged to `main` as `dd26410` with green CI run `51933113775`): live
 `.dinoesnap` artifacts end-to-end (format v1 codec around snapshot v17, CLI
@@ -2678,7 +2689,9 @@ CI runs the same fmt/clippy/test/wasm/SDK gates.
   delivered CLI/MCP/TS behavior, trust/limits and verification ledger (clean-tree
   measured evidence recorded at `bench/results/raw/m4b1_template_access.json`,
   raw `git_head 55f221c`, evidence commit `54e4a24`; full local gates PASS; fresh
-  reviews and CI closure pending Task 7).
+  read-only reviews A/B and final whole-branch review complete (Ready to merge,
+  docs wording cleanup applied); scoped re-review, merge/push and CI closure
+  pending controller closure).
 - [`docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md`](docs/superpowers/plans/2026-12-26-m4b1-cached-template-access.md)
   — M4b1 implementation plan and task ledger/status.
 - [`docs/research/2026-12-26-m4a2-templates-pty-sessions.md`](docs/research/2026-12-26-m4a2-templates-pty-sessions.md)

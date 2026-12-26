@@ -14,14 +14,17 @@
 > TypeScript read-only `LocalImageCache` + `LocalSandboxStore.create({image})`
 > read the shared host-verified cache without pulling/writing or network access,
 > with a shared 500,000,000-step template budget for CLI/MCP/TS store execution
-> (core/SDK defaults stay 10,000,000). Cache writes/pulls remain host CLI-only
-> (`dinoe pull`); OCI runtime config, authenticated artifacts, online guest
+> (core/SDK defaults stay 10,000,000). CLI `dinoe pull` is the only
+> provisioning writer (`image rm`/best-effort prune removes entries); OCI
+> runtime config, authenticated artifacts, online guest
 > package/DNS/TLS provisioning and x86-64 remain open. Task 6 completed the
 > clean-tree local gate matrix and measured evidence
 > (`bench/results/raw/m4b1_template_access.json`, raw `git_head 55f221c`,
 > evidence commit `54e4a24`, all 10 checks true; CLI/MCP/TS cached Python
-> `py-ok (3, 11)` in 55,776,036 steps under 500M budget); fresh reviews and CI
-> closure remain Task 7 (see §12, spec §32 and
+> `py-ok (3, 11)` in 55,776,036 steps under 500M budget); fresh read-only
+> reviews A/B and the final whole-branch review are complete (Ready to merge,
+> no Critical/Important; docs wording cleanup applied); scoped re-review,
+> merge/push and CI closure remain pending controller closure (see §12, spec §32 and
 > `docs/research/2026-12-26-m4b1-cached-template-access.md`).
 >
 > **Post-M4a2 update (2026-12-26, Dinoe 0.19.0):** the M4a2 vertical slice is
@@ -751,4 +754,6 @@ template was pulled once (462.8341 ms) and ran `py-ok (3, 11)` in **55,776,036
 steps** (`unsupportedSyscalls:[]`) across CLI/MCP/TS with byte-identical base
 and overlay `fs.dinoefs` and read-only cache unchanged; measured timings/hashes
 are in `docs/research/2026-12-26-m4b1-cached-template-access.md` §5.4. Fresh
-reviews and CI closure remain pending Task 7.
+read-only reviews A/B and the final whole-branch review are complete (Ready to
+merge, no Critical/Important; docs wording cleanup applied); scoped re-review,
+merge/push and CI closure remain pending controller closure.
